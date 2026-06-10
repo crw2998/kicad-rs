@@ -160,3 +160,165 @@ fn copper_thieving_rejects_malformed_geometry() {
     assert!(loaded.gap > 0);
     assert!(loaded.line_width > 0);
 }
+
+// ---------------------------------------------------------------------------
+// Save-path halves of `test_kicad_sexpr.cpp` (writer crate side).
+// ---------------------------------------------------------------------------
+
+use kicad_core::base_units::PCB_IU_SCALE;
+use kicad_math::eda_angle::EdaAngle;
+use kicad_math::shape_line_chain::ShapeLineChain;
+use kicad_math::vector2d::Vector2I;
+use kicad_pcb::lset::Lset;
+use kicad_pcb::pcb_io_kicad_sexpr::{save_board_to_string, save_footprint_to_string};
+use kicad_pcb::zone::Zone;
+use kicad_pcb::zone_settings::{ThievingPattern, ThievingSettings};
+
+fn save_and_reload(board: &Board) -> Board {
+    let text = save_board_to_string(board);
+    parse_board_str(&text).expect("resave parses")
+}
+
+fn square_zone_on_f_cu(side_mm: f64) -> Zone {
+    let mut zone = Zone::default();
+    zone.item.layer = PcbLayerId::FCu;
+    zone.layer_set = Lset::from_layers(&[PcbLayerId::FCu]);
+
+    let side = PCB_IU_SCALE.mm_to_iu(side_mm);
+    let mut outline = ShapeLineChain::new();
+    outline.append(Vector2I::new(0, 0));
+    outline.append(Vector2I::new(side, 0));
+    outline.append(Vector2I::new(side, side));
+    outline.append(Vector2I::new(0, side));
+    outline.set_closed(true);
+    zone.poly.add_outline(&outline);
+
+    zone
+}
+
+/// `Issue19775_ZoneLayerWildcards` ("Round trip layers" half): load the
+/// enumerated-layers board, save it, reload, and verify the zone keeps both
+/// outer copper layers, both fills, and its F.Cu layer properties.
+#[test]
+fn issue19775_zone_layers_round_trip() {
+    let board = load_board(&format!("{DATA}/Issue19775_ZoneLayers/LayerEnumerate.kicad_pcb"));
+    let board = save_and_reload(&board);
+
+    assert_eq!(board.zones.len(), 1);
+    let z = &board.zones[0];
+
+    assert!(z.layer_set.test(PcbLayerId::FCu) && z.layer_set.test(PcbLayerId::BCu));
+    assert!(
+        z.filled_polys_list
+            .get(&PcbLayerId::FCu)
+            .is_some_and(|p| p.full_point_count() > 0),
+        "F.Cu fill must survive the round trip"
+    );
+    assert!(
+        z.filled_polys_list
+            .get(&PcbLayerId::BCu)
+            .is_some_and(|p| p.full_point_count() > 0),
+        "B.Cu fill must survive the round trip"
+    );
+    assert!(z.layer_properties.contains_key(&PcbLayerId::FCu));
+}
+
+/// `FootprintSave_OmitsNetsOnAllBoardConnectedItems` (file-content half):
+/// the library save path (CTL_FOR_LIBRARY = CTL_OMIT_PAD_NETS | ...) must
+/// not emit a single `(net ...)` token even when the footprint's pad,
+/// copper shape and copper zone all carry a real net.
+#[test]
+#[allow(clippy::field_reassign_with_default)]
+fn footprint_save_omits_nets_on_all_board_connected_items() {
+    use kicad_eda::eda_shape::ShapeT;
+    use kicad_pcb::footprint::{Footprint, FootprintGraphicItem};
+    use kicad_pcb::pad::Pad;
+    use kicad_pcb::padstack::{PadShape, ALL_LAYERS};
+    use kicad_pcb::pcb_shape::PcbShape;
+
+    let mut fp = Footprint {
+        fpid: kicad_eda::lib_id::LibId::parse("scratch:test_fp_save_netinfo").unwrap(),
+        ..Default::default()
+    };
+
+    let mut pad = Pad::default();
+    pad.padstack.copper_layer_mut(ALL_LAYERS).shape.shape = PadShape::Circle;
+    pad.padstack.copper_layer_mut(ALL_LAYERS).shape.size =
+        Vector2I::new(PCB_IU_SCALE.mm_to_iu(1.0), PCB_IU_SCALE.mm_to_iu(1.0));
+    pad.connected.net_code = 1;
+    fp.pads.push(pad);
+
+    let mut shape = PcbShape::new(ShapeT::Segment);
+    shape.item.layer = PcbLayerId::FCu;
+    shape.shape.start = Vector2I::new(0, 0);
+    shape.shape.end = Vector2I::new(PCB_IU_SCALE.mm_to_iu(5.0), 0);
+    shape.connected.net_code = 1;
+    fp.drawings.push(FootprintGraphicItem::Shape(shape));
+
+    let mut zone = square_zone_on_f_cu(5.0);
+    zone.connected.net_code = 1;
+    fp.zones.push(zone);
+
+    let contents = save_footprint_to_string(&fp);
+    assert!(!contents.is_empty());
+    assert!(
+        !contents.contains("(net "),
+        "library file must not contain (net ...) tokens:\n{contents}"
+    );
+}
+
+/// `CopperThievingZone_RoundTrip`: every THIEVING_SETTINGS field plus the
+/// netless invariant survives a save/load cycle.
+#[test]
+fn copper_thieving_zone_round_trip() {
+    let mut board = Board::default();
+
+    let mut zone = square_zone_on_f_cu(10.0);
+    zone.fill_mode = ZoneFillMode::CopperThieving;
+    zone.thieving_settings = ThievingSettings {
+        pattern: ThievingPattern::Hatch,
+        element_size: PCB_IU_SCALE.mm_to_iu(0.42),
+        gap: PCB_IU_SCALE.mm_to_iu(1.27),
+        line_width: PCB_IU_SCALE.mm_to_iu(0.35),
+        stagger: true,
+        orientation: EdaAngle::from_degrees(30.0),
+    };
+    board.zones.push(zone);
+
+    let read_board = save_and_reload(&board);
+    assert_eq!(read_board.zones.len(), 1);
+
+    let loaded = &read_board.zones[0];
+    assert_eq!(loaded.fill_mode, ZoneFillMode::CopperThieving);
+    assert_eq!(loaded.connected.net_code, 0);
+
+    let s = &loaded.thieving_settings;
+    assert_eq!(s.pattern, ThievingPattern::Hatch);
+    assert_eq!(s.element_size, PCB_IU_SCALE.mm_to_iu(0.42));
+    assert_eq!(s.gap, PCB_IU_SCALE.mm_to_iu(1.27));
+    assert_eq!(s.line_width, PCB_IU_SCALE.mm_to_iu(0.35));
+    assert!(s.stagger);
+    assert_eq!(s.orientation, EdaAngle::from_degrees(30.0));
+}
+
+/// `CopperThievingZone_AllPatternsRoundTrip`: each THIEVING_PATTERN value
+/// survives the file format (catches keyword-table mistakes affecting one
+/// specific pattern).
+#[test]
+fn copper_thieving_zone_all_patterns_round_trip() {
+    for pattern in [ThievingPattern::Dots, ThievingPattern::Squares, ThievingPattern::Hatch] {
+        let mut board = Board::default();
+
+        let mut zone = square_zone_on_f_cu(5.0);
+        zone.fill_mode = ZoneFillMode::CopperThieving;
+        zone.thieving_settings.pattern = pattern;
+        board.zones.push(zone);
+
+        let read_board = save_and_reload(&board);
+        assert_eq!(read_board.zones.len(), 1, "pattern {pattern:?}");
+        assert_eq!(
+            read_board.zones[0].thieving_settings.pattern, pattern,
+            "pattern {pattern:?}"
+        );
+    }
+}

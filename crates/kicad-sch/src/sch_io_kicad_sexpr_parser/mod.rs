@@ -214,8 +214,10 @@ impl<'a> SchIoKicadSexprParser<'a> {
         self.lexer.curr_text()
     }
 
-    /// `FromUTF8()`.
+    /// `FromUTF8()` — named after the C++ `DSNLEXER::FromUTF8()` accessor,
+    /// which also takes only `this`.
     #[inline]
+    #[allow(clippy::wrong_self_convention)]
     pub(crate) fn from_utf8(&self) -> String {
         self.lexer.curr_text().to_owned()
     }
@@ -338,13 +340,18 @@ impl<'a> SchIoKicadSexprParser<'a> {
     /// IU clamped to ±`INT_MAX * 0.7071`.
     pub(crate) fn parse_internal_units_cur(&self) -> Result<i32, Error> {
         let retval = self.parse_double_cur()? * SCH_IU_SCALE.iu_per_mm;
-        let int_limit = i32::MAX as f64 * 0.7071; // roughly 1/sqrt(2)
+        // NOTE(kicad parity): the C++ uses the literal 0.7071 (not
+        // 1/sqrt(2)); keep the exact same constant.
+        #[allow(clippy::approx_constant)]
+        let int_limit = i32::MAX as f64 * 0.7071;
         Ok(kiround(retval.clamp(-int_limit, int_limit)))
     }
 
     /// `parseInternalUnits( const char* aExpected )`.
     pub(crate) fn parse_internal_units(&mut self, expected: &str) -> Result<i32, Error> {
         let retval = self.parse_double(expected)? * SCH_IU_SCALE.iu_per_mm;
+        // NOTE(kicad parity): literal 0.7071, as in the C++.
+        #[allow(clippy::approx_constant)]
         let int_limit = i32::MAX as f64 * 0.7071;
         Ok(kiround(retval.clamp(-int_limit, int_limit)))
     }

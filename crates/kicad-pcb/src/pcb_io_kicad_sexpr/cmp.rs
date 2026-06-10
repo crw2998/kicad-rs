@@ -37,7 +37,10 @@ use crate::pcb_track::{PcbTrack, PcbVia};
 use crate::zone::Zone;
 
 // Relative `KICAD_T` ordinals (`include/core/typeinfo.h:83-110`); only the
-// ordering matters for the comparators.
+// ordering matters for the comparators. The full table is kept (even
+// entries no comparator currently reaches, e.g. MARKER/PAD) so the gaps
+// between ordinals match the C++ enum exactly.
+#[allow(dead_code)]
 pub(crate) mod kicad_t {
     pub const FOOTPRINT: i32 = 83;
     pub const PAD: i32 = 84;

@@ -19,7 +19,9 @@ mod footprint;
 mod pad;
 mod shapes;
 mod texts;
-pub(crate) mod tracks;
+// `pub` (not just crate-visible) so the writer round-trip tests can reuse
+// `via_copper_layer_set` when emulating the zone_layer_connections default.
+pub mod tracks;
 mod zone;
 
 use std::collections::{HashMap, HashSet};

@@ -823,7 +823,7 @@ pub(crate) fn set_track_layer_set(track: &mut PcbTrack, mask: Lset) {
 /// `PCB_VIA::GetLayerSet()` (`pcb_track.cpp:1568`) restricted to copper —
 /// needed for the zone_layer_connections default. `copper_count` is the
 /// board copper layer count.
-pub(crate) fn via_copper_layer_set(via: &PcbVia, copper_count: i32) -> Lset {
+pub fn via_copper_layer_set(via: &PcbVia, copper_count: i32) -> Lset {
     let mut layermask = Lset::new();
 
     let (Some(start), Some(end)) = via.layer_pair() else {

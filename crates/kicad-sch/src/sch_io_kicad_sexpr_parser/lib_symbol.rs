@@ -30,6 +30,8 @@ use super::{default_stroke, degrees, kw, SchIoKicadSexprParser, Tok, K};
 
 /// What `ParseSymbolDrawItem` may produce: a drawing, or a `SCH_FIELD` (the
 /// hidden-symbol-text conversion, `sch_io_kicad_sexpr_parser.cpp:2061`).
+// Transient parser return value — the size imbalance has no storage cost.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum DrawItemOrField {
     Drawing(LibSymbolDrawing),
     Field(SchField),
@@ -1728,7 +1730,11 @@ pub(crate) fn add_poly_point(poly: &mut SchShape, pt: Vector2I) {
         poly.shape.poly.new_outline();
     }
 
-    poly.shape.poly.outline_mut(0).append(pt);
+    // NOTE(kicad parity): C++ passes aAllowDuplication = true here, so a
+    // degenerate polyline whose two points are identical still counts as
+    // having 2 points (and is later converted to a zero-length SCH_LINE
+    // rather than rejected as "too few points").
+    poly.shape.poly.outline_mut(0).append_with_duplication(pt, true);
 }
 
 /// `EDA_SHAPE::setPosition` for non-arc shapes: move so position == aPos.

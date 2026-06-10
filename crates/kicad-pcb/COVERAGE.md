@@ -100,3 +100,139 @@ deferrals are not repeated per row below.
   caches, ellipse shape parameters, extruded 3D bodies, component-class
   names, master-pad defaults, GAL `visible_elements`.
 - `(generated ...)` of an unknown type is kept as data instead of throwing.
+
+## Writer (`.kicad_pcb` / `.kicad_mod` save path)
+
+| C++ source | Rust module | Status | Notes |
+|---|---|---|---|
+| `pcb_io_kicad_sexpr.cpp` `SaveBoard`/`FormatBoardToFormatter`/`format(BOARD)` + header/general/paper/title/layers/setup/properties/variants/net_chains | `pcb_io_kicad_sexpr` (`format_board_to_string`, `save_board_to_string`) | **Ported** | Byte-exact token stream incl. the `PRETTIFIED_FILE_OUTPUTFORMATTER` pass (`kicad_io_utils::prettify`, `FORMAT_MODE::NORMAL`). GENERATOR_VERSION = "10.99". Net chains incl. `ValueStringCompare` ordering and synthetic chain names. |
+| `format(FOOTPRINT)` + `FootprintSave`/`FP_CACHE::Save` | same (`format_footprint_to_string`, `save_footprint_to_string`) | **Ported** | All ctl-flag gating (`CTL_FOR_BOARD`, `CTL_FOR_LIBRARY` = omit pad nets / fp uuid / path / at / libname), fields, attrs, jumper groups, variants (only flags/fields differing from the base footprint), stackup, 3D models (`FormatDouble2Str` %.10g), embedded files (per-fp name-only references in board mode). `FootprintSave`'s orientation-zeroing/flip clone not ported (library footprints are required to be in normal form — NOTE in code). |
+| `format(PAD)` incl. padstack modes, primitives, post-machining, backdrills | same | **Ported** | Wildcard `formatLayers` (incl. the pad `F&B.Cu` → `*.Cu` C++ collapse), zone_layer_connections, tenting/covering/plugging opt-bools, custom-shape primitives (proxy items without width). |
+| `format(PCB_TRACK/ARC/VIA)` | same | **Ported** | `PCB_VIA::GetDrillValue` legacy-netclass fallback for `UNDEFINED_DRILL_DIAMETER`, via padstack/tenting overrides, zone-layer connections with the copper-span default. |
+| `format(ZONE)` incl. filled polygons/islands/thieving | same | **Ported** | Enabled-layer intersection, `F&B.Cu` zone spelling, teardrop zones without uuid/name/thermal tokens, `island_area_min` only for AREA mode, priority only > 0. |
+| `format(PCB_SHAPE/TEXT/TEXTBOX/TABLE/BARCODE/DIMENSION×5/TARGET/POINT/REFERENCE_IMAGE/GROUP/GENERATOR)` | same | **Ported** | Group members sorted by uuid string, empty groups skipped; generator `wxAny` property dispatch. `formatRenderCache` **not ported** (no glyph engine; render caches are dropped on save — see diff class table). |
+| `BOARD_ITEM::ptr_cmp`, `BOARD::cmp_drawings` (+ std::set dedup), `PCB_TRACK::cmp_tracks`, `PCB_POINT::cmp_points`, `FOOTPRINT::cmp_drawings`/`cmp_pads`/`cmp_zones`, `EDA_SHAPE/PCB_TABLE/PCB_BARCODE::Compare`, `GetLayerSet` overrides (via tenting, recursive groups), `ValueStringCompare` | `pcb_io_kicad_sexpr::cmp` | **Ported** | Stable sorts reproduce the C++ pointer-tie insertion order; `BOARD::cmp_drawings` duplicate-drop mirrored with an explicit dedup. |
+| `PCB_PLOT_PARAMS::Format` | `pcb_plot_params::format` | **Ported** | Current token set (incl. pngdpi/pngantialias/pdf_*); legacy tokens (hpgl pens, viasonmask, plotreference/plotvalue/plotfptext, excludeedgelayer) are parse-only, as in C++. |
+| `BOARD_STACKUP::FormatBoardStackup` | `board_stackup::format_board_stackup` | **Ported** | Incl. spec_frequency/dielectric_model upgrade defaults and `addsublayer` markers. |
+
+### Writer verification (keystone suite)
+
+- `tests/save_corpus.rs` — full-corpus keystones (272 `.kicad_pcb`, 375
+  `.kicad_mod` under `qa/data` + `demos`; `plugins/fakeboard.kicad_pcb`
+  skipped as a non-board fixture; the 85 MB jetson board runs as its own
+  test, not `#[ignore]`d — it fits):
+  1. **Model round-trip** `parse(save(parse(F))) == parse(F)` deep equality
+     for all 270 boards (+ jetson) and 375 footprints. Equality is over
+     every model field via derived `Debug`, after the normalization in
+     `tests/save_util/mod.rs`; excluded fields and why (each is load-only
+     state or save-canonicalization that C++ master exhibits identically):
+     * board/footprint `file_format_version_at_load`, `generator`,
+       `file_name`, `legacy_*` flags (how the file was read);
+     * net codes (canonicalized by name on both sides — the current format
+       stores no net table; codes are assigned in first-encounter order on
+       every C++ load too); unreferenced/duplicate/empty-named legacy nets
+       and `NETINFO_ITEM::m_Uuid` (never serialized);
+     * container order (re-sorted with the writer's own `cmp` module) and
+       `BOARD::cmp_drawings` duplicate drop;
+     * teardrop-zone uuid/name, pad-primitive uuids, dimension/barcode
+       inner-text uuids (no `(uuid)` token exists; C++ KIIDs are random per
+       load);
+     * `EDA_SHAPE` arc center/mid caches + `ends_swapped` (arcs are
+       canonicalized through the same save→load transform; legacy
+       angle-format arcs re-derive centers with ≤1 nm drift, C++ identical);
+     * pad `F&B.Cu` → `*.Cu` wildcard collapse, zone enabled-layer
+       intersection, `(zone_layer_connections)` re-expansion, via
+       netclass-drill resolution, `min_island_area` default for non-AREA
+       modes, proxy-shape width default (all emulate one C++ write/read);
+     * `(layers)` table user-name/type/visibility canonicalization and the
+       enabled-layer mandatory forcing; default-stackup synthesis when the
+       file had no `(setup)`;
+     * legacy parse-only BDS data (DRC minimums, embedded netclasses,
+       user track/via/diff-pair lists, layer-class text defaults, dimension
+       defaults, `max_error`, default zone settings, `viasonmask`,
+       `tedit`, fp embedded-file consolidation, 3D doubles through %.10g);
+     * footprints at non-cardinal angles compared with ±1 IU tolerance
+       (fp-local serialization re-rounds rotated coordinates every cycle —
+       C++ drifts identically).
+  2. **Byte fixpoint** `save(parse(s1)) == s1`: 192 boards strict, 78 after
+     net-code-remap convergence (≤10 rounds; mirrors master's
+     first-encounter net numbering), 1 (`issue22475`) settles into pure
+     ≤1 nm rotation drift; all 375 footprints strict.
+  3. **Current-format byte diff** (file version ≥ 20250000): 94 boards
+     (3 byte-identical) and 73 footprints diffed against `save(parse(F))`;
+     zero unexplained differences. Diff classes (board counts):
+
+     | class | count | explanation |
+     |---|---|---|
+     | version-stamp / generator-name / generator-version | 84/64/64 | resave stamps 20260603 / "pcbnew" / "10.99" |
+     | masking-none-dropped | 67618 | `(tenting/covering/plugging (front none)(back none))`, `(capping/filling none)`: master only writes opt-bools with a value |
+     | item-net-code-to-name | 8396 | tracks/vias/zones: `(net N)` → `(net "name")` ("Don't save netcodes") |
+     | pad-net-code-dropped / pad-net-zero-dropped | 2240/– | pad `(net N "name")` → `(net "name")`; net-0 pads lose the token |
+     | net-table-dropped | 662 | board-level `(net N "name")` table no longer written |
+     | zone-net-name-dropped | 615 | zone `(net_name ...)` token removed |
+     | teardrop-zone-uuid-dropped / -name-dropped / -thermal-dropped | 547/1/2 | teardrop zones serialize no uuid/name/thermal tokens |
+     | items-reordered | 1298 | save-order comparators changed between 2025 writers and master (e.g. FOOTPRINT::cmp_drawings text criteria); content byte-preserved |
+     | corrupted-stackup-dropped | 344 | qa fixtures Issue23625/Issue24133: parser caps/dedups broken stackups (qa-tested behavior) |
+     | plotparams-token-added / -legacy-dropped / -hpgl-dropped / -layerselection-reformatted | 233/11/21/6 | pcbplotparams token set evolution |
+     | degenerate-geometry-clamped | 108 | allegro-import VCU118 fixture: negative/zero pad sizes and drills clamped on load (C++ identical) |
+     | stackup-spec-frequency-added | 85 | dielectric upgrade defaults (spec_frequency 1 GHz, constant model) |
+     | synthesized-default-fields-added | 81 | FOOTPRINT ctor synthesizes missing mandatory Reference/Value/Datasheet/Description fields |
+     | setup-tenting-added / setup-defaults-added / embedded-fonts-added | 56/5/8 | always-written setup blocks gained since the file's stamp |
+     | trailing-garbage-dropped | 51 | teardrop_offcenter_two_segment.kicad_pcb carries literal trailing garbage both parsers ignore |
+     | layer-table-renumbered / mandatory-layers-added | 38/8 | KiCad-8-numbered fixture tables re-emitted with canonical ids; SetEnabledLayers forces mandatory layers |
+     | reprettified / defaults-expanded | 22/7 | hand-written one-liner fixtures / boards missing whole standard sections |
+     | float-normalization | 16 | "12.000000" → "12" etc. (FormatDouble2Str) |
+     | pad-fb-cu-wildcard / pad-layers-reordered | 10/2 | `F&B.Cu` → `*.Cu` for pads; canonical mask/paste order |
+     | netless-item-net-dropped | 8 | `(net 0)` on rule areas / non-copper zones / netless shapes omitted |
+     | island-removal-mode-added / island-area-min-dropped / island-bool-spelling | 6/1/2 | always-written mode; AREA-gated min; `(island)` → `(island yes)` |
+     | fp-jumper-token-added / variant-default-flag-dropped / zone-priority-zero-dropped / zone-defaults-dropped / zone-filled-areas-thickness-dropped / shape-fill-flag-added / shape-fill-none-respelled / text-bool-token-added / zero-origin-dropped / teardrop-curve-points-renamed / fp-locked-cleared / text-angle-normalized | small | misc token-set evolution, each verified against the master writer (see comments in `tests/save_corpus.rs`) |
+
+     Footprint classes: version/generator stamps (73/72/73),
+     masking-none-dropped (613), pad-fb-cu-wildcard (7), items-reordered
+     (2), synthesized-default-fields-added (2), text-angle-normalized (2),
+     fp-locked-cleared (1 — standalone footprint loads clear the locked
+     flag, `pcb_io_kicad_sexpr_parser.cpp:1080`).
+
+- `tests/oracle_resave.rs` — C++ oracle differential: pcbnew 9.0.2
+  (Python) re-saves 28 diverse boards (file versions 4 … 20241229,
+  including all 9 boards of `tests/data/oracle_pcbnew_9_0_2.json`:
+  ZoneFill-4.0.7, issue4257, issue8003, issue12109, issue3812, issue18142,
+  complex_hierarchy, kit-dev-coldfire-xilinx_5213, video; plus ecc83-pp,
+  interf_u, microwave, multichannel_mixer, One-Air-Max,
+  RoyalBlue54L-Feather, tinytapeout-demo, vme-wren, padstacks, issue8629,
+  qa complex_hierarchy, issue12609, issue14334, soldermask_track_to_pad,
+  component_classes_drc, stonehenge, group_and_image_formatted,
+  legacy_power, issue5313). Both models go through `normalize_board`, then
+  a content signature (page/title/thickness/copper count, net names,
+  footprints + pads + fp shapes, tracks/arcs/vias, zones, board
+  shapes/texts, groups) is compared. Result: 28/28 with **zero
+  non-whitelisted differences**. Version-gap whitelist:
+  * footprint/pad/zone identity keyed by reference/content, not uuid —
+    legacy boards carry duplicate `(tstamp 3)` ids that 9.0.2 regenerates
+    randomly while we keep the deterministic legacy conversion;
+  * orientations compared modulo 360° — the normalization convention moved
+    between 9.0 ((-180, 180]) and master ([0, 360));
+  * plus the `normalize_board` exclusions listed above (net codes, save
+    order, legacy-only fields), which apply across any format gap.
+
+- `tests/qa_kicad_sexpr.rs` — save halves of
+  `qa/tests/pcbnew/pcb_io/kicad_sexpr/test_kicad_sexpr.cpp`: Issue19775
+  round-trip (zone layers + fills + layer properties survive),
+  FootprintSave_OmitsNetsOnAllBoardConnectedItems (no `(net ...)` token in
+  library output), CopperThievingZone_RoundTrip, and
+  CopperThievingZone_AllPatternsRoundTrip. (Issue23752 append-board is
+  load-machinery the parser defers; its load halves are already covered.)
+
+### Writer semantic deviations
+- `formatRenderCache` is not ported (no font/glyph engine): `(render_cache
+  ...)` blocks present in input files are dropped on save. C++ master
+  re-renders them; plotting output is unaffected, editors regenerate them.
+- Component classes, extruded 3D bodies and initial comments are not stored
+  by the parser, so the writer cannot re-emit them (C++ master writes
+  component classes back).
+- `FootprintSave` orientation/flip normalization is not ported; the library
+  save path expects footprints already in library normal form (front side,
+  orientation 0), which all corpus libraries satisfy.
+- Board-level `(variants)` are written name-sorted (C++ iterates insertion
+  order); `ValueStringCompare` skips `UnescapeString`/`convertSeparators`
+  (net_chains appear in 0 corpus files).

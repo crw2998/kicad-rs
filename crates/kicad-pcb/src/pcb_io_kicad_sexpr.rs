@@ -18,11 +18,10 @@ use kicad_core::base_units::PCB_IU_SCALE;
 use kicad_core::eda_units::EdaDataType;
 use kicad_core::kiid::Kiid;
 use kicad_eda::eda_shape::{EdaShape, FillT, ShapeT};
-use kicad_eda::eda_text::EdaText;
 use kicad_eda::kicad_io_utils::ctl_flags::*;
 use kicad_eda::kicad_io_utils::{format_bool, format_opt_bool, format_uuid, prettify, FormatMode};
 use kicad_eda::units_fmt::{format_angle, format_g, format_g10, format_internal_units_typed};
-use kicad_math::eda_angle::{EdaAngle, ANGLE_45, ANGLE_90};
+use kicad_math::eda_angle::{ANGLE_45, ANGLE_90};
 use kicad_math::shape_line_chain::ShapeLineChain;
 use kicad_math::vector2d::Vector2I;
 use kicad_sexpr::richio::OutputFormatter;
@@ -1908,12 +1907,10 @@ impl<'b> PcbIoKicadSexpr<'b> {
                     ));
                 }
 
-                ShapeT::Poly => {
-                    if s.poly.outline_count() > 0 && s.poly.outline(0).point_count() > 0 {
-                        let outline = s.poly.outline(0).clone();
-                        self.print("(gr_poly");
-                        self.format_poly_pts(&outline, None);
-                    }
+                ShapeT::Poly if s.poly.outline_count() > 0 && s.poly.outline(0).point_count() > 0 => {
+                    let outline = s.poly.outline(0).clone();
+                    self.print("(gr_poly");
+                    self.format_poly_pts(&outline, None);
                 }
 
                 _ => {}
@@ -2255,11 +2252,9 @@ impl<'b> PcbIoKicadSexpr<'b> {
                 fmt_iu_pt_fp(s.start, parent),
                 fmt_iu_pt_fp(s.end, parent)
             ));
-        } else if s.shape == ShapeT::Poly {
-            if s.poly.outline_count() > 0 {
-                let outline = s.poly.outline(0).clone();
-                self.format_poly_pts(&outline, parent);
-            }
+        } else if s.shape == ShapeT::Poly && s.poly.outline_count() > 0 {
+            let outline = s.poly.outline(0).clone();
+            self.format_poly_pts(&outline, parent);
         }
 
         self.print(&format!(
@@ -2277,8 +2272,7 @@ impl<'b> PcbIoKicadSexpr<'b> {
         let mut angle = textbox.text.attrs.angle;
 
         if let Some(fp) = parent {
-            angle = angle - fp.orientation;
-            angle = angle.normalize720();
+            angle = (angle - fp.orientation).normalize720();
         }
 
         if !angle.is_zero() {
