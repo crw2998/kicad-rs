@@ -47,4 +47,5 @@ clean.
 - 7.9 GiB disk, fills up fast: run `rm -rf target/debug/incremental` or `cargo clean`
   between phases; `apt-get clean` after installs. Disk hit 100% once after Phase 1
   (resolved with cargo clean; clippy re-verified clean afterwards).
-- No git remote configured yet — commits are local. NEED: remote URL + credentials to push.
+- Remote: `colewinstanley@colewinstanley.com:/git/kicad-rs.git` (SSH key auth, works
+  non-interactively). Branch `master`. Push after every milestone commit.
