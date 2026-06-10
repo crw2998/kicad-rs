@@ -5,3 +5,21 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+kicad-core.workspace = true
+kicad-math.workspace = true
+kicad-sexpr.workspace = true
+kicad-font.workspace = true
+thiserror.workspace = true
+# zlib stream compression for PDF content streams (mirrors wxZlibOutputStream
+# with wxZLIB_ZLIB in PDF_plotter.cpp).
+flate2 = "1"
+
+[dev-dependencies]
+insta.workspace = true
+proptest.workspace = true
+# Re-parse our RS-274X output to validate it syntactically.
+gerber_parser = { version = "0.5", default-features = false }
+# Lightweight XML parser to validate SVG output (usvg is too heavy for this env).
+roxmltree = "0.21"
+# Parse our PDF output and decode content streams.
+lopdf = "0.41"

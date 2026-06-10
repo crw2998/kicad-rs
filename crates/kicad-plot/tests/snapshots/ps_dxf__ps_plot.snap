@@ -1,0 +1,107 @@
+---
+source: crates/kicad-plot/tests/ps_dxf.rs
+expression: scrubbed
+---
+%!PS-Adobe-3.0
+%%Creator: kicad-rs
+%%CreationDate: <date>
+%%Title: (ps test)
+%%Pages: 1
+%%PageOrder: Ascend
+%%BoundingBox: 0 0 596 842
+%%DocumentMedia: A4 595 842 0 () ()
+%%Orientation: Landscape
+%%EndComments
+%%BeginProlog
+/line { newpath moveto lineto stroke } bind def
+/cir0 { newpath 0 360 arc stroke } bind def
+/cir1 { newpath 0 360 arc gsave fill grestore stroke } bind def
+/cir2 { newpath 0 360 arc gsave fill grestore stroke } bind def
+/arc0 { newpath arc stroke } bind def
+/arc1 { newpath 4 index 4 index moveto arc closepath gsave fill
+grestore stroke } bind def
+/arc2 { newpath 4 index 4 index moveto arc closepath gsave fill
+grestore stroke } bind def
+/poly0 { stroke } bind def
+/poly1 { closepath gsave fill grestore stroke } bind def
+/poly2 { closepath gsave fill grestore stroke } bind def
+/rect0 { rectstroke } bind def
+/rect1 { rectfill } bind def
+/rect2 { rectfill } bind def
+/linemode0 { 0 setlinecap 0 setlinejoin 0 setlinewidth } bind def
+/linemode1 { 1 setlinecap 1 setlinejoin } bind def
+/dashedline { [200] 100 setdash } bind def
+/solidline { [] 0 setdash } bind def
+/phantomshow { moveto
+/KicadFont findfont 0.000001 scalefont setfont
+show } bind def
+/textshow { gsave
+findfont exch scalefont setfont concat 1 scale 0 0 moveto show
+} bind def
+/reencodefont {
+findfont dup length dict begin
+{ 1 index /FID ne
+{ def }
+{ pop pop } ifelse
+} forall
+/Encoding ISOLatin1Encoding def
+currentdict
+end } bind def
+/KicadFont /Helvetica reencodefont definefont pop
+/KicadFont-Bold /Helvetica-Bold reencodefont definefont pop
+/KicadFont-Oblique /Helvetica-Oblique reencodefont definefont pop
+/KicadFont-BoldOblique /Helvetica-BoldOblique reencodefont definefont pop
+%%EndProlog
+%%Page: (1) 1
+%%BeginPageSetup
+gsave
+0.0072 0.0072 scale
+linemode1
+82680 0 translate 90 rotate
+39.3701 setlinewidth
+%%EndPageSetup
+0 0 0 setrgbcolor
+[433 157] 0 setdash
+196.85 setlinewidth
+newpath
+0 82680 moveto
+7874.02 82680 lineto
+stroke
+solidline
+98.4252 setlinewidth
+3937.01 78743 7874.02 -3937.01 rect0
+0.000393701 setlinewidth
+19685 62995 3937.01 cir1
+98.4252 setlinewidth
+27559.1 55120.9 3937.01 -90 0 arc0
+0.000393701 setlinewidth
+newpath
+0 66932 moveto
+3937.01 66932 lineto
+3937.01 62995 lineto
+0 66932 lineto
+poly1
+31496.1 78743 393.701 cir1
+newpath
+33325.4 78325.4 moveto
+33047 78603.8 lineto
+33603.8 79160.6 lineto
+33882.1 78882.2 lineto
+33325.4 78325.4 lineto
+poly1
+393.701 setlinewidth
+newpath
+35236.2 78743 moveto
+35629.9 78743 lineto
+stroke
+newpath
+37401.6 79136.7 moveto
+37401.6 78349.3 lineto
+stroke
+newpath
+37007.9 78743 moveto
+37795.3 78743 lineto
+stroke
+showpage
+grestore
+%%EOF

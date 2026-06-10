@@ -1,0 +1,512 @@
+//! AutoCAD DXF legacy color tables, generated from
+//! `common/plotters/DXF_plotter.cpp` (acad_dxf_color_names /
+//! acad_dxf_color_values).  The two tables are parallel: entry `i` of
+//! the values table is the BGR color whose name/AutoCAD index is entry
+//! `i` of the names table.
+
+/// `acad_dxf_color_names` (`DXF_plotter.cpp:63`): (name, AutoCAD color index).
+pub static DXF_COLOR_NAMES: [(&str, i32); 249] = [
+    ("BLACK", 250),
+    ("RED", 14),
+    ("YELLOW", 52),
+    ("GREEN", 94),
+    ("CYAN", 134),
+    ("BLUE", 174),
+    ("MAGENTA", 214),
+    ("WHITE", 250),
+    ("BROWN", 54),
+    ("ORANGE", 32),
+    ("LIGHTRED", 12),
+    ("LIGHTYELLOW", 51),
+    ("LIGHTGREEN", 92),
+    ("LIGHTCYAN", 132),
+    ("LIGHTBLUE", 172),
+    ("LIGHTMAGENTA", 212),
+    ("LIGHTORANGE", 30),
+    ("LIGHTGRAY", 9),
+    ("DARKRED", 16),
+    ("DARKYELLOW", 41),
+    ("DARKGREEN", 96),
+    ("DARKCYAN", 136),
+    ("DARKBLUE", 176),
+    ("DARKMAGENTA", 216),
+    ("DARKBROWN", 56),
+    ("DARKORANGE", 34),
+    ("DARKGRAY", 8),
+    ("PURERED", 1),
+    ("PUREYELLOW", 2),
+    ("PUREGREEN", 3),
+    ("PURECYAN", 4),
+    ("PUREBLUE", 5),
+    ("PUREMAGENTA", 6),
+    ("PUREORANGE", 40),
+    ("PUREGRAY", 57),
+    ("REDONE", 11),
+    ("REDTWO", 13),
+    ("REDTHREE", 15),
+    ("REDFOUR", 17),
+    ("REDFIVE", 18),
+    ("REDSIX", 19),
+    ("ORANGEONE", 20),
+    ("ORANGETWO", 21),
+    ("ORANGETHREE", 22),
+    ("ORANGEFOUR", 23),
+    ("ORANGEFIVE", 24),
+    ("REDSEVEN", 25),
+    ("REDEIGHT", 26),
+    ("ORANGESIX", 27),
+    ("REDNINE", 28),
+    ("ORANGESEVEN", 29),
+    ("ORANGEEIGHT", 31),
+    ("ORANGENINE", 33),
+    ("ORANGETEN", 35),
+    ("ORANGEELEVEN", 36),
+    ("ORANGETWELVE", 37),
+    ("ORANGETHIRTEEN", 38),
+    ("ORANGEFOURTEEN", 39),
+    ("YELLOWONE", 42),
+    ("YELLOWTWO", 43),
+    ("YELLOWTHREE", 44),
+    ("YELLOWFOUR", 45),
+    ("YELLOWFIVE", 46),
+    ("YELLOWSIX", 47),
+    ("YELLOWSEVEN", 48),
+    ("YELLOWEIGHT", 49),
+    ("YELLOWNINE", 53),
+    ("YELLOWTEN", 55),
+    ("YELLOWELEVEN", 58),
+    ("YELLOWTWELVE", 59),
+    ("YELLOWTHIRTEEN", 60),
+    ("YELLOWFOURTEEN", 61),
+    ("GREENONE", 62),
+    ("GREENTWO", 63),
+    ("GREENTHREE", 64),
+    ("GREENFOUR", 65),
+    ("GREENFIVE", 66),
+    ("GREENSIX", 67),
+    ("GREENSEVEN", 68),
+    ("GREENEIGHT", 69),
+    ("GREENNINE", 70),
+    ("GREENTEN", 71),
+    ("GREENELEVEN", 72),
+    ("GREENTWELVE", 73),
+    ("GREENTHIRTEEN", 74),
+    ("GREENFOURTEEN", 75),
+    ("GREENFIFTEEN", 76),
+    ("GREENSIXTEEN", 77),
+    ("GREENSEVENTEEN", 78),
+    ("GREENEIGHTEEN", 79),
+    ("GREENNINETEEN", 80),
+    ("GREENTWENTY", 81),
+    ("GREENTWENTYONE", 82),
+    ("GREENTWENTYTWO", 83),
+    ("GREENTWENTYTHREE", 84),
+    ("GREENTWENTYFOUR", 85),
+    ("GREENTWENTYFIVE", 86),
+    ("GREENTWENTYSIX", 87),
+    ("GREENTWENTYSEVEN", 88),
+    ("GREENTWENTYEIGHT", 89),
+    ("GREENTWENTYNINE", 90),
+    ("GREENTHIRTY", 91),
+    ("GREENTHIRTYONE", 93),
+    ("GREENTHIRTYTWO", 95),
+    ("GREENTHIRTYTHREE", 97),
+    ("GREENTHIRTYFOUR", 98),
+    ("GREENTHIRTYFIVE", 99),
+    ("GREENTHIRTYSIX", 100),
+    ("GREENTHIRTYSEVEN", 101),
+    ("GREENTHIRTYEIGHT", 102),
+    ("GREENTHIRTYNINE", 103),
+    ("GREENFORTY", 104),
+    ("GREENFORTYONE", 105),
+    ("GREENFORTYTWO", 106),
+    ("GREENFORTYTHREE", 107),
+    ("GREENFORTYFOUR", 108),
+    ("GREENFORTYFIVE", 109),
+    ("GREENFORTYSIX", 110),
+    ("GREENFORTYSEVEN", 111),
+    ("GREENFORTYEIGHT", 112),
+    ("GREENFORTYNINE", 113),
+    ("GREENFIFTY", 114),
+    ("GREENFIFTYONE", 115),
+    ("GREENFIFTYTWO", 116),
+    ("GREENFIFTYTHREE", 117),
+    ("GREENFIFTYFOUR", 118),
+    ("GREENFIFTYFIVE", 119),
+    ("GREENFIFTYSIX", 120),
+    ("GREENFIFTYSEVEN", 121),
+    ("GREENFIFTYEIGHT", 122),
+    ("GREENFIFTYNINE", 123),
+    ("GREENSIXTY", 124),
+    ("GREENSIXTYONE", 125),
+    ("GREENSIXTYTWO", 126),
+    ("GREENSIXTYTHREE", 127),
+    ("GREENSIXTYFOUR", 128),
+    ("GREENSIXTYFIVE", 129),
+    ("CYANONE", 131),
+    ("CYANTWO", 133),
+    ("CYANTHREE", 135),
+    ("CYANFOUR", 137),
+    ("CYANFIVE", 138),
+    ("CYANSIX", 139),
+    ("CYANSEVEN", 140),
+    ("BLUEONE", 141),
+    ("BLUETWO", 142),
+    ("BLUETHREE", 143),
+    ("BLUEFOUR", 144),
+    ("BLUEFIVE", 145),
+    ("BLUESIX", 146),
+    ("BLUESEVEN", 147),
+    ("BLUEEIGHT", 148),
+    ("BLUENINE", 149),
+    ("BLUETEN", 150),
+    ("BLUEELEVEN", 151),
+    ("BLUETWELVE", 152),
+    ("BLUETHIRTEEN", 153),
+    ("BLUEFOURTEEN", 154),
+    ("BLUEFIFTEEN", 155),
+    ("BLUESIXTEEN", 156),
+    ("BLUESEVENTEEN", 157),
+    ("BLUEEIGHTEEN", 158),
+    ("BLUENINETEEN", 159),
+    ("BLUETWENTY", 160),
+    ("BLUETWENTYONE", 161),
+    ("BLUETWENTYTWO", 162),
+    ("BLUETWENTYTHREE", 163),
+    ("BLUETWENTYFOUR", 164),
+    ("BLUETWENTYFIVE", 165),
+    ("BLUETWENTYSIX", 166),
+    ("BLUETWENTYSEVEN", 167),
+    ("BLUETWENTYEIGHT", 168),
+    ("BLUETWENTYNINE", 169),
+    ("BLUETHIRTY", 170),
+    ("BLUETHIRTYONE", 171),
+    ("BLUETHIRTYTWO", 177),
+    ("BLUETHIRTYETHREE", 178),
+    ("BLUETHIRTYFOUR", 179),
+    ("VIOLETONE", 180),
+    ("VIOLETTWO", 181),
+    ("VIOLETTHREE", 182),
+    ("VIOLETFOUR", 183),
+    ("VIOLETFIVE", 184),
+    ("VIOLETSIX", 185),
+    ("VIOLETSEVEN", 186),
+    ("VIOLETEIGHT", 187),
+    ("VIOLETNINE", 188),
+    ("VIOLETTEN", 189),
+    ("VIOLETELEVEN", 190),
+    ("VIOLETTWELVE", 191),
+    ("VIOLETTHIRTEEN", 192),
+    ("VIOLETFOURTEEN", 193),
+    ("VIOLETFIFTEEN", 194),
+    ("VIOLETSIXTEEN", 195),
+    ("VIOLETSEVENTEEN", 196),
+    ("VIOLETEIGHTEEN", 197),
+    ("VIOLETNINETEEN", 198),
+    ("VIOLETTWENTY", 199),
+    ("VIOLETTWENTYONE", 200),
+    ("VIOLETTWENTYTWO", 201),
+    ("VIOLETTWENTYTHREE", 202),
+    ("VIOLETTWENTYFOUR", 203),
+    ("VIOLETTWENTYFIVE", 204),
+    ("VIOLETTWENTYSIX", 205),
+    ("VIOLETTWENTYSEVEN", 206),
+    ("VIOLETTWENTYEIGHT", 207),
+    ("VIOLETTWENTYNINE", 208),
+    ("VIOLETTHIRTY", 209),
+    ("MAGENTAONE", 210),
+    ("MAGENTATWO", 211),
+    ("MAGENTATHREE", 213),
+    ("MAGENTAFOUR", 215),
+    ("MAGENTAFIVE", 217),
+    ("MAGENTASIX", 218),
+    ("MAGENTASEVEN", 219),
+    ("MAGENTAEIGHT", 220),
+    ("MAGENTANINE", 221),
+    ("MAGENTATEN", 222),
+    ("MAGENTAELEVEN", 223),
+    ("MAGENTATWELVE", 224),
+    ("MAGENTATHIRTEEN", 225),
+    ("MAGENTAFOURTEEN", 226),
+    ("REDTEN", 227),
+    ("REDELEVEN", 228),
+    ("VIOLETFIFTEEN", 229),
+    ("REDTWELVE", 230),
+    ("REDTHIRTEEN", 231),
+    ("REDFOURTEEN", 232),
+    ("REDFIFTEEN", 233),
+    ("REDSIXTEEN", 234),
+    ("REDSEVENTEEN", 235),
+    ("REDEIGHTEEN", 236),
+    ("REDNINETEEN", 237),
+    ("REDTWENTY", 238),
+    ("REDTWENTYONE", 239),
+    ("REDTWENTYTWO", 240),
+    ("REDTWENTYTHREE", 241),
+    ("REDTWENTYFOUR", 242),
+    ("REDTWENTYFIVE", 243),
+    ("REDTWENTYSIX", 244),
+    ("REDTWENTYSEVEN", 245),
+    ("REDTWENTYEIGHT", 246),
+    ("REDTWENTYNINE", 247),
+    ("REDTHIRTY", 248),
+    ("REDTHIRTYONE", 249),
+    ("GRAYONE", 251),
+    ("GRAYTWO", 252),
+    ("GRAYTHREE", 253),
+    ("GRAYFOUR", 254),
+];
+
+/// `acad_dxf_color_values` (`DXF_plotter.cpp:321`): (blue, green, red).
+pub static DXF_COLOR_VALUES: [(i32, i32, i32); 249] = [
+    (0, 0, 0), // BLACK
+    (0, 0, 127), // RED
+    (0, 165, 165), // YELLOW
+    (0, 127, 0), // GREEN
+    (127, 127, 0), // CYAN
+    (127, 0, 0), // BLUE
+    (127, 0, 127), // MAGENTA
+    (255, 255, 255), // WHITE
+    (0, 127, 127), // BROWN
+    (0, 82, 165), // ORANGE
+    (0, 0, 165), // LIGHTRED
+    (127, 255, 255), // LIGHTYELLOW
+    (0, 165, 0), // LIGHTGREEN
+    (165, 165, 0), // LIGHTCYAN
+    (165, 0, 0), // LIGHTBLUE
+    (165, 0, 165), // LIGHTMAGENTA
+    (0, 127, 255), // LIGHTORANGE
+    (192, 192, 192), // LIGHTGRAY
+    (0, 0, 76), // DARKRED
+    (127, 223, 255), // DARKYELLOW
+    (0, 76, 0), // DARKGREEN
+    (76, 76, 0), // DARKCYAN
+    (76, 0, 0), // DARKBLUE
+    (76, 0, 76), // DARKMAGENTA
+    (0, 76, 76), // DARKBROWN
+    (0, 63, 127), // DARKORANGE
+    (128, 128, 128), // DARKGRAY
+    (0, 0, 255), // PURERED
+    (0, 255, 255), // PUREYELLOW
+    (0, 255, 0), // PUREGREEN
+    (255, 255, 0), // PURECYAN
+    (255, 0, 0), // PUREBLUE
+    (255, 0, 255), // PUREMAGENTA
+    (0, 191, 255), // PUREORANGE
+    (38, 76, 76), // PUREGRAY
+    (127, 127, 255), // REDONE
+    (82, 82, 165), // REDTWO
+    (63, 63, 127), // REDTHREE
+    (38, 38, 76), // REDFOUR
+    (0, 0, 38), // REDFIVE
+    (19, 19, 38), // REDSIX
+    (0, 63, 255), // ORANGEONE
+    (127, 159, 255), // ORANGETWO
+    (0, 41, 165), // ORANGETHREE
+    (82, 103, 165), // ORANGEFOUR
+    (0, 31, 127), // ORANGEFIVE
+    (63, 79, 127), // REDSEVEN
+    (0, 19, 76), // REDEIGHT
+    (38, 47, 76), // ORANGESIX
+    (0, 9, 38), // REDNINE
+    (19, 23, 38), // ORANGESEVEN
+    (127, 191, 255), // ORANGEEIGHT
+    (82, 124, 165), // ORANGENINE
+    (63, 95, 127), // ORANGETEN
+    (0, 38, 76), // ORANGEELEVEN
+    (38, 57, 76), // ORANGETWELVE
+    (0, 19, 38), // ORANGETHIRTEEN
+    (19, 28, 38), // ORANGEFOURTEEN
+    (0, 124, 165), // YELLOWONE
+    (82, 145, 165), // YELLOWTWO
+    (0, 95, 127), // YELLOWTHREE
+    (63, 111, 127), // YELLOWFOUR
+    (0, 57, 76), // YELLOWFIVE
+    (38, 66, 76), // YELLOWSIX
+    (0, 28, 38), // YELLOWSEVEN
+    (19, 33, 38), // YELLOWEIGHT
+    (82, 165, 165), // YELLOWNINE
+    (63, 127, 127), // YELLOWTEN
+    (0, 38, 38), // YELLOWELEVEN
+    (19, 38, 38), // YELLOWTWELVE
+    (0, 255, 191), // YELLOWTHIRTEEN
+    (127, 255, 223), // YELLOWFOURTEEN
+    (0, 165, 124), // GREENONE
+    (82, 165, 145), // GREENTWO
+    (0, 127, 95), // GREENTHREE
+    (63, 127, 111), // GREENFOUR
+    (0, 76, 57), // GREENFIVE
+    (38, 76, 66), // GREENSIX
+    (0, 38, 28), // GREENSEVEN
+    (19, 38, 33), // GREENEIGHT
+    (0, 255, 127), // GREENNINE
+    (127, 255, 191), // GREENTEN
+    (0, 165, 82), // GREENELEVEN
+    (82, 165, 124), // GREENTWELVE
+    (0, 127, 63), // GREENTHIRTEEN
+    (63, 127, 95), // GREENFOURTEEN
+    (0, 76, 38), // GREENFIFTEEN
+    (38, 76, 57), // GREENSIXTEEN
+    (0, 38, 19), // GREENSEVENTEEN
+    (19, 38, 28), // GREENEIGHTEEN
+    (0, 255, 63), // GREENNINETEEN
+    (127, 255, 159), // GREENTWENTY
+    (0, 165, 41), // GREENTWENTYONE
+    (82, 165, 103), // GREENTWENTYTWO
+    (0, 127, 31), // GREENTWENTYTHREE
+    (63, 127, 79), // GREENTWENTYFOUR
+    (0, 76, 19), // GREENTWENTYFIVE
+    (38, 76, 47), // GREENTWENTYSIX
+    (0, 38, 9), // GREENTWENTYSEVEN
+    (19, 38, 23), // GREENTWENTYEIGHT
+    (0, 255, 0), // GREENTWENTYNINE
+    (127, 255, 127), // GREENTHIRTY
+    (82, 165, 82), // GREENTHIRTYONE
+    (63, 127, 63), // GREENTHIRTYTWO
+    (38, 76, 38), // GREENTHIRTYTHREE
+    (0, 38, 0), // GREENTHIRTYFOUR
+    (19, 38, 19), // GREENTHIRTYFIVE
+    (63, 255, 0), // GREENTHIRTYSIX
+    (159, 255, 127), // GREENTHIRTYSEVEN
+    (41, 165, 0), // GREENTHIRTYEIGHT
+    (103, 165, 82), // GREENTHIRTYNINE
+    (31, 127, 0), // GREENFORTY
+    (79, 127, 63), // GREENFORTYONE
+    (19, 76, 0), // GREENFORTYTWO
+    (47, 76, 38), // GREENFORTYTHREE
+    (9, 38, 0), // GREENFORTYFOUR
+    (23, 88, 19), // GREENFORTYFIVE
+    (127, 255, 0), // GREENFORTYSIX
+    (191, 255, 127), // GREENFORTYSEVEN
+    (82, 165, 0), // GREENFORTYEIGHT
+    (95, 127, 63), // GREENFORTYNINE
+    (63, 127, 0), // GREENFIFTY
+    (95, 127, 63), // GREENFIFTYONE
+    (38, 76, 0), // GREENFIFTYTWO
+    (57, 76, 38), // GREENFIFTYTHREE
+    (19, 38, 0), // GREENFIFTYFOUR
+    (28, 88, 19), // GREENFIFTYFIVE
+    (191, 255, 0), // GREENFIFTYSIX
+    (223, 255, 127), // GREENFIFTYSEVEN
+    (124, 165, 0), // GREENFIFTYEIGHT
+    (145, 165, 82), // GREENFIFTYNINE
+    (95, 127, 0), // GREENSIXTY
+    (111, 127, 63), // GREENSIXTYONE
+    (57, 76, 0), // GREENSIXTYTWO
+    (66, 76, 38), // GREENSIXTYTHREE
+    (28, 38, 0), // GREENSIXTYFOUR
+    (88, 88, 19), // GREENSIXTYFIVE
+    (255, 255, 127), // CYANONE
+    (165, 165, 82), // CYANTWO
+    (127, 127, 63), // CYANTHREE
+    (76, 76, 38), // CYANFOUR
+    (38, 38, 0), // CYANFIVE
+    (88, 88, 19), // CYANSIX
+    (255, 191, 0), // CYANSEVEN
+    (255, 223, 127), // BLUEONE
+    (165, 124, 0), // BLUETWO
+    (165, 145, 82), // BLUETHREE
+    (127, 95, 0), // BLUEFOUR
+    (127, 111, 63), // BLUEFIVE
+    (76, 57, 0), // BLUESIX
+    (126, 66, 38), // BLUESEVEN
+    (38, 28, 0), // BLUEEIGHT
+    (88, 88, 19), // BLUENINE
+    (255, 127, 0), // BLUETEN
+    (255, 191, 127), // BLUEELEVEN
+    (165, 82, 0), // BLUETWELVE
+    (165, 124, 82), // BLUETHIRTEEN
+    (127, 63, 0), // BLUEFOURTEEN
+    (127, 95, 63), // BLUEFIFTEEN
+    (76, 38, 0), // BLUESIXTEEN
+    (126, 57, 38), // BLUESEVENTEEN
+    (38, 19, 0), // BLUEEIGHTEEN
+    (88, 28, 19), // BLUENINETEEN
+    (255, 63, 0), // BLUETWENTY
+    (255, 159, 127), // BLUETWENTYONE
+    (165, 41, 0), // BLUETWENTYTWO
+    (165, 103, 82), // BLUETWENTYTHREE
+    (127, 31, 0), // BLUETWENTYFOUR
+    (127, 79, 63), // BLUETWENTYFIVE
+    (76, 19, 0), // BLUETWENTYSIX
+    (126, 47, 38), // BLUETWENTYSEVEN
+    (38, 9, 0), // BLUETWENTYEIGHT
+    (88, 23, 19), // BLUETWENTYNINE
+    (255, 0, 0), // BLUETHIRTY
+    (255, 127, 127), // BLUETHIRTYONE
+    (126, 38, 38), // BLUETHIRTYTWO
+    (38, 0, 0), // BLUETHIRTYETHREE
+    (88, 19, 19), // BLUETHIRTYFOUR
+    (255, 0, 63), // VIOLETONE
+    (255, 127, 159), // VIOLETTWO
+    (165, 0, 41), // VIOLETTHREE
+    (165, 82, 103), // VIOLETFOUR
+    (127, 0, 31), // VIOLETFIVE
+    (127, 63, 79), // VIOLETSIX
+    (76, 0, 19), // VIOLETSEVEN
+    (126, 38, 47), // VIOLETEIGHT
+    (38, 0, 9), // VIOLETNINE
+    (88, 19, 23), // VIOLETTEN
+    (255, 0, 127), // VIOLETELEVEN
+    (255, 127, 191), // VIOLETTWELVE
+    (165, 0, 82), // VIOLETTHIRTEEN
+    (165, 82, 124), // VIOLETFOURTEEN
+    (127, 0, 63), // VIOLETFIFTEEN
+    (127, 63, 95), // VIOLETSIXTEEN
+    (76, 0, 38), // VIOLETSEVENTEEN
+    (126, 38, 57), // VIOLETEIGHTEEN
+    (38, 0, 19), // VIOLETNINETEEN
+    (88, 19, 28), // VIOLETTWENTY
+    (255, 0, 191), // VIOLETTWENTYONE
+    (255, 127, 223), // VIOLETTWENTYTWO
+    (165, 0, 124), // VIOLETTWENTYTHREE
+    (165, 82, 145), // VIOLETTWENTYFOUR
+    (127, 0, 95), // VIOLETTWENTYFIVE
+    (127, 63, 111), // VIOLETTWENTYSIX
+    (76, 0, 57), // VIOLETTWENTYSEVEN
+    (76, 38, 66), // VIOLETTWENTYEIGHT
+    (38, 0, 28), // VIOLETTWENTYNINE
+    (88, 19, 88), // VIOLETTHIRTY
+    (255, 0, 255), // MAGENTAONE
+    (255, 127, 255), // MAGENTATWO
+    (165, 82, 165), // MAGENTATHREE
+    (127, 63, 127), // MAGENTAFOUR
+    (76, 38, 76), // MAGENTAFIVE
+    (38, 0, 38), // MAGENTASIX
+    (88, 19, 88), // MAGENTASEVEN
+    (191, 0, 255), // MAGENTAEIGHT
+    (223, 127, 255), // MAGENTANINE
+    (124, 0, 165), // MAGENTATEN
+    (145, 82, 165), // MAGENTAELEVEN
+    (95, 0, 127), // MAGENTATWELVE
+    (111, 63, 127), // MAGENTATHIRTEEN
+    (57, 0, 76), // MAGENTAFOURTEEN
+    (66, 38, 76), // REDTEN
+    (28, 0, 38), // REDELEVEN
+    (88, 19, 88), // VIOLETFIFTEEN
+    (127, 0, 255), // REDTWELVE
+    (191, 127, 255), // REDTHIRTEEN
+    (82, 0, 165), // REDFOURTEEN
+    (124, 82, 165), // REDFIFTEEN
+    (63, 0, 127), // REDSIXTEEN
+    (95, 63, 127), // REDSEVENTEEN
+    (38, 0, 76), // REDEIGHTEEN
+    (57, 38, 76), // REDNINETEEN
+    (19, 0, 38), // REDTWENTY
+    (28, 19, 88), // REDTWENTYONE
+    (63, 0, 255), // REDTWENTYTWO
+    (159, 127, 255), // REDTWENTYTHREE
+    (41, 0, 165), // REDTWENTYFOUR
+    (103, 82, 165), // REDTWENTYFIVE
+    (31, 0, 127), // REDTWENTYSIX
+    (79, 63, 127), // REDTWENTYSEVEN
+    (19, 0, 76), // REDTWENTYEIGHT
+    (47, 38, 76), // REDTWENTYNINE
+    (9, 0, 38), // REDTHIRTY
+    (23, 19, 88), // REDTHIRTYONE
+    (101, 101, 101), // GRAYONE
+    (102, 102, 102), // GRAYTWO
+    (153, 153, 153), // GRAYTHREE
+    (204, 204, 204), // GRAYFOUR
+];
+
