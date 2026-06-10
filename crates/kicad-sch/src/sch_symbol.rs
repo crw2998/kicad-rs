@@ -14,12 +14,55 @@ use crate::symbol::{symbol_orientation::*, SymbolCommon};
 use crate::template_fieldnames::{get_canonical_field_name, FieldT};
 use crate::transform::Transform;
 
+/// `VARIANT` (`sch_sheet_path.h:54`) — common variant information shared by
+/// `SCH_SYMBOL_VARIANT` and `SCH_SHEET_VARIANT` (file version 20250922+).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SchVariant {
+    /// `m_Name`.
+    pub name: String,
+    /// `m_Description` (not currently serialized).
+    pub description: String,
+    /// `m_ExcludedFromSim` (ctor default false).
+    pub excluded_from_sim: bool,
+    /// `m_ExcludedFromBOM` (ctor default false).
+    pub excluded_from_bom: bool,
+    /// `m_ExcludedFromBoard` (ctor default false).
+    pub excluded_from_board: bool,
+    /// `m_ExcludedFromPosFiles` (ctor default false).
+    pub excluded_from_pos_files: bool,
+    /// `m_DNP` (ctor default false).
+    pub dnp: bool,
+    /// `m_Fields` — per-variant field overrides.
+    pub fields: std::collections::BTreeMap<String, String>,
+}
+
+impl SchVariant {
+    /// `SCH_SYMBOL_VARIANT::InitializeAttributes( const SCH_SYMBOL& )`
+    /// (`sch_sheet_path.cpp:99`).
+    pub fn initialize_from_symbol(&mut self, symbol: &SchSymbol) {
+        self.dnp = symbol.symbol.dnp;
+        self.excluded_from_bom = symbol.symbol.excluded_from_bom;
+        self.excluded_from_sim = symbol.symbol.excluded_from_sim;
+        self.excluded_from_board = symbol.symbol.excluded_from_board;
+        self.excluded_from_pos_files = symbol.symbol.excluded_from_pos_files;
+    }
+}
+
+/// `SCH_SYMBOL::PASSTHROUGH_MODE` (`sch_symbol.h:842`) — net-chain
+/// passthrough behaviour (ctor default `DEFAULT`, `sch_symbol.cpp:82`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PassthroughMode {
+    #[default]
+    Default,
+    Block,
+    Force,
+}
+
 /// `SCH_SYMBOL_INSTANCE` (`sch_sheet_path.h:104`) — per-sheet-path instance
 /// data (the things that can be annotated).
 ///
 /// NOTE(kicad parity): `m_Value` / `m_Footprint` ("do not use" leftovers)
-/// and the variant map are omitted; variants are out of scope for the data
-/// model pass.
+/// are omitted.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SchSymbolInstance {
     /// `m_Path`.
@@ -40,6 +83,8 @@ pub struct SchSymbolInstance {
     pub excluded_from_board: bool,
     /// `m_ExcludedFromPosFiles` (default false).
     pub excluded_from_pos_files: bool,
+    /// `m_Variants` — symbol variants by name (file version 20250922+).
+    pub variants: std::collections::BTreeMap<String, SchVariant>,
 }
 
 impl SchSymbolInstance {
@@ -80,6 +125,8 @@ pub struct SchSymbol {
     pub instances: Vec<SchSymbolInstance>,
     /// `m_isInNetlist` (runtime, default true).
     pub is_in_netlist: bool,
+    /// `m_passthroughMode` (ctor default `DEFAULT`, `sch_symbol.cpp:82`).
+    pub passthrough_mode: PassthroughMode,
 }
 
 impl Default for SchSymbol {
@@ -126,6 +173,7 @@ impl SchSymbol {
             pins: Vec::new(),
             instances: Vec::new(),
             is_in_netlist: true,
+            passthrough_mode: PassthroughMode::Default,
         }
         .with_fields(fields)
     }
@@ -169,6 +217,58 @@ impl SchSymbol {
     /// data for a sheet path.
     pub fn instance(&self, path: &KiidPath) -> Option<&SchSymbolInstance> {
         self.instances.iter().find(|i| &i.path == path)
+    }
+
+    /// `SCH_SYMBOL::AddHierarchicalReference( const SCH_SYMBOL_INSTANCE& )`
+    /// (`sch_symbol.cpp:859`): removes any existing instance with the same
+    /// path, appends the new one, and — when it is the *first* instance —
+    /// copies its reference into the REFERENCE field and its unit into
+    /// `m_unit`.
+    pub fn add_hierarchical_reference(&mut self, instance: SchSymbolInstance) {
+        // RemoveInstance( aInstance.m_Path )
+        self.instances.retain(|i| i.path != instance.path);
+
+        let is_first = self.instances.is_empty();
+
+        if is_first {
+            let reference = instance.reference.clone();
+            let unit = instance.unit;
+
+            if let Some(field) = self.field_mut(FieldT::Reference) {
+                field.set_text(&reference);
+            }
+
+            self.common.unit = unit;
+        }
+
+        self.instances.push(instance);
+    }
+
+    /// `SCH_SYMBOL::UpdatePrefix()` (`sch_symbol.cpp:1105`) — derive the
+    /// reference prefix from the REFERENCE field text by stripping trailing
+    /// digits / `?` / `*`.
+    pub fn update_prefix(&mut self) {
+        let Some(field) = self.field(FieldT::Reference) else {
+            return;
+        };
+
+        let ref_designator = field.text.text.replace('~', " ");
+        let mut prefix = ref_designator;
+
+        while let Some(last) = prefix.chars().last() {
+            if last.is_ascii_digit() || last == '?' || last == '*' {
+                prefix.pop();
+            } else {
+                break;
+            }
+        }
+
+        // Avoid a prefix containing trailing/leading spaces.
+        let prefix = prefix.trim();
+
+        if !prefix.is_empty() {
+            self.prefix = prefix.to_owned();
+        }
     }
 }
 

@@ -149,6 +149,66 @@ impl EmbeddedFiles {
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }
+
+    /// `EMBEDDED_FILES::WriteEmbeddedFiles( OUTPUTFORMATTER&, bool )`
+    /// (`common/embedded_files.cpp:183`).
+    ///
+    /// Files are written in name order (the C++ container is a
+    /// `std::map<wxString, EMBEDDED_FILE*>`).
+    pub fn write_embedded_files(
+        &self,
+        out: &mut dyn kicad_sexpr::richio::OutputFormatter,
+        write_data: bool,
+    ) {
+        const MIME_BASE64_LENGTH: usize = 76;
+
+        out.write_str("(embedded_files ");
+
+        let mut sorted: Vec<&EmbeddedFile> = self.files.iter().collect();
+        sorted.sort_by(|a, b| a.name.cmp(&b.name));
+
+        for file in sorted {
+            // Skip empty files.
+            if file.compressed_encoded_data.is_empty() {
+                continue;
+            }
+
+            out.write_str("(file ");
+            out.write_str(&format!("(name {})", out.quotes(&file.name)));
+            out.write_str(&format!("(type {})", file.file_type.token()));
+
+            if write_data {
+                out.write_str("(data");
+
+                let data = file.compressed_encoded_data.as_bytes();
+                let mut first = 0usize;
+
+                while first < data.len() {
+                    let remaining = data.len() - first;
+                    let length = remaining.min(MIME_BASE64_LENGTH);
+
+                    // C++: Print( "\n%1s%.*s%s\n", first ? "" : "|", ... );
+                    // NOTE(kicad parity): printf "%1s" of "" pads to one
+                    // space, so continuation chunks start with a space (the
+                    // prettify pass normalizes the whitespace anyway).
+                    let prefix = if first == 0 { "|" } else { " " };
+                    let suffix = if remaining == length { "|" } else { "" };
+                    let chunk =
+                        std::str::from_utf8(&data[first..first + length]).unwrap_or_default();
+
+                    out.write_str(&format!("\n{prefix}{chunk}{suffix}\n"));
+                    first += MIME_BASE64_LENGTH;
+                }
+
+                out.write_str(")"); // Close data
+            }
+
+            out.write_str(&format!("(checksum {})", out.quotes(&file.data_hash)));
+            out.write_str(")"); // Close file
+        }
+
+        out.write_str(")"); // Close embedded_files
+    }
 }
 
 #[cfg(test)]

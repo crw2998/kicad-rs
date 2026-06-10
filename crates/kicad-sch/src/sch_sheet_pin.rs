@@ -82,6 +82,41 @@ impl SchSheetPin {
             number: 2,
         }
     }
+
+    /// `SCH_SHEET_PIN::SetSide( SHEET_SIDE )` (`sch_sheet_pin.cpp:161`):
+    /// snaps the pin's text position to the parent sheet's edge and applies
+    /// the side's spin style (via `SCH_HIERLABEL::SetSpinStyle`, which also
+    /// re-centers vertically).  The parent sheet's position/size are passed
+    /// in because the data model has no parent pointer.
+    pub fn set_side(&mut self, side: SheetSide, sheet_pos: Vector2I, sheet_size: Vector2I) {
+        use crate::sch_label::SpinStyle;
+
+        match side {
+            SheetSide::Left => {
+                self.side = side;
+                self.label.text.text.pos.x = sheet_pos.x;
+                self.label.set_spin_style_centered(SpinStyle::Right);
+            }
+            SheetSide::Right => {
+                self.side = side;
+                self.label.text.text.pos.x = sheet_pos.x + sheet_size.x;
+                self.label.set_spin_style_centered(SpinStyle::Left);
+            }
+            SheetSide::Top => {
+                self.side = side;
+                self.label.text.text.pos.y = sheet_pos.y;
+                self.label.set_spin_style_centered(SpinStyle::Bottom);
+            }
+            SheetSide::Bottom => {
+                self.side = side;
+                self.label.text.text.pos.y = sheet_pos.y + sheet_size.y;
+                self.label.set_spin_style_centered(SpinStyle::Up);
+            }
+            // "use SHEET_UNDEFINED_SIDE to adjust text orientation without
+            // changing edge" — the default branch does nothing.
+            SheetSide::Undefined => {}
+        }
+    }
 }
 
 #[cfg(test)]

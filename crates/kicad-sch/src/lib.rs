@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bus_alias;
+pub mod embedded_files_parser;
 pub mod layer_ids;
 pub mod lib_symbol;
 pub mod pin_type;
@@ -16,6 +17,8 @@ pub mod sch_bus_entry;
 pub mod sch_field;
 pub mod sch_file_versions;
 pub mod sch_group;
+pub mod sch_io_kicad_sexpr_lib_cache;
+pub mod sch_io_kicad_sexpr_parser;
 pub mod sch_item;
 pub mod sch_junction;
 pub mod sch_label;
@@ -31,6 +34,8 @@ pub mod sch_symbol;
 pub mod sch_table;
 pub mod sch_text;
 pub mod sch_textbox;
+pub mod schematic_keywords;
+pub mod stroke_params_parser;
 pub mod symbol;
 pub mod template_fieldnames;
 pub mod transform;
@@ -58,7 +63,10 @@ pub use sch_screen::{SchItem, SchNetChain, SchematicFile, SymbolLibFile};
 pub use sch_shape::SchShape;
 pub use sch_sheet::{SchSheet, SchSheetInstance};
 pub use sch_sheet_pin::{SchSheetPin, SheetSide};
-pub use sch_symbol::{SchSymbol, SchSymbolInstance};
+pub use sch_io_kicad_sexpr_lib_cache::{load_symbol, load_symbol_lib, LoadedSymbolLib};
+pub use sch_io_kicad_sexpr_parser::SchIoKicadSexprParser;
+pub use sch_symbol::{PassthroughMode, SchSymbol, SchSymbolInstance, SchVariant};
+pub use schematic_keywords::SchematicKeyword;
 pub use sch_table::{SchTable, SchTableCell};
 pub use sch_text::SchText;
 pub use sch_textbox::SchTextBox;

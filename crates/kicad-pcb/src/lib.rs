@@ -24,6 +24,7 @@ pub mod pcb_dimension;
 pub mod pcb_field;
 pub mod pcb_generator;
 pub mod pcb_group;
+pub mod pcb_io_kicad_sexpr;
 pub mod pcb_io_kicad_sexpr_parser;
 pub mod pcb_keywords;
 pub mod pcb_plot_params;
@@ -44,6 +45,10 @@ pub mod zones;
 
 pub use layer_ids::{LayerType, PcbLayerId};
 pub use lset::Lset;
+pub use pcb_io_kicad_sexpr::{
+    format_board_to_string, format_footprint_to_string, save_board_to_string,
+    save_footprint_to_string,
+};
 pub use pcb_io_kicad_sexpr_parser::{
     parse_board_bytes, parse_footprint_bytes, ParsedItem, PcbIoKicadSexprParser,
 };

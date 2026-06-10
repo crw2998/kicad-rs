@@ -184,13 +184,50 @@ impl BoardStackupItem {
         self.dielectric_prms_list.len()
     }
 
-    /// `HasMaterialValue` (`board_stackup.cpp`): a material is set and is
-    /// not the "Not specified" keyword.
+    /// `IsPrmSpecified` (`board_stackup.cpp:934`): non-empty and not the
+    /// (case-insensitive) "Not specified" keyword.
+    pub fn is_prm_specified(value: &str) -> bool {
+        !value.is_empty() && !value.eq_ignore_ascii_case(NOT_SPECIFIED)
+    }
+
+    /// `HasMaterialValue` (`board_stackup.cpp:333`): material editable, set,
+    /// and not the "Not specified" keyword.
     pub fn has_material_value(&self, sublayer: usize) -> bool {
         match self.dielectric_prms_list.get(sublayer) {
-            Some(p) => !p.material.is_empty() && p.material != NOT_SPECIFIED,
+            Some(p) => self.is_material_editable() && Self::is_prm_specified(&p.material),
             None => false,
         }
+    }
+
+    /// `IsMaterialEditable` (`board_stackup.cpp:340`).
+    pub fn is_material_editable(&self) -> bool {
+        matches!(
+            self.item_type,
+            BoardStackupItemType::Dielectric
+                | BoardStackupItemType::Soldermask
+                | BoardStackupItemType::Silkscreen
+        )
+    }
+
+    /// `HasEpsilonRValue` (`board_stackup.cpp:313`).
+    pub fn has_epsilon_r_value(&self) -> bool {
+        matches!(
+            self.item_type,
+            BoardStackupItemType::Dielectric | BoardStackupItemType::Soldermask
+        )
+    }
+
+    /// `HasLossTangentValue` (`board_stackup.cpp:320`).
+    pub fn has_loss_tangent_value(&self) -> bool {
+        matches!(
+            self.item_type,
+            BoardStackupItemType::Dielectric | BoardStackupItemType::Soldermask
+        )
+    }
+
+    /// `HasSpecFreqValue` (`board_stackup.cpp:327`).
+    pub fn has_spec_freq_value(&self) -> bool {
+        self.item_type == BoardStackupItemType::Dielectric
     }
 
     /// `IsThicknessEditable` (`board_stackup.cpp:356`).
@@ -377,6 +414,123 @@ impl BoardStackup {
         // NOTE: the C++ then copies finish/edge settings from the existing
         // BOARD_DESIGN_SETTINGS stackup descriptor; callers with such state
         // should do the same.
+    }
+
+    /// `BOARD_STACKUP::FormatBoardStackup( OUTPUTFORMATTER*, const BOARD* )`
+    /// (`board_stackup.cpp:778`) — the `(stackup ...)` block of `(setup)`.
+    pub fn format_board_stackup(&self, f: &mut dyn kicad_sexpr::richio::OutputFormatter) {
+        use kicad_eda::kicad_io_utils::format_bool;
+        use kicad_eda::units_fmt::format_internal_units;
+        use kicad_sexpr::format_double_2_str;
+
+        // Board stackup is the ordered list from top to bottom of
+        // physical layers and substrate used to build the board.
+        if self.list.is_empty() {
+            return;
+        }
+
+        f.write_str("(stackup");
+
+        // Note: unspecified parameters are not stored in file.
+        for item in &self.list {
+            let layer_name = match item.layer_id {
+                None => format!("dielectric {}", item.dielectric_layer_id),
+                Some(layer) => Lset::name(layer),
+            };
+
+            f.write_str(&format!(
+                "(layer {} (type {})",
+                f.quotes(&layer_name),
+                f.quotes(&item.type_name)
+            ));
+
+            // Output other parameters (in sub layer list there is at least
+            // one item).
+            for (idx, prms) in item.dielectric_prms_list.iter().enumerate() {
+                if idx != 0 {
+                    // not for the main (first) layer.
+                    f.write_str(" addsublayer");
+                }
+
+                if item.is_color_editable() && BoardStackupItem::is_prm_specified(&prms.color) {
+                    f.write_str(&format!("(color {})", f.quotes(&prms.color)));
+                }
+
+                if item.is_thickness_editable() {
+                    f.write_str(&format!(
+                        "(thickness {}",
+                        format_internal_units(&kicad_core::base_units::PCB_IU_SCALE, prms.thickness)
+                    ));
+
+                    if item.item_type == BoardStackupItemType::Dielectric
+                        && prms.thickness_locked
+                    {
+                        f.write_str(" locked");
+                    }
+
+                    f.write_str(")");
+                }
+
+                if item.has_material_value(idx) {
+                    f.write_str(&format!("(material {})", f.quotes(&prms.material)));
+                }
+
+                if item.has_epsilon_r_value() && item.has_material_value(idx) {
+                    f.write_str(&format!(
+                        "(epsilon_r {})",
+                        format_double_2_str(prms.epsilon_r)
+                    ));
+                }
+
+                if item.has_loss_tangent_value() && item.has_material_value(idx) {
+                    f.write_str(&format!(
+                        "(loss_tangent {})",
+                        format_double_2_str(prms.loss_tangent)
+                    ));
+                }
+
+                if item.has_spec_freq_value() && item.has_material_value(idx) {
+                    f.write_str(&format!(
+                        "(spec_frequency {})",
+                        format_double_2_str(prms.spec_freq)
+                    ));
+
+                    let model_token = match prms.dielectric_model {
+                        DielectricModel::DjordjevicSarkar => "djordjevic_sarkar",
+                        DielectricModel::Constant => "constant",
+                    };
+
+                    f.write_str(&format!("(dielectric_model {model_token})"));
+                }
+            }
+
+            f.write_str(")");
+        }
+
+        // Other infos about board, related to layers and other fabrication
+        // specifications.
+        if BoardStackupItem::is_prm_specified(&self.finish_type) {
+            f.write_str(&format!("(copper_finish {})", f.quotes(&self.finish_type)));
+        }
+
+        format_bool(f, "dielectric_constraints", self.has_dielectric_constraints);
+
+        if self.edge_connector_constraints != BsEdgeConnectorConstraints::None {
+            f.write_str(&format!(
+                "(edge_connector {})",
+                if self.edge_connector_constraints == BsEdgeConnectorConstraints::Bevelled {
+                    "bevelled"
+                } else {
+                    "yes"
+                }
+            ));
+        }
+
+        if self.edge_plating {
+            format_bool(f, "edge_plating", true);
+        }
+
+        f.write_str(")");
     }
 
     /// `BuildBoardThicknessFromStackup` (`board_stackup.cpp:538`): sum of

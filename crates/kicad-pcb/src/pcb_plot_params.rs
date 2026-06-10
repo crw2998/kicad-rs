@@ -285,6 +285,95 @@ impl Default for PcbPlotParams {
 }
 
 impl PcbPlotParams {
+    /// `PCB_PLOT_PARAMS::Format( OUTPUTFORMATTER* )`
+    /// (`pcbnew/pcb_plot_params.cpp:145`).
+    pub fn format(&self, f: &mut dyn kicad_sexpr::richio::OutputFormatter) {
+        use kicad_eda::kicad_io_utils::format_bool;
+        use kicad_sexpr::format_double_2_str;
+
+        f.write_str("(pcbplotparams");
+
+        f.write_str(&format!("(layerselection 0x{})", self.layer_selection.fmt_hex()));
+
+        let mut common_layers = Lset::new();
+
+        for layer in &self.plot_on_all_layers_sequence {
+            common_layers.set(*layer);
+        }
+
+        f.write_str(&format!(
+            "(plot_on_all_layers_selection 0x{})",
+            common_layers.fmt_hex()
+        ));
+
+        format_bool(f, "disableapertmacros", self.gerber_disable_apert_macros);
+        format_bool(f, "usegerberextensions", self.use_gerber_protel_extensions);
+        format_bool(f, "usegerberattributes", self.use_gerber_x2_format);
+        format_bool(f, "usegerberadvancedattributes", self.include_gerber_netlist_info);
+        format_bool(f, "creategerberjobfile", self.create_gerber_job_file);
+
+        // save this option only if it is not the default value, to avoid
+        // incompatibility with older Pcbnew version
+        if self.gerber_precision != GBR_DEFAULT_PRECISION {
+            f.write_str(&format!("(gerberprecision {})", self.gerber_precision));
+        }
+
+        f.write_str(&format!(
+            "(dashed_line_dash_ratio {})",
+            format_double_2_str(self.dashed_line_dash_ratio)
+        ));
+        f.write_str(&format!(
+            "(dashed_line_gap_ratio {})",
+            format_double_2_str(self.dashed_line_gap_ratio)
+        ));
+
+        // SVG options
+        f.write_str(&format!("(svgprecision {})", self.svg_precision));
+
+        // PNG options
+        f.write_str(&format!("(pngdpi {})", self.png_dpi));
+        format_bool(f, "pngantialias", self.png_antialias);
+
+        format_bool(f, "plotframeref", self.plot_drawing_sheet);
+        f.write_str(&format!(
+            "(mode {})",
+            if self.dxf_plot_mode == DxfOutlineMode::Sketch { 2 } else { 1 }
+        ));
+        format_bool(f, "useauxorigin", self.use_aux_origin);
+
+        // PDF options
+        format_bool(f, "pdf_front_fp_property_popups", self.pdf_front_fp_property_popups);
+        format_bool(f, "pdf_back_fp_property_popups", self.pdf_back_fp_property_popups);
+        format_bool(f, "pdf_metadata", self.pdf_metadata);
+        format_bool(f, "pdf_single_document", self.pdf_single);
+
+        // DXF options
+        format_bool(f, "dxfpolygonmode", self.dxf_polygon_mode);
+        format_bool(f, "dxfimperialunits", self.dxf_units == DxfUnits::Inch);
+        format_bool(f, "dxfusepcbnewfont", self.text_mode != PlotTextMode::Native);
+
+        format_bool(f, "psnegative", self.negative);
+        format_bool(f, "psa4output", self.a4_output);
+
+        format_bool(f, "plot_black_and_white", self.black_and_white);
+
+        format_bool(f, "sketchpadsonfab", self.sketch_pads_on_fab_layers);
+        format_bool(f, "plotpadnumbers", self.plot_pad_numbers);
+        format_bool(f, "hidednponfab", self.hide_dnp_fps_on_fab_layers);
+        format_bool(f, "sketchdnponfab", self.sketch_dnp_fps_on_fab_layers);
+        format_bool(f, "crossoutdnponfab", self.crossout_dnp_fps_on_fab_layers);
+        format_bool(f, "subtractmaskfromsilk", self.subtract_mask_from_silk);
+        f.write_str(&format!("(outputformat {})", self.format as i32));
+        format_bool(f, "mirror", self.mirror);
+        f.write_str(&format!("(drillshape {})", self.drill_marks as i32));
+        f.write_str(&format!("(scaleselection {})", self.scale_selection));
+        f.write_str(&format!(
+            "(outputdirectory {})",
+            f.quotes(&self.output_directory)
+        ));
+        f.write_str(")");
+    }
+
     /// `SetGerberPrecision` (`pcb_plot_params.cpp:127`): only 5 or 6 are
     /// accepted; anything else snaps to 6.
     pub fn set_gerber_precision(&mut self, precision: i32) {

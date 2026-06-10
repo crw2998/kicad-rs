@@ -9,6 +9,7 @@ repository.workspace = true
 kicad-core = { workspace = true }
 kicad-eda = { workspace = true }
 kicad-math = { workspace = true }
+kicad-sexpr = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

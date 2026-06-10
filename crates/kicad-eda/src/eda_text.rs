@@ -164,6 +164,111 @@ impl EdaText {
         }
     }
 
+    /// `EDA_TEXT::Format( OUTPUTFORMATTER*, int aControlBits )`
+    /// (`common/eda_text.cpp:1094`) — the `(effects (font ...) ...)` block.
+    ///
+    /// NOTE(kicad parity): the C++ member uses the instance `m_IuScale`; the
+    /// Rust model does not store the scale, so it is a parameter.
+    pub fn format(
+        &self,
+        f: &mut dyn kicad_sexpr::richio::OutputFormatter,
+        iu_scale: &EdaIuScale,
+        control_bits: i32,
+    ) {
+        use crate::kicad_io_utils::ctl_flags::{CTL_OMIT_COLOR, CTL_OMIT_HYPERLINK};
+        use crate::kicad_io_utils::format_bool;
+        use crate::units_fmt::format_internal_units;
+        use kicad_font::text_attributes::{GrTextHAlign, GrTextVAlign};
+        use kicad_sexpr::format_double_2_str;
+
+        f.write_str("(effects");
+
+        f.write_str("(font");
+
+        // GetFont() && !GetFont()->GetName().IsEmpty(): a non-default font.
+        if !self.attrs.font_name.is_empty() {
+            // Quotew() always wraps in quotes.
+            f.write_str(&format!("(face {})", f.quotes(&self.attrs.font_name)));
+        }
+
+        // Text size: height then width.
+        f.write_str(&format!(
+            "(size {} {})",
+            format_internal_units(iu_scale, self.attrs.size.y),
+            format_internal_units(iu_scale, self.attrs.size.x)
+        ));
+
+        if self.attrs.line_spacing != 1.0 {
+            f.write_str(&format!(
+                "(line_spacing {})",
+                format_double_2_str(self.attrs.line_spacing)
+            ));
+        }
+
+        // !GetAutoThickness(): an explicit thickness was set.
+        if self.attrs.stroke_width != 0 {
+            f.write_str(&format!(
+                "(thickness {})",
+                format_internal_units(iu_scale, self.attrs.stroke_width)
+            ));
+        }
+
+        if self.attrs.bold {
+            format_bool(f, "bold", true);
+        }
+
+        if self.attrs.italic {
+            format_bool(f, "italic", true);
+        }
+
+        if (control_bits & CTL_OMIT_COLOR) == 0 && self.color != UNSPECIFIED {
+            f.write_str(&format!(
+                "(color {} {} {} {})",
+                kicad_core::kiround(self.color.r * 255.0),
+                kicad_core::kiround(self.color.g * 255.0),
+                kicad_core::kiround(self.color.b * 255.0),
+                format_double_2_str(self.color.a)
+            ));
+        }
+
+        f.write_str(")"); // (font
+
+        if self.attrs.mirrored
+            || self.attrs.halign != GrTextHAlign::Center
+            || self.attrs.valign != GrTextVAlign::Center
+        {
+            f.write_str("(justify");
+
+            if self.attrs.halign != GrTextHAlign::Center {
+                f.write_str(if self.attrs.halign == GrTextHAlign::Left {
+                    " left"
+                } else {
+                    " right"
+                });
+            }
+
+            if self.attrs.valign != GrTextVAlign::Center {
+                f.write_str(if self.attrs.valign == GrTextVAlign::Top {
+                    " top"
+                } else {
+                    " bottom"
+                });
+            }
+
+            if self.attrs.mirrored {
+                f.write_str(" mirror");
+            }
+
+            f.write_str(")"); // (justify
+        }
+
+        if (control_bits & CTL_OMIT_HYPERLINK) == 0 && !self.hyperlink.is_empty() {
+            f.write_str(&format!("(href {})", f.quotes(&self.hyperlink)));
+        }
+
+        f.write_str(")"); // (effects
+    }
+
     /// `EDA_TEXT::IsDefaultFormatting` (`common/eda_text.cpp:1087`).
     ///
     /// NOTE(kicad parity): the C++ requires `!IsMultilineAllowed()`, so a

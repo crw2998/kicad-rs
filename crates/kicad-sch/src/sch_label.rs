@@ -3,7 +3,8 @@
 //! `SCH_GLOBALLABEL`, `SCH_HIERLABEL` and `SCH_DIRECTIVE_LABEL`.
 
 use kicad_core::base_units::SCH_IU_SCALE;
-use kicad_eda::GrTextVAlign;
+use kicad_eda::{GrTextHAlign, GrTextVAlign};
+use kicad_math::eda_angle::EdaAngle;
 use kicad_math::vector2d::Vector2I;
 
 use crate::layer_ids::SchLayerId;
@@ -168,6 +169,58 @@ impl SchLabelBase {
     /// `SCH_LABEL_BASE::GetNextFieldOrdinal()` (`sch_label.cpp:233`).
     pub fn next_field_ordinal(&self) -> i32 {
         next_field_ordinal(&self.fields)
+    }
+
+    /// `SCH_LABEL_BASE::SetSpinStyle( SPIN_STYLE )` (`sch_label.cpp:396`):
+    /// sets the text angle and horizontal justification for the spin and
+    /// always forces bottom vertical justification.  `SCH_GLOBALLABEL` /
+    /// `SCH_HIERLABEL` (and therefore `SCH_SHEET_PIN`) override this to
+    /// re-center vertically afterwards — see
+    /// [`set_spin_style_centered`](Self::set_spin_style_centered).
+    pub fn set_spin_style(&mut self, spin: SpinStyle) {
+        match spin {
+            // NOTE(kicad parity): the C++ default branch wxFAILs and falls
+            // through to RIGHT; SpinStyle is a closed enum here.
+            SpinStyle::Right => {
+                self.text.text.attrs.angle = EdaAngle::from_degrees(0.0);
+                self.text.text.attrs.halign = GrTextHAlign::Left;
+            }
+            SpinStyle::Up => {
+                self.text.text.attrs.angle = EdaAngle::from_degrees(90.0);
+                self.text.text.attrs.halign = GrTextHAlign::Left;
+            }
+            SpinStyle::Left => {
+                self.text.text.attrs.angle = EdaAngle::from_degrees(0.0);
+                self.text.text.attrs.halign = GrTextHAlign::Right;
+            }
+            SpinStyle::Bottom => {
+                self.text.text.attrs.angle = EdaAngle::from_degrees(90.0);
+                self.text.text.attrs.halign = GrTextHAlign::Right;
+            }
+        }
+
+        self.text.text.attrs.valign = GrTextVAlign::Bottom;
+    }
+
+    /// `SCH_GLOBALLABEL::SetSpinStyle` (`sch_label.cpp:2234`) /
+    /// `SCH_HIERLABEL::SetSpinStyle` (`sch_label.cpp:2418`): the base
+    /// behaviour plus vertical centering.
+    pub fn set_spin_style_centered(&mut self, spin: SpinStyle) {
+        self.set_spin_style(spin);
+        self.text.text.attrs.valign = GrTextVAlign::Center;
+    }
+
+    /// `SCH_LABEL_BASE::GetSpinStyle()` (`sch_label.cpp:429`).
+    pub fn get_spin_style(&self) -> SpinStyle {
+        let vertical = self.text.text.attrs.angle == EdaAngle::from_degrees(90.0);
+        let right_justified = self.text.text.attrs.halign == GrTextHAlign::Right;
+
+        match (vertical, right_justified) {
+            (true, true) => SpinStyle::Bottom,
+            (true, false) => SpinStyle::Up,
+            (false, true) => SpinStyle::Left,
+            (false, false) => SpinStyle::Right,
+        }
     }
 }
 

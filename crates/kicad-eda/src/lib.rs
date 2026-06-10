@@ -9,6 +9,7 @@
 pub mod eda_shape;
 pub mod eda_text;
 pub mod embedded_files;
+pub mod kicad_io_utils;
 pub mod lib_id;
 pub mod page_info;
 pub mod stroke_params;

@@ -19,7 +19,7 @@ mod footprint;
 mod pad;
 mod shapes;
 mod texts;
-mod tracks;
+pub(crate) mod tracks;
 mod zone;
 
 use std::collections::{HashMap, HashSet};

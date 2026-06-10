@@ -96,6 +96,24 @@ pub fn format_internal_units(iu_scale: &EdaIuScale, value: i32) -> String {
     format_internal_units_typed(iu_scale, value, EdaDataType::Distance)
 }
 
+/// `EDA_UNIT_UTILS::FormatAngle( const EDA_ANGLE& )`
+/// (`common/eda_units.cpp:186`): `fmt::format( "{:.10g}", AsDegrees() )`.
+pub fn format_angle(angle: kicad_math::eda_angle::EdaAngle) -> String {
+    fmt_g_prec(angle.as_degrees(), 10)
+}
+
+/// Plain printf `%.10g` / fmt `{:.10g}` (used by e.g. the `(generated ...)`
+/// writer for numeric properties, `pcb_io_kicad_sexpr.cpp:2693`).
+pub fn format_g10(value: f64) -> String {
+    fmt_g_prec(value, 10)
+}
+
+/// Plain printf `%g` / fmt `{:g}` with explicit precision (the default
+/// printf precision is 6, e.g. the reference-image `(scale {:g})` token).
+pub fn format_g(value: f64, precision: usize) -> String {
+    fmt_g_prec(value, precision)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

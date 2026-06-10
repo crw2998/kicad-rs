@@ -232,11 +232,54 @@ impl PageInfo {
     pub fn get_height_iu(&self, iu_scale: f64) -> i32 {
         (iu_scale * self.get_height_mils()) as i32
     }
+
+    /// `PAGE_INFO::Format( OUTPUTFORMATTER* )` (`common/page_info.cpp:238`).
+    pub fn format(&self, f: &mut dyn kicad_sexpr::richio::OutputFormatter) {
+        let type_str = self.get_type_as_string();
+        f.write_str(&format!("(paper {}", f.quotes(type_str)));
+
+        // The page dimensions are only required for user defined page sizes.
+        // Internally, the page size is in mils.
+        if self.get_type() == PageSizeType::User {
+            f.write_str(&format!(
+                " {} {}",
+                kicad_sexpr::format_double_2_str(self.get_width_mils() * 25.4 / 1000.0),
+                kicad_sexpr::format_double_2_str(self.get_height_mils() * 25.4 / 1000.0)
+            ));
+        }
+
+        if !self.is_custom() && self.is_portrait() {
+            f.write_str(" portrait");
+        }
+
+        f.write_str(")");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_paper() {
+        use kicad_sexpr::StringFormatter;
+
+        let mut f = StringFormatter::new();
+        PageInfo::new(PageSizeType::A4, false).format(&mut f);
+        assert_eq!(f.get_string(), "(paper \"A4\")");
+
+        let mut f = StringFormatter::new();
+        PageInfo::new(PageSizeType::A3, true).format(&mut f);
+        assert_eq!(f.get_string(), "(paper \"A3\" portrait)");
+
+        let mut f = StringFormatter::new();
+        let mut user = PageInfo::new(PageSizeType::User, false);
+        user.set_width_mils(mm2mils(200.0) as f64);
+        user.set_height_mils(mm2mils(100.0) as f64);
+        user.format(&mut f);
+        // 7874 mils * 25.4 / 1000 = 199.9996, 3937 mils -> 99.9998
+        assert_eq!(f.get_string(), "(paper \"User\" 199.9996 99.9998)");
+    }
 
     #[test]
     fn standard_sizes() {

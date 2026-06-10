@@ -19,8 +19,6 @@ pub const MIN_SHEET_HEIGHT: i32 = 150;
 
 /// `SCH_SHEET_INSTANCE` (`sch_sheet_path.h:157`) — per-sheet-path page
 /// number and flags.
-///
-/// NOTE(kicad parity): the variant map is omitted (out of scope).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SchSheetInstance {
     /// `m_Path`.
@@ -39,6 +37,8 @@ pub struct SchSheetInstance {
     pub excluded_from_board: bool,
     /// `m_ExcludedFromPosFiles` (default false).
     pub excluded_from_pos_files: bool,
+    /// `m_Variants` — sheet variants by name (file version 20250922+).
+    pub variants: std::collections::BTreeMap<String, crate::sch_symbol::SchVariant>,
 }
 
 /// `SCH_SHEET` — hierarchical sheet.
@@ -139,6 +139,33 @@ impl SchSheet {
     pub fn file_name(&self) -> &str {
         self.field(FieldT::SheetFilename)
             .map_or("", |f| f.text.text.as_str())
+    }
+
+    /// `SCH_SHEET::SetFields( const std::vector<SCH_FIELD>& )`
+    /// (`sch_sheet.cpp:549`): replaces the fields and re-normalizes the file
+    /// name to unix separators (`SetFileName`, `sch_sheet.h:380`).
+    ///
+    /// NOTE(kicad parity): the C++ `GetField( FIELD_T )` lazily *creates* a
+    /// missing mandatory field (`sch_sheet.cpp:515`), so a sheet without a
+    /// `Sheetfile` property silently grows an empty one here — which makes
+    /// the parser's "Missing sheet file property" check unreachable.
+    pub fn set_fields(&mut self, fields: Vec<SchField>) {
+        self.fields = fields;
+
+        if self.field(FieldT::SheetFilename).is_none() {
+            self.fields
+                .push(SchField::new(FieldParentKind::Sheet, FieldT::SheetFilename, ""));
+        }
+
+        let file_name = self.file_name().replace('\\', "/");
+
+        if let Some(field) = self
+            .fields
+            .iter_mut()
+            .find(|f| f.id == FieldT::SheetFilename)
+        {
+            field.set_text(&file_name);
+        }
     }
 
     /// `SCH_SHEET::IsVerticalOrientation()` — true when the sheet is taller
