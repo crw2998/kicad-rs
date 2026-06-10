@@ -1,0 +1,898 @@
+//! `CN_CONNECTIVITY_ALGO` + `CN_VISITOR`.
+//!
+//! Port of `pcbnew/connectivity/connectivity_algo.{h,cpp}`. The board is
+//! immutable here; propagation writes resolved nets into [`CnList::net_of`]
+//! rather than mutating the board (documented deviation).
+
+use std::collections::HashMap;
+
+use kicad_math::box2::Box2I;
+use kicad_math::shape_poly_set::ShapePolySet;
+use kicad_math::vector2d::Vector2I;
+
+use kicad_pcb::board::Board;
+use kicad_pcb::layer_ids::PcbLayerId;
+use kicad_pcb::lset::Lset;
+
+use crate::board_index::{BoardAccess, BoardItemRef, ItemKind};
+use crate::cluster::CnCluster;
+use crate::connectivity_items::{cn_layer, CnItem, CnItemId, CnList, ZoneLayerData};
+use crate::effective_shape::{
+    arc_effective_shape, pad_effective_shape, pcb_shape_effective_shape, track_effective_shape,
+    via_effective_shape, EffectiveShape,
+};
+
+/// Cluster search modes (mirror `CN_CONNECTIVITY_ALGO::CLUSTER_SEARCH_MODE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClusterSearchMode {
+    Propagate,
+    ConnectivityCheck,
+    Ratsnest,
+}
+
+/// Per-zone-layer isolated-island result (mirror `ISOLATED_ISLANDS`).
+#[derive(Debug, Clone, Default)]
+pub struct IsolatedIslands {
+    pub isolated_outlines: Vec<i32>,
+    pub single_connection_outlines: Vec<i32>,
+}
+
+pub struct ConnectivityAlgo<'b> {
+    pub access: BoardAccess<'b>,
+    pub list: CnList,
+    /// Map BoardItemRef -> list of CN_ITEM ids (zones have many).
+    pub item_map: HashMap<BoardItemRef, Vec<CnItemId>>,
+    /// Effective shapes cache, per CN_ITEM, per layer (lazy).
+    shape_cache: HashMap<(CnItemId, i32), EffectiveShape>,
+    pub dirty_nets: Vec<bool>,
+    /// Result of the last `Propagate` search (used by propagate_connections).
+    conn_clusters: Vec<CnCluster>,
+    /// Result of the last `Ratsnest` search.
+    ratsnest_clusters: Vec<CnCluster>,
+}
+
+impl<'b> ConnectivityAlgo<'b> {
+    pub fn build(board: &'b Board) -> Self {
+        let mut algo = ConnectivityAlgo {
+            access: BoardAccess::new(board),
+            list: CnList::new(),
+            item_map: HashMap::new(),
+            shape_cache: HashMap::new(),
+            dirty_nets: Vec::new(),
+            conn_clusters: Vec::new(),
+            ratsnest_clusters: Vec::new(),
+        };
+        algo.build_items();
+        algo.list.dirty = true;
+        algo
+    }
+
+    fn mark_net_dirty(&mut self, net: i32) {
+        if net < 0 {
+            return;
+        }
+        let net = net as usize;
+        if self.dirty_nets.len() <= net {
+            self.dirty_nets.resize(net + 1, true);
+        }
+        self.dirty_nets[net] = true;
+    }
+
+    pub fn net_count(&self) -> usize {
+        self.dirty_nets.len()
+    }
+
+    pub fn is_net_dirty(&self, net: i32) -> bool {
+        if net < 0 {
+            return false;
+        }
+        self.dirty_nets.get(net as usize).copied().unwrap_or(false)
+    }
+
+    pub fn clear_dirty_flags(&mut self) {
+        for d in &mut self.dirty_nets {
+            *d = false;
+        }
+    }
+
+    fn new_item(
+        &mut self,
+        parent: BoardItemRef,
+        can_change_net: bool,
+        start_layer: i32,
+        end_layer: i32,
+        bbox: Box2I,
+    ) -> CnItemId {
+        let id = self.list.items.len();
+        let board_net = self.access.net_code(parent);
+        self.list.items.push(CnItem {
+            parent,
+            kind: parent.kind(),
+            board_net,
+            can_change_net,
+            valid: true,
+            dirty: true,
+            start_layer,
+            end_layer,
+            bbox,
+            anchors: Vec::new(),
+            connected: Vec::new(),
+            zone: None,
+        });
+        self.list.net_of.push(board_net);
+        self.item_map.entry(parent).or_default().push(id);
+        id
+    }
+
+    /// Build all CN_ITEMs from the board (mirror `CN_CONNECTIVITY_ALGO::Build`
+    /// + `CN_LIST::Add` overloads).
+    fn build_items(&mut self) {
+        let board = self.access.board;
+        let enabled = board.enabled_layers();
+
+        // Zones first (mirror C++ ordering: zone islands, tracks, pads, shapes).
+        for (zi, zone) in board.zones.iter().enumerate() {
+            if !zone.is_on_copper_layer() {
+                continue;
+            }
+            self.mark_net_dirty(zone.connected.net_code);
+            let layerset = and_lsets(&and_lsets(&enabled, &zone.layer_set), &Lset::all_cu());
+            for layer in layers_of(&layerset) {
+                let filled = match zone.filled_polys_list.get(&layer) {
+                    Some(f) => f,
+                    None => continue,
+                };
+                let n = filled.outline_count();
+                for j in 0..n {
+                    self.add_zone_layer(zi, layer, j, zone.is_teardrop_area(), filled);
+                }
+            }
+        }
+
+        // Tracks / arcs / vias.
+        let ntracks = board.tracks.len();
+        for i in 0..ntracks {
+            self.add_track_item(i);
+        }
+
+        // Pads.
+        let nfp = board.footprints.len();
+        for f in 0..nfp {
+            let np = board.footprints[f].pads.len();
+            for p in 0..np {
+                self.add_pad(f, p);
+            }
+        }
+
+        // Board copper shapes.
+        let nd = board.drawings.len();
+        for d in 0..nd {
+            if let Some(s) = self.access.shape(d) {
+                if s.item.layer.is_copper() {
+                    self.add_shape(d);
+                }
+            }
+        }
+    }
+
+    fn add_zone_layer(
+        &mut self,
+        zone: usize,
+        layer: PcbLayerId,
+        subpoly: i32,
+        is_teardrop: bool,
+        filled: &ShapePolySet,
+    ) {
+        let poly = filled.polygon(subpoly);
+        if poly.is_empty() {
+            return;
+        }
+        let outline = poly[0].clone();
+        let island = ShapePolySet::from_polygon(poly);
+        let bbox = outline.bbox(0);
+        let cl = cn_layer(layer);
+        let net = self.access.zone(zone).connected.net_code;
+        let id = self.new_item(BoardItemRef::Zone(zone), false, cl, cl, bbox);
+        self.list.items[id].board_net = net;
+        self.list.net_of[id] = net;
+        self.list.items[id].zone = Some(ZoneLayerData {
+            zone,
+            subpoly_index: subpoly,
+            layer,
+            outline: outline.clone(),
+            island,
+            is_teardrop,
+        });
+        // Anchors: every point of the island outline (mirror CN_LIST::Add(ZONE)).
+        let pts: Vec<Vector2I> = outline.cpoints().to_vec();
+        for pt in pts {
+            self.list.add_anchor(id, pt);
+        }
+    }
+
+    fn add_track_item(&mut self, i: usize) {
+        let board = self.access.board;
+        use kicad_pcb::board::TrackItem;
+        match &board.tracks[i] {
+            TrackItem::Track(t) => {
+                if !t.item.layer.is_copper() {
+                    return;
+                }
+                let cl = cn_layer(t.item.layer);
+                let bbox = seg_bbox(t.start, t.end, t.width);
+                let id = self.new_item(BoardItemRef::Track(i), true, cl, cl, bbox);
+                self.list.add_anchor(id, t.start);
+                self.list.add_anchor(id, t.end);
+            }
+            TrackItem::Arc(a) => {
+                let cl = cn_layer(a.track.item.layer);
+                let mut bbox = seg_bbox(a.track.start, a.track.end, a.track.width);
+                bbox.merge_point(a.mid);
+                let id = self.new_item(BoardItemRef::Arc(i), true, cl, cl, bbox);
+                self.list.add_anchor(id, a.track.start);
+                self.list.add_anchor(id, a.track.end);
+            }
+            TrackItem::Via(v) => {
+                let (top, bot) = v.layer_pair();
+                let start = top
+                    .map(cn_layer)
+                    .unwrap_or_else(|| cn_layer(PcbLayerId::FCu));
+                let end = bot.map(cn_layer).unwrap_or(i32::MAX);
+                let w = v.width(top.unwrap_or(PcbLayerId::FCu));
+                let bbox = circle_bbox(v.track.start, w / 2);
+                let can_change = !v.is_free;
+                let id = self.new_item(BoardItemRef::Via(i), can_change, start, end, bbox);
+                self.list.add_anchor(id, v.track.start);
+            }
+        }
+    }
+
+    fn add_pad(&mut self, f: usize, p: usize) {
+        let pad = self.access.pad(f, p);
+        if !pad_is_on_copper(pad) {
+            return;
+        }
+        // Anchors: ShapePos for each unique padstack layer.
+        let mut anchor_pts: Vec<Vector2I> = Vec::new();
+        for layer in pad.padstack.unique_layers() {
+            let sp = crate::effective_shape::pad_shape_pos(pad, layer);
+            if !anchor_pts.contains(&sp) {
+                anchor_pts.push(sp);
+            }
+        }
+        // Default: pads span F_Cu..B_Cu (mirror CN_LIST::Add(PAD)).
+        let mut start = cn_layer(PcbLayerId::FCu);
+        let mut end = cn_layer(PcbLayerId::BCu);
+        use kicad_pcb::padstack::PadAttrib;
+        match pad.attribute {
+            PadAttrib::Smd | PadAttrib::Npth | PadAttrib::Conn => {
+                let stack = pad.padstack.layer_set.cu_stack();
+                if let Some(front) = stack.first() {
+                    let cl = cn_layer(*front);
+                    start = cl;
+                    end = cl;
+                }
+            }
+            _ => {}
+        }
+        // BBox from anchors + size (approximate, inflated by max dim).
+        let bbox = pad_bbox(pad);
+        let id = self.new_item(BoardItemRef::Pad(f, p), false, start, end, bbox);
+        for pt in anchor_pts {
+            self.list.add_anchor(id, pt);
+        }
+    }
+
+    fn add_shape(&mut self, d: usize) {
+        let s = self.access.shape(d).unwrap();
+        let cl = cn_layer(s.item.layer);
+        let pts = shape_connection_points(s);
+        let mut bbox = Box2I::default();
+        for p in &pts {
+            bbox.merge_point(*p);
+        }
+        let id = self.new_item(BoardItemRef::Shape(d), true, cl, cl, bbox);
+        for pt in pts {
+            self.list.add_anchor(id, pt);
+        }
+    }
+
+    // ----- effective shapes (cached) -----
+
+    fn effective_shape(&mut self, id: CnItemId, layer: PcbLayerId) -> &EffectiveShape {
+        let key = (id, layer.as_i32());
+        if !self.shape_cache.contains_key(&key) {
+            let shp = self.compute_effective_shape(id, layer);
+            self.shape_cache.insert(key, shp);
+        }
+        self.shape_cache.get(&key).unwrap()
+    }
+
+    fn compute_effective_shape(&self, id: CnItemId, layer: PcbLayerId) -> EffectiveShape {
+        let it = &self.list.items[id];
+        match it.parent {
+            BoardItemRef::Track(i) => track_effective_shape(self.access.track(i)),
+            BoardItemRef::Arc(i) => arc_effective_shape(self.access.arc(i).unwrap()),
+            BoardItemRef::Via(i) => via_effective_shape(self.access.via(i).unwrap(), layer),
+            BoardItemRef::Pad(f, p) => pad_effective_shape(self.access.pad(f, p), layer),
+            BoardItemRef::Shape(d) => pcb_shape_effective_shape(self.access.shape(d).unwrap()),
+            BoardItemRef::Zone(_) => EffectiveShape::default(),
+        }
+    }
+
+    // ----- connection search -----
+
+    /// Sequential port of `searchConnections` (the C++ parallel zone-layer
+    /// search). NOTE(rayon): the per-item loop is embarrassingly parallel and
+    /// is structured to stay rayon-friendly for a later phase.
+    pub fn search_connections(&mut self) {
+        if !self.list.dirty {
+            return;
+        }
+        let n = self.list.items.len();
+        // Deferred via-zone net changes (mirror C++ deferredNetCodes).
+        let mut deferred: Vec<(CnItemId, i32)> = Vec::new();
+
+        for i in 0..n {
+            if !self.list.items[i].dirty || !self.list.items[i].valid {
+                continue;
+            }
+            self.visit_item(i, &mut deferred);
+        }
+
+        // Apply deferred zone-net changes for vias with no non-zone connections.
+        deferred.sort_by_key(|(id, _)| *id);
+        let mut last: Option<CnItemId> = None;
+        for (cn_item, net_code) in deferred {
+            if Some(cn_item) == last {
+                continue;
+            }
+            last = Some(cn_item);
+            let has_non_zone = self.list.items[cn_item]
+                .connected
+                .iter()
+                .any(|&c| self.list.items[c].kind != ItemKind::Zone);
+            if !has_non_zone {
+                self.list.net_of[cn_item] = net_code;
+            }
+        }
+
+        for it in &mut self.list.items {
+            it.dirty = false;
+        }
+        self.list.dirty = false;
+    }
+
+    /// `CN_VISITOR` applied to one dirty item against all spatial candidates.
+    fn visit_item(&mut self, item: CnItemId, deferred: &mut Vec<(CnItemId, i32)>) {
+        // Find nearby candidates by bbox + layer-range overlap (sequential
+        // stand-in for the RTree query — same semantics).
+        let (bbox, slayer, elayer) = {
+            let it = &self.list.items[item];
+            (it.bbox, it.start_layer, it.end_layer)
+        };
+        let n = self.list.items.len();
+        for cand in 0..n {
+            if cand == item {
+                continue;
+            }
+            let c = &self.list.items[cand];
+            if !c.valid {
+                continue;
+            }
+            // Layer range overlap.
+            if c.end_layer < slayer || c.start_layer > elayer {
+                continue;
+            }
+            if !c.bbox.intersects(&bbox) {
+                continue;
+            }
+            self.visit_pair(item, cand, deferred);
+        }
+    }
+
+    /// `CN_VISITOR::operator()` — m_item == `item`, candidate == `cand`.
+    fn visit_pair(&mut self, item: CnItemId, cand: CnItemId, deferred: &mut Vec<(CnItemId, i32)>) {
+        let (parent_a, valid_a, can_a, net_a, dirty_a) = {
+            let c = &self.list.items[cand];
+            (c.parent, c.valid, c.can_change_net, self.list.net(cand), c.dirty)
+        };
+        let (parent_b, valid_b, can_b, net_b) = {
+            let m = &self.list.items[item];
+            (m.parent, m.valid, m.can_change_net, self.list.net(item))
+        };
+
+        if !valid_a || !valid_b {
+            return;
+        }
+        if parent_a == parent_b {
+            return;
+        }
+        // Don't connect different fixed nets.
+        if !can_a && !can_b && net_a != net_b {
+            return;
+        }
+        // Reciprocal de-duplication of the expensive search.
+        if dirty_a && cand < item {
+            return;
+        }
+
+        let ka = parent_a.kind();
+        let kb = parent_b.kind();
+
+        if ka == ItemKind::Zone && kb == ItemKind::Zone {
+            self.check_zone_zone(item, cand);
+            return;
+        }
+        if ka == ItemKind::Zone {
+            self.check_zone_item(cand, item, deferred);
+            return;
+        }
+        if kb == ItemKind::Zone {
+            self.check_zone_item(item, cand, deferred);
+            return;
+        }
+
+        // Non-zone vs non-zone: collide effective shapes on common layers.
+        let board = self.access.board;
+        let mut common = and_lsets(
+            &self.access.layer_set(parent_a),
+            &self.access.layer_set(parent_b),
+        );
+        common = and_lsets(&common, &board.enabled_layers());
+
+        for layer in layers_of(&common) {
+            // Flashing: pads/vias that are conditionally flashed on this layer
+            // contribute no annular copper (NEVER_FLASHED) — mirror CN_VISITOR's
+            // flashingA/flashingB computation.
+            if self.never_flashed(item, layer) || self.never_flashed(cand, layer) {
+                continue;
+            }
+            let sa = self.effective_shape(item, layer).clone();
+            let sb = self.effective_shape(cand, layer).clone();
+            if sa.collide(&sb, 0) {
+                self.list.connect(item, cand);
+                return;
+            }
+        }
+    }
+
+    /// True if a pad/via is conditionally flashed on `layer` (so the connectivity
+    /// search uses `FLASHING::NEVER_FLASHED`, i.e. no flashed copper there).
+    fn never_flashed(&self, id: CnItemId, layer: PcbLayerId) -> bool {
+        match self.list.items[id].parent {
+            BoardItemRef::Pad(f, p) => crate::effective_shape::pad_conditionally_flashed(
+                self.access.pad(f, p),
+                layer,
+            ),
+            BoardItemRef::Via(i) => crate::effective_shape::via_conditionally_flashed(
+                self.access.via(i).unwrap(),
+                layer,
+            ),
+            _ => false,
+        }
+    }
+
+    /// `CN_VISITOR::checkZoneItemConnection`: zone_layer (CN_ZONE_LAYER) vs item.
+    fn check_zone_item(
+        &mut self,
+        zone_layer: CnItemId,
+        item: CnItemId,
+        deferred: &mut Vec<(CnItemId, i32)>,
+    ) {
+        let layer = self.list.items[zone_layer].zone.as_ref().unwrap().layer;
+        let parent = self.list.items[item].parent;
+
+        if !self.access.is_on_layer(parent, layer) {
+            return;
+        }
+
+        // Pad/via zone-layer override: FORCE_NO_ZONE_CONNECTION blocks.
+        match parent {
+            BoardItemRef::Pad(f, p) => {
+                use kicad_pcb::pcb_track::ZoneLayerOverride;
+                let pad = self.access.pad(f, p);
+                if let Some(ZoneLayerOverride::ForceNoZoneConnection) =
+                    pad.zone_layer_overrides.get(&layer)
+                {
+                    return;
+                }
+            }
+            BoardItemRef::Via(i) => {
+                use kicad_pcb::pcb_track::ZoneLayerOverride;
+                let via = self.access.via(i).unwrap();
+                if let Some(ZoneLayerOverride::ForceNoZoneConnection) =
+                    via.zone_layer_overrides.get(&layer)
+                {
+                    return;
+                }
+            }
+            _ => {}
+        }
+
+        // Anchor containment first.
+        let anchors: Vec<Vector2I> = {
+            let it = &self.list.items[item];
+            let count = it.anchor_count();
+            it.anchors
+                .iter()
+                .take(count)
+                .map(|&a| self.list.anchors[a].pos)
+                .collect()
+        };
+        for a in &anchors {
+            if self.zone_contains_point(zone_layer, *a) {
+                self.do_zone_connect(zone_layer, item, deferred);
+                return;
+            }
+        }
+
+        // Effective-shape fallback.
+        let parent_kind = parent.kind();
+        if parent_kind == ItemKind::Via || parent_kind == ItemKind::Pad {
+            let shp = self.effective_shape(item, layer).clone();
+            if self.zone_collide_shape(zone_layer, &shp) {
+                self.do_zone_connect(zone_layer, item, deferred);
+            }
+            return;
+        }
+
+        let shp = self.effective_shape(item, layer).clone();
+        if self.zone_collide_shape(zone_layer, &shp) {
+            self.do_zone_connect(zone_layer, item, deferred);
+        }
+    }
+
+    fn do_zone_connect(
+        &mut self,
+        zone_layer: CnItemId,
+        item: CnItemId,
+        deferred: &mut Vec<(CnItemId, i32)>,
+    ) {
+        // Defer via-net change (zones don't propagate nets).
+        if self.list.items[item].kind == ItemKind::Via && self.list.items[item].can_change_net {
+            let znet = self.list.net(zone_layer);
+            deferred.push((item, znet));
+        }
+        self.list.connect(zone_layer, item);
+    }
+
+    /// `CN_VISITOR::checkZoneZoneConnection`.
+    fn check_zone_zone(&mut self, a: CnItemId, b: CnItemId) {
+        let (za, zb) = (
+            self.list.items[a].zone.as_ref().unwrap(),
+            self.list.items[b].zone.as_ref().unwrap(),
+        );
+        if za.outline.point_count() == 0 || zb.outline.point_count() == 0 {
+            return;
+        }
+        if za.layer != zb.layer {
+            return;
+        }
+        let (boxa, boxb) = (self.list.items[a].bbox, self.list.items[b].bbox);
+        if !boxa.intersects(&boxb) {
+            return;
+        }
+
+        let pts_a: Vec<Vector2I> = self.list.items[a]
+            .zone
+            .as_ref()
+            .unwrap()
+            .outline
+            .cpoints()
+            .to_vec();
+        for pt in &pts_a {
+            if boxb.contains(*pt) && self.zone_contains_point(b, *pt) {
+                self.list.connect(a, b);
+                return;
+            }
+        }
+        let pts_b: Vec<Vector2I> = self.list.items[b]
+            .zone
+            .as_ref()
+            .unwrap()
+            .outline
+            .cpoints()
+            .to_vec();
+        for pt in &pts_b {
+            if boxa.contains(*pt) && self.zone_contains_point(a, *pt) {
+                self.list.connect(a, b);
+                return;
+            }
+        }
+    }
+
+    /// `CN_ZONE_LAYER::ContainsPoint`.
+    fn zone_contains_point(&self, zone_layer: CnItemId, p: Vector2I) -> bool {
+        let z = self.list.items[zone_layer].zone.as_ref().unwrap();
+        if z.outline.point_count() == 0 {
+            return false;
+        }
+        if z.is_teardrop {
+            // teardrop: collide against the outline (point-on-edge / inside) —
+            // mirrors `CN_ZONE_LAYER::ContainsPoint` -> `m_outline.Collide(p)`.
+            return z.outline.collide_point(p, 0, None, None);
+        }
+        z.island.point_inside(p, 0, false)
+    }
+
+    /// `CN_ZONE_LAYER::Collide` for an effective shape (any sub-shape).
+    fn zone_collide_shape(&self, zone_layer: CnItemId, shp: &EffectiveShape) -> bool {
+        let z = self.list.items[zone_layer].zone.as_ref().unwrap();
+        if z.outline.point_count() == 0 {
+            return false;
+        }
+        // Collide each sub-shape against the island poly set.
+        for owned in shp.shapes() {
+            let r = owned.as_shape_ref();
+            let poly_ref = kicad_math::shape_collisions::ShapeRef::PolySet(&z.island);
+            if kicad_math::shape_collisions::collide_shapes(
+                &r, &poly_ref, 0, None, None, None,
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // ----- clustering -----
+
+    /// `CN_CONNECTIVITY_ALGO::SearchClusters`.
+    pub fn search_clusters(
+        &mut self,
+        mode: ClusterSearchMode,
+        exclude_zones: bool,
+        single_net: i32,
+    ) -> Vec<CnCluster> {
+        let within_any_net = mode != ClusterSearchMode::Propagate;
+
+        if self.list.dirty {
+            self.search_connections();
+        }
+
+        let n = self.list.items.len();
+        let mut in_set = vec![false; n];
+        let mut order: Vec<CnItemId> = Vec::new();
+        for (id, slot) in in_set.iter_mut().enumerate() {
+            let it = &self.list.items[id];
+            let net = self.list.net(id);
+            if within_any_net && net <= 0 {
+                continue;
+            }
+            if !it.valid {
+                continue;
+            }
+            if single_net >= 0 && net != single_net {
+                continue;
+            }
+            if exclude_zones && it.kind == ItemKind::Zone {
+                continue;
+            }
+            *slot = true;
+            order.push(id);
+        }
+
+        let mut visited = vec![false; n];
+        let mut clusters: Vec<CnCluster> = Vec::new();
+
+        for &root in &order {
+            if visited[root] || !in_set[root] {
+                continue;
+            }
+            let mut cluster = CnCluster::new();
+            let root_net = self.list.net(root);
+            let mut queue = vec![root];
+            visited[root] = true;
+            while let Some(current) = queue.pop() {
+                cluster.add(current, &self.list, &self.access);
+                let neigh: Vec<CnItemId> = self.list.items[current].connected.clone();
+                for nb in neigh {
+                    if within_any_net && self.list.net(nb) != root_net {
+                        continue;
+                    }
+                    if exclude_zones && self.list.items[nb].kind == ItemKind::Zone {
+                        continue;
+                    }
+                    if !visited[nb] && self.list.items[nb].valid {
+                        visited[nb] = true;
+                        queue.push(nb);
+                    }
+                }
+            }
+            clusters.push(cluster);
+        }
+
+        clusters.sort_by_key(|c| c.origin_net);
+        clusters
+    }
+
+    pub fn search_clusters_default(&mut self, mode: ClusterSearchMode) -> Vec<CnCluster> {
+        self.search_clusters(mode, mode == ClusterSearchMode::Propagate, -1)
+    }
+
+    /// `CN_CONNECTIVITY_ALGO::PropagateNets` (writes net_of, not the board).
+    pub fn propagate_nets(&mut self) {
+        self.update_jumper_pads();
+        self.conn_clusters = self.search_clusters_default(ClusterSearchMode::Propagate);
+        self.propagate_connections();
+    }
+
+    fn propagate_connections(&mut self) {
+        let clusters = std::mem::take(&mut self.conn_clusters);
+        for cluster in &clusters {
+            if cluster.is_conflicting() {
+                continue;
+            }
+            if cluster.has_valid_net() {
+                for &id in &cluster.items {
+                    let it = &self.list.items[id];
+                    if it.valid && it.can_change_net && self.list.net_of[id] != cluster.origin_net {
+                        self.mark_net_dirty(self.list.net_of[id]);
+                        self.mark_net_dirty(cluster.origin_net);
+                        self.list.net_of[id] = cluster.origin_net;
+                    }
+                }
+            }
+        }
+        self.conn_clusters = clusters;
+    }
+
+    /// `CN_CONNECTIVITY_ALGO::GetClusters` (ratsnest mode).
+    pub fn get_ratsnest_clusters(&mut self) -> &[CnCluster] {
+        self.ratsnest_clusters = self.search_clusters_default(ClusterSearchMode::Ratsnest);
+        &self.ratsnest_clusters
+    }
+
+    /// `CN_CONNECTIVITY_ALGO::updateJumperPads`.
+    fn update_jumper_pads(&mut self) {
+        // Map footprint -> pad number -> CN_ITEM ids.
+        let mut by_fp: HashMap<usize, HashMap<String, Vec<CnItemId>>> = HashMap::new();
+        for id in 0..self.list.items.len() {
+            let it = &self.list.items[id];
+            if !it.valid || it.kind != ItemKind::Pad {
+                continue;
+            }
+            if let BoardItemRef::Pad(f, p) = it.parent {
+                let num = self.access.pad(f, p).number.clone();
+                by_fp.entry(f).or_default().entry(num).or_default().push(id);
+            }
+        }
+
+        let board = self.access.board;
+        for (f, pads_map) in &by_fp {
+            let fp = &board.footprints[*f];
+            if fp.duplicate_pad_numbers_are_jumpers {
+                for pads_list in pads_map.values() {
+                    connect_all(&mut self.list, pads_list);
+                }
+            }
+            for group in &fp.jumper_pad_groups {
+                let mut to_connect: Vec<CnItemId> = Vec::new();
+                for num in group {
+                    if let Some(v) = pads_map.get(num) {
+                        to_connect.extend_from_slice(v);
+                    }
+                }
+                connect_all(&mut self.list, &to_connect);
+            }
+        }
+    }
+
+    /// `CN_CONNECTIVITY_ALGO::FillIsolatedIslandsMap`.
+    pub fn fill_isolated_islands(&mut self) -> HashMap<(usize, PcbLayerId), IsolatedIslands> {
+        let clusters = self.search_clusters_default(ClusterSearchMode::ConnectivityCheck);
+
+        let mut result: HashMap<(usize, PcbLayerId), IsolatedIslands> = HashMap::new();
+        // Build zone/layer set we should examine (all zone-layer items present).
+        let mut zone_layers: Vec<(usize, PcbLayerId)> = Vec::new();
+        for it in &self.list.items {
+            if let Some(z) = &it.zone {
+                let key = (z.zone, z.layer);
+                if !zone_layers.contains(&key) {
+                    zone_layers.push(key);
+                }
+            }
+        }
+
+        for (zone, layer) in zone_layers {
+            let entry = result.entry((zone, layer)).or_default();
+            let mut not_in_conn = true;
+            for cluster in &clusters {
+                for &id in &cluster.items {
+                    let it = &self.list.items[id];
+                    if let Some(z) = &it.zone {
+                        if z.zone == zone && z.layer == layer {
+                            not_in_conn = false;
+                            if cluster.is_orphaned() {
+                                entry.isolated_outlines.push(z.subpoly_index);
+                            } else if zone_has_single_connection(&self.list, id) {
+                                entry.single_connection_outlines.push(z.subpoly_index);
+                            }
+                        }
+                    }
+                }
+            }
+            if not_in_conn && layer.is_copper() {
+                entry.isolated_outlines.push(0);
+            }
+        }
+        result
+    }
+}
+
+fn zone_has_single_connection(list: &CnList, id: CnItemId) -> bool {
+    let mut count = 0;
+    for &c in &list.items[id].connected {
+        if list.items[c].valid {
+            count += 1;
+        }
+        if count > 1 {
+            break;
+        }
+    }
+    count == 1
+}
+
+fn connect_all(list: &mut CnList, ids: &[CnItemId]) {
+    for i in 0..ids.len() {
+        for j in 1..ids.len() {
+            list.connect(ids[i], ids[j]);
+        }
+    }
+}
+
+// ----- geometry / layer helpers -----
+
+fn and_lsets(a: &Lset, b: &Lset) -> Lset {
+    *a & *b
+}
+
+fn layers_of(set: &Lset) -> Vec<PcbLayerId> {
+    set.iter().collect()
+}
+
+fn seg_bbox(a: Vector2I, b: Vector2I, width: i32) -> Box2I {
+    let mut bb = Box2I::default();
+    bb.merge_point(a);
+    bb.merge_point(b);
+    bb.inflate((width / 2).max(0));
+    bb
+}
+
+fn circle_bbox(c: Vector2I, r: i32) -> Box2I {
+    let mut bb = Box2I::default();
+    bb.merge_point(c);
+    bb.inflate(r.max(0));
+    bb
+}
+
+fn pad_bbox(pad: &kicad_pcb::pad::Pad) -> Box2I {
+    let mut bb = Box2I::default();
+    // Union of per-unique-layer shape positions inflated by the max half-dim.
+    let mut max_half = 0;
+    for layer in pad.padstack.unique_layers() {
+        let size = pad.padstack.size(layer);
+        max_half = max_half.max(size.x / 2).max(size.y / 2);
+        let sp = crate::effective_shape::pad_shape_pos(pad, layer);
+        bb.merge_point(sp);
+    }
+    bb.inflate(max_half.max(1));
+    bb
+}
+
+fn pad_is_on_copper(pad: &kicad_pcb::pad::Pad) -> bool {
+    let cu = pad.padstack.layer_set & Lset::all_cu();
+    !cu.is_empty()
+}
+
+fn shape_connection_points(shape: &kicad_pcb::pcb_shape::PcbShape) -> Vec<Vector2I> {
+    use kicad_eda::eda_shape::ShapeT;
+    // Mirror PCB_SHAPE::GetConnectionPoints: endpoints for open shapes.
+    match shape.shape.shape {
+        ShapeT::Segment => vec![shape.shape.start, shape.shape.end],
+        ShapeT::Arc => vec![shape.shape.start, shape.shape.end],
+        ShapeT::Circle => vec![shape.shape.get_center()],
+        ShapeT::Rectangle => vec![shape.shape.start, shape.shape.end],
+        _ => vec![shape.shape.start, shape.shape.end],
+    }
+}

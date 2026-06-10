@@ -681,6 +681,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kicad-connectivity"
+version = "0.1.0"
+dependencies = [
+ "delaunator",
+ "kicad-core",
+ "kicad-eda",
+ "kicad-math",
+ "kicad-pcb",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "kicad-core"
 version = "0.1.0"
 dependencies = [
@@ -690,6 +703,20 @@ dependencies = [
  "serde_json",
  "thiserror",
  "uuid",
+]
+
+[[package]]
+name = "kicad-drc"
+version = "0.1.0"
+dependencies = [
+ "kicad-core",
+ "kicad-eval",
+ "kicad-math",
+ "kicad-pcb",
+ "kicad-sexpr",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -706,6 +733,10 @@ dependencies = [
  "ruzstd",
  "thiserror",
 ]
+
+[[package]]
+name = "kicad-erc"
+version = "0.1.0"
 
 [[package]]
 name = "kicad-eval"
@@ -737,6 +768,10 @@ dependencies = [
  "proptest",
  "rstar",
 ]
+
+[[package]]
+name = "kicad-netlist"
+version = "0.1.0"
 
 [[package]]
 name = "kicad-pcb"
@@ -780,6 +815,18 @@ dependencies = [
  "kicad-math",
  "kicad-sexpr",
  "proptest",
+]
+
+[[package]]
+name = "kicad-sch-conn"
+version = "0.1.0"
+dependencies = [
+ "kicad-core",
+ "kicad-math",
+ "kicad-sch",
+ "kicad-sexpr",
+ "proptest",
+ "thiserror",
 ]
 
 [[package]]

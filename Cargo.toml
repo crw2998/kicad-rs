@@ -12,6 +12,11 @@ members = [
     "crates/kicad-pcb",
     "crates/kicad-sch",
     "crates/kicad-wks",
+    "crates/kicad-connectivity",
+    "crates/kicad-sch-conn",
+    "crates/kicad-drc",
+    "crates/kicad-netlist",
+    "crates/kicad-erc",
 ]
 
 [workspace.package]
@@ -33,6 +38,11 @@ kicad-eda = { path = "crates/kicad-eda" }
 kicad-pcb = { path = "crates/kicad-pcb" }
 kicad-sch = { path = "crates/kicad-sch" }
 kicad-wks = { path = "crates/kicad-wks" }
+kicad-connectivity = { path = "crates/kicad-connectivity" }
+kicad-sch-conn = { path = "crates/kicad-sch-conn" }
+kicad-drc = { path = "crates/kicad-drc" }
+kicad-netlist = { path = "crates/kicad-netlist" }
+kicad-erc = { path = "crates/kicad-erc" }
 
 # Geometry (integer-native engines chosen for KiCad's i32-nanometer model)
 i_overlay = "7"
