@@ -1,6 +1,6 @@
 # Status report
 
-_Last updated: 2026-06-10_
+_Last updated: 2026-06-10 (Phase 2 complete)_
 
 ## Phase 0 — Infrastructure: DONE
 - kicad-cli 9.0.2 installed (oracle), gcc (C oracle programs), Rust stable 1.96.
@@ -24,11 +24,36 @@ test binaries pass, 0 failures (1 test deliberately #[ignore]d: 85 MB-board roun
 exceeds this container's RAM). `cargo clippy --workspace --all-targets -- -D warnings`
 clean.
 
-## Next up (Phase 2)
-- kicad-pcb-model + .kicad_pcb parser/writer (keystone: corpus load→save semantic
-  diff vs kicad-cli re-save).
-- kicad-sch-model + .kicad_sch/.kicad_sym IO.
-- Drawing sheet model + .kicad_wks.
+## Phase 2 — Data models & native file formats
+
+| Crate | Status | Verification |
+|---|---|---|
+| kicad-eda | **DONE** | Shared model crate: eda_text, eda_shape (arc math vs C++ qa data), stroke_params, title_block, page_info (moved from kicad-plot, re-exported), lib_id, embedded_files (zstd decode), KICAD_FORMAT Prettify/io utils |
+| kicad-pcb | **DONE** | Full board model + PCB_IO_KICAD_SEXPR parser (9211 C++ lines, format versions 4..20260603) + writer. Keystone: 271 boards (incl. 85 MB jetson) + 375 .kicad_mod model-round-trip + byte fixpoint; 94 current-format boards byte-diffed vs originals (48 verified diff classes, zero unexplained); pcbnew 9.0.2 python resave differential on 28 boards, zero non-whitelisted diffs; 432-keyword table verified vs pcb.keywords; qa test_kicad_sexpr.cpp ported both halves |
+| kicad-sch | **DONE** | Full eeschema model + parser + writer. 396/396 .kicad_sch, 44/44 .kicad_sym, 224/224 system libs (22078 symbols) parse + model-round-trip + byte fixpoint; 223 current-format files byte-diffed (28 verified diff classes, zero unexplained); 13 hand-derived spot checks; qa ports (sch_pin, lib_part, issue24403 i18n, #22241 parse-error gate) |
+| kicad-wks | **DONE** | Drawing-sheet model + parser + writer + default sheets; corpus round-trip byte-fixpoint; keyword table verified vs drawing_sheet.keywords; 48 tests |
+
+**PHASE 2 COMPLETE.** Workspace check (2026-06-10): `cargo test --workspace`
+— 63 test binaries, 0 failures (1 deliberate #[ignore]: >16MB-file sexpr
+round-trip). `cargo clippy --workspace --all-targets -- -D warnings` clean.
+Run heavy corpus suites with `--test-threads=1` and `CARGO_PROFILE_DEV_DEBUG=0`
+on this container (threads=2 OOMs save_corpus; debuginfo overflows the disk).
+
+Phase-2 scope still open (deferred, tracked for later): legacy (pre-sexpr)
+formats and Eagle/Altium importers from the original PLAN.md Phase-2 list.
+
+Oracle note: the C++ tree is master (board 20260603 / sch 20260512) while the
+installed kicad-cli/pcbnew oracle is 9.0.2 (board 20241229) — the keystone
+therefore combines (a) model round-trip + byte fixpoint over the full corpus,
+(b) byte diffs vs current-format originals with exhaustive diff-class
+accounting, and (c) semantic differential vs pcbnew 9.0.2 python resaves
+behind a documented version-gap whitelist. Per-crate COVERAGE.md has the tables.
+
+## Next up (Phase 3)
+- Connectivity + connection graph, netlist exporters, ERC.
+- DRC rules + engine, zone filler (differential vs kicad-cli; the i_overlay
+  risk below becomes acute here).
+- PNS router port.
 
 ## Known risks / deviations being tracked
 - i_overlay vs Clipper2: intersection-vertex rounding and sliver decomposition may
@@ -40,10 +65,21 @@ clean.
   preserved, not bytes).
 - Two corpus files (royalblue54L_feather) are paren-unbalanced upstream; tolerated by
   KiCad's per-document parser, asserted as expected failures in our generic tree parser.
+  (Phase 2 confirmed: as .kicad_mod footprints they load fine — the suspicious parens
+  are inside quoted strings; the board-level parser asserts the observed behavior.)
+- Phase-2 writer parity gaps (each NOTE(kicad parity)-commented + in COVERAGE.md):
+  render caches dropped on save (need font rendering, Phase 3+); board (variants)
+  written name-sorted vs C++ insertion order; lib-drawing uuid tie-break replaced by
+  stable insertion order (C++ is random per load); sch ordinal-instance pick
+  approximates GetOrdinalPath; EmbedFonts() not ported; ellipse payloads
+  parsed-but-dropped (absent from all released files).
 
 ## Container/ops notes
-- 1.9 GiB RAM, no swap: CARGO_BUILD_JOBS=2, --test-threads=2, sequential subagents.
-  One earlier subagent OOM'd while reporting (its work was complete and verified).
+- 1.9 GiB RAM, no swap: CARGO_BUILD_JOBS=2, --test-threads=2. One earlier subagent
+  OOM'd while reporting (its work was complete and verified). Since 2026-06-10
+  parallel subagents are OK (memory situation adjusted) — keep per-cargo limits;
+  concurrent agents serialize on the cargo lock ("Blocking waiting for file lock"
+  is normal).
 - 7.9 GiB disk, fills up fast: run `rm -rf target/debug/incremental` or `cargo clean`
   between phases; `apt-get clean` after installs. Disk hit 100% once after Phase 1
   (resolved with cargo clean; clippy re-verified clean afterwards).

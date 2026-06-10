@@ -274,8 +274,8 @@ mod tests {
 
         let mut f = StringFormatter::new();
         let mut user = PageInfo::new(PageSizeType::User, false);
-        user.set_width_mils(mm2mils(200.0) as f64);
-        user.set_height_mils(mm2mils(100.0) as f64);
+        user.set_width_mils(mm2mils(200.0));
+        user.set_height_mils(mm2mils(100.0));
         user.format(&mut f);
         // 7874 mils * 25.4 / 1000 = 199.9996, 3937 mils -> 99.9998
         assert_eq!(f.get_string(), "(paper \"User\" 199.9996 99.9998)");
