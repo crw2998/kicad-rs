@@ -17,6 +17,8 @@ pub mod sch_bus_entry;
 pub mod sch_field;
 pub mod sch_file_versions;
 pub mod sch_group;
+pub mod sch_io_kicad_sexpr;
+pub mod sch_io_kicad_sexpr_common;
 pub mod sch_io_kicad_sexpr_lib_cache;
 pub mod sch_io_kicad_sexpr_parser;
 pub mod sch_item;
@@ -63,7 +65,11 @@ pub use sch_screen::{SchItem, SchNetChain, SchematicFile, SymbolLibFile};
 pub use sch_shape::SchShape;
 pub use sch_sheet::{SchSheet, SchSheetInstance};
 pub use sch_sheet_pin::{SchSheetPin, SheetSide};
-pub use sch_io_kicad_sexpr_lib_cache::{load_symbol, load_symbol_lib, LoadedSymbolLib};
+pub use sch_io_kicad_sexpr::{format_schematic_to_string, save_schematic_to_string};
+pub use sch_io_kicad_sexpr_lib_cache::{
+    format_lib_symbol, load_symbol, load_symbol_lib, save_lib_symbol_to_string, save_symbol,
+    save_symbol_lib_to_string, LoadedSymbolLib,
+};
 pub use sch_io_kicad_sexpr_parser::SchIoKicadSexprParser;
 pub use sch_symbol::{PassthroughMode, SchSymbol, SchSymbolInstance, SchVariant};
 pub use schematic_keywords::SchematicKeyword;

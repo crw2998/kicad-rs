@@ -163,10 +163,12 @@ impl SchIoKicadSexprParser<'_> {
                                 self.unit = 1;
                                 self.body_style = 1;
                                 let symbol = self.parse_lib_symbol()?;
-                                let name = symbol.name.clone();
-
-                                // SCH_SCREEN::AddLibSymbol — keyed by name;
-                                // later duplicates replace earlier ones.
+                                // SCH_SCREEN::AddLibSymbol — keyed by
+                                // `GetLibId().Format()` (the full
+                                // "Library:Item" string, `sch_screen.cpp:
+                                // 1452`); later duplicates replace earlier
+                                // ones.
+                                let name = symbol.lib_id.format();
                                 if let Some(existing) =
                                     file.lib_symbols.iter_mut().find(|(n, _)| *n == name)
                                 {
