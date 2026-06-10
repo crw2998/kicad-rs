@@ -102,6 +102,25 @@ pub struct TextItemInfo {
     pub layer: PcbLayerId,
 }
 
+/// Legacy `NETCLASS` data parsed from board files (`(net_class ...)`
+/// sections, pre-6.0). The full NETCLASS lives in the project
+/// (`NET_SETTINGS`); board files only carry these values for legacy boards
+/// and the writer never re-serializes them. Values are IU; fields absent
+/// from the file stay `None`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LegacyNetclass {
+    pub name: String,
+    pub description: String,
+    pub clearance: Option<i32>,
+    pub track_width: Option<i32>,
+    pub via_diameter: Option<i32>,
+    pub via_drill: Option<i32>,
+    pub uvia_diameter: Option<i32>,
+    pub uvia_drill: Option<i32>,
+    pub diff_pair_width: Option<i32>,
+    pub diff_pair_gap: Option<i32>,
+}
+
 /// `PNS::MEANDER_STYLE` (`router/pns_meander.h:53`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[repr(i32)]
@@ -347,6 +366,13 @@ pub struct BoardDesignSettings {
 
     /// `m_currentNetClassName`.
     pub current_net_class_name: String,
+    /// `m_PlotOptions` — the `(setup (pcbplotparams ...))` block.
+    pub plot_options: crate::pcb_plot_params::PcbPlotParams,
+    /// Legacy `(net_class ...)` data (the default netclass plus any others)
+    /// and `add_net` pattern assignments; see [`LegacyNetclass`].
+    pub legacy_default_netclass: LegacyNetclass,
+    pub legacy_netclasses: Vec<LegacyNetclass>,
+    pub legacy_netclass_patterns: Vec<(String, String)>,
     /// `m_stackup`.
     pub stackup: BoardStackup,
     /// `m_defaultZoneSettings`.
@@ -497,6 +523,13 @@ impl Default for BoardDesignSettings {
             enabled_layers: Lset::all_layers_mask(),
             board_thickness: mm(DEFAULT_BOARD_THICKNESS_MM),
             current_net_class_name: String::new(),
+            plot_options: crate::pcb_plot_params::PcbPlotParams::default(),
+            legacy_default_netclass: LegacyNetclass {
+                name: "Default".to_owned(),
+                ..LegacyNetclass::default()
+            },
+            legacy_netclasses: Vec::new(),
+            legacy_netclass_patterns: Vec::new(),
             stackup: BoardStackup::default(),
             default_zone_settings: ZoneSettings::default(),
         };

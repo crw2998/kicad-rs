@@ -747,7 +747,9 @@ dependencies = [
  "kicad-font",
  "kicad-math",
  "kicad-settings",
+ "kicad-sexpr",
  "proptest",
+ "serde_json",
  "thiserror",
 ]
 
@@ -772,6 +774,12 @@ dependencies = [
 [[package]]
 name = "kicad-sch"
 version = "0.1.0"
+dependencies = [
+ "kicad-core",
+ "kicad-eda",
+ "kicad-math",
+ "proptest",
+]
 
 [[package]]
 name = "kicad-settings"
@@ -793,6 +801,15 @@ dependencies = [
 [[package]]
 name = "kicad-wks"
 version = "0.1.0"
+dependencies = [
+ "base64",
+ "kicad-eda",
+ "kicad-math",
+ "kicad-settings",
+ "kicad-sexpr",
+ "proptest",
+ "thiserror",
+]
 
 [[package]]
 name = "kurbo"

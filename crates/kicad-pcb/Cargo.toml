@@ -11,7 +11,9 @@ kicad-math = { workspace = true }
 kicad-eda = { workspace = true }
 kicad-font = { workspace = true }
 kicad-settings = { workspace = true }
+kicad-sexpr = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+serde_json = { workspace = true }

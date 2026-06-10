@@ -27,6 +27,10 @@ pub struct NetinfoItem {
     /// `m_isCurrent` — the net is currently in use (false for nets removed
     /// from the netlist but kept while items still reference them).
     pub is_current: bool,
+    /// `m_netChain` — net chain name (`(net_chains ...)` section).
+    pub net_chain: String,
+    /// `m_terminalPadUuids` — net chain terminal pads (max 2).
+    pub terminal_pad_uuids: [Option<Kiid>; 2],
 }
 
 impl NetinfoItem {
@@ -38,6 +42,8 @@ impl NetinfoItem {
             net_code,
             net_name: net_name.into(),
             is_current: true,
+            net_chain: String::new(),
+            terminal_pad_uuids: [None, None],
         }
     }
 
@@ -73,36 +79,55 @@ impl Default for NetinfoItem {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NetinfoList {
     nets: Vec<NetinfoItem>,
+    /// `m_newNetCode` — last net code assigned by `getFreeNetCode`.
+    new_net_code: i32,
 }
 
 impl NetinfoList {
     /// `NETINFO_LIST( BOARD* )` (`netinfo_list.cpp:39`): a new list always
     /// contains the permanent unconnected net (code 0, empty name).
     pub fn new() -> Self {
-        let mut list = NetinfoList { nets: Vec::new() };
+        let mut list = NetinfoList {
+            nets: Vec::new(),
+            new_net_code: 0,
+        };
         list.append_net(NetinfoItem::new("", UNCONNECTED));
         list
     }
 
-    /// `AppendNet` (`netinfo_list.cpp:106`). If the net code is `<= 0` (and
-    /// not the initial unconnected net) the C++ assigns the next free code
-    /// via `getFreeNetCode`.
+    /// `AppendNet` (`netinfo_list.cpp:156`).
+    ///
+    /// - If a net with the same name already exists, the new element is NOT
+    ///   added; the existing net's code is returned (the C++ rewrites the
+    ///   new item's code and drops it from the lookup maps).
+    /// - Net codes must be consecutive: if the incoming code is not exactly
+    ///   the current net count (or is negative), a free code is assigned.
     pub fn append_net(&mut self, mut net: NetinfoItem) -> i32 {
-        if net.net_code <= 0 && !(net.net_code == UNCONNECTED && self.nets.is_empty()) {
+        if let Some(same_name) = self.net_by_name(&net.net_name) {
+            return same_name.net_code;
+        }
+
+        if net.net_code != self.nets.len() as i32 || net.net_code < 0 {
             net.net_code = self.get_free_net_code();
         }
+
         let code = net.net_code;
         self.nets.push(net);
         code
     }
 
-    /// `getFreeNetCode` (`netinfo_list.cpp:289`): smallest positive unused.
-    fn get_free_net_code(&self) -> i32 {
-        let mut candidate = 1;
-        while self.net_by_code(candidate).is_some() {
-            candidate += 1;
+    /// `getFreeNetCode` (`netinfo_list.cpp:307`): the next unused code after
+    /// the last one this function assigned (a persistent counter).
+    fn get_free_net_code(&mut self) -> i32 {
+        loop {
+            if self.new_net_code < 0 {
+                self.new_net_code = 0;
+            }
+            self.new_net_code += 1;
+            if self.net_by_code(self.new_net_code).is_none() {
+                return self.new_net_code;
+            }
         }
-        candidate
     }
 
     /// `GetNetItem( int )` (`netinfo_list.cpp:81`).
@@ -124,17 +149,22 @@ impl NetinfoList {
         self.nets.len()
     }
 
-    /// `RemoveNet` (`netinfo_list.cpp:62`) by code; the unconnected net 0
+    /// `RemoveNet` (`netinfo_list.cpp:97`) by code; the unconnected net 0
     /// cannot be removed in practice (the C++ asserts on ownership, not on
     /// code, but the board guarantees net 0 exists).
     pub fn remove_net(&mut self, code: i32) {
+        let before = self.nets.len();
         self.nets.retain(|n| n.net_code != code);
+        if self.nets.len() != before {
+            self.new_net_code = std::cmp::min(self.new_net_code, code - 1);
+        }
     }
 
-    /// `clear` (`netinfo_list.cpp:50`) then re-add net 0 like
+    /// `clear` (`netinfo_list.cpp:56`) then re-add net 0 like
     /// `NETINFO_LIST::clear` callers do via the ctor invariant.
     pub fn clear(&mut self) {
         self.nets.clear();
+        self.new_net_code = 0;
         self.append_net(NetinfoItem::new("", UNCONNECTED));
     }
 
@@ -169,10 +199,20 @@ mod tests {
         let mut list = NetinfoList::new();
         let code = list.append_net(NetinfoItem::new("/vout", -1));
         assert_eq!(code, 1);
+        // NOTE(kicad parity): netinfo_list.cpp:167 — net codes must be
+        // consecutive, so a non-consecutive code (5 when the next slot is 2)
+        // is renumbered through getFreeNetCode().
         let code = list.append_net(NetinfoItem::new("GND", 5));
-        assert_eq!(code, 5);
-        let code = list.append_net(NetinfoItem::new("VCC", -1));
         assert_eq!(code, 2);
+        let code = list.append_net(NetinfoItem::new("VCC", -1));
+        assert_eq!(code, 3);
+        // a consecutive code is kept as-is
+        let code = list.append_net(NetinfoItem::new("VDD", 4));
+        assert_eq!(code, 4);
+        // a duplicate name returns the existing code without adding
+        let code = list.append_net(NetinfoItem::new("GND", 9));
+        assert_eq!(code, 2);
+        assert_eq!(list.net_count(), 5);
         assert_eq!(list.net_by_name("/vout").unwrap().net_code, 1);
     }
 

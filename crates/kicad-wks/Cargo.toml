@@ -6,3 +6,14 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+kicad-math = { workspace = true }
+kicad-sexpr = { workspace = true }
+kicad-settings = { workspace = true }
+kicad-eda = { workspace = true }
+thiserror = { workspace = true }
+# wxBase64Encode / wxBase64Decode for (bitmap (data ...)) blocks
+# (same crate-local dependency choice as kicad-eda).
+base64 = "0.22"
+
+[dev-dependencies]
+proptest = { workspace = true }

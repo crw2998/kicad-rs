@@ -117,6 +117,18 @@ pub enum FootprintGraphicItem {
     DimLeader(PcbDimLeader),
     DimCenter(PcbDimCenter),
     ReferenceImage(PcbReferenceImage),
+    Barcode(crate::pcb_barcode::PcbBarcode),
+    Point(crate::pcb_point::PcbPoint),
+}
+
+/// `FOOTPRINT::FP_UNIT_INFO` (`footprint.h`) — multi-unit footprint info,
+/// serialized as `(units (unit (name ...) (pins ...)) ...)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FpUnitInfo {
+    /// `m_unitName`.
+    pub unit_name: String,
+    /// `m_pins`.
+    pub pins: Vec<String>,
 }
 
 /// `FOOTPRINT` (`footprint.h:271`).
@@ -191,6 +203,8 @@ pub struct Footprint {
     pub link: Kiid,
     /// `m_3D_Drawings`.
     pub models_3d: Vec<Fp3dModel>,
+    /// `m_unitInfos` — multi-unit info (`(units ...)`).
+    pub unit_infos: Vec<FpUnitInfo>,
     /// `EMBEDDED_FILES` base (`m_embedFonts` ctor false).
     pub embedded_files: EmbeddedFiles,
 }
@@ -255,6 +269,7 @@ impl Default for Footprint {
             last_edit_time: 0,
             link: Kiid::nil(),
             models_3d: Vec::new(),
+            unit_infos: Vec::new(),
             embedded_files: EmbeddedFiles::default(),
         }
     }

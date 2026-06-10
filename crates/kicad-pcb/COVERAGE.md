@@ -41,3 +41,62 @@ deferrals are not repeated per row below.
 - `BOARD` uses `BTreeMap<PcbLayerId, BoardLayer>` and only stores the 96
   defined layers (the C++ map covers raw ints 0..127; the undefined even
   IDs 64..126 never carry data).
+
+## Parser (`.kicad_pcb` / `.kicad_mod` reader)
+
+| C++ source | Rust module | Status | Notes |
+|---|---|---|---|
+| `common/pcb.keywords` (→ `pcb_lexer.h`) | `pcb_keywords` | **Ported (generated)** | All 432 keywords in file order; `tests/pcb_keywords_match_cpp.rs` asserts byte-for-byte parity with the `.keywords` file and `Keyword`-trait round-trips. |
+| `pcbnew/pcb_plot_params.h/.cpp` (model) | `pcb_plot_params` | **Ported (data)** | All serialized fields + ctor defaults (incl. `m_plotViaOnMaskLayer` legacy optional, PLOT_FORMAT/DRILL_MARKS/DXF enums, precision clamp setters). Omitted: `Format()` (writer), `IsSameAs` (writer/dialog), runtime `COLOR_SETTINGS`. |
+| `pcbnew/pcb_plot_params.cpp` `PCB_PLOT_PARAMS_PARSER` + `common/pcb_plot_params.keywords` | `pcb_plot_params_parser` | **Ported** | Token-for-token, incl. legacy pre-20240819 layer renumbering (`remapLegacyLayerLSET`), pretty-v3 integer `layerselection`, `excludeedgelayer`/`viasonmask` legacy upgrades, unknown-token skip. Runs on the caller's lexer (the C++ uses a synced secondary lexer); the dispatch table is checked against `pcb_plot_params.keywords`. |
+| `common/stroke_params.cpp` `STROKE_PARAMS_PARSER::ParseStroke` | `stroke_params_parser` | **Ported** | width/type/color; same `Expecting` errors. |
+| `common/embedded_files.cpp` `EMBEDDED_FILES_PARSER::ParseEmbedded` | `embedded_files_parser` | **Ported** | Bar-delimited data, empty-data 9.0.0 writer bug tolerance, `name`/`type`/`checksum`/`data`. Deferred: eager `DecompressAndDecode` + MMH3 checksum verification (decode is lazy via kicad-eda; checksums unported there). |
+| `pcb_io_kicad_sexpr_parser.cpp` `Parse`, `parseBOARD(_unchecked)`, `parseHeader` | `pcb_io_kicad_sexpr_parser` (mod.rs, board_sections.rs) | **Ported** | Initial comment blocks, version gates (`m_tooRecent` → FUTURE_FORMAT_ERROR wrapping), legacy `host`/`page` tokens, every section dispatch, unknown-token errors at the same place. Deferred: append-to-existing-board mode (`m_appendToExisting`, `CurStrToKIID` UUID reset, `m_preserveDestinationStackup`), progress reporter, GUI rescue of undefined layers (non-GUI C++ path = hard IO_ERROR is ported), barcode `AssembleBarcode()` re-render, `FixupEmbeddedData`, `GroupsSanityCheck`. |
+| ↳ `parseGeneralSection`, `parsePAGE_INFO`, `parseTITLE_BLOCK` | `board_sections` | **Ported** | Page-size clamps, `page`→`paper` for ≤20200119, legacy `(general ...)` skip loop. |
+| ↳ `parseLayers`, `parseLayer`, `createOldLayerMapping` | `board_sections` | **Ported** | Cu-stack renumbering (incl. `Inner%d.Cu` legacy map), translated layer-name rescue (it/pl/fr), `m_LegacyVisibleLayers`, odd-layer-count error. |
+| ↳ `parseBoardStackup` | `board_sections` | **Ported** | Sublayers (`addsublayer`), 128-item corruption cap, duplicated-stackup dedup, pre-20210824 color alpha upgrade, moving-target token skip. |
+| ↳ `parseSetup`, `parseDefaults`, `parseDefaultTextDims`, `parseZoneDefaults`, `parseZoneLayerProperty` | `board_sections` | **Ported** | All legacy (pre-6.0) tokens, tenting/covering/plugging/capping/filling, pcbplotparams sub-parse + `viasonmask`→tenting upgrade, default-stackup synthesis when `(stackup)` absent. NOTE: master-pad `pad_size`/`pad_drill` and GAL `visible_elements` are parsed but dropped (no model storage). |
+| ↳ `parseNETINFO_ITEM`, `parseNETCLASS`, `parseNET_CHAINS_SECTION`, `parseNet` | `board_sections`, `mod.rs` | **Ported** | Net-code remap table (`m_netCodes`/`getNetCode`), `NETINFO_LIST::AppendNet` consecutive-code renumbering (model fixed to match C++), overbar conversion <20210606, legacy netclasses stored as `LegacyNetclass` in BDS (project `NET_SETTINGS` is out of scope), net chains incl. legacy `(member ...)` wrapper + terminal pads. |
+| ↳ `parseEDA_TEXT`, `parseRenderCache`, `parsePCB_TEXT(_effects)` | `texts` | **Ported** | 60-mil default size fallback, `%V`/`%R` upgrades, hidden-fp-text → `Field%d` conversion, keep-upright/`unlocked` semantics, fp-relative rotate+move. Render-cache polygons are parsed but dropped (no cache in the model). |
+| ↳ `parsePCB_TEXTBOX`, `parsePCB_TABLECELL`, `parsePCB_TABLE`, `parseTextBoxContent` | `texts` | **Ported** | <20230825 border-from-stroke compat, legacy-margin fallback, spans, border/separator strokes; fp textbox rotate incl. poly→rect back-conversion (bbox approximation of `GetCornersInSequence`, NOTE in code). |
+| ↳ `parseDIMENSION` (all 5 types + legacy) | `texts` | **Ported** | Old `width`/`feature1/2`/`crossbar`/`arrow*` format incl. `UpdateHeight` backwards call, units fetch from legacy text, style/format blocks, clamps. `dim->Update()` display recompute not modeled. |
+| ↳ `parsePCB_SHAPE` | `shapes` | **Ported** | Legacy center/start/angle arcs (≤20210925), legacy width / 0-width fill rules, fill modes, net, solder-mask layers, `Normalize()` for board rects, fp-relative rotate/move incl. non-cardinal rect→poly conversion (rounded-corner discretization approximates `ROUNDRECT::TransformToPolygon`, NOTE in code). Ellipse params parsed but dropped (no ellipse state in `EdaShape`; not serialized by released formats). Bezier flattening cache not built. |
+| ↳ `parsePCB_REFERENCE_IMAGE` | `shapes` | **Ported** | base64 decode (hand-rolled `wxBase64Decode` equivalent), `scale` isnormal fix, locked/uuid. Image pixels are stored as raw bytes (no wxImage decode). |
+| ↳ `parsePCB_BARCODE` | `shapes` + new `pcb_barcode` model | **Ported** | All tokens incl. margins/knockout/ecc/kind aliases; `AssembleBarcode` (zint render) not ported. |
+| ↳ `parse3DModel` | `shapes` | **Ported** | Pre-v5 `at` (inches, f32 math preserved), `offset`/`scale`/`rotate`/`opacity`/`hide`. |
+| ↳ `parsePCB_TARGET`, `parsePCB_POINT` | `shapes` + new `pcb_point` model | **Ported** | |
+| ↳ `parseFOOTPRINT(_unchecked)`, `parseFootprintStackup`, `parseFootprintVariant` | `footprint` | **Ported** | Legacy properties (ki_*, Sheetfile/name, Footprint field drop, ki_fp_filters 8.0.0rc3 bug), `StyleFromSettings` for new fields, attr bits incl. `virtual`, pre-20200826 through-hole default, ≤20220815 `net tie` keyword upgrade, pre-9.0 "0 = inherit" clearance/margin upgrades, private layers <20220427 fixup, jumper pad groups, units info, `FixUpPadsForBoard` (PTH pads expand to board copper). `(model (type extruded) ...)` parsed but dropped (EXTRUDED_3D_BODY not in model); `component_classes` names parsed but dropped (manager unported). |
+| ↳ `parsePAD`, `parsePAD_option`, `parsePadstack`, `parsePostMachining` | `pad` | **Ported** | All shapes/attributes, netcode+name consistency check (mismatch → orphaned/code 0), drill incl. SMD/CONN zero-drill fix, FP-relative position, chamfer/roundrect upgrades, custom primitives (incl. proxy gr_bbox/gr_vector), per-layer padstack incl. `Inner` alias + non-strict layer tokens, thermal-spoke-angle defaulting incl. ≤20211014 custom-circle 90°, zero-size pad 1 µm pin + warning, backdrill/tertiary drill, post machining. Pad locking token consumed (session preference in C++). |
+| ↳ `parseARC`, `parsePCB_TRACK`, `parsePCB_VIA`, `parseViastack` | `tracks` | **Ported** | Non-copper tracks/arcs silently dropped, soldermask layer sets, <20250228 protection-feature OFF defaults, zone_layer_connections (`PCB_VIA::GetLayerSet` span logic), padstack modes, teardrops, status/locked legacy tokens. |
+| ↳ `parseZONE` | `zone` | **Ported** | Rule areas/keepouts, placement sources, all fill tokens incl. thieving (≥20260513 gate + non-positive geometry rejection), filled polygons per layer + islands, legacy stroked-fill inflate (`InflateWithLinkedHoles`), legacy `fill_segments` → polygons (`TransformOvalToPolygon` port), degenerate-zone discard, non-copper/keepout net clearing, legacy `net_name` reconciliation (creates mapped nets), hatch border style/pitch, <20230517 teardrop-zone legacy flag. Display caches (`CalculateFilledArea`, hatch lines) not modeled. |
+| ↳ `parseGROUP`, `parseGENERATOR`, `resolveGroups` | `tracks`, `mod.rs` | **Ported** | `id`→`uuid` legacy, `{slash}` lib-id unescape, ghost tuning-pattern drop, member filtering by parent (board vs footprint), generator layer from first member track, properties (`wxAny` → `GeneratorPropValue`). Unknown generator types are kept as data (C++ throws via GENERATORS_MGR — NOTE in code); group cycles not checked. |
+| `qa/tests/pcbnew/pcb_io/kicad_sexpr/test_kicad_sexpr.cpp` | `tests/qa_kicad_sexpr.rs` | **Ported (load half)** | Issue19775 (zone layer wildcards), Issue23125 (empty zone discard), ScientificNotation, Issue23625 (stackup cap), Issue24133 (duplicated stackup), thieving version gate + malformed-geometry tests. The save/round-trip halves belong to the writer. |
+
+### Parser verification
+- `tests/corpus_parse.rs`: all 271 `.kicad_pcb` (270 real boards + the
+  deliberately-bogus `plugins/fakeboard.kicad_pcb`, asserted to fail) and all
+  375 `.kicad_mod` under `qa/data` + `demos` parse; the ~85 MB jetson board
+  runs as its own test (not `#[ignore]`d — it fits). The two
+  royalblue54L_feather "paren-damaged" footprints actually balance and load;
+  the test asserts that observed behavior.
+- `tests/oracle_pcbnew.rs` + `tests/data/oracle_pcbnew_9_0_2.json`: ground
+  truth extracted with the system pcbnew 9.0.2 Python module for 9 boards
+  (versions `4` … `20241229`): ZoneFill-4.0.7, issue4257 (20200119),
+  issue8003 (20210722), issue12109 (20211014), issue3812 (20220308, 4-layer),
+  issue18142 (20240225, 6-layer), complex_hierarchy, kit-dev-coldfire-xilinx_5213,
+  video (20241229). Asserted per board: file version, net count/min/max codes,
+  first+last net names, footprint count + sorted references, pad count,
+  track/arc/via/zone/drawing counts, board thickness, copper layer count,
+  enabled layer ids + names, first footprint/pad/track/via/zone exact values,
+  and whole-board pad-position and track-start coordinate sums (exercises the
+  footprint-relative rotations on hundreds of rotated footprints).
+- `tests/pcb_keywords_match_cpp.rs`: keyword tables == `.keywords` files.
+- `tests/parser_proptests.rs`: `strtol` prefix semantics, overbar-notation
+  conversion invariants.
+
+### Parser semantic deviations (summary; details per row above)
+- No append-to-existing-board mode; no progress reporting / GUI callbacks.
+- Items parsed but with no model storage are validated then dropped: render
+  caches, ellipse shape parameters, extruded 3D bodies, component-class
+  names, master-pad defaults, GAL `visible_elements`.
+- `(generated ...)` of an unknown type is kept as data instead of throwing.

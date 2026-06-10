@@ -15,10 +15,12 @@ use crate::footprint::Footprint;
 use crate::layer_ids::{LayerType, PcbLayerId, PCB_LAYER_ID_COUNT};
 use crate::lset::Lset;
 use crate::netinfo::NetinfoList;
+use crate::pcb_barcode::PcbBarcode;
 use crate::pcb_dimension::{
     PcbDimAligned, PcbDimCenter, PcbDimLeader, PcbDimOrthogonal, PcbDimRadial,
 };
 use crate::pcb_generator::PcbGenerator;
+use crate::pcb_point::PcbPoint;
 use crate::pcb_group::PcbGroup;
 use crate::pcb_reference_image::PcbReferenceImage;
 use crate::pcb_shape::PcbShape;
@@ -125,6 +127,8 @@ pub enum BoardDrawingItem {
     DimCenter(PcbDimCenter),
     Target(PcbTarget),
     ReferenceImage(PcbReferenceImage),
+    Barcode(PcbBarcode),
+    Point(PcbPoint),
 }
 
 /// Placeholder for `PCB_MARKER` (DRC markers): the writer never saves them
@@ -167,6 +171,9 @@ pub struct Board {
     pub design_settings: BoardDesignSettings,
     /// `m_properties` — text-variables map.
     pub properties: BTreeMap<String, String>,
+    /// `m_variantNames` + descriptions (`(variants ...)` section): variant
+    /// name → description.
+    pub variants: BTreeMap<String, String>,
     /// `m_NetInfo`.
     pub net_info: NetinfoList,
 
@@ -234,6 +241,7 @@ impl Default for Board {
             layers,
             design_settings: BoardDesignSettings::default(),
             properties: BTreeMap::new(),
+            variants: BTreeMap::new(),
             net_info: NetinfoList::new(),
             footprints: Vec::new(),
             tracks: Vec::new(),

@@ -6,3 +6,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+kicad-core = { workspace = true }
+kicad-eda = { workspace = true }
+kicad-math = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
