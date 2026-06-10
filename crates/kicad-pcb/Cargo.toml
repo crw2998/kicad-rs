@@ -1,0 +1,17 @@
+[package]
+name = "kicad-pcb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+kicad-core = { workspace = true }
+kicad-math = { workspace = true }
+kicad-eda = { workspace = true }
+kicad-font = { workspace = true }
+kicad-settings = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

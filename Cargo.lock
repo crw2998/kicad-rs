@@ -65,6 +65,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -687,6 +693,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "kicad-eda"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "kicad-core",
+ "kicad-font",
+ "kicad-math",
+ "kicad-settings",
+ "kicad-sexpr",
+ "proptest",
+ "ruzstd",
+ "thiserror",
+]
+
+[[package]]
 name = "kicad-eval"
 version = "0.1.0"
 dependencies = [
@@ -718,6 +739,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kicad-pcb"
+version = "0.1.0"
+dependencies = [
+ "kicad-core",
+ "kicad-eda",
+ "kicad-font",
+ "kicad-math",
+ "kicad-settings",
+ "proptest",
+ "thiserror",
+]
+
+[[package]]
 name = "kicad-plot"
 version = "0.1.0"
 dependencies = [
@@ -725,6 +759,7 @@ dependencies = [
  "gerber_parser",
  "insta",
  "kicad-core",
+ "kicad-eda",
  "kicad-font",
  "kicad-math",
  "kicad-sexpr",
@@ -733,6 +768,10 @@ dependencies = [
  "roxmltree",
  "thiserror",
 ]
+
+[[package]]
+name = "kicad-sch"
+version = "0.1.0"
 
 [[package]]
 name = "kicad-settings"
@@ -750,6 +789,10 @@ dependencies = [
  "proptest",
  "thiserror",
 ]
+
+[[package]]
+name = "kicad-wks"
+version = "0.1.0"
 
 [[package]]
 name = "kurbo"
@@ -1218,6 +1261,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruzstd"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1438,6 +1490,12 @@ name = "ttf-parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
+
+[[package]]
+name = "twox-hash"
+version = "2.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ea3136b675547379c4bd395ca6b938e5ad3c3d20fad76e7fe85f9e0d011419c"
 
 [[package]]
 name = "typenum"

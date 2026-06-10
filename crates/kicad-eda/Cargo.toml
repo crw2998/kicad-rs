@@ -1,0 +1,22 @@
+[package]
+name = "kicad-eda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+kicad-core = { workspace = true }
+kicad-math = { workspace = true }
+kicad-font = { workspace = true }
+kicad-settings = { workspace = true }
+kicad-sexpr = { workspace = true }
+thiserror = { workspace = true }
+# EMBEDDED_FILES::DecompressAndDecode (common/embedded_files.cpp) is
+# wxBase64Decode + ZSTD_decompress; ruzstd is a pure-Rust zstd decoder
+# (compression/CompressAndEncode is deferred, see COVERAGE.md).
+base64 = "0.22"
+ruzstd = "0.8"
+
+[dev-dependencies]
+proptest = { workspace = true }

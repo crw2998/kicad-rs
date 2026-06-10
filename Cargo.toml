@@ -8,6 +8,10 @@ members = [
     "crates/kicad-eval",
     "crates/kicad-font",
     "crates/kicad-plot",
+    "crates/kicad-eda",
+    "crates/kicad-pcb",
+    "crates/kicad-sch",
+    "crates/kicad-wks",
 ]
 
 [workspace.package]
@@ -25,6 +29,10 @@ kicad-settings = { path = "crates/kicad-settings" }
 kicad-eval = { path = "crates/kicad-eval" }
 kicad-font = { path = "crates/kicad-font" }
 kicad-plot = { path = "crates/kicad-plot" }
+kicad-eda = { path = "crates/kicad-eda" }
+kicad-pcb = { path = "crates/kicad-pcb" }
+kicad-sch = { path = "crates/kicad-sch" }
+kicad-wks = { path = "crates/kicad-wks" }
 
 # Geometry (integer-native engines chosen for KiCad's i32-nanometer model)
 i_overlay = "7"

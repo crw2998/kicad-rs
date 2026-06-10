@@ -9,6 +9,7 @@ kicad-core.workspace = true
 kicad-math.workspace = true
 kicad-sexpr.workspace = true
 kicad-font.workspace = true
+kicad-eda.workspace = true
 thiserror.workspace = true
 # zlib stream compression for PDF content streams (mirrors wxZlibOutputStream
 # with wxZLIB_ZLIB in PDF_plotter.cpp).
