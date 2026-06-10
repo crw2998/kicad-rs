@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kicad-core",
+    "crates/kicad-math",
+    "crates/kicad-sexpr",
+    "crates/kicad-settings",
+    "crates/kicad-eval",
+    "crates/kicad-font",
+    "crates/kicad-plot",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://gitlab.com/kicad/code/kicad"
+
+[workspace.dependencies]
+# Internal crates
+kicad-core = { path = "crates/kicad-core" }
+kicad-math = { path = "crates/kicad-math" }
+kicad-sexpr = { path = "crates/kicad-sexpr" }
+kicad-settings = { path = "crates/kicad-settings" }
+kicad-eval = { path = "crates/kicad-eval" }
+kicad-font = { path = "crates/kicad-font" }
+kicad-plot = { path = "crates/kicad-plot" }
+
+# Geometry (integer-native engines chosen for KiCad's i32-nanometer model)
+i_overlay = "7"
+i_triangle = "0.45"
+rstar = "0.13"
+delaunator = "1"
+kurbo = "0.13"
+
+# Core utilities
+uuid = { version = "1", features = ["v4", "serde"] }
+natord = "1"
+thiserror = "2"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+# Text / fonts
+ttf-parser = "0.25"
+
+# Testing
+proptest = "1"
+insta = "1"
+similar = "2"
+approx = "0.5"
+
+[profile.release]
+lto = "thin"

@@ -1,0 +1,9 @@
+[package]
+name = "kicad-font"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kurbo = "0.13"
+ttf-parser = "0.25"

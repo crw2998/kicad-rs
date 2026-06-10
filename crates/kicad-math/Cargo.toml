@@ -1,0 +1,16 @@
+[package]
+name = "kicad-math"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+delaunator = "1"
+i_overlay = "7"
+i_triangle = "0.45"
+kurbo = "0.13"
+rstar = "0.13"
+
+[dev-dependencies]
+approx = "0.5"
+proptest = "1"
