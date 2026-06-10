@@ -321,7 +321,9 @@ dependencies = [
 name = "kicad-font"
 version = "0.1.0"
 dependencies = [
+ "kicad-math",
  "kurbo",
+ "proptest",
  "ttf-parser",
 ]
 
