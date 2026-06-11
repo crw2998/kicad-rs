@@ -1,6 +1,6 @@
 # Status report
 
-_Last updated: 2026-06-10 (Phase 2 complete)_
+_Last updated: 2026-06-11 (Phase 3 complete)_
 
 ## Phase 0 — Infrastructure: DONE
 - kicad-cli 9.0.2 installed (oracle), gcc (C oracle programs), Rust stable 1.96.
@@ -49,17 +49,48 @@ therefore combines (a) model round-trip + byte fixpoint over the full corpus,
 accounting, and (c) semantic differential vs pcbnew 9.0.2 python resaves
 behind a documented version-gap whitelist. Per-crate COVERAGE.md has the tables.
 
-## Next up (Phase 3)
-- Connectivity + connection graph, netlist exporters, ERC.
-- DRC rules + engine, zone filler (differential vs kicad-cli; the i_overlay
-  risk below becomes acute here).
-- PNS router port.
+## Phase 3 — Engines
+
+| Crate | Status | Verification |
+|---|---|---|
+| kicad-connectivity | **DONE** | CN algo/clusters/ratsnest (delaunator+MST)/from_to_cache + effective shapes; 45/45 corpus boards net-consistent (7212 items); kicad-cli drc unconnected oracle 15 exact + 2 whitelisted |
+| kicad-sch-conn | **DONE** | SCH_CONNECTION + CONNECTION_GRAPH (driver ranking, bus propagation, hier merging) + sheet-path hierarchy; pin-partition equality vs kicad-cli netlist 48/48 schematics (1 whitelisted name); qa bus/label/nc ports |
+| kicad-drc | **DONE** | Rules lexer/parser (49/49 .kicad_dru), pcbexpr on kicad-eval, EvalRules, all 28 test providers (creepage + library_parity stubs documented), board_adapter, JSON/text reports; per-group kicad-cli oracles zero-unexplained; 122+ tests |
+| kicad-netlist | **DONE** | kicadsexpr/kicadxml/orcadpcb2/cadstar/pads/allegro; 31/31 schematics byte-equal (normalized) vs kicad-cli per format; spice deferred (sim model lib) |
+| kicad-erc | **DONE** | ERC_TESTER checks + pin matrix + reports; 17 qa erc test ports; 26-schematic kicad-cli oracle zero non-whitelisted |
+| kicad-zone-filler | **DONE** | ZONE_FILLER port; 46/46 fill qa cases; stored-fill differential 31 boards (~716 zone-layer fills) + pcbnew 9.0.2 python refill oracle 14 boards, all divergences classified; thermal spokes feed DRC starved-thermal |
+| kicad-teardrop | **DONE** | TEARDROP_MANAGER (curved/straight/two-segment, bezier); 7 stored-teardrop corpus boards (nanometer-exact curved cases); qa ports; 12 tests |
+| kicad-pns | **DONE** | Full router library: world model (NODE overlay semantics proptested), walkaround, topology, shove+springback, optimizer, line placer (3 modes), dragger, diff-pair + meander machinery, ROUTER facade, headless board iface on DrcEngine, qa pns_regressions replay 6/8 PASS (1 fixture unresolvable in C++ too, 1 needs Edge.Cuts sync); 133 tests |
+
+**PHASE 3 COMPLETE.** Workspace check (2026-06-11): `cargo test` in 3 batches
+(foundation+formats / engines / zone-filler+pns) — 101 test binaries, 0
+failures. `cargo clippy --workspace --all-targets -- -D warnings` clean.
+Fixed during verification: oracle_resave now sequences the python resave
+before any Rust parse and holds one parsed board at a time (vme-wren OOMed
+the old ordering).
+
+i_overlay resolution: the Phase-1 risk is CLOSED. Verdict GO — vertex-exact
+Clipper2 parity is impossible by construction (round-join vertex placement)
+but DRC parity holds across all qa fill regressions; divergences bounded by
+arc tolerance. Two real fixes landed: kicad-math corner_join round-join step
+(offsets dipped 2x max_error) and a vendored i_overlay 7.0.0 patch
+(third_party/i_overlay, [patch.crates-io]) fixing a frag-solver collinear-
+overlap bug (wrong booleans >16k segments) + unbounded find_contour walk;
+upstreamable diff in kicad-math/COVERAGE.md.
+
+Phase-3 deferred items (documented per-crate): creepage + library_parity DRC
+providers; matched-length time domain; SPICE netlist (sim model lib); PNS
+multi/component draggers + DP/meander placer shells + text/dimension/edge
+sync; incremental connectivity/connection-graph recalculation.
+
+## Next up (Phase 4)
+- Headless kicad-cli clone passing upstream qa/tests/cli pytest suite
+  (drc/erc/netlist/export commands now have Rust engines behind them).
+- Close Phase-3 deferred items as needed by CLI parity.
 
 ## Known risks / deviations being tracked
-- i_overlay vs Clipper2: intersection-vertex rounding and sliver decomposition may
-  differ from C++ output at exact-vertex level (fill rule/orientation/nesting verified
-  to match). Becomes a DRC-parity risk in Phase 3 — revisit with zone-fill differential
-  tests; fallback is auditing/forking the pure-Rust clipper2 port.
+- i_overlay vs Clipper2: RESOLVED in Phase 3 (see Phase 3 section) — GO verdict,
+  vendored patch in third_party/i_overlay pending upstreaming to iShape-Rust/iOverlay.
 - Arc metadata is dropped on boolean-op intersection vertices (C++ behaves the same).
 - kicad-core SeedGenerator produces different byte streams than boost mt19937 (semantics
   preserved, not bytes).
@@ -83,5 +114,12 @@ behind a documented version-gap whitelist. Per-crate COVERAGE.md has the tables.
 - 7.9 GiB disk, fills up fast: run `rm -rf target/debug/incremental` or `cargo clean`
   between phases; `apt-get clean` after installs. Disk hit 100% once after Phase 1
   (resolved with cargo clean; clippy re-verified clean afterwards).
+- Build flags for this container: ALWAYS `CARGO_INCREMENTAL=0` (saves disk; also,
+  deleting incremental/ under an active rustc corrupts the build — learned the hard
+  way) and `CARGO_PROFILE_DEV_DEBUG=0` (debuginfo overflows the disk). Zone-fill-
+  heavy tests need `CARGO_PROFILE_DEV_OPT_LEVEL=1` (O0 fills ~30x slower). Full
+  workspace tests no longer fit in one target dir: run in batches with
+  `rm -rf target/debug` between (see Phase 3 check). Heavy corpus suites:
+  `--test-threads=1` (two big boards in RAM OOMed threads=2).
 - Remote: `colewinstanley@colewinstanley.com:/git/kicad-rs.git` (SSH key auth, works
   non-interactively). Branch `master`. Push after every milestone commit.

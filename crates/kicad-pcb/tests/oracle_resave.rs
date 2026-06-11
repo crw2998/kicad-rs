@@ -266,22 +266,27 @@ fn boards_match_pcbnew_resave_oracle() {
         }
 
         let run = || -> Result<Vec<String>, String> {
-            let data = std::fs::read(&abs).map_err(|e| format!("read: {e}"))?;
-            let mut ours = parse_board_bytes(&data, &abs)?;
-            drop(data);
-
+            // RAM: python pcbnew (~900 MB on big boards) must not coexist with a
+            // parsed Rust board (vme-wren OOMed the container) — resave first,
+            // then hold at most ONE parsed board at a time, reducing each to its
+            // signature before parsing the other.
             resave_with_pcbnew(&abs, &tmp_str)?;
+
             let data = std::fs::read(&tmp_str).map_err(|e| format!("read resave: {e}"))?;
             let _ = std::fs::remove_file(&tmp_str); // DISK: free before parsing
             let mut oracle =
                 parse_board_bytes(&data, &tmp_str).map_err(|e| format!("parse resave: {e}"))?;
             drop(data);
-
-            normalize_board(&mut ours);
             normalize_board(&mut oracle);
-
-            let sig_ours = signature(&ours);
             let sig_oracle = signature(&oracle);
+            drop(oracle);
+
+            let data = std::fs::read(&abs).map_err(|e| format!("read: {e}"))?;
+            let mut ours = parse_board_bytes(&data, &abs)?;
+            drop(data);
+            normalize_board(&mut ours);
+            let sig_ours = signature(&ours);
+            drop(ours);
 
             let mut diffs = Vec::new();
             for l in sig_ours.difference(&sig_oracle) {
