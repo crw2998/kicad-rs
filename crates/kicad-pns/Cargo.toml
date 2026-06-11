@@ -7,6 +7,7 @@ repository.workspace = true
 
 [dependencies]
 kicad-math = { workspace = true }
+kicad-core = { workspace = true }
 rstar = { workspace = true }
 
 [dev-dependencies]

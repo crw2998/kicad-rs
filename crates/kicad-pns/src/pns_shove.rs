@@ -2322,17 +2322,119 @@ impl Shove {
         area
     }
 
-    /// `SHOVE::runOptimizer`.
+    /// `SHOVE::runOptimizer` — the post-shove OPTIMIZER pass.
     ///
-    /// NOTE(kicad parity): the post-shove `OPTIMIZER` pass is deferred (the
-    /// OPTIMIZER class belongs to a later agent). The optimizer queue is
-    /// maintained exactly as in C++, but no smoothing is applied — shoved
-    /// geometry keeps the raw hull-walk shape (always collision-free, just
-    /// less pretty). `total_affected_area`/`opt_flag_disable_mask` are kept
-    /// for when the optimizer lands.
-    fn run_optimizer(&mut self, _world: &mut World) {
-        let _ = self.total_affected_area();
-        let _ = self.opt_flag_disable_mask;
+    /// Drains/optimizes `m_optimizerQueue` against the current node, exactly
+    /// as C++: effort flags chosen by the routing settings' optimizer effort,
+    /// `LIMIT_CORNER_COUNT` always set, `RESTRICT_AREA` to the total affected
+    /// area (inflated by max line width), `SMART_PADS` in 45-degree modes.
+    /// Each non-head, non-`SHP_DONT_OPTIMIZE` queue line is optimized against
+    /// its pre-shove root line and re-installed via `replaceLine`.
+    ///
+    /// NOTE(kicad parity): the C++ intersects the area with
+    /// `VisibleViewArea()` (a UI concept). With no UI there is no visible-area
+    /// clip — the affected area is used as-is. The visible area is "infinite"
+    /// in headless use, so the intersection is a no-op anyway.
+    fn run_optimizer(&mut self, world: &mut World) {
+        use crate::pns_optimizer::{
+            Optimizer, LIMIT_CORNER_COUNT, MERGE_OBTUSE, MERGE_SEGMENTS, SMART_PADS,
+        };
+
+        let node = self.current_node;
+        let mut opt_flags = 0;
+        let n_passes;
+
+        let effort = world.settings.optimizer_effort;
+
+        let mut area = self.total_affected_area();
+
+        let mut max_width = 0;
+        for line in &self.optimizer_queue {
+            max_width = std::cmp::max(line.width(), max_width);
+        }
+
+        if let Some(a) = &mut area {
+            a.inflate(max_width);
+            // NOTE(kicad parity): no VisibleViewArea() clip (headless).
+        }
+
+        match effort {
+            crate::pns_routing_settings::OptimizationEffort::Low => {
+                opt_flags |= MERGE_OBTUSE;
+                n_passes = 1;
+            }
+            crate::pns_routing_settings::OptimizationEffort::Medium => {
+                opt_flags |= MERGE_SEGMENTS;
+                n_passes = 2;
+            }
+            crate::pns_routing_settings::OptimizationEffort::Full => {
+                opt_flags = MERGE_SEGMENTS;
+                n_passes = 2;
+            }
+        }
+
+        opt_flags |= LIMIT_CORNER_COUNT;
+
+        let corner_mode = world.settings.corner_mode;
+        let is_45 = corner_mode == crate::direction45::CornerMode::Mitered45
+            || corner_mode == crate::direction45::CornerMode::Rounded45;
+
+        if world.settings.smart_pads && is_45 {
+            opt_flags |= SMART_PADS;
+        }
+
+        let effort_level = opt_flags & !self.opt_flag_disable_mask;
+
+        for _pass in 0..n_passes {
+            self.optimizer_queue.reverse();
+
+            for i in 0..self.optimizer_queue.len() {
+                // Resolve the root line (pre-shove) and skip head /
+                // do-not-optimize lines.
+                let mut line_to_opt = self.optimizer_queue[i].clone_item(world.arena());
+
+                let root_entry = self.find_root_line_line(world, &line_to_opt);
+                let mut root_line: Option<Line> = None;
+
+                if let Some(entry) = &root_entry {
+                    let e = entry.borrow();
+
+                    if e.policy & SHP_DONT_OPTIMIZE != 0 {
+                        continue;
+                    }
+                    if e.is_head {
+                        continue;
+                    }
+
+                    root_line = e.root_line.as_ref().map(|l| l.clone_item(world.arena()));
+                }
+
+                let (changed, mut optimized) = {
+                    let mut optimizer = Optimizer::new(world, node);
+                    optimizer.set_effort_level(effort_level);
+                    optimizer.set_collision_mask(ANY_T);
+
+                    if let Some(a) = area {
+                        optimizer.set_restrict_area(a, false);
+                    }
+
+                    optimizer.optimize(&line_to_opt, root_line.as_ref())
+                };
+
+                if changed {
+                    self.replace_line(
+                        world,
+                        &mut line_to_opt,
+                        &mut optimized,
+                        false,
+                        false,
+                        Some(node),
+                    );
+                    // keep links in the queued line up to date
+                    self.optimizer_queue[i] = optimized;
+                }
+            }
+        }
     }
 
     // -- springback stack --------------------------------------------------------

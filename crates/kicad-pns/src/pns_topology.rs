@@ -879,6 +879,224 @@ impl<'a> Topology<'a> {
 
         cluster
     }
+
+    /// `bool TOPOLOGY::AssembleDiffPair( ITEM* aStart, DIFF_PAIR& aPair )`
+    ///
+    /// Identifies the coupled net for `start`, finds the closest parallel
+    /// same-layer/same-width item on it, assembles both P/N lines, computes the
+    /// pair gap and fills `aPair`. Returns `None` when no coupled net or no
+    /// coupled item can be found. Mirrors `pns_topology.cpp` (uses
+    /// [`crate::pns_diff_pair::common_parallel_projection`]).
+    pub fn assemble_diff_pair(&self, start: ItemId) -> Option<crate::pns_diff_pair::DiffPair> {
+        use crate::pns_diff_pair::{common_parallel_projection, DiffPair, DP_PARALLELITY_THRESHOLD};
+
+        let start_view = self.world.arena().view(start);
+        let ref_net = start_view.net();
+        let resolver = self.world.rule_resolver()?;
+        let coupled_net = resolver.dp_coupled_net(ref_net)?;
+
+        // Only LINKED_ITEMs (segment/arc/via) can start a DP; segments/arcs are
+        // what we follow.
+        if !start_view.of_kind(SEGMENT_T | ARC_T) {
+            return None;
+        }
+
+        let start_layers = start_view.layers();
+        let lp = self.world.assemble_line(self.node, start, None, false, true, false);
+
+        // P-side items: the assembled line's links on the start layer.
+        let mut p_items: Vec<ItemId> = Vec::new();
+        for &item in lp.links() {
+            let v = self.world.arena().view(item);
+            if v.of_kind(SEGMENT_T | ARC_T) && layers_eq(v.layers(), start_layers) {
+                p_items.push(item);
+            }
+        }
+
+        // N-side candidate items: all coupled-net items on the start layer.
+        let mut n_items: Vec<ItemId> = Vec::new();
+        for item in self.world.all_items_in_net(self.node, coupled_net, crate::pns_item::ANY_T) {
+            let v = self.world.arena().view(item);
+            if v.of_kind(SEGMENT_T | ARC_T) && layers_eq(v.layers(), start_layers) {
+                n_items.push(item);
+            }
+        }
+        n_items.sort();
+
+        // `aStart->Shape(-1)->Centre()`
+        let target_point = match start_view.shape(-1) {
+            Some(s) => crate::pns_index::shape_ref_bbox(&s, 0).get_center(),
+            None => start_view.anchor(0),
+        };
+
+        let mut ref_item: Option<ItemId> = None;
+        let mut coupled_item: Option<ItemId> = None;
+        let mut min_dist_sq: i64 = i64::MAX;
+        let mut min_dist_target_sq: i64 = i64::MAX;
+
+        let find_n_item = |p_item: ItemId,
+                               ref_item: &mut Option<ItemId>,
+                               coupled_item: &mut Option<ItemId>,
+                               min_dist_sq: &mut i64,
+                               min_dist_target_sq: &mut i64| {
+            let p_view = self.world.arena().view(p_item);
+            for &n_item in &n_items {
+                let n_view = self.world.arena().view(n_item);
+                let mut dist_sq = i64::MAX;
+
+                if n_view.kind() != p_view.kind() {
+                    continue;
+                }
+
+                if p_view.kind() == Kind::Segment {
+                    if n_view.width() != p_view.width() {
+                        continue;
+                    }
+                    let (Some(p_seg), Some(n_seg)) =
+                        (seg_of(&p_view), seg_of(&n_view))
+                    else {
+                        continue;
+                    };
+
+                    if !p_seg.approx_parallel(&n_seg, DP_PARALLELITY_THRESHOLD) {
+                        continue;
+                    }
+                    if common_parallel_projection(p_seg, n_seg).is_none() {
+                        continue;
+                    }
+                    dist_sq = n_seg.squared_distance_seg(&p_seg);
+                } else if p_view.kind() == Kind::Arc {
+                    if n_view.width() != p_view.width() {
+                        continue;
+                    }
+                    let (Some((pc, pr)), Some((nc, nr))) =
+                        (arc_center_radius(&p_view), arc_center_radius(&n_view))
+                    else {
+                        continue;
+                    };
+                    let center_diff = nc - pc;
+                    let center_dist_sq = center_diff.squared_euclidean_norm();
+                    if center_dist_sq > kicad_math::Seg::square(DP_PARALLELITY_THRESHOLD) {
+                        continue;
+                    }
+                    let dr = pr - nr;
+                    dist_sq = (dr * dr) as i64;
+                }
+
+                if dist_sq <= *min_dist_sq {
+                    let dist_target_sq = match n_view.shape(-1) {
+                        Some(s) => {
+                            let c = crate::pns_index::shape_ref_bbox(&s, 0).get_center();
+                            (c - target_point).squared_euclidean_norm()
+                        }
+                        None => i64::MAX,
+                    };
+                    if dist_target_sq < *min_dist_target_sq {
+                        *min_dist_target_sq = dist_target_sq;
+                        *min_dist_sq = dist_sq;
+                        *ref_item = Some(p_item);
+                        *coupled_item = Some(n_item);
+                    }
+                }
+            }
+        };
+
+        find_n_item(
+            start,
+            &mut ref_item,
+            &mut coupled_item,
+            &mut min_dist_sq,
+            &mut min_dist_target_sq,
+        );
+
+        // Fallback: scan items linked at the start item's joints.
+        if coupled_item.is_none() {
+            let mut links_to_test: Vec<ItemId> = Vec::new();
+            let sv = self.world.arena().view(start);
+            for i in 0..sv.anchor_count() {
+                if let Some(jt) = self.world.find_joint_for_item(self.node, sv.anchor(i), start) {
+                    for link in jt.link_list() {
+                        if link != start && !links_to_test.contains(&link) {
+                            links_to_test.push(link);
+                        }
+                    }
+                }
+            }
+            links_to_test.sort();
+            for link in links_to_test {
+                find_n_item(
+                    link,
+                    &mut ref_item,
+                    &mut coupled_item,
+                    &mut min_dist_sq,
+                    &mut min_dist_target_sq,
+                );
+            }
+        }
+
+        let coupled_item = coupled_item?;
+        let _ = p_items;
+
+        let mut ln = self.world.assemble_line(self.node, coupled_item, None, false, true, false);
+        let mut lp = lp;
+
+        if resolver.dp_net_polarity(ref_net) < 0 {
+            std::mem::swap(&mut lp, &mut ln);
+        }
+
+        let mut gap = -1;
+
+        if let Some(ref_id) = ref_item {
+            let rv = self.world.arena().view(ref_id);
+            let cv = self.world.arena().view(coupled_item);
+            if rv.kind() == Kind::Segment {
+                let ref_dir = rv.anchor(1) - rv.anchor(0);
+                let displacement = rv.anchor(1) - cv.anchor(1);
+                let cross = ref_dir.cross(displacement);
+                let norm = ref_dir.euclidean_norm() as i64;
+                if norm != 0 {
+                    gap = (cross.unsigned_abs() / norm as u64) as i32 - lp.width();
+                }
+            } else if rv.kind() == Kind::Arc {
+                if let (Some((_, rr)), Some((_, cr))) =
+                    (arc_center_radius(&rv), arc_center_radius(&cv))
+                {
+                    let dr = rr - cr;
+                    gap = dr.abs() as i32 - lp.width();
+                }
+            }
+        }
+
+        let width = lp.width();
+        let layers = lp.base.layers;
+        let mut pair = DiffPair::new(lp, ln);
+        pair.set_width(width);
+        pair.set_layers(layers);
+        pair.set_gap(gap);
+
+        Some(pair)
+    }
+}
+
+/// `LAYER_RANGE` equality used by `AssembleDiffPair` (`Layers() == ...`).
+fn layers_eq(a: LayerRange, b: LayerRange) -> bool {
+    a.start() == b.start() && a.end() == b.end()
+}
+
+/// `SEGMENT::Seg()` via the view's effective shape.
+fn seg_of(v: &crate::ItemView) -> Option<kicad_math::Seg> {
+    match v.shape(-1)? {
+        kicad_math::ShapeRef::Segment(s) => Some(*s.get_seg()),
+        _ => None,
+    }
+}
+
+/// `ARC::CArc().GetCenter()/GetRadius()` via the view's effective shape.
+fn arc_center_radius(v: &crate::ItemView) -> Option<(Vector2I, f64)> {
+    match v.shape(-1)? {
+        kicad_math::ShapeRef::Arc(a) => Some((a.get_center(), a.get_radius())),
+        _ => None,
+    }
 }
 
 /// Joint identity (C++ compares `JOINT*`; here `(pos, net)` is the tag and

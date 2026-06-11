@@ -324,3 +324,126 @@ kicad-math untouched.
   mouse-trail/posture and `LINE` drag entry points (`drag_corner`,
   `drag_segment`) are ready.
 * Debug decorators/logger (`PNS_DBG`) were dropped; add a trait if needed.
+
+## Placer/Dragger/Optimizer (wave 4, this agent)
+
+| C++ source | Rust module | Status |
+|---|---|---|
+| `pns_optimizer.h/.cpp` (`COST_ESTIMATOR`, `OPTIMIZER`, `OPT_CONSTRAINT` hierarchy) | `pns_optimizer.rs` | **ported** (LINE path complete). `COST_ESTIMATOR` (`CornerCost` seg/chain/line, `Add`/`Remove`/`Replace`, `IsBetter`); constraints `AREA_CONSTRAINT`, `PRESERVE_VERTEX_CONSTRAINT`, `RESTRICT_VERTEX_RANGE_CONSTRAINT` (true-body), `KEEP_TOPOLOGY_CONSTRAINT` (incl. `pointInside2`), `CORNER_COUNT_LIMIT_CONSTRAINT` (`LIMIT_CORNER_COUNT`); `mergeFull`/`mergeStep` (corner-mode-aware `BuildInitialTrace` bypass search + constraint check + cost pick), `mergeObtuse`, `mergeColinear`; `runSmartPads`/`smartPadsSingle` + `computeBreakouts`/`circleBreakouts`/`rectBreakouts`/`customBreakouts`; `fanoutCleanup`; `findPadOrVia`; both static `Optimize(LINE*,effort,NODE*,V)` (= `optimize_line`) and instance `Optimize(const LINE*, LINE*, LINE* root)` (= `Optimizer::optimize`). `ANGLE_CONSTRAINT_45` is declared in the C++ header but **never instantiated** anywhere in master (`addConstraint` is only called for the 5 constraints above) — omitted as dead, see note. **DIFF_PAIR path deferred**: `Optimize(DIFF_PAIR*)`/`mergeDpSegments`/`mergeDpStep`/`coupledBypass`/`findCoupledVertices`/`Tighten`/`tightenSegment`/`shovedArea` not ported (the diff-pair placer owns `DIFF_PAIR`; see gap note). |
+| `pns_shove.cpp::runOptimizer` (stub) | `pns_shove.rs::run_optimizer` | **ported** — replaced the stub with the real queue-draining pass: effort flags by `Settings().OptimizerEffort()` (LOW→MERGE_OBTUSE/1 pass, MEDIUM/FULL→MERGE_SEGMENTS/2 passes), always `LIMIT_CORNER_COUNT`, `RESTRICT_AREA` to the inflated total-affected-area, `SMART_PADS` in 45° corner modes; per-pass reverse + per-line `findRootLine`/skip-head/skip-`SHP_DONT_OPTIMIZE`/optimize-against-root/`replaceLine`/store-back. NOTE(kicad parity): no `VisibleViewArea()` clip (headless ⇒ infinite visible area ⇒ no-op). |
+| `pns_line_placer.h/.cpp` (`LINE_PLACER`, `FIXED_TAIL`) | — | **NOT ported** (gap). See gap note: needs the `ROUTER`/`ROUTER_IFACE`/`PLACEMENT_ALGO` scaffolding (`makeVia`→`GetPNSLayerFromBoardLayer`, `Router()->GetInterface()`, layer mapping) that is out of this crate's current scope; the underlying primitives it composes (Shove, Walkaround, MouseTrailTracer, Optimizer, `Line::drag_*`, `SplitAdjacent*`) are all present. |
+| `pns_dragger.h/.cpp`, `pns_multi_dragger.h/.cpp`, `pns_component_dragger.h/.cpp` | — | **NOT ported** (gap). Same scaffolding dependency (`DRAG_ALGO`/`ROUTER`/`ITEM_SET` primitive entry); building blocks (`Shove::shove_dragging_via`/`shove_obstacle_line`, `Walkaround`, `Via::pushout_force`, `Topology::assemble_cluster`, `Line::drag_corner`/`drag_segment`) are ready. |
+
+### Optimizer notes / deviations (marked `NOTE(kicad parity)` in code)
+
+* The C++ keeps a pointer-keyed collision cache (`SHAPE_INDEX_LIST` +
+  `m_cacheTags`, `cacheAdd`/`removeCachedSegments`/`ClearCache`). It is purely
+  a query accelerator — `checkColliding(ITEM*)` delegates straight to
+  `m_world->CheckColliding`. Our `World::check_colliding` is already
+  index-backed, so the cache is dropped; query results are identical.
+* `ROUTER::GetInstance()->Settings().GetCornerMode()` (used by `mergeStep`/
+  `fanoutCleanup`/the shove optimizer) becomes `World::settings.corner_mode`,
+  the project convention (the C++ singleton has no Rust analogue).
+* `customBreakouts` uses `convex->Vertices().Intersect( SEG, INTERSECTIONS )`
+  and takes `intersections[0]`. We sweep the convex polygon's segments and
+  take the first ray/edge intersection — the same "breakout right on the
+  polygon edge" point.
+* `ANGLE_CONSTRAINT_45` is dead in master (declared, defined, never
+  `addConstraint`-ed) — omitted.
+* `CORNER_COUNT_LIMIT_CONSTRAINT::Check` ports the C++ fixme verbatim: after
+  the `cc >= m_minCorners` test it unconditionally returns true (the
+  max-corner branch is disabled in C++).
+* The greedy `mergeStep` search is not guaranteed to reach the global minimum
+  corner form (it is a local step-by-step bypass search) — the scenario tests
+  assert the exact deterministic greedy output, not an idealized minimum.
+
+### Verification (this agent)
+
+* `tests/test_optimizer.rs` — 9 scenario cases on hand-built scenes with
+  `MOCK_RULE_RESOLVER` (geometry hand-derived, cited in-test):
+  `CornerCost` angle classification (straight=5 / obtuse=10 / right=30);
+  `mergeColinear` drops a redundant collinear vertex; a 45° staircase merges
+  to its exact greedy minimal-corner form (collision-free, corners strictly
+  decrease, endpoints preserved); the same staircase **confined by a foreign
+  pad on the diagonal** stays collision-free and corner-count never grows;
+  `mergeObtuse` reduces an obtuse chain; `AREA_CONSTRAINT` keeps endpoints +
+  collision-free under a restricted area; `KEEP_TOPOLOGY` preserves an
+  enclosed foreign-net pad's sidedness (rejects the flatten that the
+  unconstrained pass produces); the static `optimize_line` shortcut; and
+  `SMART_PADS` removes forbidden-angle pad-exit corners on a hand-built pad
+  scene while staying collision-free.
+* `tests/test_optimizer_props.rs` — 3 proptests (200 cases each) over random
+  DIRECTION_45-legal lines: optimization never increases the corner count and
+  always preserves both endpoints; optimizing twice equals optimizing once
+  (idempotence); an input that did not collide is never made to collide.
+* The pre-existing SHOVE suite (`test_shove.rs` 11 + `test_shove_props.rs` 3)
+  now exercises the **real** `run_optimizer` pass and remains green.
+
+### Known gaps
+
+* `LINE_PLACER` and the three draggers are not ported (scaffolding-blocked, see
+  table). When the `ROUTER`/`ROUTER_IFACE`/`PLACEMENT_ALGO` layer lands they
+  compose the already-ported Shove/Walkaround/Optimizer/MouseTrailTracer +
+  `Line::drag_*`/`SplitAdjacent*` primitives.
+* Optimizer DIFF_PAIR entry (`Optimize(DIFF_PAIR*)` and its helpers) deferred
+  to the diff-pair agent that owns the `DIFF_PAIR` coupled geometry.
+
+---
+
+## Diff pair / Meander / Router glue
+
+(ported by the diff-pair/meander agent — see `pns_diff_pair.rs`,
+`pns_meander.rs`, `Topology::assemble_diff_pair`)
+
+| C++ source / class | Status | Notes |
+| --- | --- | --- |
+| `pns_diff_pair.cpp/.h` `commonParallelProjection` | ported | `common_parallel_projection`; exact `i64` t-coef math + `rescale_i64`. |
+| `pns_diff_pair.h` `DP_GATEWAY` | ported | anchors, entry lines, reverse, allowed-angle mask, priority. |
+| `pns_diff_pair.cpp` `DP_GATEWAYS` | ported (1 arm deferred) | `BuildForCursor`, `BuildOrthoProjections`, `BuildGeneric` (mid/side/diagonal/straight exits), `BuildFromPrimitivePair` (continuation + circle/generic), `FitGateways`, `FilterByOrientation`. **Deferred:** the `SH_RECT`/`SH_SEGMENT`/`SH_SIMPLE` pad fan-out arm of `BuildFromPrimitivePair` (needs the pad effective `SHAPE` from the board iface; the circle/`BuildGeneric` path is taken meanwhile — `check_diagonal_alignment` kept for that wiring). |
+| `pns_diff_pair.h` `DP_PRIMITIVE_PAIR` | ported | `DpPrimKind` enum replaces `ITEM*` downcasts; `Directional`, `DirP/DirN`, `CursorOrientation`, `anchorDirection`. |
+| `pns_diff_pair.cpp` `DIFF_PAIR` | ported | `BuildInitial`, `CheckConnectionAngle`, `CoupledSegmentPairs`, `CoupledLength`(seg/chain/all), `Skew`, `TotalLength`, `CoupledLengthFactor`, `EndingPrimitives`, gap/width/nets/shape/append/empty. `RANGED_NUM<int>` → `RangedNum`. Keeps the original data-only `DiffPair` public API (`p/n/width/gap/layers/new/set_*`) intact. |
+| `pns_topology.cpp` `TOPOLOGY::AssembleDiffPair` | ported | full algorithm: coupled-net lookup via resolver `DpCoupledNet`, P/N item collection, closest-parallel `findNItem` (segment + arc), joint-link fallback, polarity swap via `DpNetPolarity`, segment/arc gap computation. Wired to `common_parallel_projection`. |
+| `pns_meander.cpp/.h` `MEANDER_SETTINGS` | ported | defaults + `SetTargetLength`/`SetTargetSkew` (constrained/unconstrained) with `MinOptMax`. Delay-domain setters not needed by the geometry path (omitted). |
+| `pns_meander.cpp/.h` `MEANDER_SHAPE` | ported | `spacing`, `cornerRadius`, `MinAmplitude`, `BaselineLength`, `CurrentLength`, `MinTunableLength`, `updateBaseSegment`, the turtle generator (`start`/`forward`/`turn`/`miter`/`uShape`/`makeMiterShape`/`genMeanderShape` for all of MT_EMPTY/START/FINISH/TURN/SINGLE, round + chamfer corners), `Fit` (incl. CHECK_START/CHECK_FINISH recursion), `Resize`, `Recalculate`, `MakeEmpty`, `MakeCorner`, `MakeArc`. The `m_placer*` back-pointer becomes the `MeanderConfig` trait (settings + clearance) and a `check_fit` closure for `MEANDER_PLACER_BASE::CheckFit`. |
+| `pns_meander.cpp/.h` `MEANDERED_LINE` | ported (side-flip omitted) | `AddCorner`, `MeanderSegment` start/turn/finish/single state machine. **Parity note:** `flipInitialSide()` (which mutates the placer via `UpdateSettings`) is omitted because `MeanderConfig` is immutable; the rest of the segment fitter is faithful. |
+
+### Deliberately deferred (out of this slice)
+
+* `pns_diff_pair_placer.cpp` (`DIFF_PAIR_PLACER`), `pns_dp_meander_placer.cpp`,
+  `pns_meander_placer*.cpp`, `pns_meander_skew_placer.cpp` — the *placers* drive
+  the above geometry but depend on the `ROUTER`/`PLACEMENT_ALGO`/`ROUTER_IFACE`
+  layer (and, for DP, the sibling's `LINE_PLACER`). The reusable geometry +
+  fitting math they call is ported and unit-tested.
+* `pns_board_iface.rs` (headless board adapter), `pns_router.cpp` (ROUTER
+  façade), `pns_logger.cpp` (replay log), `pns_helpers.cpp` — board/IO-bound
+  glue, not yet ported; the replay/regression harness is therefore scripted at
+  the geometry level (below) rather than via `.log` fixtures. (`qa` PNS replay
+  fixtures live under `qa/data/pcbnew` + `tools/pns_log_viewer`; wiring them
+  needs the ROUTER + board iface.)
+
+### Verification
+
+* `tests/test_diff_pair.rs` — 16 tests: `commonParallelProjection`
+  (full/partial/no/touching overlap, hand-derived clips), `RangedNum::matches`,
+  `BuildForCursor` count (8) + gap bound, `BuildFromPrimitivePair`
+  anchors→generic + segment continuation gateway count (1 base + 4 angled),
+  coupled-segment detection / coupled length / coupled-length-factor / skew /
+  total-length, far-apart-not-coupled, primitive-pair directional + cursor
+  orientation.
+* `tests/test_meander.rs` — 13 tests: settings defaults + target setters,
+  `spacing` (single/dual hand-derived), `MinAmplitude`, `cornerRadius`
+  (zero-amplitude + clamp-to-optimum = spacing·pct/200 = 240000), a fitted
+  MT_SINGLE meander lengthens the line, `Resize` monotonicity, `MinTunableLength`,
+  `MeanderSegment` covers a base with corners+meanders, **proptest** (48 cases):
+  meandered length is monotone non-decreasing in amplitude.
+* `tests/test_assemble_diff_pair.rs` — 3 tests: parallel-track DP assembly
+  (gap = center-distance − width = 150000, both lines full length), polarity
+  swap when starting from the N net, and no-coupled-net → `None`.
+
+### Test summary (this slice)
+
+`test_diff_pair`: 16 passed; `test_meander`: 13 passed;
+`test_assemble_diff_pair`: 3 passed. Whole crate: **114 passed, 0 failed**
+(`cargo test -p kicad-pns`). `cargo clippy -p kicad-pns --all-targets
+-- -D warnings` is clean for all owned files (remaining warnings are in the
+sibling's in-flight `pns_optimizer.rs`/`pns_line_placer.rs`).

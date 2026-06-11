@@ -82,8 +82,10 @@ pub mod pns_itemset;
 pub mod pns_joint;
 pub mod pns_layerset;
 pub mod pns_line;
+pub mod pns_meander;
 pub mod pns_mouse_trail_tracer;
 pub mod pns_node;
+pub mod pns_optimizer;
 pub mod pns_routing_settings;
 pub mod pns_segment;
 pub mod pns_shove;
@@ -98,7 +100,14 @@ pub mod time_limit;
 pub use direction45::{CornerMode, Direction, Direction45};
 pub use pns_algo_base::{AlgoBase, DebugDecorator, Logger, NullDebugDecorator, NullLogger};
 pub use pns_arc::Arc;
-pub use pns_diff_pair::DiffPair;
+pub use pns_diff_pair::{
+    common_parallel_projection, CoupledSegments, DiffPair, DpGateway, DpGateways, DpPrimKind,
+    DpPrimitivePair, RangedNum, DP_PARALLELITY_THRESHOLD,
+};
+pub use pns_meander::{
+    BasicMeanderConfig, MeanderConfig, MeanderShape, MeanderSettings, MeanderSide, MeanderStyle,
+    MeanderType, MeanderedLine, OwnedMeander,
+};
 pub use pns_mouse_trail_tracer::MouseTrailTracer;
 pub use pns_topology::{Cluster, NullRouterIface, RouterIface, Topology};
 pub use pns_walkaround::{Status, Walkaround, WalkaroundResult, WalkPolicy};
@@ -117,6 +126,7 @@ pub use pns_node::{
     Arena, CollisionSearchOptions, Constraint, ConstraintType, HoleRef, MinOptMax, NodeId,
     Obstacle, Obstacles, QueryHead, RuleResolver, World,
 };
+pub use pns_optimizer::{optimize_line, CostEstimator, Optimizer};
 pub use pns_routing_settings::{OptimizationEffort, PnsMode, RoutingSettings};
 pub use pns_segment::Segment;
 pub use pns_shove::{
