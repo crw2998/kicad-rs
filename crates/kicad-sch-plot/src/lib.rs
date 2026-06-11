@@ -26,6 +26,7 @@ pub mod items;
 pub mod plot_opts;
 pub mod render_settings;
 pub mod sch_plotter;
+pub mod symbol;
 pub mod theme;
 
 pub use plot_opts::{PageFormatReq, SchPlotOpts};

@@ -24,6 +24,26 @@ pub fn default_pen_width() -> i32 {
     SCH_IU_SCALE.mils_to_iu(DEFAULT_LINE_WIDTH_MILS)
 }
 
+/// `SCH_RENDER_SETTINGS::m_SymbolLineWidth` (`sch_render_settings.cpp:52`):
+/// `DEFAULT_LINE_WIDTH_MILS * IU_PER_MILS` = 6 mils.  The pen width used for
+/// library-symbol body graphics whose own width is the default (0).
+pub fn symbol_line_width() -> i32 {
+    SCH_IU_SCALE.mils_to_iu(DEFAULT_LINE_WIDTH_MILS)
+}
+
+/// `SCH_RENDER_SETTINGS::m_PinSymbolSize` (`sch_render_settings.cpp:51`):
+/// `DEFAULT_TEXT_SIZE * IU_PER_MILS / 2` = 50 mils / 2 = 25 mils.  Used for
+/// pin clock / inverted / low-input decoration sizing.
+pub fn pin_symbol_size() -> i32 {
+    SCH_IU_SCALE.mils_to_iu(50) / 2
+}
+
+/// `TARGET_PIN_RADIUS` (`sch_pin.h:37`) — `MilsToIU( 15 )`.  The N.C.-pin
+/// electrical-type cross half-size.
+pub fn target_pin_radius() -> i32 {
+    SCH_IU_SCALE.mils_to_iu(15)
+}
+
 /// `SCH_RENDER_SETTINGS::m_minPenWidth` — `ADVANCED_CFG MinPlotPenWidth`
 /// (0.0212 mm) × `schIUScale.IU_PER_MM` (1e4) = 212 IU.
 pub fn min_pen_width() -> i32 {

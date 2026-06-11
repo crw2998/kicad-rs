@@ -473,8 +473,12 @@ mod tests {
         w.set_format(true, ZerosFmt::SuppressLeading, 3, 3);
         assert_eq!(w.write_coordinates(124.669, -74.831), "X124669Y-74831\n");
 
-        // suppress-trailing
+        // suppress-trailing (gendrill_excellon_writer.cpp:505).
+        // x: 127.46*10^3=127460 -> "%06d"="127460" -> trim trailing 0s -> "12746".
+        // y: -70.0*10^3=-70000; ypad=lhs+rhs+1(sign)=7 -> "%07d"="-070000";
+        // trailing-0 truncate stops at the first non-'0' ('7'), leaving the
+        // padding leading zero after the sign: "-07".
         w.set_format(true, ZerosFmt::SuppressTrailing, 3, 3);
-        assert_eq!(w.write_coordinates(127.46, -70.0), "X12746Y-7\n");
+        assert_eq!(w.write_coordinates(127.46, -70.0), "X12746Y-07\n");
     }
 }

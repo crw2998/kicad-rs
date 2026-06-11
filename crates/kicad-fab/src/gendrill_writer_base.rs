@@ -668,15 +668,13 @@ impl<'a> GendrillWriterBase<'a> {
         out.push_str(separator);
 
         let cu_count = self.pcb.copper_layer_count();
-        let mut conventional = 1;
-        for layer in Lset::all_cu_mask(cu_count).ui_order() {
+        for (conventional, layer) in (1..).zip(Lset::all_cu_mask(cu_count).ui_order()) {
             out.push_str(&format!(
                 "    L{:<2}:  {:<25} {}\n",
                 conventional,
                 self.pcb.layer_name(layer),
                 Self::layer_name(layer)
             ));
-            conventional += 1;
         }
         out.push_str("\n\n");
 
@@ -758,14 +756,23 @@ mod tests {
         );
     }
 
-    /// `DRILL_SPAN::operator<` (`gendrill_writer_base.h:240`): through pair
-    /// `(F,B)` sorts after partial spans with a smaller top layer.
+    /// `DRILL_SPAN::operator<` (`gendrill_writer_base.h:240`).
+    ///
+    /// NOTE(kicad parity): layer IDs are F_Cu=0, B_Cu=2, In1_Cu=4
+    /// (`include/layer_ids.h:64`), so B_Cu numerically PRECEDES the inner
+    /// layers. The compare is on these raw IDs, not on a logical stackup order.
     #[test]
     fn drill_span_ordering() {
         let through = DrillSpan::new(PcbLayerId::FCu, PcbLayerId::BCu, false, false);
         let blind = DrillSpan::new(PcbLayerId::FCu, PcbLayerId::In1Cu, false, false);
-        // Same top (F_Cu); blind has smaller bottom (In1) than through (B_Cu).
-        assert!(blind < through);
+        // Same top (F_Cu=0). BottomLayer: through=B_Cu(2), blind=In1_Cu(4).
+        // 2 < 4 => the through pair sorts BEFORE the blind span.
+        assert!(through < blind);
+        assert!(blind >= through);
+
+        // Backdrill sorts before a non-backdrill span with identical layers.
+        let bd = DrillSpan::new(PcbLayerId::FCu, PcbLayerId::BCu, true, false);
+        assert!(bd < through);
     }
 
     /// `BuildFileFunctionAttributeString` (`gendrill_writer_base.cpp:622`) for a

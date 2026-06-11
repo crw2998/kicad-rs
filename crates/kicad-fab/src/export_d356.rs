@@ -71,6 +71,7 @@ impl<'a> Ipc356dWriter<'a> {
     }
 
     /// `build_via_testpoints` (`export_d356.cpp:188`).
+    #[allow(clippy::field_reassign_with_default)]
     fn build_via_testpoints(&self, records: &mut Vec<D356Record>) {
         let origin = self.pcb.design_settings.aux_origin;
 
@@ -138,6 +139,7 @@ impl<'a> Ipc356dWriter<'a> {
     }
 
     /// `IPC356D_WRITER::build_pad_testpoints` (`export_d356.cpp:105`).
+    #[allow(clippy::field_reassign_with_default)]
     fn build_pad_testpoints(&self, records: &mut Vec<D356Record>) {
         let origin = self.pcb.design_settings.aux_origin;
 

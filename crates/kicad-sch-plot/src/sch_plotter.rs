@@ -307,8 +307,17 @@ impl SchPlotter {
 
         // Background pass (fills first).
         for item in &screen.file.items {
-            if let SchItem::Shape(s) = item {
-                items::plot_shape(plotter, true, s, color_mode, items::identity);
+            match item {
+                SchItem::Shape(s) => {
+                    items::plot_shape(plotter, true, s, color_mode, items::identity);
+                }
+                SchItem::Symbol(sym) => {
+                    crate::symbol::plot_symbol(plotter, true, sym, color_mode);
+                }
+                SchItem::RuleArea(ra) => {
+                    items::plot_rule_area(plotter, true, ra, color_mode);
+                }
+                _ => {}
             }
         }
 
@@ -319,6 +328,14 @@ impl SchPlotter {
                 SchItem::NoConnect(nc) => items::plot_no_connect(plotter, false, nc),
                 SchItem::BusEntry(be) => items::plot_bus_entry(plotter, false, be, color_mode),
                 SchItem::Shape(s) => items::plot_shape(plotter, false, s, color_mode, items::identity),
+                SchItem::Symbol(sym) => crate::symbol::plot_symbol(plotter, false, sym, color_mode),
+                SchItem::RuleArea(ra) => items::plot_rule_area(plotter, false, ra, color_mode),
+                SchItem::HierLabel(h) => items::plot_hier_label_shape(plotter, false, h, color_mode),
+                SchItem::Sheet(sh) => {
+                    for pin in &sh.pins {
+                        items::plot_sheet_pin_shape(plotter, false, pin, color_mode);
+                    }
+                }
                 _ => {}
             }
         }

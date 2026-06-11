@@ -907,6 +907,7 @@ dependencies = [
 name = "kicad-sch-plot"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "kicad-core",
  "kicad-eda",
  "kicad-font",

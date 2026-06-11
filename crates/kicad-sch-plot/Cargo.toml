@@ -19,3 +19,4 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 roxmltree = "0.21"
+flate2 = "1"

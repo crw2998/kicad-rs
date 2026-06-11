@@ -13,9 +13,11 @@ use kicad_plot::Plotter;
 use kicad_sch::layer_ids::SchLayerId;
 use kicad_sch::sch_bus_entry::SchBusEntry;
 use kicad_sch::sch_junction::SchJunction;
+use kicad_sch::sch_label::{LabelFlagShape, SchHierLabel, SpinStyle};
 use kicad_sch::sch_line::SchLine;
 use kicad_sch::sch_no_connect::SchNoConnect;
 use kicad_sch::sch_shape::SchShape;
+use kicad_sch::sch_sheet_pin::SchSheetPin;
 
 use crate::convert::{color as to_plot_color, is_unspecified, line_style};
 use crate::render_settings as rs;
@@ -266,6 +268,76 @@ fn plot_shape_geometry(
     }
 }
 
+/// `SCH_RULE_AREA::Plot` (`eeschema/sch_rule_area.cpp:118`).  Unlike a generic
+/// `SCH_SHAPE` poly, the rule-area outline is *explicitly closed* (the first
+/// point is re-appended) and uses `LAYER_RULE_AREAS` for its colour.
+pub fn plot_rule_area(
+    plotter: &mut dyn Plotter,
+    background: bool,
+    ra: &kicad_sch::sch_rule_area::SchRuleArea,
+    color_mode: bool,
+) {
+    let shape = &ra.shape;
+    if shape.common.private {
+        return;
+    }
+
+    let s = &shape.shape;
+    if s.shape != ShapeT::Poly || s.poly.outline_count() == 0 {
+        // Non-poly rule areas fall back to the generic shape path.
+        plot_shape(plotter, background, shape, color_mode, identity);
+        return;
+    }
+
+    // Closed point list: outline points + the first point again.
+    let outline = s.poly.outline(0);
+    let mut pts: Vec<Vector2I> = (0..outline.point_count()).map(|i| outline.cpoint(i)).collect();
+    if let Some(first) = pts.first().copied() {
+        pts.push(first);
+    }
+
+    let layer = shape.common.layer;
+
+    let (fill, pen, col) = if background {
+        if !color_mode {
+            return;
+        }
+        match s.fill {
+            FillT::FilledWithColor => {
+                (FillType::FilledShape, 0, if is_unspecified(s.fill_color) {
+                    default_layer_color(layer)
+                } else {
+                    to_plot_color(s.fill_color)
+                })
+            }
+            FillT::FilledWithBgBodycolor => (
+                FillType::FilledShape,
+                0,
+                default_layer_color(SchLayerId::DeviceBackground),
+            ),
+            _ => return,
+        }
+    } else {
+        let base = if is_unspecified(s.stroke.color) || !color_mode {
+            default_layer_color(layer)
+        } else {
+            to_plot_color(s.stroke.color)
+        };
+        let fill = if s.fill == FillT::FilledShape {
+            FillType::FilledShape
+        } else {
+            FillType::NoFill
+        };
+        (fill, s.stroke.width.max(rs::default_pen_width()), base)
+    };
+
+    plotter.set_color(col);
+    plotter.set_current_line_width(pen, None);
+    plotter.set_dash(pen, effective_line_style(s.stroke.line_style));
+    plotter.plot_poly(&pts, fill, pen, None);
+    plotter.set_dash(pen, LineStyle::Solid);
+}
+
 /// Plain background rectangle (page background fill).  `plotter.rect` with a
 /// filled shape; mirrors `SCH_PLOTTER::plotOneSheet*`'s background fill.
 pub fn plot_background_rect(plotter: &mut dyn Plotter, color: Color4D, end: Vector2I) {
@@ -276,4 +348,182 @@ pub fn plot_background_rect(plotter: &mut dyn Plotter, color: Color4D, end: Vect
 /// Identity transform (used when no symbol transform applies).
 pub fn identity(p: Vector2I) -> Vector2I {
     p
+}
+
+// ---------------------------------------------------------------------------
+// Hierarchical-label / sheet-pin graphic shapes
+// ---------------------------------------------------------------------------
+//
+// `SCH_HIERLABEL::CreateGraphicShape` (`eeschema/sch_label.cpp:2432`).  The
+// outline is a static integer template scaled by `GetTextHeight() / 2` and
+// offset to the label position.  This is *pure geometry* — it has no font /
+// text-measurement dependency (unlike `SCH_GLOBALLABEL`, whose body length is
+// `GetTextBox().GetWidth()`), so it is reproduced byte-for-byte against the
+// oracle.
+
+/// `TemplateShape[5][4]` (`eeschema/sch_label.cpp:65-92`): for each
+/// [`LabelFlagShape`] (INPUT/OUTPUT/BIDI/TRISTATE/UNSPECIFIED) and each
+/// [`SpinStyle`] (LEFT/UP/RIGHT/BOTTOM), the point count followed by the
+/// `(x, y)` template offsets in units of `halfSize`.
+///
+/// NOTE(kicad parity): the C++ outer index order is INPUT, OUTPUT, BIDI,
+/// TRISTATE, UNSPECIFIED; the inner order is HN(LEFT), UP, HI(RIGHT), BOTTOM —
+/// i.e. indexed directly by the `SPIN_STYLE` enum value.
+const TEMPLATE_SHAPE: [[&[i32]; 4]; 5] = [
+    // INPUT: TemplateIN_{HN,UP,HI,BOTTOM}
+    [
+        &[6, 0, 0, -1, -1, -2, -1, -2, 1, -1, 1, 0, 0],
+        &[6, 0, 0, 1, -1, 1, -2, -1, -2, -1, -1, 0, 0],
+        &[6, 0, 0, 1, 1, 2, 1, 2, -1, 1, -1, 0, 0],
+        &[6, 0, 0, 1, 1, 1, 2, -1, 2, -1, 1, 0, 0],
+    ],
+    // OUTPUT: TemplateOUT_{HN,UP,HI,BOTTOM}
+    [
+        &[6, -2, 0, -1, 1, 0, 1, 0, -1, -1, -1, -2, 0],
+        &[6, 0, -2, 1, -1, 1, 0, -1, 0, -1, -1, 0, -2],
+        &[6, 2, 0, 1, -1, 0, -1, 0, 1, 1, 1, 2, 0],
+        &[6, 0, 2, 1, 1, 1, 0, -1, 0, -1, 1, 0, 2],
+    ],
+    // BIDI: TemplateBIDI_{HN,UP,HI,BOTTOM}
+    [
+        &[5, 0, 0, -1, -1, -2, 0, -1, 1, 0, 0],
+        &[5, 0, 0, -1, -1, 0, -2, 1, -1, 0, 0],
+        &[5, 0, 0, 1, -1, 2, 0, 1, 1, 0, 0],
+        &[5, 0, 0, -1, 1, 0, 2, 1, 1, 0, 0],
+    ],
+    // TRISTATE: Template3STATE_{HN,UP,HI,BOTTOM}
+    [
+        &[5, 0, 0, -1, -1, -2, 0, -1, 1, 0, 0],
+        &[5, 0, 0, -1, -1, 0, -2, 1, -1, 0, 0],
+        &[5, 0, 0, 1, -1, 2, 0, 1, 1, 0, 0],
+        &[5, 0, 0, -1, 1, 0, 2, 1, 1, 0, 0],
+    ],
+    // UNSPECIFIED: TemplateUNSPC_{HN,UP,HI,BOTTOM}
+    [
+        &[5, 0, -1, -2, -1, -2, 1, 0, 1, 0, -1],
+        &[5, 1, 0, 1, -2, -1, -2, -1, 0, 1, 0],
+        &[5, 0, -1, 2, -1, 2, 1, 0, 1, 0, -1],
+        &[5, 1, 0, 1, 2, -1, 2, -1, 0, 1, 0],
+    ],
+];
+
+/// Map a directive-/electrical-label [`LabelFlagShape`] to the
+/// `TEMPLATE_SHAPE` outer index.  Flag shapes (F_DOT/…)—which are directive
+/// labels, not hierarchical labels—have no hierarchical template; they map to
+/// INPUT and are never reached for hier labels / sheet pins.
+fn template_index(shape: LabelFlagShape) -> usize {
+    match shape {
+        LabelFlagShape::Input => 0,
+        LabelFlagShape::Output => 1,
+        LabelFlagShape::Bidi => 2,
+        LabelFlagShape::Tristate => 3,
+        LabelFlagShape::Unspecified => 4,
+        // Flag shapes never index the hierarchical template.
+        _ => 0,
+    }
+}
+
+/// `SCH_HIERLABEL::CreateGraphicShape` (`eeschema/sch_label.cpp:2432`) — build
+/// the outline points for `shape`/`spin`, scaled by `half_size`
+/// (= `GetTextHeight() / 2`) and offset to `pos`.
+fn hierlabel_graphic_shape(
+    shape: LabelFlagShape,
+    spin: SpinStyle,
+    half_size: i32,
+    pos: Vector2I,
+) -> Vec<Vector2I> {
+    let template = TEMPLATE_SHAPE[template_index(shape)][spin as usize];
+    let imax = template[0] as usize;
+
+    let mut points = Vec::with_capacity(imax);
+    for ii in 0..imax {
+        let tx = template[1 + ii * 2];
+        let ty = template[1 + ii * 2 + 1];
+        points.push(Vector2I::new(half_size * tx + pos.x, half_size * ty + pos.y));
+    }
+    points
+}
+
+/// Pen width for a label graphic shape: `max(GetEffectiveTextPenWidth(default),
+/// minPenWidth)` (`SCH_LABEL_BASE::Plot`, `eeschema/sch_label.cpp:1453`).
+fn label_pen_width(label: &kicad_sch::sch_label::SchLabelBase) -> i32 {
+    let eff = label
+        .text
+        .text
+        .get_effective_text_pen_width(rs::default_pen_width());
+    eff.max(rs::min_pen_width())
+}
+
+/// `SCH_HIERLABEL::Plot` graphic-shape branch (`eeschema/sch_label.cpp:1487`,
+/// the `else` arm: `PlotPoly( s_poly, NO_FILL, penWidth )`).  Only the
+/// non-filled electrical-shape outline is plotted here; the label *text* is a
+/// separate (deferred) pass.  Bus-vs-net colour resolution is a documented gap
+/// — hierarchical labels carry their own layer colour, never the bus colour,
+/// so the colour is exact regardless of connectivity.
+pub fn plot_hier_label_shape(
+    plotter: &mut dyn Plotter,
+    background: bool,
+    hier: &SchHierLabel,
+    color_mode: bool,
+) {
+    if background {
+        return;
+    }
+
+    let label = &hier.label;
+    let pen = label_pen_width(label);
+    let half_size = label.text.text.attrs.size.y / 2;
+    let spin = label.get_spin_style();
+
+    // For the graphic shape the C++ uses the override colour or the layer
+    // colour (never the net/netclass colour).
+    let col = if color_mode && !is_unspecified(label.text.text.color) {
+        to_plot_color(label.text.text.color)
+    } else {
+        default_layer_color(label.text.common.layer)
+    };
+
+    let pts = hierlabel_graphic_shape(label.shape, spin, half_size, label.text.text.pos);
+
+    plotter.set_current_line_width(pen, None);
+    plotter.set_color(col);
+    plotter.plot_poly(&pts, FillType::NoFill, pen, None);
+}
+
+/// `SCH_SHEET_PIN::Plot` graphic-shape branch
+/// (`eeschema/sch_sheet_pin.cpp:355` `CreateGraphicShape`): identical to
+/// `SCH_HIERLABEL` but with the INPUT/OUTPUT icon swapped.
+pub fn plot_sheet_pin_shape(
+    plotter: &mut dyn Plotter,
+    background: bool,
+    pin: &SchSheetPin,
+    color_mode: bool,
+) {
+    if background {
+        return;
+    }
+
+    let label = &pin.label;
+    let pen = label_pen_width(label);
+    let half_size = label.text.text.attrs.size.y / 2;
+    let spin = label.get_spin_style();
+
+    // Sheet pins swap INPUT <-> OUTPUT for the icon (sch_sheet_pin.cpp:366).
+    let shape = match label.shape {
+        LabelFlagShape::Input => LabelFlagShape::Output,
+        LabelFlagShape::Output => LabelFlagShape::Input,
+        other => other,
+    };
+
+    let col = if color_mode && !is_unspecified(label.text.text.color) {
+        to_plot_color(label.text.text.color)
+    } else {
+        default_layer_color(label.text.common.layer)
+    };
+
+    let pts = hierlabel_graphic_shape(shape, spin, half_size, label.text.text.pos);
+
+    plotter.set_current_line_width(pen, None);
+    plotter.set_color(col);
+    plotter.plot_poly(&pts, FillType::NoFill, pen, None);
 }

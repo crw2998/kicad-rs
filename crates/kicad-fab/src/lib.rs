@@ -7,12 +7,14 @@
 #![forbid(unsafe_code)]
 
 pub mod export_d356;
+pub mod export_gencad_writer;
 pub mod gendrill_excellon_writer;
 pub mod gendrill_gerber_writer;
 pub mod gendrill_writer_base;
 pub mod place_file_exporter;
 
 pub use export_d356::Ipc356dWriter;
+pub use export_gencad_writer::GencadExporter;
 pub use gendrill_excellon_writer::{DrillFile, ExcellonWriter};
 pub use gendrill_gerber_writer::GerberDrillWriter;
 pub use gendrill_writer_base::{DrillSpan, GendrillWriterBase, ZerosFmt};

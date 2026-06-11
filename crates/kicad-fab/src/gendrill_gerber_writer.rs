@@ -196,7 +196,7 @@ fn convert_oblong_to_segment(size_in: Vector2I, orient_in: EdaAngle) -> (Vector2
 
     if size.x > size.y {
         std::mem::swap(&mut size.x, &mut size.y);
-        orient = orient + ANGLE_90;
+        orient += ANGLE_90;
     }
 
     let deltaxy = size.y - size.x;
