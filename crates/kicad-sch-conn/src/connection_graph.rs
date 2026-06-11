@@ -3597,12 +3597,380 @@ impl<'a> ConnectionGraph<'a> {
     pub fn arena_items(&self) -> impl Iterator<Item = (ItemId, &ItemData)> {
         self.arena.iter().enumerate()
     }
+
+    // =====================================================================
+    // ERC support accessors (additive; consumed by the `kicad-erc` crate).
+    //
+    // These expose read-only introspection that the ERC checks in
+    // `connection_graph.cpp` (`ercCheck*`) and `erc.cpp` (`ERC_TESTER`) rely
+    // on but that is otherwise private to the connectivity build.
+    // =====================================================================
+
+    /// The full driver-keyed net map: `name -> [subgraphs]`
+    /// (`CONNECTION_GRAPH::m_net_name_to_subgraphs_map`).
+    pub fn net_name_to_subgraphs(&self) -> &HashMap<String, Vec<SgId>> {
+        &self.net_name_to_subgraphs_map
+    }
+
+    /// `CONNECTION_GRAPH::m_global_label_cache` keys (global label net names).
+    pub fn global_label_cache_contains(&self, name: &str) -> bool {
+        self.global_label_cache.contains_key(name)
+    }
+
+    /// `CONNECTION_GRAPH::m_local_label_cache` membership for `(sheet, name)`.
+    pub fn local_label_cache_contains(&self, sheet: SheetKey, name: &str) -> bool {
+        self.local_label_cache
+            .contains_key(&(sheet, name.to_owned()))
+    }
+
+    /// `CONNECTION_GRAPH::GetResolvedSubgraphName` (`connection_graph.cpp:4880`).
+    pub fn resolved_subgraph_name(&self, sg: SgId) -> String {
+        let net_name = self.subgraph_net_name(sg);
+
+        for (name, sgs) in &self.net_name_to_subgraphs_map {
+            if sgs.contains(&sg) {
+                return name.clone();
+            }
+        }
+
+        net_name
+    }
+
+    /// `CONNECTION_SUBGRAPH::GetNameForDriver` (computed; uncached variant).
+    pub fn driver_display_name(&self, sg: SgId, item: ItemId) -> String {
+        self.driver_name(sg, item)
+    }
+
+    /// `CONNECTION_SUBGRAPH::GetNetName` for the subgraph's resolved driver
+    /// connection (used to mirror `m_driver_connection->Name()`).
+    pub fn subgraph_driver_connection_name(&self, sg: SgId) -> Option<String> {
+        let conn = self.subgraphs[sg].driver_connection?;
+        Some(self.conns[conn].name(false).to_owned())
+    }
+
+    /// Whether the subgraph's driver connection is a bus.
+    pub fn subgraph_driver_is_bus(&self, sg: SgId) -> bool {
+        self.subgraphs[sg]
+            .driver_connection
+            .map(|c| self.conns[c].is_bus())
+            .unwrap_or(false)
+    }
+
+    /// `SCH_PIN::IsPower()` for a symbol-pin item.
+    pub fn pin_is_power_item(&self, item: ItemId) -> bool {
+        matches!(self.arena[item].kind, ItemKind::SymbolPin { .. }) && self.pin_is_power(item)
+    }
+
+    /// `SCH_PIN::IsGlobalPower()` for a symbol-pin item.
+    pub fn pin_is_global_power_item(&self, item: ItemId) -> bool {
+        matches!(self.arena[item].kind, ItemKind::SymbolPin { .. })
+            && self.pin_is_global_power(item)
+    }
+
+    /// `SCH_PIN::GetType()` for a symbol-pin item.
+    pub fn pin_type(&self, item: ItemId) -> Option<ElectricalPinType> {
+        match self.arena[item].kind {
+            ItemKind::SymbolPin { .. } => {
+                let (_, pin, _) = self.pin_parts(item);
+                Some(pin.pin_type())
+            }
+            _ => None,
+        }
+    }
+
+    /// `SCH_PIN::GetShownName()` for a symbol-pin item.
+    pub fn pin_shown_name(&self, item: ItemId) -> Option<String> {
+        match self.arena[item].kind {
+            ItemKind::SymbolPin { .. } => {
+                let (_, pin, _) = self.pin_parts(item);
+                Some(pin.shown_name().to_owned())
+            }
+            _ => None,
+        }
+    }
+
+    /// `SCH_PIN::GetNumber()` (the raw pin number) for a symbol-pin item.
+    pub fn pin_number(&self, item: ItemId) -> Option<String> {
+        match self.arena[item].kind {
+            ItemKind::SymbolPin { .. } => {
+                let (_, pin, _) = self.pin_parts(item);
+                Some(pin.number.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// `SCH_PIN::GetShownNumber()` — the displayed pin number (here equal to
+    /// the raw number, like `GetNumber()` for non-alt pins).
+    pub fn pin_shown_number(&self, item: ItemId) -> Option<String> {
+        self.pin_number(item)
+    }
+
+    /// `SCH_PIN::IsVisible()` for a symbol-pin item.
+    pub fn pin_is_visible(&self, item: ItemId) -> bool {
+        match self.arena[item].kind {
+            ItemKind::SymbolPin { .. } => {
+                let (_, pin, _) = self.pin_parts(item);
+                pin.is_visible()
+            }
+            _ => false,
+        }
+    }
+
+    /// `SCH_PIN::IsStacked` (`sch_pin.cpp`): same parent symbol, same position,
+    /// same name, and compatible type (equal, or either is passive/NIC). The
+    /// pin *number* is intentionally NOT compared.
+    pub fn pins_are_stacked(&self, a: ItemId, b: ItemId) -> bool {
+        let (ItemKind::SymbolPin { symbol: sa, .. }, ItemKind::SymbolPin { symbol: sb, .. }) =
+            (self.arena[a].kind, self.arena[b].kind)
+        else {
+            return false;
+        };
+
+        // Same parent symbol (same screen, same symbol entry).
+        if self.arena[a].screen != self.arena[b].screen || sa != sb {
+            return false;
+        }
+
+        let (_, pina, _) = self.pin_parts(a);
+        let (_, pinb, _) = self.pin_parts(b);
+
+        let passive_or_nic = |t: ElectricalPinType| {
+            matches!(t, ElectricalPinType::Passive | ElectricalPinType::Nic)
+        };
+        let type_compat = pina.pin_type() == pinb.pin_type()
+            || passive_or_nic(pina.pin_type())
+            || passive_or_nic(pinb.pin_type());
+
+        self.arena[a].points.first() == self.arena[b].points.first()
+            && pina.shown_name() == pinb.shown_name()
+            && type_compat
+    }
+
+    /// The parent symbol's reference designator for a symbol-pin item on the
+    /// given sheet (`SCH_SYMBOL::GetRef(&sheet)`).
+    pub fn pin_symbol_ref(&self, item: ItemId, sheet: SheetKey) -> Option<String> {
+        let data = &self.arena[item];
+        let ItemKind::SymbolPin { symbol, .. } = data.kind else {
+            return None;
+        };
+        let screen = &self.sch.screens[data.screen];
+        let entry = &screen.symbols[symbol];
+        Some(
+            self.sch
+                .symbol_ref(data.screen, entry, &self.sheet_list.paths[sheet], false),
+        )
+    }
+
+    /// Whether the parent symbol's lib symbol marks duplicate pin numbers as
+    /// jumpers (`LIB_SYMBOL::GetDuplicatePinNumbersAreJumpers`).
+    pub fn symbol_duplicate_pins_are_jumpers(&self, item: ItemId) -> bool {
+        let data = &self.arena[item];
+        let ItemKind::SymbolPin { symbol, .. } = data.kind else {
+            return false;
+        };
+        let screen = &self.sch.screens[data.screen];
+        let entry = &screen.symbols[symbol];
+        entry
+            .lib_symbol
+            .as_ref()
+            .map(|l| l.duplicate_pin_numbers_are_jumpers)
+            .unwrap_or(false)
+    }
+
+    /// Whether the parent symbol of a symbol-pin item is multi-unit.
+    pub fn pin_symbol_is_multiunit(&self, item: ItemId) -> bool {
+        let data = &self.arena[item];
+        let ItemKind::SymbolPin { symbol, .. } = data.kind else {
+            return false;
+        };
+        let screen = &self.sch.screens[data.screen];
+        let entry = &screen.symbols[symbol];
+        entry
+            .lib_symbol
+            .as_ref()
+            .map(|l| l.unit_count > 1)
+            .unwrap_or(false)
+    }
+
+    /// `SCH_SYMBOL::IsGlobalPower()` for a symbol-pin item's parent symbol.
+    pub fn symbol_is_global_power(&self, item: ItemId) -> bool {
+        let data = &self.arena[item];
+        let ItemKind::SymbolPin { symbol, .. } = data.kind else {
+            return false;
+        };
+        let screen = &self.sch.screens[data.screen];
+        let entry = &screen.symbols[symbol];
+        entry
+            .lib_symbol
+            .as_ref()
+            .map(lib_symbol_is_global_power)
+            .unwrap_or(false)
+    }
+
+    /// Whether the parent symbol of a symbol-pin item is a power symbol.
+    pub fn pin_symbol_is_power(&self, item: ItemId) -> bool {
+        let data = &self.arena[item];
+        let ItemKind::SymbolPin { symbol, .. } = data.kind else {
+            return false;
+        };
+        let screen = &self.sch.screens[data.screen];
+        let entry = &screen.symbols[symbol];
+        entry
+            .lib_symbol
+            .as_ref()
+            .map(|l| lib_symbol_is_global_power(l) || lib_symbol_is_local_power(l))
+            .unwrap_or(false)
+    }
+
+    /// The parent symbol's value for a symbol-pin item
+    /// (`SCH_SYMBOL::GetValue(&sheet)`).
+    pub fn pin_symbol_value(&self, item: ItemId, sheet: SheetKey) -> Option<String> {
+        let data = &self.arena[item];
+        let ItemKind::SymbolPin { symbol, .. } = data.kind else {
+            return None;
+        };
+        let screen = &self.sch.screens[data.screen];
+        let entry = &screen.symbols[symbol];
+        Some(
+            self.sch
+                .symbol_value(data.screen, entry, &self.sheet_list.paths[sheet]),
+        )
+    }
+
+    /// `SCH_LABEL_BASE::GetShownText(&sheet, false)` for a label-ish item.
+    pub fn label_text(&self, item: ItemId) -> String {
+        self.label_shown_text(item)
+    }
+
+    /// The item's primary position (`SCH_ITEM::GetPosition()`), i.e. the
+    /// first connection point.
+    pub fn item_position(&self, item: ItemId) -> Option<Vector2I> {
+        self.arena[item].points.first().copied()
+    }
+
+    /// The kind of an arena item.
+    pub fn item_kind(&self, item: ItemId) -> ItemKind {
+        self.arena[item].kind
+    }
+
+    /// The UUID of an arena item.
+    pub fn item_uuid(&self, item: ItemId) -> &Kiid {
+        &self.arena[item].uuid
+    }
+
+    /// `SCH_CONNECTION` name for an item on a sheet (driver-resolved).
+    pub fn item_connection_name(&self, item: ItemId, sheet: SheetKey) -> Option<String> {
+        let conn = self.item_conn(item, sheet)?;
+        Some(self.conns[conn].name(false).to_owned())
+    }
+
+    /// `SCH_CONNECTION::Name(true)` (local, sheet-stripped) for an item.
+    pub fn item_connection_local_name(&self, item: ItemId, sheet: SheetKey) -> Option<String> {
+        let conn = self.item_conn(item, sheet)?;
+        Some(self.conns[conn].name(true).to_owned())
+    }
+
+    /// Whether an item's connection on a sheet is a bus.
+    pub fn item_connection_is_bus(&self, item: ItemId, sheet: SheetKey) -> bool {
+        self.item_conn(item, sheet)
+            .map(|c| self.conns[c].is_bus())
+            .unwrap_or(false)
+    }
+
+    /// The (recursively flattened) member net names of an item's bus
+    /// connection on a sheet (`SCH_CONNECTION::Members()` names, one level
+    /// plus nested bus members), as `(name, is_bus)` pairs in order.
+    pub fn connection_member_names(&self, item: ItemId, sheet: SheetKey) -> Vec<String> {
+        let Some(conn) = self.item_conn(item, sheet) else {
+            return Vec::new();
+        };
+        self.conns[conn]
+            .members
+            .iter()
+            .map(|&m| self.conns[m].name(false).to_owned())
+            .collect()
+    }
+
+    /// `SCH_CONNECTION::FullLocalName()` for an item's connection.
+    pub fn item_connection_full_local_name(&self, item: ItemId, sheet: SheetKey) -> Option<String> {
+        let conn = self.item_conn(item, sheet)?;
+        Some(self.conns[conn].full_local_name())
+    }
+
+    /// The bus-wire-entry's connected bus item, if any.
+    pub fn bus_entry_connected_bus(&self, item: ItemId) -> Option<ItemId> {
+        self.arena[item].bus_entry_connected_bus
+    }
+
+    /// Whether an item has no connected items on the given sheet
+    /// (`SCH_ITEM::ConnectedItems(sheet).empty()`).
+    pub fn connected_items_empty(&self, item: ItemId, sheet: SheetKey) -> bool {
+        self.arena[item]
+            .connected
+            .get(&sheet)
+            .map(|s| s.is_empty())
+            .unwrap_or(true)
+    }
+
+    /// The number of distinct `(name)` members of an item's bus connection,
+    /// recursively descending one level into nested bus members. Returns the
+    /// flat set of `FullLocalName`s of leaf members (mirroring the
+    /// `ercCheckBusToBusEntryConflicts` member walk).
+    pub fn bus_member_full_local_names(&self, item: ItemId, sheet: SheetKey) -> Vec<String> {
+        let Some(conn) = self.item_conn(item, sheet) else {
+            return Vec::new();
+        };
+
+        let mut out = Vec::new();
+
+        for &member in &self.conns[conn].members {
+            if matches!(self.conns[member].conn_type, ConnectionType::Bus) {
+                for &sub in &self.conns[member].members {
+                    out.push(self.conns[sub].full_local_name());
+                }
+            } else {
+                out.push(self.conns[member].full_local_name());
+            }
+        }
+
+        out
+    }
+
+    /// The driver-priority of a subgraph's resolved driver.
+    pub fn subgraph_driver_priority(&self, sg: SgId) -> Priority {
+        match self.subgraphs[sg].driver {
+            Some(d) => self.get_driver_priority(d),
+            None => Priority::Invalid,
+        }
+    }
+
+    /// Read access to the sheet list this graph was built over.
+    pub fn sheets(&self) -> &SheetList {
+        &self.sheet_list
+    }
+
+    /// The schematic the graph was built over.
+    pub fn schematic(&self) -> &Schematic {
+        self.sch
+    }
+
+    /// The screen index a sheet path displays (`SCH_SHEET_PATH::LastScreen`).
+    pub fn screen_of_sheet_pub(&self, sheet: SheetKey) -> Option<usize> {
+        self.screen_of_sheet(sheet)
+    }
+
+    /// Whether a symbol-pin item is on the active unit for the given sheet
+    /// (`SCH_SYMBOL::GetPins(&sheet)` unit filter). False for non-pin items.
+    pub fn pin_on_sheet_pub(&self, item: ItemId, sheet: SheetKey) -> bool {
+        self.pin_on_sheet(item, sheet)
+    }
 }
 
 /// `SCH_PIN::GetPosition()` for a placed symbol's pin (`sch_pin.cpp:336`):
 /// the symbol transform applied to the library pin position, plus the symbol
 /// position.
-fn symbol_pin_position(symbol: &SchSymbol, pin: &EffectivePin) -> Vector2I {
+pub fn symbol_pin_position(symbol: &SchSymbol, pin: &EffectivePin) -> Vector2I {
     let transformed = symbol
         .symbol
         .transform

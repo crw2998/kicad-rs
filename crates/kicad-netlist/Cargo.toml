@@ -6,3 +6,12 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+kicad-core = { workspace = true }
+kicad-eda = { workspace = true }
+kicad-sch = { workspace = true }
+kicad-sch-conn = { workspace = true }
+thiserror = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+kicad-sch-conn = { workspace = true }

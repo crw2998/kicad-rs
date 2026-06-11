@@ -11,6 +11,12 @@ kicad-math = { workspace = true }
 kicad-eval = { workspace = true }
 kicad-sexpr = { workspace = true }
 kicad-pcb = { workspace = true }
+kicad-connectivity = { workspace = true }
+kicad-sch-conn = { workspace = true }
+kicad-settings = { workspace = true }
+kicad-font = { workspace = true }
+kicad-eda = { workspace = true }
+rstar = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

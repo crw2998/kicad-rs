@@ -709,11 +709,17 @@ dependencies = [
 name = "kicad-drc"
 version = "0.1.0"
 dependencies = [
+ "kicad-connectivity",
  "kicad-core",
+ "kicad-eda",
  "kicad-eval",
+ "kicad-font",
  "kicad-math",
  "kicad-pcb",
+ "kicad-sch-conn",
+ "kicad-settings",
  "kicad-sexpr",
+ "rstar",
  "serde",
  "serde_json",
  "thiserror",
@@ -737,6 +743,14 @@ dependencies = [
 [[package]]
 name = "kicad-erc"
 version = "0.1.0"
+dependencies = [
+ "kicad-core",
+ "kicad-math",
+ "kicad-sch",
+ "kicad-sch-conn",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "kicad-eval"
@@ -772,6 +786,14 @@ dependencies = [
 [[package]]
 name = "kicad-netlist"
 version = "0.1.0"
+dependencies = [
+ "kicad-core",
+ "kicad-eda",
+ "kicad-sch",
+ "kicad-sch-conn",
+ "serde_json",
+ "thiserror",
+]
 
 [[package]]
 name = "kicad-pcb"

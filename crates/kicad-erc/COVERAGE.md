@@ -1,0 +1,171 @@
+# kicad-erc coverage
+
+C++ source of truth: `/root/workspace/kicad/eeschema/erc/` (KiCad master).
+Oracle: `kicad-cli` **9.0.2** (`sch erc --format json --severity-all`).
+
+This crate ports the headless ERC: the per-code metadata and severities
+(`erc_settings.cpp`, `erc_item.cpp`), the `ERC_TESTER` checks (`erc.cpp`), the
+connection-graph subgraph checks (`connection_graph.cpp` `ercCheck*` /
+`RunERC`), and the text/JSON report writers (`erc_report.cpp`). It runs against
+a built `kicad_sch_conn::ConnectionGraph`.
+
+Entry point: `kicad_erc::run_erc(&graph, &settings, show_all_errors)` →
+`Vec<Violation>`. `erc_report::build_report` groups violations into an
+`ErcReport` that serializes to the `erc.v1.json` schema.
+
+## C++ → Rust map
+
+| C++ source / function | Status | Rust |
+| --- | --- | --- |
+| `erc_settings.cpp` `ERCE_T`, default severities | **Ported** | `erc_settings.rs` `ErceT`, `ErcSettings::new` |
+| `erc_settings.cpp` `m_defaultPinMap` (pin matrix) | **Ported** exactly | `DEFAULT_PIN_MAP` |
+| `erc_settings.cpp` `m_PinMinDrive` | **Ported** exactly | `PIN_MIN_DRIVE` |
+| `erc_settings.cpp` pin sort weights, sorting metric | **Ported** (SM_HEURISTICS default) | `pin_type_weight` |
+| `erc_settings.cpp` `GetSeverity` special-cases (pin-to-pin, duplicate-pin, generic) | **Ported** | `ErcSettings::severity` |
+| `erc_settings.cpp` JSON param read/write, `SHEETLIST_ERC_ITEMS_PROVIDER`, exclusions | **Deliberately omitted** — project-settings persistence / GUI marker provider; the report writer filters by severity directly | — |
+| `erc_item.cpp` per-code title/settings-key/message | **Ported** | `erc_item.rs` `item_info` |
+| `erc_item.cpp` `GetItemsWithSeverities` ordering | **Ported** | `ITEMS_WITH_SEVERITIES` |
+| `erc_item.cpp` `ERC_TREE_MODEL::GetValue`, sheet-context item descriptions | **Deliberately omitted** — GUI tree model | — |
+| `erc.cpp` `TestDuplicateSheetNames` | **Ported** | `erc.rs::test_duplicate_sheet_names` |
+| `erc.cpp` `TestOffGridEndpoints` | **Ported** (wire/bus/bus-entry/pin; one pin per symbol) | `test_off_grid_endpoints` |
+| `erc.cpp` `TestFourWayJunction` | **Ported** (pin-stack dedup, visible-pin preference) | `test_four_way_junction` |
+| `erc.cpp` `TestLabelMultipleWires` | **Ported** | `test_label_multiple_wires` |
+| `erc.cpp` `TestNoConnectPins` | **Ported** via the subgraph `ercCheckNoConnects` (the C++ `TestNoConnectPins` is a positional duplicate; `ercCheckNoConnects` produces the same `no_connect_connected` markers) | `erc_check_no_connects` |
+| `erc.cpp` `TestPinToPin` (net-level) | **Ported**: pin matrix, stacked-pin skip, power-net detection, driver counting, heuristic marker resolution (nearest pin / weight ordering), pin-not-driven / power-pin-not-driven marker selection (incl. `show_all_errors`) | `test_pin_to_pin` |
+| `erc.cpp` `TestPinToPin` net-chain cross-net phase | **Deferred** — needs `CONNECTION_GRAPH` net chains (`GetCommittedNetChains`), which `kicad-sch-conn` deliberately does not model (master-only feature; see its COVERAGE.md). The power-net-chain driver suppression is likewise deferred. | — |
+| `erc.cpp` `TestMultUnitPinConflicts` | **Ported** | `test_mult_unit_pin_conflicts` |
+| `erc.cpp` `TestDuplicatePinNets` | **Ported** (jumper-symbol skip, per-number net compare) | `test_duplicate_pin_nets` |
+| `erc.cpp` `TestGroundPins` | **Ported** | `test_ground_pins` |
+| `erc.cpp` `TestStackedPinNotation` | **Ported** (`ExpandStackedPinNotation` validity on shown number) | `test_stacked_pin_notation` |
+| `erc.cpp` `TestSimilarLabels` | **Ported** (labels + power-pin values, case-fold buckets, cross-sheet local-label exemption) | `test_similar_labels` |
+| `erc.cpp` `TestSameLocalGlobalLabel` | **Ported** | `test_same_local_global_label` |
+| `erc.cpp` `TestMultiunitFootprints` | **Deferred** — needs per-instance footprint fields and the multi-unit `SCH_REFERENCE_LIST`; documented gap | `test_multiunit_footprints` (stub) |
+| `erc.cpp` `TestMissingUnits` / missing input / bidi / power pins | **Deferred** — needs the lib-unit graphical-pin enumeration and reference-list; documented gap | `test_missing_units` (stub) |
+| `erc.cpp` `TestMissingNetclasses` | **Deferred** — needs project `NET_SETTINGS` / netclass directives | — |
+| `erc.cpp` `TestTextVars` / `TestFieldNameWhitespace` | **Deferred** — text-variable expansion (`${VAR}`) is not modeled in `kicad-sch-conn` (NOTE(kicad parity) there), and the drawing-sheet items need the worksheet layer | — |
+| `erc.cpp` `TestSimModelIssues` | **Deferred** — needs the SPICE sim library manager | — |
+| `erc.cpp` `TestLibSymbolIssues` / `TestFootprintLinkIssues` / `TestFootprintFilters` | **Deferred** — need symbol/footprint library tables (`LIBRARY_MANAGER`, CvPcb) | — |
+| `erc.cpp` `RunRuleAreaERC` / rule areas | **Deferred** — rule areas are not consulted by `kicad-sch-conn` | — |
+| `connection_graph.cpp` `RunERC` driver loop, `seenDriverInstances` dedup | **Ported** | `run_connection_graph_erc` |
+| `connection_graph.cpp` `ercCheckMultipleDrivers` | **Ported** | `erc_check_multiple_drivers` |
+| `connection_graph.cpp` `ercCheckBusToNetConflicts` | **Ported** | `erc_check_bus_to_net_conflicts` |
+| `connection_graph.cpp` `ercCheckBusToBusConflicts` | **Ported** | `erc_check_bus_to_bus_conflicts` |
+| `connection_graph.cpp` `ercCheckBusToBusEntryConflicts` | **Ported** (member walk, driver-name set, priority suppression) | `erc_check_bus_to_bus_entry_conflicts` |
+| `connection_graph.cpp` `ercCheckFloatingWires` | **Ported** | `erc_check_floating_wires` |
+| `connection_graph.cpp` `ercCheckDanglingWireEndpoints` | **Ported** (wire + bus-wire-entry, recomputed dangling) | `erc_check_dangling_wire_endpoints` |
+| `connection_graph.cpp` `ercCheckNoConnects` | **Ported** (no-connect connected / dangling; isolated-pin; hier-pin suppression; power-pin via net-name; multi-pin power-symbol dangling) | `erc_check_no_connects` |
+| `connection_graph.cpp` `ercCheckLabels` | **Ported** (early dangling-label report; single-pin / not-connected; bus-parent NC propagation; hierarchical-routing exemption; net-name neighbour pin crediting) | `erc_check_labels` |
+| `connection_graph.cpp` `ercCheckDirectiveLabels` | **Ported** | `erc_check_directive_labels` |
+| `connection_graph.cpp` `ercCheckSingleGlobalLabel` | **Ported** | `erc_check_single_global_label` |
+| `connection_graph.cpp` `ercCheckHierSheets` | **Ported** (root-hier-label, dangling sheet pins, sheet-pin ↔ hier-label matching) | `erc_check_hier_sheets` |
+| `connection_graph.cpp` `ercCheckLabels` bus-member sibling crediting (`collectBusMemberSiblings`) | **Partially ported** — bus-parent NC propagation and hierarchy detection are ported; the cross-instance bus-member sibling pin crediting is approximated and over-reports on `issue24449`/`issue19646` shared-bus designs (KNOWN GAP below) | `erc_check_labels` |
+| `erc_report.cpp` `GetTextReport` / `WriteJsonReport` | **Ported** (JSON matches `erc.v1.json`; text report mirrors header / per-sheet sections / ignored-checks) | `erc_report.rs` |
+| `erc.cpp` dangling-end machinery (`SCH_LINE`/`SCH_LABEL_BASE`/`SCH_BUS_ENTRY`/`SCH_SHEET_PIN` `UpdateDanglingState`) | **Ported** (scoped to ERC's needs) | `dangling.rs` |
+
+## Additive changes to `kicad-sch-conn` (ADDITIVE-ONLY)
+
+A block of read-only public accessor methods was added to
+`connection_graph.rs` (`impl ConnectionGraph`) exposing introspection ERC
+needs but that was otherwise private: net-name→subgraphs map, global/local
+label caches, resolved subgraph name, driver display names, pin type / power /
+name / number / visibility / stacked test, parent-symbol ref / value / power /
+multiunit, label text, item kind / uuid / position, connection name / bus /
+members / full-local-name, bus-entry connected bus, subgraph driver priority,
+connected-items-empty, `screen_of_sheet_pub`, `pin_on_sheet_pub`. One
+previously-unused new accessor, `pins_are_stacked`, mirrors `SCH_PIN::IsStacked`
+(no pin-number comparison; type-compat via passive/NIC). No existing
+`kicad-sch-conn` behaviour changed; its tests stay green.
+
+## Semantic deviations / known gaps
+
+1. **Net chains (master-only)**: the cross-net pin-to-pin phase and the
+   power-net-chain driver suppression in `TestPinToPin` are not ported because
+   `kicad-sch-conn` does not model net chains. The qa
+   `test_erc_net_chain_pin_to_pin.cpp` cases (which call
+   `CreateNetChainFromPotential`) are therefore not ported.
+2. **Dynamic power symbols**: `ERC_dynamic_power_symbol_test` (qa
+   `ERCHierarchicalSchematics`, expected 2) over-reports — master's dynamic
+   power-symbol subgraph generation / driver resolution differs from what
+   `kicad-sch-conn` models. This sub-case is excluded from the ported qa test.
+3. **Bus-member hierarchical-label crediting**: `issue24449/BusHierLabels`
+   (expected 0) and the cross-instance sibling crediting in `ercCheckLabels`
+   are approximated; we over-report `label_dangling` there. The
+   `issue19646` case (expected 5 `label_dangling`) does pass — it is the
+   bus-member-local-pins path, which is ported.
+4. **Marker attribution order**: for `multiple_net_names` (driver conflict),
+   `different_unit_net` and `unconnected_wire_endpoint`, which item/endpoint
+   gets the marker depends on item-iteration order (documented in
+   `kicad-sch-conn` COVERAGE.md). Counts are stable; the oracle compares these
+   by per-sheet count.
+5. **Text variables**: `${VAR}` expansion is not modeled, so
+   `unresolved_variable`, `undefined_netclass`, `field_name_whitespace` and the
+   variable-resolved label/value comparisons are deferred.
+6. **Schematic internal units**: `kicad-sch` stores coordinates in schematic
+   IU (100 nm). The off-grid check uses the 50-mil connection grid expressed in
+   IU (`50 * 254`). Report positions divide IU by `pcbIUScale.IU_PER_MM` (1e6),
+   matching the C++ report writer's use of `pcbIUScale`.
+
+## Verification
+
+### Ported qa tests (`tests/qa_erc.rs`, 17 tests, all green)
+
+| C++ qa test | Fixture(s) | Asserted |
+| --- | --- | --- |
+| `test_erc_four_way.cpp` | `issue17870` | 6 four-way junctions |
+| `test_erc_label_multiple_wires.cpp` | `issue18346` | 1 label-multiple-wires |
+| `test_erc_unconnected_wire_endpoints.cpp` | `erc_wire_endpoints` | 4 |
+| `test_erc_wire_bus_entry.cpp` | `unconnected_bus_entry_qa` | 8 |
+| `test_erc_no_connect.cpp` | `NoConnectOnPin/OnLine/WithLabel/WithGlobalLabel/WithHierarchicalLabel`, `NoConnectPinsConnectedByLine/ByLabel`, `issue24201`, `issue24201_label` | 0/0/1/1/3/1/1/0/1 |
+| `test_erc_label_not_connected.cpp` | `erc_pin_not_connected_basic`, `issue7203`, `issue11926`, `issue10430`, `erc_directive_label_not_connected`, `issue23346` | 2/4/2/8/1/1 (`issue24449` excluded, see gap 3) |
+| `test_erc_hierarchical_schematics.cpp` | `issue10926_1`, `issue12814` | 3/0 (`ERC_dynamic_power_symbol_test` excluded, see gap 2) |
+| `test_erc_stacking_pins.cpp` | `issue6588` | 3 |
+| `test_erc_multiple_pin_to_pin.cpp` | `erc_multiple_pin_to_pin` | 2 |
+| `test_erc_label_names.cpp` | `issue16897`, `same_local_global_label`, `same_local_global_power` | 3 similar / 1 / (2 power, 0 label) |
+| `test_erc_global_labels.cpp` | `issue13212`, `erc_label_test` | 3 / 7 |
+| `test_erc_ground_pins.cpp` | `ground_pin_test_{error,ok,mixed,no_ground_net}` | 1/0/1/0 |
+| `test_erc_shared_pin_multiunit.cpp` | `issue1768/issue1768` | > 0 different-unit-net |
+| `test_erc_bus_member_label_local_pins.cpp` | `issue19646/issue19646` | 5 label-not-connected |
+| `test_erc_power_pin_marker_location.cpp` | `issue24328/issue24328` | ≥1 power-pin-not-driven, each marker on a power-input pin |
+
+Not ported: `test_erc_net_chain_pin_to_pin.cpp` (net chains, gap 1),
+`test_erc_lib_symbol_mismatch.cpp` (lib tables), `test_erc_rule_area.cpp`
+(rule areas), `test_erc_marker_deduplication.cpp` (GUI marker provider; the
+underlying `pin_not_connected`/`isolated_pin_label` checks are validated by the
+oracle on `netlists/multinetclasses`). The netlist-dedup logic-only cases of
+`test_erc_shared_pin_multiunit.cpp` (`Issue1768_NetlistPreferUserNet*`) belong
+to the netlist crate.
+
+### Oracle (`tests/oracle.rs`, 1 test, green — 26 fixtures compared)
+
+For 26 schematics 9.0.2 can load, the violation multiset
+`(settings_key, sheet_path, x, y)` is compared against
+`kicad-cli sch erc --format json --severity-all`. Deferred checks and
+master-added checks 9.0.2 lacks are filtered from both sides; positionally
+unstable checks (`unconnected_wire_endpoint`, `multiple_net_names`,
+`endpoint_off_grid`, `different_unit_net`) are compared by per-sheet count;
+shared-screen attribution checks (`label_dangling`, `single_global_label`) are
+compared ignoring the sheet path. Zero non-whitelisted differences.
+
+9.0.2-vs-master normalizations / whitelist (each justified in the test):
+
+- `global_label_dangling` (9.0.2) → `label_dangling` (master `ercCheckLabels`).
+- `isolated_pin_label` (master `LABEL_SINGLE_PIN`) ↔ `label_dangling` (9.0.2 had
+  no separate single-pin code).
+- Master-only checks 9.0.2 lacks, filtered both sides: `four_way_junction`,
+  `ground_pin_not_ground`, `stacked_pin_name`, `same_local_global_power`,
+  `duplicate_pins`, `single_global_label`, the root-hierarchical-label
+  `pin_not_connected`. Each is independently validated by a ported qa test.
+- `issue16897` `same_local_global_label`: master flags a global power pin whose
+  value equals a same-net local label; 9.0.2 does not (whitelisted).
+- `issue19646` `label_dangling`: master's bus-member-local-pins rule (qa = 5);
+  9.0.2 = 0 (whitelisted).
+
+Corpus (26 compared): the no-connect family, `erc_pin_not_connected_basic`,
+`issue7203/11926/10430`, `erc_directive_label_not_connected`,
+`erc_multiple_pin_to_pin`, `erc_wire_endpoints`, `unconnected_bus_entry_qa`,
+`issue6588`, `issue9367`, `issue16897`, `issue17870`, `issue18346`,
+`NoConnectOnLineWithHierarchicalLabel`, and the hierarchical designs
+`issue10926_1`, `issue12814`, `issue13212`, `issue19646`, `issue1768`,
+`issue22854/test`. (Newer-format fixtures 9.0.2 cannot load —
+`erc_label_test`, `same_local_global_*`, `ground_pin_test_*` — are skipped by
+the oracle and covered by the qa tests instead.)

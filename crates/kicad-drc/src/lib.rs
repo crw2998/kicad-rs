@@ -29,6 +29,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod board_adapter;
 pub mod drc_item;
 pub mod drc_rule;
 pub mod drc_rule_condition;
@@ -37,6 +38,7 @@ pub mod drc_rules_lexer;
 pub mod engine;
 pub mod item;
 pub mod pcbexpr;
+pub mod providers;
 pub mod report;
 pub mod test_provider;
 

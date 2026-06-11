@@ -514,6 +514,88 @@ impl DrcEngine {
         let a_is_non_copper = a.map(|i| !i.is_on_copper_layer()).unwrap_or(false);
         let b_is_non_copper = b.map(|i| !i.is_on_copper_layer()).unwrap_or(false);
 
+        // Net ties zero out the clearance between a net-tie footprint's
+        // items and the nets they legitimately tie (`drc_engine.cpp`, "Handle
+        // Footprint net ties").
+        if constraint_type == DrcConstraintType::Clearance
+            && !a_is_non_copper
+            && !b_is_non_copper
+        {
+            let a_conn = a.map(|i| i.is_connected).unwrap_or(false);
+            let b_conn = b.map(|i| i.is_connected).unwrap_or(false);
+            let same_fp = match (a, b) {
+                (Some(a), Some(b)) => {
+                    a.parent_footprint_uuid.is_some()
+                        && a.parent_footprint_uuid == b.parent_footprint_uuid
+                }
+                _ => false,
+            };
+
+            if (a_conn != b_conn) || same_fp {
+                for (child, alt) in [(a, b), (b, a)] {
+                    let (Some(child), Some(alt)) = (child, alt) else { continue };
+                    if child.parent_footprint_uuid.is_none() || !alt.is_connected {
+                        continue;
+                    }
+                    if let (Some(nets), Some(alt_net)) =
+                        (&child.net_tie_allowed_nets, alt.net_code)
+                    {
+                        if nets.contains(&alt_net) {
+                            constraint.name = "net tie".to_string();
+                            constraint.value.set_min(0);
+                            return constraint;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Local overrides take precedence over everything *except* board
+        // minimum clearance.
+        if matches!(
+            constraint_type,
+            DrcConstraintType::Clearance | DrcConstraintType::HoleClearance
+        ) {
+            let override_a = a
+                .filter(|_| !b_is_non_copper)
+                .and_then(|i| i.clearance_override.map(|v| (v, i.clearance_override_source.clone())));
+            let override_b = b
+                .filter(|_| !a_is_non_copper)
+                .and_then(|i| i.clearance_override.map(|v| (v, i.clearance_override_source.clone())));
+
+            if override_a.is_some() || override_b.is_some() {
+                let mut override_val = 0;
+                let mut msg = String::new();
+
+                if let Some((v, src)) = override_a {
+                    override_val = v;
+                    msg = src;
+                }
+                if let Some((v, src)) = override_b {
+                    if v > override_val {
+                        override_val = v;
+                        msg = src;
+                    }
+                }
+
+                if override_val != 0 {
+                    if constraint_type == DrcConstraintType::Clearance {
+                        if override_val < self.min_clearance {
+                            override_val = self.min_clearance;
+                            msg = "board minimum".to_string();
+                        }
+                    } else if override_val < self.hole_clearance {
+                        override_val = self.hole_clearance;
+                        msg = "board minimum hole".to_string();
+                    }
+
+                    constraint.name = msg;
+                    constraint.value.set_min(override_val);
+                    return constraint;
+                }
+            }
+        }
+
         let Some(entries) = self.constraint_map.get(&constraint_type) else {
             return constraint;
         };
@@ -528,6 +610,49 @@ impl DrcEngine {
                 a_is_non_copper,
                 b_is_non_copper,
             );
+        }
+
+        // Explicit (non-implicit) winning rules are returned as-is.
+        if let Some(idx) = constraint.parent_rule {
+            if !self.rules[idx].is_implicit() {
+                return constraint;
+            }
+        }
+
+        // "Unfortunately implicit rules don't work for local clearances (such
+        // as zones) because they have to be max'ed with netclass values":
+        // the C++ post-pass for CLEARANCE_CONSTRAINT (drc_engine.cpp:1932).
+        if constraint_type == DrcConstraintType::Clearance {
+            let global = constraint.value.min();
+            let mut clearance = global;
+
+            for item in [a, b].into_iter().flatten() {
+                if let Some(local) = item.local_clearance {
+                    if local > clearance {
+                        clearance = local;
+                        constraint.parent_rule = None;
+                        constraint.name = item.local_clearance_source.to_string();
+                        constraint.value.set_min(clearance);
+                    }
+                }
+            }
+
+            if !a_is_non_copper && !b_is_non_copper && clearance < self.min_clearance {
+                constraint.parent_rule = None;
+                constraint.name = "board minimum".to_string();
+                constraint.value.set_min(self.min_clearance);
+            }
+
+            return constraint;
+        }
+
+        // DIFF_PAIR_GAP is clamped to the board minimum clearance too.
+        if constraint_type == DrcConstraintType::DiffPairGap
+            && constraint.value.min() < self.min_clearance
+        {
+            constraint.parent_rule = None;
+            constraint.name = "board minimum".to_string();
+            constraint.value.set_min(self.min_clearance);
         }
 
         constraint
@@ -659,8 +784,11 @@ fn disallow_mask(item: &DrcItem) -> i32 {
     use crate::drc_rule::*;
     use crate::item::{KicadT, ViaKind};
 
-    if item.has_hole && item.effective_type() != Some(KicadT::Pad) {
-        // HOLE_PROXY items.
+    // NOTE(kicad parity): the HOLE_PROXY flag is modeled as the explicit
+    // `is_hole_proxy` field on the snapshot (the C++ flips a flag on the live
+    // item); a hole-proxy snapshot masks to DRC_DISALLOW_HOLES regardless of
+    // the underlying item type.
+    if item.is_hole_proxy {
         return DRC_DISALLOW_HOLES;
     }
 

@@ -40,29 +40,36 @@ use crate::item::{DrcItem, KicadT};
 /// functions return their documented conservative defaults.
 pub trait GeometryProvider {
     /// `intersectsArea` / `insideArea` (`'x'` is a zone name or UUID, or A/B).
-    fn intersects_area(&self, _item_index: usize, _arg: &str) -> bool {
+    /// `item` is the receiver's [`DrcItem`] snapshot (its `uuid` identifies
+    /// the board item; `layer` carries the evaluation layer).
+    fn intersects_area(&self, _item: Option<&DrcItem>, _arg: &str) -> bool {
         false
     }
     /// `enclosedByArea`.
-    fn enclosed_by_area(&self, _item_index: usize, _arg: &str) -> bool {
+    fn enclosed_by_area(&self, _item: Option<&DrcItem>, _arg: &str) -> bool {
         false
     }
     /// `intersectsCourtyard` (and the front/back variants distinguished by
     /// `side`: `None` = either, `Some(true)` = front, `Some(false)` = back).
-    fn intersects_courtyard(&self, _item_index: usize, _arg: &str, _side: Option<bool>) -> bool {
+    fn intersects_courtyard(
+        &self,
+        _item: Option<&DrcItem>,
+        _arg: &str,
+        _side: Option<bool>,
+    ) -> bool {
         false
     }
     /// `memberOfGroup` / `memberOf`.
-    fn member_of_group(&self, _item_index: usize, _arg: &str) -> bool {
+    fn member_of_group(&self, _item: Option<&DrcItem>, _arg: &str) -> bool {
         false
     }
     /// `getField` — returns the field text (empty if unknown).
-    fn get_field(&self, _item_index: usize, _field: &str) -> String {
+    fn get_field(&self, _item: Option<&DrcItem>, _field: &str) -> String {
         String::new()
     }
     /// `fromTo` — whether the item is on the given from/to path.
     #[allow(clippy::wrong_self_convention)]
-    fn from_to(&self, _item_index: usize, _from: &str, _to: &str) -> bool {
+    fn from_to(&self, _item: Option<&DrcItem>, _from: &str, _to: &str) -> bool {
         false
     }
 }
@@ -660,8 +667,7 @@ fn intersects_area(ctx: &mut Context, vref: Option<&dyn VarRef>) {
     }
 
     let result = get_pcb_ctx(ctx)
-        .and_then(|c| c.geometry.clone().map(|g| (g, idx, arg.clone())))
-        .map(|(g, i, a)| g.intersects_area(i, &a))
+        .and_then(|c| c.geometry.clone().map(|g| g.intersects_area(c.item(idx), &arg)))
         .unwrap_or(false);
     push_bool(ctx, result);
 }
@@ -677,8 +683,7 @@ fn enclosed_by_area(ctx: &mut Context, vref: Option<&dyn VarRef>) {
     }
 
     let result = get_pcb_ctx(ctx)
-        .and_then(|c| c.geometry.clone().map(|g| (g, idx, arg.clone())))
-        .map(|(g, i, a)| g.enclosed_by_area(i, &a))
+        .and_then(|c| c.geometry.clone().map(|g| g.enclosed_by_area(c.item(idx), &arg)))
         .unwrap_or(false);
     push_bool(ctx, result);
 }
@@ -696,8 +701,9 @@ fn intersects_courtyard(ctx: &mut Context, vref: Option<&dyn VarRef>, side: Opti
     }
 
     let result = get_pcb_ctx(ctx)
-        .and_then(|c| c.geometry.clone().map(|g| (g, idx, arg.clone())))
-        .map(|(g, i, a)| g.intersects_courtyard(i, &a, side))
+        .and_then(|c| {
+            c.geometry.clone().map(|g| g.intersects_courtyard(c.item(idx), &arg, side))
+        })
         .unwrap_or(false);
     push_bool(ctx, result);
 }
@@ -713,8 +719,7 @@ fn member_of_group(ctx: &mut Context, vref: Option<&dyn VarRef>) {
     }
 
     let result = get_pcb_ctx(ctx)
-        .and_then(|c| c.geometry.clone().map(|g| (g, idx, arg.clone())))
-        .map(|(g, i, a)| g.member_of_group(i, &a))
+        .and_then(|c| c.geometry.clone().map(|g| g.member_of_group(c.item(idx), &arg)))
         .unwrap_or(false);
     push_bool(ctx, result);
 }
@@ -724,8 +729,7 @@ fn get_field(ctx: &mut Context, vref: Option<&dyn VarRef>) {
     let idx = receiver_index(vref);
 
     let result = get_pcb_ctx(ctx)
-        .and_then(|c| c.geometry.clone().map(|g| (g, idx, arg.clone())))
-        .map(|(g, i, a)| g.get_field(i, &a))
+        .and_then(|c| c.geometry.clone().map(|g| g.get_field(c.item(idx), &arg)))
         .unwrap_or_default();
     ctx.push(Value::string(result));
 }
@@ -737,8 +741,7 @@ fn from_to(ctx: &mut Context, vref: Option<&dyn VarRef>) {
     let idx = receiver_index(vref);
 
     let result = get_pcb_ctx(ctx)
-        .and_then(|c| c.geometry.clone().map(|g| (g, idx, from.clone(), to.clone())))
-        .map(|(g, i, f, t)| g.from_to(i, &f, &t))
+        .and_then(|c| c.geometry.clone().map(|g| g.from_to(c.item(idx), &from, &to)))
         .unwrap_or(false);
     push_bool(ctx, result);
 }
