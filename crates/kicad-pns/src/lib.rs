@@ -74,7 +74,9 @@
 pub mod direction45;
 pub mod pns_algo_base;
 pub mod pns_arc;
+pub mod pns_board_iface;
 pub mod pns_diff_pair;
+pub mod pns_dragger;
 pub mod pns_hole;
 pub mod pns_index;
 pub mod pns_item;
@@ -131,6 +133,7 @@ pub use pns_node::{
     Obstacle, Obstacles, QueryHead, RuleResolver, World,
 };
 pub use pns_helpers::{get_snapped_start_point, PickedStartItem};
+pub use pns_dragger::Dragger;
 pub use pns_line_placer::LinePlacer;
 pub use pns_logger::{
     format_event_as_json, format_log_file_as_json, format_sizes_as_json, vector_from_json,

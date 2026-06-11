@@ -8,8 +8,13 @@ repository.workspace = true
 [dependencies]
 kicad-math = { workspace = true }
 kicad-core = { workspace = true }
+kicad-pcb = { workspace = true }
+kicad-drc = { workspace = true }
+kicad-connectivity = { workspace = true }
 rstar = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+kicad-pcb = { workspace = true }
+kicad-drc = { workspace = true }

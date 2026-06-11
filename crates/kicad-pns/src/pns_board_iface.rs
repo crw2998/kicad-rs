@@ -1,0 +1,972 @@
+//! Ported from `pcbnew/router/pns_kicad_iface.cpp` — the **headless** board
+//! adapter: the parts of `PNS_KICAD_IFACE_BASE` / `PNS_PCBNEW_RULE_RESOLVER`
+//! that have no GUI/view dependency.
+//!
+//! Three pieces, mirroring the C++:
+//!
+//! * [`BoardWorld`] — `SyncWorld`: walks a [`kicad_pcb::Board`] and populates a
+//!   [`World`] with `SOLID`/`SEGMENT`/`ARC`/`VIA` items (`syncPad`/`syncTrack`/
+//!   `syncArc`/`syncVia`) and rule-area keepout solids (`syncZone`). It records
+//!   the PNS-item ↔ board-item mapping the resolver needs.
+//! * [`BoardRuleResolver`] — `PNS_PCBNEW_RULE_RESOLVER`: implements
+//!   [`RuleResolver`] on top of kicad-drc's `DrcEngine`
+//!   (`Clearance`/`QueryConstraint`/`DpCoupledNet`/`NetName`) with the same
+//!   clearance aggregation + cache as C++.
+//! * [`BoardIface`] — `PNS_KICAD_IFACE_BASE`: the layer/net mapping half of
+//!   [`BoardRouterIface`]. Plus [`commit_routing`] — `CommitRouting`.
+//!
+//! ## Layer mapping (`GetPNSLayerFromBoardLayer`, C++ lines 3018-3045)
+//!
+//! Board copper layer ids are `F_Cu = 0`, `B_Cu = 2`, `In{n}_Cu = (n+1)*2`.
+//! PNS layers are a dense `0..copper_layer_count`:
+//! `F_Cu -> 0`, `B_Cu -> copper_layer_count-1`, `In{n}_Cu -> board_layer/2-1`;
+//! inverse: `0 -> F_Cu`, `last -> B_Cu`, `k -> (k+1)*2`.
+//!
+//! ## Deviations (`NOTE(kicad parity)` in code)
+//!
+//! * Text/dimension/graphic-shape sync is not ported — the regression fixtures
+//!   are copper-routing cases. Board-edge solids from `Edge.Cuts` are out of
+//!   scope (`walk_drag_seg_against_board_edge` documented as gapped).
+//! * `Clearance`/`QueryConstraint` delegate to `DrcEngine::eval_rules`; the
+//!   same-net / free-pad short-circuit, hole/copper double query and
+//!   clearance-epsilon are ported exactly. Physical/edge variants resolve to
+//!   "no extra constraint" headless.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use kicad_math::{OwnedShape, Seg, ShapeArc, ShapeSegment, ShapeSimple, Vector2I};
+
+use kicad_connectivity::effective_shape::{pad_effective_shape, pad_shape_pos};
+use kicad_drc::board_adapter::PreparedDrc;
+use kicad_drc::drc_rule::DrcConstraintType;
+use kicad_drc::engine::match_dp_suffix;
+use kicad_drc::item::{DrcItem, KicadT, PadKind, ViaKind};
+
+use kicad_pcb::board::{Board, TrackItem};
+use kicad_pcb::layer_ids::PcbLayerId;
+use kicad_pcb::lset::Lset;
+use kicad_pcb::pad::Pad;
+use kicad_pcb::padstack::{PadAttrib, PadstackMode};
+use kicad_pcb::pcb_track::{PcbArc, PcbTrack, PcbVia};
+use kicad_pcb::zone::Zone;
+
+use crate::pns_arc::Arc as PnsArc;
+use crate::pns_hole::Hole;
+use crate::pns_item::{BoardItemRef, ItemId, ItemView, NetHandle, PnsShape, MK_LOCKED};
+use crate::pns_layerset::LayerRange;
+use crate::pns_node::{Constraint, ConstraintType, NodeId, RuleResolver, World};
+use crate::pns_router::BoardRouterIface;
+use crate::pns_segment::Segment;
+use crate::pns_sizes_settings::SizesSettings;
+use crate::pns_solid::Solid;
+use crate::pns_via::{StackMode, UnconnectedLayerMode, Via, ViaType};
+
+const F_CU: i32 = PcbLayerId::FCu as i32; // 0
+const B_CU: i32 = PcbLayerId::BCu as i32; // 2
+
+/// A snapshot of the per-board-item data the resolver needs to build a
+/// [`DrcItem`] for a PNS item.
+#[derive(Clone)]
+pub struct BoardItemRecord {
+    pub drc: DrcItem,
+    pub net_code: i32,
+    pub uuid: String,
+}
+
+/// `PNS::NET_HANDLE` encoding: `net_code + 1` so genuine net code 0
+/// (unconnected) maps to `None` while routed nets get a non-null handle.
+fn net_handle_for(net_code: i32) -> Option<NetHandle> {
+    if net_code <= 0 {
+        None
+    } else {
+        Some(NetHandle((net_code as u64) + 1))
+    }
+}
+
+fn net_code_of_handle(h: Option<NetHandle>) -> i32 {
+    match h {
+        Some(NetHandle(v)) if v != 0 => (v - 1) as i32,
+        _ => -1,
+    }
+}
+
+/// The synced world plus the board-item bookkeeping the resolver consumes.
+pub struct BoardWorld {
+    pub world: World,
+    pub records: Rc<HashMap<u64, BoardItemRecord>>,
+    pub net_names: Rc<HashMap<i32, String>>,
+    pub copper_layer_count: i32,
+    pub synced_ids: Vec<ItemId>,
+    /// Board KIID string -> the (first) arena id synced for it. Used by the
+    /// replay harness to resolve `FindItemByParent(uuid)`.
+    pub uuid_to_item: HashMap<String, ItemId>,
+}
+
+/// `GetPNSLayerFromBoardLayer` (C++ pns_kicad_iface.cpp:3033).
+pub fn pns_layer_from_board_layer(board_layer: i32, copper_layer_count: i32) -> i32 {
+    if board_layer < 0 {
+        return -1;
+    }
+    if board_layer == F_CU {
+        return 0;
+    }
+    if board_layer == B_CU {
+        return copper_layer_count - 1;
+    }
+    (board_layer / 2) - 1
+}
+
+/// `GetBoardLayerFromPNSLayer` (C++ pns_kicad_iface.cpp:3018).
+pub fn board_layer_from_pns_layer(pns_layer: i32, copper_layer_count: i32) -> i32 {
+    if pns_layer < 0 || pns_layer >= copper_layer_count {
+        return PcbLayerId::UndefinedLayer as i32;
+    }
+    if pns_layer == 0 {
+        return F_CU;
+    }
+    if pns_layer == copper_layer_count - 1 {
+        return B_CU;
+    }
+    (pns_layer + 1) * 2
+}
+
+fn layers_from_board(start: i32, end: i32, ccount: i32) -> LayerRange {
+    LayerRange::new(
+        pns_layer_from_board_layer(start, ccount),
+        pns_layer_from_board_layer(end, ccount),
+    )
+}
+
+fn pad_copper_layers(pad: &Pad) -> Vec<PcbLayerId> {
+    pad.padstack.layer_set.iter().filter(|l| l.is_copper()).collect()
+}
+
+impl BoardWorld {
+    /// `ROUTER::SyncWorld` — build a fresh `World` from the board with the given
+    /// resolver already installed.
+    pub fn sync(board: &Board, resolver: Rc<dyn RuleResolver>) -> BoardWorld {
+        let ccount = board.copper_layer_count();
+        let mut world = World::new();
+        world.set_rule_resolver(resolver);
+        let root = world.root();
+
+        let mut records: HashMap<u64, BoardItemRecord> = HashMap::new();
+        let mut net_names: HashMap<i32, String> = HashMap::new();
+        for net in board.net_info.iter() {
+            net_names.insert(net.net_code, net.net_name.clone());
+        }
+
+        let mut synced_ids = Vec::new();
+        let mut next_key: u64 = 1;
+
+        for zone in &board.zones {
+            sync_zone(&mut world, root, zone, ccount, &mut next_key, &mut records, &mut synced_ids);
+        }
+
+        for fp in &board.footprints {
+            for pad in &fp.pads {
+                sync_pad(&mut world, root, pad, ccount, &mut next_key, &mut records, &mut synced_ids);
+            }
+            for zone in &fp.zones {
+                sync_zone(&mut world, root, zone, ccount, &mut next_key, &mut records, &mut synced_ids);
+            }
+        }
+
+        for item in &board.tracks {
+            match item {
+                TrackItem::Track(t) => {
+                    sync_track(&mut world, root, t, ccount, &mut next_key, &mut records, &mut synced_ids)
+                }
+                TrackItem::Arc(a) => {
+                    sync_arc(&mut world, root, a, ccount, &mut next_key, &mut records, &mut synced_ids)
+                }
+                TrackItem::Via(v) => {
+                    sync_via(&mut world, root, v, ccount, &mut next_key, &mut records, &mut synced_ids)
+                }
+            }
+        }
+
+        // Build the UUID -> arena id map (first item synced for each board
+        // KIID; matches the C++ FindItemByParent lookup target).
+        let mut uuid_to_item: HashMap<String, ItemId> = HashMap::new();
+        for &id in &synced_ids {
+            let view = world.arena().view(id);
+            if let Some(p) = view.base().parent {
+                if let Some(rec) = records.get(&p.id) {
+                    uuid_to_item.entry(rec.uuid.clone()).or_insert(id);
+                }
+            }
+        }
+
+        BoardWorld {
+            world,
+            records: Rc::new(records),
+            net_names: Rc::new(net_names),
+            copper_layer_count: ccount,
+            synced_ids,
+            uuid_to_item,
+        }
+    }
+}
+
+fn make_board_ref(key: u64) -> BoardItemRef {
+    BoardItemRef { id: key, on_edge_cuts: false }
+}
+
+fn alloc_record(
+    next_key: &mut u64,
+    records: &mut HashMap<u64, BoardItemRecord>,
+    drc: DrcItem,
+    net_code: i32,
+    uuid: String,
+) -> u64 {
+    let key = *next_key;
+    *next_key += 1;
+    records.insert(key, BoardItemRecord { drc, net_code, uuid });
+    key
+}
+
+/// `syncTrack`.
+fn sync_track(
+    world: &mut World,
+    root: NodeId,
+    track: &PcbTrack,
+    ccount: i32,
+    next_key: &mut u64,
+    records: &mut HashMap<u64, BoardItemRecord>,
+    synced_ids: &mut Vec<ItemId>,
+) {
+    if track.start == track.end {
+        return;
+    }
+    let net_code = track.connected.net_code;
+    let mut seg = Segment::new(Seg::new(track.start, track.end), net_handle_for(net_code));
+    seg.set_width(track.width);
+    seg.base.set_layer(pns_layer_from_board_layer(track.item.layer as i32, ccount));
+    if track.item.is_locked {
+        seg.base.marker |= MK_LOCKED;
+    }
+    let key = alloc_record(next_key, records, drc_for_track(track), net_code, track.item.uuid.as_string());
+    seg.base.set_parent(Some(make_board_ref(key)));
+    if let Some(id) = world.add_segment(root, seg, true) {
+        synced_ids.push(id);
+    }
+}
+
+/// `syncArc`.
+fn sync_arc(
+    world: &mut World,
+    root: NodeId,
+    arc: &PcbArc,
+    ccount: i32,
+    next_key: &mut u64,
+    records: &mut HashMap<u64, BoardItemRecord>,
+    synced_ids: &mut Vec<ItemId>,
+) {
+    let net_code = arc.track.connected.net_code;
+    let shape = ShapeArc::from_three_points(arc.track.start, arc.mid, arc.track.end, arc.track.width);
+    let mut a = PnsArc::new(shape, net_handle_for(net_code));
+    a.base.set_layer(pns_layer_from_board_layer(arc.track.item.layer as i32, ccount));
+    if arc.track.item.is_locked {
+        a.base.marker |= MK_LOCKED;
+    }
+    let key = alloc_record(next_key, records, drc_for_track(&arc.track), net_code, arc.track.item.uuid.as_string());
+    a.base.set_parent(Some(make_board_ref(key)));
+    if let Some(id) = world.add_arc(root, a, true) {
+        synced_ids.push(id);
+    }
+}
+
+/// `syncVia`.
+fn sync_via(
+    world: &mut World,
+    root: NodeId,
+    via: &PcbVia,
+    ccount: i32,
+    next_key: &mut u64,
+    records: &mut HashMap<u64, BoardItemRecord>,
+    synced_ids: &mut Vec<ItemId>,
+) {
+    let net_code = via.track.connected.net_code;
+    let (top, bottom) = via.layer_pair();
+    let top = top.map(|l| l as i32).unwrap_or(F_CU);
+    let bottom = bottom.map(|l| l as i32).unwrap_or(B_CU);
+    let drill = via.drill_value().unwrap_or(0);
+
+    let mut v = Via::new(
+        via.track.start,
+        layers_from_board(top, bottom, ccount),
+        0,
+        drill,
+        net_handle_for(net_code),
+        pcb_via_type(via),
+    );
+    v.set_unconnected_layer_mode(pcb_unconnected_mode(via));
+
+    match via.padstack.mode {
+        PadstackMode::Normal => {
+            v.set_diameter(0, via.width(PcbLayerId::FCu));
+        }
+        PadstackMode::FrontInnerBack => {
+            if matches!(pcb_via_type(via), ViaType::Blind | ViaType::Buried) {
+                v.set_diameter(0, via.width(PcbLayerId::In1Cu));
+            } else {
+                v.set_stack_mode(StackMode::FrontInnerBack);
+                for layer in via.padstack.unique_layers() {
+                    v.set_diameter(pns_layer_from_board_layer(layer as i32, ccount), via.width(layer));
+                }
+            }
+        }
+        PadstackMode::Custom => {
+            v.set_stack_mode(StackMode::FrontInnerBack);
+            for layer in via.padstack.unique_layers() {
+                v.set_diameter(pns_layer_from_board_layer(layer as i32, ccount), via.width(layer));
+            }
+        }
+    }
+
+    let key = alloc_record(next_key, records, drc_for_via(via, ccount), net_code, via.track.item.uuid.as_string());
+    v.base.set_parent(Some(make_board_ref(key)));
+    let id = world.add_via(root, v);
+    synced_ids.push(id);
+}
+
+/// `syncPad`.
+fn sync_pad(
+    world: &mut World,
+    root: NodeId,
+    pad: &Pad,
+    ccount: i32,
+    next_key: &mut u64,
+    records: &mut HashMap<u64, BoardItemRecord>,
+    synced_ids: &mut Vec<ItemId>,
+) {
+    let drill = pad.padstack.drill.size.x;
+    let cu_layers = pad_copper_layers(pad);
+
+    if cu_layers.is_empty() && drill == 0 {
+        return;
+    }
+
+    let routable = !matches!(pad.attribute, PadAttrib::Npth);
+    match pad.attribute {
+        PadAttrib::Pth | PadAttrib::Npth => {}
+        PadAttrib::Conn | PadAttrib::Smd => {
+            if cu_layers.is_empty() {
+                return;
+            }
+        }
+    }
+
+    let net_code = pad.connected.net_code;
+    let net = net_handle_for(net_code);
+    let key = alloc_record(next_key, records, drc_for_pad(pad), net_code, pad.item.uuid.as_string());
+
+    let through = matches!(pad.attribute, PadAttrib::Pth | PadAttrib::Npth);
+    let span_layers = LayerRange::new(0, ccount - 1);
+
+    for &layer in &cu_layers {
+        let eff = pad_effective_shape(pad, layer);
+        let shapes = eff.shapes();
+        if shapes.is_empty() {
+            continue;
+        }
+
+        let mut solid = Solid::new();
+        solid.base.routable = routable;
+        solid.base.net = net;
+        if pad.padstack.mode == PadstackMode::Custom {
+            solid.base.set_layer(pns_layer_from_board_layer(layer as i32, ccount));
+        } else if through {
+            solid.base.layers = span_layers;
+        } else {
+            solid.base.set_layer(pns_layer_from_board_layer(layer as i32, ccount));
+        }
+        solid.orientation = pad.padstack.orientation;
+        if pad.length_pad_to_die != 0 {
+            solid.pad_to_die = pad.length_pad_to_die;
+        }
+        solid.set_pos(pad_shape_pos(pad, layer));
+
+        if shapes.len() == 1 {
+            solid.set_shape(PnsShape::Primitive(shapes[0].clone()));
+        } else {
+            solid.set_shape(PnsShape::Compound(eff.to_compound()));
+        }
+
+        if drill > 0 {
+            if let Some(h) = make_pad_hole(pad, ccount) {
+                solid.set_hole(h);
+            }
+        }
+
+        solid.base.set_parent(Some(make_board_ref(key)));
+        let id = world.add_solid(root, solid);
+        synced_ids.push(id);
+
+        // Non-custom through pads emit a single full-span SOLID, matching the
+        // C++ "one SOLID per pad" for normal/FIB padstacks.
+        if through && pad.padstack.mode != PadstackMode::Custom {
+            break;
+        }
+    }
+}
+
+fn make_pad_hole(pad: &Pad, ccount: i32) -> Option<Hole> {
+    let d = pad.padstack.drill.size;
+    if d.x <= 0 {
+        return None;
+    }
+    let layers = LayerRange::new(0, ccount - 1);
+    if d.x == d.y || d.y <= 0 {
+        Some(Hole::make_circular_hole(pad.pos, d.x / 2, layers))
+    } else {
+        let half = d.x.min(d.y) / 2;
+        let (a, b) = if d.x > d.y {
+            (
+                Vector2I::new(pad.pos.x - (d.x - d.y) / 2, pad.pos.y),
+                Vector2I::new(pad.pos.x + (d.x - d.y) / 2, pad.pos.y),
+            )
+        } else {
+            (
+                Vector2I::new(pad.pos.x, pad.pos.y - (d.y - d.x) / 2),
+                Vector2I::new(pad.pos.x, pad.pos.y + (d.y - d.x) / 2),
+            )
+        };
+        let seg = ShapeSegment::from_seg(Seg::new(a, b), half * 2);
+        let mut h = Hole::new(PnsShape::Primitive(OwnedShape::Segment(seg)));
+        h.base.layers = layers;
+        Some(h)
+    }
+}
+
+/// `syncZone` — only rule-area keepouts blocking copper become obstacles.
+fn sync_zone(
+    world: &mut World,
+    root: NodeId,
+    zone: &Zone,
+    ccount: i32,
+    next_key: &mut u64,
+    records: &mut HashMap<u64, BoardItemRecord>,
+    synced_ids: &mut Vec<ItemId>,
+) {
+    if !zone.is_rule_area {
+        return;
+    }
+    if !zone.do_not_allow_tracks && !zone.do_not_allow_vias && !zone.do_not_allow_pads {
+        return;
+    }
+    let cu_layers: Vec<PcbLayerId> = zone.layer_set.iter().filter(|l| l.is_copper()).collect();
+    if cu_layers.is_empty() {
+        return;
+    }
+
+    let key = alloc_record(next_key, records, drc_for_zone(zone), -1, zone.item.uuid.as_string());
+
+    for outline_idx in 0..zone.poly.outline_count() {
+        let outline = zone.poly.outline(outline_idx);
+        if outline.point_count() < 3 {
+            continue;
+        }
+        let simple = ShapeSimple::from_chain(outline);
+        for &layer in &cu_layers {
+            let mut solid = Solid::new();
+            solid.base.routable = false;
+            solid.base.net = None;
+            solid.base.set_layer(pns_layer_from_board_layer(layer as i32, ccount));
+            solid.set_shape(PnsShape::Primitive(OwnedShape::Simple(simple.clone())));
+            solid.base.set_parent(Some(make_board_ref(key)));
+            let id = world.add_solid(root, solid);
+            synced_ids.push(id);
+        }
+    }
+}
+
+// ---- DrcItem builders ----
+
+fn lset_single(layer: PcbLayerId) -> Lset {
+    let mut s = Lset::new();
+    s.set(layer);
+    s
+}
+
+fn drc_for_track(track: &PcbTrack) -> DrcItem {
+    DrcItem {
+        kicad_type: Some(KicadT::Trace),
+        layer: Some(track.item.layer),
+        layer_set: lset_single(track.item.layer),
+        net_code: Some(track.connected.net_code),
+        width: Some(track.width),
+        is_connected: track.connected.net_code > 0,
+        on_copper_layer: true,
+        ..Default::default()
+    }
+}
+
+fn drc_for_via(via: &PcbVia, ccount: i32) -> DrcItem {
+    let (top, bottom) = via.layer_pair();
+    let mut set = Lset::new();
+    if let (Some(t), Some(b)) = (top, bottom) {
+        for l in kicad_pcb::layer_ids::copper_layer_range(ccount) {
+            let li = l as i32;
+            if li >= (t as i32).min(b as i32) && li <= (t as i32).max(b as i32) {
+                set.set(l);
+            }
+        }
+    }
+    DrcItem {
+        kicad_type: Some(KicadT::Via),
+        layer: top,
+        layer_top: top,
+        layer_bottom: bottom,
+        layer_set: set,
+        net_code: Some(via.track.connected.net_code),
+        via_kind: Some(pcb_via_kind(via)),
+        has_hole: true,
+        is_connected: via.track.connected.net_code > 0,
+        on_copper_layer: true,
+        ..Default::default()
+    }
+}
+
+fn drc_for_pad(pad: &Pad) -> DrcItem {
+    let pad_kind = match pad.attribute {
+        PadAttrib::Pth => PadKind::Pth,
+        PadAttrib::Npth => PadKind::Npth,
+        PadAttrib::Smd => PadKind::Smd,
+        PadAttrib::Conn => PadKind::Conn,
+    };
+    DrcItem {
+        kicad_type: Some(KicadT::Pad),
+        layer: Some(pad.item.layer),
+        layer_set: pad.padstack.layer_set,
+        net_code: Some(pad.connected.net_code),
+        pad_kind: Some(pad_kind),
+        has_hole: pad.padstack.drill.size.x > 0,
+        local_clearance: pad.local_clearance(),
+        is_connected: pad.connected.net_code > 0,
+        on_copper_layer: true,
+        ..Default::default()
+    }
+}
+
+fn drc_for_zone(zone: &Zone) -> DrcItem {
+    DrcItem {
+        kicad_type: Some(KicadT::Zone),
+        layer: Some(zone.item.layer),
+        layer_set: zone.layer_set,
+        net_code: Some(zone.connected.net_code),
+        on_copper_layer: zone.is_on_copper_layer(),
+        ..Default::default()
+    }
+}
+
+fn pcb_via_type(via: &PcbVia) -> ViaType {
+    use kicad_pcb::pcb_track::ViaType as PVT;
+    match via.via_type {
+        PVT::Through => ViaType::Through,
+        PVT::Buried => ViaType::Buried,
+        PVT::Blind => ViaType::Blind,
+        PVT::Microvia => ViaType::MicroVia,
+        _ => ViaType::Through,
+    }
+}
+
+fn pcb_via_kind(via: &PcbVia) -> ViaKind {
+    use kicad_pcb::pcb_track::ViaType as PVT;
+    match via.via_type {
+        PVT::Buried => ViaKind::Buried,
+        PVT::Blind => ViaKind::Blind,
+        PVT::Microvia => ViaKind::Micro,
+        _ => ViaKind::Through,
+    }
+}
+
+fn pcb_unconnected_mode(via: &PcbVia) -> UnconnectedLayerMode {
+    use kicad_pcb::padstack::UnconnectedLayerMode as PM;
+    match via.padstack.unconnected_layer_mode {
+        PM::KeepAll => UnconnectedLayerMode::KeepAll,
+        PM::RemoveAll => UnconnectedLayerMode::RemoveAll,
+        PM::RemoveExceptStartAndEnd | PM::StartEndOnly => {
+            UnconnectedLayerMode::RemoveExceptStartAndEnd
+        }
+    }
+}
+
+// ============================ rule resolver ============================
+
+/// `PNS_PCBNEW_RULE_RESOLVER` over kicad-drc's `DrcEngine`.
+pub struct BoardRuleResolver {
+    prepared: PreparedDrc,
+    records: Rc<HashMap<u64, BoardItemRecord>>,
+    net_names: Rc<HashMap<i32, String>>,
+    copper_layer_count: i32,
+    clearance_epsilon: i32,
+    clearance_cache: RefCell<HashMap<(u64, u64, bool), i32>>,
+}
+
+impl BoardRuleResolver {
+    pub fn new(
+        prepared: PreparedDrc,
+        records: Rc<HashMap<u64, BoardItemRecord>>,
+        net_names: Rc<HashMap<i32, String>>,
+        copper_layer_count: i32,
+    ) -> BoardRuleResolver {
+        BoardRuleResolver {
+            prepared,
+            records,
+            net_names,
+            copper_layer_count,
+            clearance_epsilon: 0,
+            clearance_cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn record_of(&self, item: &ItemView<'_>) -> Option<&BoardItemRecord> {
+        let parent = item.base().parent?;
+        self.records.get(&parent.id)
+    }
+
+    fn drc_item_for(&self, item: &ItemView<'_>) -> DrcItem {
+        match self.record_of(item) {
+            Some(r) => r.drc.clone(),
+            None => transient_drc(item, self.copper_layer_count),
+        }
+    }
+}
+
+fn transient_drc(item: &ItemView<'_>, ccount: i32) -> DrcItem {
+    let net_code = net_code_of_handle(item.net());
+    let start_pns = item.base().layers.start();
+    let board_layer = PcbLayerId::from_i32(board_layer_from_pns_layer(start_pns, ccount))
+        .unwrap_or(PcbLayerId::FCu);
+    match item {
+        ItemView::Via(_) | ItemView::Hole { .. } => DrcItem {
+            kicad_type: Some(KicadT::Via),
+            layer: Some(board_layer),
+            layer_set: lset_single(board_layer),
+            net_code: Some(net_code),
+            via_kind: Some(ViaKind::Through),
+            has_hole: true,
+            is_connected: net_code > 0,
+            on_copper_layer: true,
+            ..Default::default()
+        },
+        _ => DrcItem {
+            kicad_type: Some(KicadT::Trace),
+            layer: Some(board_layer),
+            layer_set: lset_single(board_layer),
+            net_code: Some(net_code),
+            is_connected: net_code > 0,
+            on_copper_layer: true,
+            ..Default::default()
+        },
+    }
+}
+
+impl RuleResolver for BoardRuleResolver {
+    fn clearance(&self, a: &ItemView, b: Option<&ItemView>, use_epsilon: bool) -> i32 {
+        let ka = a.base().parent.map(|p| p.id);
+        let kb = b.and_then(|x| x.base().parent).map(|p| p.id);
+        if let (Some(ka), Some(kb)) = (ka, kb) {
+            let key = (ka.min(kb), ka.max(kb), use_epsilon);
+            if let Some(&v) = self.clearance_cache.borrow().get(&key) {
+                return v;
+            }
+        }
+
+        let ccount = self.copper_layer_count;
+        let drc_a = self.drc_item_for(a);
+        let drc_b = b.map(|v| self.drc_item_for(v));
+
+        let net_a = a.net();
+        let net_b = b.and_then(|x| x.net());
+        let same_net = net_a.is_some() && net_a == net_b;
+        let free_pad = a.is_free_pad() || b.map(|x| x.is_free_pad()).unwrap_or(false);
+
+        let layers = match b {
+            None => a.base().layers,
+            Some(bv) => a.base().layers.intersection(&bv.base().layers),
+        };
+
+        let is_hole_a = matches!(a, ItemView::Hole { .. });
+        let is_hole_b = matches!(b, Some(ItemView::Hole { .. }));
+        let drilled_a = is_hole_a || drc_a.has_hole;
+        let drilled_b = is_hole_b || drc_b.as_ref().map(|d| d.has_hole).unwrap_or(false);
+
+        let mut rv = 0;
+        let start = layers.start().max(0);
+        let end = layers.end();
+        for pns_layer in start..=end {
+            let board_layer = PcbLayerId::from_i32(board_layer_from_pns_layer(pns_layer, ccount))
+                .unwrap_or(PcbLayerId::FCu);
+
+            if !same_net && !free_pad {
+                if drilled_a && drilled_b {
+                    let c = self.prepared.engine.eval_rules(
+                        DrcConstraintType::HoleToHole,
+                        Some(&drc_a),
+                        drc_b.as_ref(),
+                        board_layer,
+                    );
+                    rv = rv.max(c.value.min());
+                } else if is_hole_a || is_hole_b {
+                    let c = self.prepared.engine.eval_rules(
+                        DrcConstraintType::HoleClearance,
+                        Some(&drc_a),
+                        drc_b.as_ref(),
+                        board_layer,
+                    );
+                    rv = rv.max(c.value.min());
+                }
+                let c = self.prepared.engine.eval_rules(
+                    DrcConstraintType::Clearance,
+                    Some(&drc_a),
+                    drc_b.as_ref(),
+                    board_layer,
+                );
+                rv = rv.max(c.value.min());
+            }
+        }
+
+        if (same_net || free_pad) && rv == 0 {
+            rv = -1;
+        }
+
+        if use_epsilon && rv > 0 {
+            rv = (rv - self.clearance_epsilon).max(0);
+        }
+
+        if let (Some(ka), Some(kb)) = (ka, kb) {
+            let key = (ka.min(kb), ka.max(kb), use_epsilon);
+            self.clearance_cache.borrow_mut().insert(key, rv);
+        }
+        rv
+    }
+
+    fn query_constraint(
+        &self,
+        constraint_type: ConstraintType,
+        a: &ItemView,
+        b: Option<&ItemView>,
+        layer: i32,
+        constraint: &mut Constraint,
+    ) -> bool {
+        let ccount = self.copper_layer_count;
+        let drc_a = self.drc_item_for(a);
+        let drc_b = b.map(|v| self.drc_item_for(v));
+        let board_layer = PcbLayerId::from_i32(board_layer_from_pns_layer(layer, ccount))
+            .unwrap_or(PcbLayerId::FCu);
+
+        let drc_type = match constraint_type {
+            ConstraintType::Clearance => DrcConstraintType::Clearance,
+            ConstraintType::HoleClearance => DrcConstraintType::HoleClearance,
+            ConstraintType::HoleToHole => DrcConstraintType::HoleToHole,
+            ConstraintType::DiffPairGap => DrcConstraintType::DiffPairGap,
+            ConstraintType::Width => DrcConstraintType::TrackWidth,
+            ConstraintType::Length => DrcConstraintType::Length,
+            _ => return false,
+        };
+
+        let c = self.prepared.engine.eval_rules(drc_type, Some(&drc_a), drc_b.as_ref(), board_layer);
+        if c.is_null() {
+            return false;
+        }
+        constraint.constraint_type = constraint_type;
+        constraint.value.set_min(c.value.min());
+        if c.value.has_opt() {
+            constraint.value.opt = Some(c.value.opt());
+        }
+        if c.value.has_max() {
+            constraint.value.max = Some(c.value.max());
+        }
+        true
+    }
+
+    fn net_name(&self, net: Option<NetHandle>) -> String {
+        let code = net_code_of_handle(net);
+        self.net_names.get(&code).cloned().unwrap_or_default()
+    }
+
+    fn net_code(&self, net: Option<NetHandle>) -> i32 {
+        net_code_of_handle(net)
+    }
+
+    fn dp_coupled_net(&self, net: Option<NetHandle>) -> Option<NetHandle> {
+        let code = net_code_of_handle(net);
+        let name = self.net_names.get(&code)?;
+        let m = match_dp_suffix(name);
+        if m.polarity == 0 {
+            return None;
+        }
+        for (c, n) in self.net_names.iter() {
+            if n == &m.complement_net {
+                return net_handle_for(*c);
+            }
+        }
+        None
+    }
+
+    fn dp_net_polarity(&self, net: Option<NetHandle>) -> i32 {
+        let code = net_code_of_handle(net);
+        self.net_names.get(&code).map(|n| match_dp_suffix(n).polarity).unwrap_or(0)
+    }
+}
+
+// ============================ board iface ============================
+
+/// `PNS_KICAD_IFACE_BASE` — the layer/net mapping half used by the router.
+pub struct BoardIface {
+    resolver: Rc<dyn RuleResolver>,
+    net_names: Rc<HashMap<i32, String>>,
+    copper_layer_count: i32,
+}
+
+impl BoardIface {
+    pub fn new(
+        resolver: Rc<dyn RuleResolver>,
+        net_names: Rc<HashMap<i32, String>>,
+        copper_layer_count: i32,
+    ) -> BoardIface {
+        BoardIface { resolver, net_names, copper_layer_count }
+    }
+}
+
+impl BoardRouterIface for BoardIface {
+    fn pns_layer_from_board_layer(&self, board_layer: i32) -> i32 {
+        pns_layer_from_board_layer(board_layer, self.copper_layer_count)
+    }
+    fn board_layer_from_pns_layer(&self, pns_layer: i32) -> i32 {
+        board_layer_from_pns_layer(pns_layer, self.copper_layer_count)
+    }
+    fn net_code(&self, net: NetHandle) -> i32 {
+        net_code_of_handle(Some(net))
+    }
+    fn net_name(&self, net: NetHandle) -> String {
+        let code = net_code_of_handle(Some(net));
+        self.net_names.get(&code).cloned().unwrap_or_default()
+    }
+    fn rule_resolver(&self) -> Rc<dyn RuleResolver> {
+        self.resolver.clone()
+    }
+    fn is_pns_copper_layer(&self, pns_layer: i32) -> bool {
+        pns_layer >= 0 && pns_layer < self.copper_layer_count
+    }
+}
+
+/// Import `SizesSettings` from a board's design settings (headless subset).
+pub fn import_sizes(board: &Board) -> SizesSettings {
+    let bds = &board.design_settings;
+    let mut s = SizesSettings::default();
+    if bds.custom_track_width > 0 {
+        s.track_width = bds.custom_track_width;
+    }
+    if bds.custom_via_size.diameter > 0 {
+        s.via_diameter = bds.custom_via_size.diameter;
+    }
+    if bds.custom_via_size.drill > 0 {
+        s.via_drill = bds.custom_via_size.drill;
+    }
+    s
+}
+
+/// Build a fully-wired router world + iface from a board and a prepared DRC
+/// engine. Syncs once with a stub resolver to harvest the board-item records,
+/// then re-syncs with the real DRC-backed resolver.
+pub fn build_from_board(board: &Board, prepared: PreparedDrc) -> (BoardWorld, BoardIface) {
+    let ccount = board.copper_layer_count();
+    let mut net_names: HashMap<i32, String> = HashMap::new();
+    for net in board.net_info.iter() {
+        net_names.insert(net.net_code, net.net_name.clone());
+    }
+    let net_names = Rc::new(net_names);
+
+    let stub: Rc<dyn RuleResolver> = Rc::new(StubResolver);
+    let probe = BoardWorld::sync(board, stub);
+    let records = probe.records.clone();
+
+    let resolver: Rc<dyn RuleResolver> = Rc::new(BoardRuleResolver::new(
+        prepared,
+        records.clone(),
+        net_names.clone(),
+        ccount,
+    ));
+
+    let bw = BoardWorld::sync(board, resolver.clone());
+    let iface = BoardIface::new(resolver, net_names, ccount);
+    (bw, iface)
+}
+
+/// A no-rule resolver used only for the records-harvesting probe sync.
+struct StubResolver;
+impl RuleResolver for StubResolver {
+    fn clearance(&self, _a: &ItemView, _b: Option<&ItemView>, _e: bool) -> i32 {
+        0
+    }
+    fn query_constraint(
+        &self,
+        _t: ConstraintType,
+        _a: &ItemView,
+        _b: Option<&ItemView>,
+        _l: i32,
+        _c: &mut Constraint,
+    ) -> bool {
+        false
+    }
+}
+
+/// `CommitRouting` — append the router's added geometry to the board's track
+/// list. Returns the count of board items appended. (Removals are tracked by
+/// the world; the harness validates against the world, so they are not
+/// re-applied to the board here — see module note.)
+pub fn commit_routing(board: &mut Board, world: &World, node: NodeId, ccount: i32) -> usize {
+    use kicad_pcb::pcb_track::ViaType as PVT;
+    let (_removed, added) = world.get_updated_items(node);
+    let mut count = 0;
+    for id in &added {
+        let view = world.arena().view(*id);
+        match view {
+            ItemView::Segment(s) => {
+                let seg = s.seg();
+                let net = net_code_of_handle(s.base.net).max(0);
+                let layer = PcbLayerId::from_i32(board_layer_from_pns_layer(s.base.layers.start(), ccount))
+                    .unwrap_or(PcbLayerId::FCu);
+                let mut t = PcbTrack { start: seg.a, end: seg.b, width: s.width(), ..Default::default() };
+                t.item.layer = layer;
+                t.connected.net_code = net;
+                board.tracks.push(TrackItem::Track(t));
+                count += 1;
+            }
+            ItemView::Arc(a) => {
+                let net = net_code_of_handle(a.base.net).max(0);
+                let layer = PcbLayerId::from_i32(board_layer_from_pns_layer(a.base.layers.start(), ccount))
+                    .unwrap_or(PcbLayerId::FCu);
+                let sa = a.carc();
+                let mut t = PcbTrack {
+                    start: sa.get_p0(),
+                    end: sa.get_p1(),
+                    width: a.width(),
+                    ..Default::default()
+                };
+                t.item.layer = layer;
+                t.connected.net_code = net;
+                let arc = PcbArc { track: t, mid: sa.get_arc_mid() };
+                board.tracks.push(TrackItem::Arc(arc));
+                count += 1;
+            }
+            ItemView::Via(v) => {
+                let net = net_code_of_handle(v.base.net).max(0);
+                let mut via = Box::new(PcbVia { via_type: PVT::Through, ..Default::default() });
+                via.track.start = v.pos();
+                via.track.end = v.pos();
+                via.track.connected.net_code = net;
+                board.tracks.push(TrackItem::Via(via));
+                count += 1;
+            }
+            _ => {}
+        }
+    }
+    count
+}
