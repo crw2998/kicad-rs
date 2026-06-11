@@ -84,8 +84,12 @@ pub mod pns_layerset;
 pub mod pns_line;
 pub mod pns_meander;
 pub mod pns_mouse_trail_tracer;
+pub mod pns_helpers;
+pub mod pns_line_placer;
+pub mod pns_logger;
 pub mod pns_node;
 pub mod pns_optimizer;
+pub mod pns_router;
 pub mod pns_routing_settings;
 pub mod pns_segment;
 pub mod pns_shove;
@@ -126,7 +130,17 @@ pub use pns_node::{
     Arena, CollisionSearchOptions, Constraint, ConstraintType, HoleRef, MinOptMax, NodeId,
     Obstacle, Obstacles, QueryHead, RuleResolver, World,
 };
+pub use pns_helpers::{get_snapped_start_point, PickedStartItem};
+pub use pns_line_placer::LinePlacer;
+pub use pns_logger::{
+    format_event_as_json, format_log_file_as_json, format_sizes_as_json, vector_from_json,
+    vector_to_json, EventEntry, EventType, LogData, Logger as EventLogger, TestCaseType,
+};
 pub use pns_optimizer::{optimize_line, CostEstimator, Optimizer};
+pub use pns_router::{
+    drag_mode, make_via, BoardRouterIface, DragAlgo, DragMode, PlacementAlgo, Router, RouterMode,
+    RouterState,
+};
 pub use pns_routing_settings::{OptimizationEffort, PnsMode, RoutingSettings};
 pub use pns_segment::Segment;
 pub use pns_shove::{

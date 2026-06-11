@@ -331,8 +331,8 @@ kicad-math untouched.
 |---|---|---|
 | `pns_optimizer.h/.cpp` (`COST_ESTIMATOR`, `OPTIMIZER`, `OPT_CONSTRAINT` hierarchy) | `pns_optimizer.rs` | **ported** (LINE path complete). `COST_ESTIMATOR` (`CornerCost` seg/chain/line, `Add`/`Remove`/`Replace`, `IsBetter`); constraints `AREA_CONSTRAINT`, `PRESERVE_VERTEX_CONSTRAINT`, `RESTRICT_VERTEX_RANGE_CONSTRAINT` (true-body), `KEEP_TOPOLOGY_CONSTRAINT` (incl. `pointInside2`), `CORNER_COUNT_LIMIT_CONSTRAINT` (`LIMIT_CORNER_COUNT`); `mergeFull`/`mergeStep` (corner-mode-aware `BuildInitialTrace` bypass search + constraint check + cost pick), `mergeObtuse`, `mergeColinear`; `runSmartPads`/`smartPadsSingle` + `computeBreakouts`/`circleBreakouts`/`rectBreakouts`/`customBreakouts`; `fanoutCleanup`; `findPadOrVia`; both static `Optimize(LINE*,effort,NODE*,V)` (= `optimize_line`) and instance `Optimize(const LINE*, LINE*, LINE* root)` (= `Optimizer::optimize`). `ANGLE_CONSTRAINT_45` is declared in the C++ header but **never instantiated** anywhere in master (`addConstraint` is only called for the 5 constraints above) — omitted as dead, see note. **DIFF_PAIR path deferred**: `Optimize(DIFF_PAIR*)`/`mergeDpSegments`/`mergeDpStep`/`coupledBypass`/`findCoupledVertices`/`Tighten`/`tightenSegment`/`shovedArea` not ported (the diff-pair placer owns `DIFF_PAIR`; see gap note). |
 | `pns_shove.cpp::runOptimizer` (stub) | `pns_shove.rs::run_optimizer` | **ported** — replaced the stub with the real queue-draining pass: effort flags by `Settings().OptimizerEffort()` (LOW→MERGE_OBTUSE/1 pass, MEDIUM/FULL→MERGE_SEGMENTS/2 passes), always `LIMIT_CORNER_COUNT`, `RESTRICT_AREA` to the inflated total-affected-area, `SMART_PADS` in 45° corner modes; per-pass reverse + per-line `findRootLine`/skip-head/skip-`SHP_DONT_OPTIMIZE`/optimize-against-root/`replaceLine`/store-back. NOTE(kicad parity): no `VisibleViewArea()` clip (headless ⇒ infinite visible area ⇒ no-op). |
-| `pns_line_placer.h/.cpp` (`LINE_PLACER`, `FIXED_TAIL`) | — | **NOT ported** (gap). See gap note: needs the `ROUTER`/`ROUTER_IFACE`/`PLACEMENT_ALGO` scaffolding (`makeVia`→`GetPNSLayerFromBoardLayer`, `Router()->GetInterface()`, layer mapping) that is out of this crate's current scope; the underlying primitives it composes (Shove, Walkaround, MouseTrailTracer, Optimizer, `Line::drag_*`, `SplitAdjacent*`) are all present. |
-| `pns_dragger.h/.cpp`, `pns_multi_dragger.h/.cpp`, `pns_component_dragger.h/.cpp` | — | **NOT ported** (gap). Same scaffolding dependency (`DRAG_ALGO`/`ROUTER`/`ITEM_SET` primitive entry); building blocks (`Shove::shove_dragging_via`/`shove_obstacle_line`, `Walkaround`, `Via::pushout_force`, `Topology::assemble_cluster`, `Line::drag_corner`/`drag_segment`) are ready. |
+| `pns_line_placer.h/.cpp` (`LINE_PLACER`, `FIXED_TAIL`) | `pns_line_placer.rs` | **ported** (wave 4 final) — see the dedicated section below. All three route-head modes (`rhMarkObstacles`/`rhWalkOnly`/`rhShoveOnly`), head/tail split-merge, `buildInitialLine` + via pushout, `routeStep`, `FixRoute`/`UnfixRoute`/`CommitPlacement`, `FIXED_TAIL`. `simplifyNewLine`/`SplitAdjacentArcs` partial (see gaps). |
+| `pns_dragger.h/.cpp`, `pns_multi_dragger.h/.cpp`, `pns_component_dragger.h/.cpp` | — | **NOT ported** (gap). The `ROUTER`/`DRAG_ALGO` scaffolding ([`DragAlgo`] trait + `Router::start_dragging`/`StartDragging` state machine) is now in place; the concrete draggers were de-scoped for the final stretch. Building blocks (`Shove::shove_dragging_via`/`shove_obstacle_line`, `Walkaround`, `Via::pushout_force`, `Topology::assemble_cluster`, `Line::drag_corner`/`drag_segment`) are ready; a future agent implements the `DragAlgo` impls. |
 
 ### Optimizer notes / deviations (marked `NOTE(kicad parity)` in code)
 
@@ -381,12 +381,91 @@ kicad-math untouched.
 
 ### Known gaps
 
-* `LINE_PLACER` and the three draggers are not ported (scaffolding-blocked, see
-  table). When the `ROUTER`/`ROUTER_IFACE`/`PLACEMENT_ALGO` layer lands they
-  compose the already-ported Shove/Walkaround/Optimizer/MouseTrailTracer +
-  `Line::drag_*`/`SplitAdjacent*` primitives.
 * Optimizer DIFF_PAIR entry (`Optimize(DIFF_PAIR*)` and its helpers) deferred
   to the diff-pair agent that owns the `DIFF_PAIR` coupled geometry.
+
+(The `LINE_PLACER` gap from earlier waves is now closed — see the
+"Router scaffolding / line placer (wave 4 final)" section below.)
+
+---
+
+## Router scaffolding / line placer (wave 4 final)
+
+This slice adds the headless ROUTER façade, the event logger, the
+board-free helpers and the single-track `LINE_PLACER`, all driven through
+in-crate traits so they compose the already-ported algorithms without a
+board. (The board-backed `pns_board_iface` + the dragger/DP/meander placers
++ the board-replay harness remain gaps — see "Remaining gaps" below.)
+
+| C++ source | Rust module | Status |
+|---|---|---|
+| `pns_router.h/.cpp` (`ROUTER`, `ROUTER_IFACE`, `ROUTER_MODE`, `DRAG_MODE`, `RouterState`) | `pns_router.rs` | **ported (façade)**. `RouterMode`/`drag_mode`/`RouterState`; the full `ROUTER_IFACE` as the [`BoardRouterIface`] trait (PNS↔board layer mapping, `makeVia` sizing inputs, net handles, `IsFlashedOnLayer`, stackup height, `GetRuleResolver`); the `PLACEMENT_ALGO`/`DRAG_ALGO` abstract sub-tools as the [`PlacementAlgo`]/[`DragAlgo`] traits; the `Router` lifecycle (`StartRouting`/`Move`/`FixRoute`/`UndoLastSegment`/`CommitRouting`/`StopRouting`/`StartDragging`, placer/dragger selection by state, `Settings()`/`Sizes()`/`UpdateSizes`/`GetUpdatedItems`, `make_via`). NOTE(kicad parity): the GUI side-channels (`updateView`/`DisplayItem`/`DisplayRatline`/`markViolations`/`EraseView`/preview groups) and the process-wide singleton are dropped — headless the façade owns its `World` and a boxed `BoardRouterIface`. `QueryHoverItems`/`isStartingPointRoutable`/`GetNearestRatnestAnchor` (board-query helpers) deferred with `pns_board_iface`. |
+| `pns_line_placer.h/.cpp` (`LINE_PLACER`, `FIXED_TAIL`) | `pns_line_placer.rs` | **ported**. All three route-head modes (`rhMarkObstacles`, `rhWalkOnly` via `rhWalkBase`, `rhShoveOnly` with walk fallback); head/tail split-merge (`handleSelfIntersections`, `handlePullback`, `mergeHead`, `reduceTail`, `optimizeTailHeadTransition`, `splitHeadTail`, `cursorDistMinimum`+`clipAndCheckCollisions`); `buildInitialLine` incl. the two-attempt via `PushoutForce`; `routeStep`/`route`/`Trace`; `Start`/`Move`/`FixRoute`/`UnfixRoute`/`CommitPlacement`/`AbortPlacement`/`ToggleVia`/`SetLayer`/`SetOrthoMode`/`FlipPosture`; `FIXED_TAIL` stage stack; posture seeding; `SplitAdjacentSegments`; `removeLoops`. The node lifecycle (`m_world`/`m_currentNode`/`m_lastNode`/`m_shove` branches) is threaded as `NodeId`s through `&mut World`. **Partial:** `simplifyNewLine` (cosmetic post-fix colinear cleanup on the committed node) and `SplitAdjacentArcs` (arc analogue of `SplitAdjacentSegments`) are not ported — both `NOTE(kicad parity)`-marked. The `updateLeadingRatLine` display call and debug groups are dropped. |
+| `pns_logger.h/.cpp` (`LOGGER`, `EVENT_ENTRY`, `LOG_DATA`, JSON format) | `pns_logger.rs` | **ported**. `EventType`/`TestCaseType`/`RouterMode` enum codes (verified against the C++ values); `EventEntry::from_json`←`ParseEventFromJSON`, `EventEntry::parse`←`ParseEvent` (legacy whitespace), `format_event_as_json`, `format_sizes_as_json`, `vector_to/from_json`, `format_log_file_as_json`; `LogData::from_json_str` reads a whole `pns.log` (header + events + raw `addedItems`/`removedItems`/`headItems`). `Logger` accumulates the live event stream. NOTE(kicad parity): `formatRouterItemAsJSON`/`formatShapeAsJSON` reach the ROUTER singleton + board iface for net names/shapes — those are board-side; the harness consumes the events+sizes and the raw item geometry directly. |
+| `pns_helpers.h/.cpp` (`HELPERS`) | `pns_helpers.rs` | **partial**. `GetSnappedStartPoint` (`get_snapped_start_point`, segment + arc) ported and tested. `PickSegment` (needs `ROUTER::QueryHoverItems`) and `SnapToNearestTrack` (operates on a kicad-pcb `BOARD`) are deferred with the board iface. |
+
+### Verification (wave 4 final)
+
+* `tests/test_logger.rs` — 7 tests: vector / event / sizes JSON round-trips;
+  `EVENT_TYPE` + `ROUTER_MODE` integer codes match the C++; **parses all 7
+  real `qa/data/pcbnew/pns_regressions/*/pns.log` fixtures** (header decode +
+  first event is a START_*; `addedItems`/`headItems` readable); `backspace1`
+  header sanity-check.
+* `tests/test_line_placer.rs` — 5 scenario cases driving the `Router` façade
+  with a `LINE_PLACER` over `MOCK_RULE_RESOLVER` scenes (no upstream
+  placer-only qa cases exist; the `pns_regressions` board fixtures need the
+  board iface): a straight mark-obstacles route reaches the cursor; the
+  mark-obstacles hull-snap stops short of a foreign-net pad; walkaround routes
+  around a foreign solid making forward progress; `FixRoute(forceFinish)`
+  commits segments to the world root and returns to `IDLE`; Start+Move are
+  deterministic across identical sessions.
+* `tests/test_helpers.rs` — 2 tests: `GetSnappedStartPoint` snaps to the
+  nearest point on a segment and to the nearer arc anchor.
+
+### Remaining gaps (deferred, not in this slice)
+
+* **`pns_board_iface.rs`** (headless replacement for the GUI parts of
+  `pns_kicad_iface.cpp`, 3270 lines): build a `World` from a kicad-pcb `Board`
+  (`syncPad/syncTrack/syncArc/syncVia/syncZone` semantics, effective shapes via
+  kicad-connectivity, rule areas → keepout solids, net mapping) + a
+  board-backed `RuleResolver`/`BoardRouterIface` answering `QueryConstraint`
+  via kicad-drc's `DrcEngine` + `CommitRouting` back to the `Board`. The
+  `BoardRouterIface`/`RuleResolver` trait surfaces it must implement are in
+  place; the kicad-pcb/kicad-drc/kicad-connectivity integration is the work.
+* **`pns_dragger.cpp`/`pns_multi_dragger.cpp`/`pns_component_dragger.cpp`**:
+  the `DragAlgo` trait + `Router::start_dragging` state machine are scaffolded;
+  the concrete drag impls (segment/corner/via/component, free-angle, multi-line)
+  are de-scoped. Building blocks are all ported (see table above).
+* **`pns_diff_pair_placer.cpp` / `pns_meander_placer*.cpp` /
+  `pns_dp_meander_placer.cpp`**: the placer *shells* on top of the already-ported
+  DP/meander geometry + fitting. They drive through `PlacementAlgo`; the
+  geometry they call (`DiffPair`/`DpGateways`, `MeanderShape`/`MeanderedLine`,
+  `Topology::assemble_diff_pair`/`assemble_tuning_path`) is ready.
+* **Board-replay harness** (`qa/data/pcbnew/pns_regressions/*/pns.log`): the
+  *log parser* is ported and tested against all 7 fixtures (`test_logger.rs`),
+  which is the harness foundation. Replaying the events through the `Router`
+  against the case's real board (and asserting the C++ `pns_log_player.cpp`
+  pass criteria — session completes, zero copper-clearance violations via
+  kicad-drc, net integrity) requires `pns_board_iface` (board load + sync +
+  DRC-backed resolver + commit) and the draggers (several fixtures are
+  shove/drag cases). See per-case notes below. Deferred with the board iface.
+* `simplifyNewLine` + `SplitAdjacentArcs` in `LINE_PLACER` (see table).
+
+### `pns_regressions` cases (replay status)
+
+The 7 fixtures all **parse** (verified). Replaying them end-to-end is blocked
+on the board iface + draggers as noted. Per-case feature requirements:
+
+| case | mode / feature | replay blocker |
+|---|---|---|
+| `backspace1` | route single + `UnfixRoute` (backspace) | board iface (board load + DRC resolver) |
+| `simple-shove-1` | shove route single | board iface |
+| `simple-drag-shove-singlelayer` | **drag** + shove | board iface + `DRAGGER` |
+| `issue22749-shove-weird-drag-track-end` | **drag** track end + shove | board iface + `DRAGGER` |
+| `issue23449-shove-lone-via-drag-crash` | **via drag** (lone via) + shove | board iface + `DRAGGER` (`shove_dragging_via` ready) |
+| `issue24132-shove-same-net-via` | shove same-net via | board iface |
+| `walk-with-teardrops` | walkaround + teardrops | board iface (teardrop sync) |
+| `walk_drag_seg_against_board_edge` | **drag** seg vs board edge | board iface + `DRAGGER` |
 
 ---
 
@@ -440,10 +519,14 @@ kicad-math untouched.
   (gap = center-distance − width = 150000, both lines full length), polarity
   swap when starting from the N net, and no-coupled-net → `None`.
 
-### Test summary (this slice)
+### Test summary
 
 `test_diff_pair`: 16 passed; `test_meander`: 13 passed;
-`test_assemble_diff_pair`: 3 passed. Whole crate: **114 passed, 0 failed**
-(`cargo test -p kicad-pns`). `cargo clippy -p kicad-pns --all-targets
--- -D warnings` is clean for all owned files (remaining warnings are in the
-sibling's in-flight `pns_optimizer.rs`/`pns_line_placer.rs`).
+`test_assemble_diff_pair`: 3 passed.
+
+Wave-4-final additions: `test_logger`: 7 passed; `test_line_placer`: 5 passed;
+`test_helpers`: 2 passed.
+
+Whole crate: **128 passed, 0 failed** (`cargo test -p kicad-pns`), all 114
+pre-existing tests green. `cargo clippy -p kicad-pns --all-targets -- -D
+warnings`: **clean**.

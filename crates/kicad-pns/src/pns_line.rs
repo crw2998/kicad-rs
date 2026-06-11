@@ -359,6 +359,14 @@ impl Line {
         }
     }
 
+    /// The owned end-via, if this line's via is an owned copy (not linked).
+    pub fn via_owned(&self) -> Option<&Via> {
+        match &self.via {
+            Some(LineVia::Owned(v)) => Some(v),
+            _ => None,
+        }
+    }
+
     /// `LINE::AppendVia`
     pub fn append_via(&mut self, via: &Via) {
         if self.line.point_count() > 1 && via.pos() == self.line.cpoint(0) {

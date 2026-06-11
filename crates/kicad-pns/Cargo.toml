@@ -9,6 +9,7 @@ repository.workspace = true
 kicad-math = { workspace = true }
 kicad-core = { workspace = true }
 rstar = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

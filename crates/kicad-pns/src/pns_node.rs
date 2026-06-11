@@ -453,7 +453,7 @@ struct CollisionContext<'a, 'b> {
 // ---------------------------------------------------------------------------
 
 /// Handle to a node in the [`World`] tree (replaces `NODE*`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId {
     idx: u32,
     gen: u32,
@@ -571,6 +571,15 @@ impl World {
 
     pub fn depth(&self, id: NodeId) -> i32 {
         self.node(id).depth
+    }
+
+    /// The node that owns an arena item (`ITEM::Owner()` cast to `NODE*`), if
+    /// the item is node-owned (not parent-owned like a pad/via hole).
+    pub fn owner_node_of(&self, id: ItemId) -> Option<NodeId> {
+        match self.arena.get(id)?.base().owner {
+            Some(Owner::Node(n)) => Some(n),
+            _ => None,
+        }
     }
 
     /// `NODE::JointCount`

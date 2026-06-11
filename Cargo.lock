@@ -835,6 +835,7 @@ dependencies = [
  "kicad-math",
  "proptest",
  "rstar",
+ "serde_json",
 ]
 
 [[package]]
