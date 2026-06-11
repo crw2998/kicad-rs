@@ -1257,8 +1257,15 @@ impl ShapePolySet {
             }
             CornerStrategy::ChamferAllCorners => LineJoin::Bevel,
             CornerStrategy::RoundAllCorners => {
+                // i_overlay's RoundJoinBuilder computes the per-join segment
+                // count as floor(corner_angle / ratio), so the actual step can
+                // approach 2*ratio. Request half of the Clipper2 step
+                // (2*pi/n) so the worst-case step is <= 2*pi/n and the chord
+                // sagitta stays within Clipper2's arc tolerance
+                // |amount| * (1 - cos(pi/n)) — required for DRC-respecting
+                // zone-fill clearances.
                 let n = circle_seg_count.max(6) as f64;
-                LineJoin::Round(2.0 * (std::f64::consts::PI / n).sin())
+                LineJoin::Round(std::f64::consts::PI / n)
             }
         }
     }
@@ -2634,6 +2641,14 @@ impl<'a> Iterator for VertexIterator<'a> {
         let v = self.get();
         self.advance();
         Some(v)
+    }
+}
+
+impl Iterator for SegmentIterator<'_> {
+    type Item = Seg;
+
+    fn next(&mut self) -> Option<Seg> {
+        self.next_seg().map(|(seg, _idx)| seg)
     }
 }
 

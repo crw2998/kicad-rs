@@ -356,7 +356,7 @@ impl VertexConnector {
         let mut min_dist = f64::MAX;
         let mut retval = None;
 
-        let mut check_pt = |this: &Self, p: usize, min_dist: &mut f64, retval: &mut Option<usize>| {
+        let check_pt = |this: &Self, p: usize, min_dist: &mut f64, retval: &mut Option<usize>| {
             let dx = this.vertices[p].x - ptx;
             let dy = this.vertices[p].y - pty;
             let dist2 = dx * dx + dy * dy;

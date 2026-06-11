@@ -20,7 +20,7 @@ use kicad_drc::drc_rule::{DrcConstraint, DrcConstraintType};
 use kicad_drc::engine::DrcEngine;
 use kicad_drc::item::DrcItem;
 use kicad_math::box2::Box2I;
-use kicad_math::convex_hull::build_convex_hull;
+use kicad_math::convex_hull::build_convex_hull_of_polyset;
 use kicad_math::eda_angle::{EdaAngle, ANGLE_0, ANGLE_90};
 use kicad_math::seg::Seg;
 use kicad_math::shape::Shape;
@@ -47,7 +47,7 @@ use crate::convert_shapes::{
 use crate::item_transforms as xform;
 use crate::smoothed_poly::{
     self, all_zone_ids, build_smoothed_poly, higher_priority, same_net, zone_bounding_box,
-    zone_mut, zone_num_corners, zone_ref, ZoneId,
+    zone_num_corners, zone_ref, ZoneId,
 };
 use crate::vertex_set::VertexConnector;
 
@@ -78,13 +78,6 @@ impl Default for FillOptions {
     fn default() -> Self {
         FillOptions { iterative_refill: true }
     }
-}
-
-/// Identifies a board item for DRC rule evaluation.
-#[derive(Copy, Clone)]
-enum ItemKey<'a> {
-    /// Any item that exists in the snapshot, by UUID string.
-    Uuid(&'a str),
 }
 
 /// `ZONE_FILLER`.
@@ -174,6 +167,12 @@ impl<'a> ZoneFiller<'a> {
         }
     }
 
+    /// Shared view of the (possibly refilled) board — for tests that need to
+    /// inspect fills and flash state while the filler is alive.
+    pub fn board(&self) -> &Board {
+        self.board
+    }
+
     /// Thermal spokes recorded for a filled `(zone index, layer)`.
     pub fn thermal_spokes(&self, zone: usize, layer: PcbLayerId) -> &[SpokeRecord] {
         self.spoke_records.get(&(zone, layer)).map(|v| v.as_slice()).unwrap_or(&[])
@@ -191,12 +190,6 @@ impl<'a> ZoneFiller<'a> {
 
     fn drc_item_by_uuid(&self, uuid: &str) -> Option<&DrcItem> {
         self.snapshot.item_by_uuid.get(uuid).map(|&id| &self.snapshot.items[id].drc)
-    }
-
-    fn item_for<'s>(&'s self, key: ItemKey<'_>) -> Option<&'s DrcItem> {
-        match key {
-            ItemKey::Uuid(u) => self.drc_item_by_uuid(u),
-        }
     }
 
     /// `DRC_ENGINE::EvalRules` for the constraint types the zone filler uses,
@@ -224,8 +217,10 @@ impl<'a> ZoneFiller<'a> {
             DrcConstraintType::ZoneConnection => {
                 if let Some((f, p)) = pad {
                     let pad_ref = &self.board.footprints[f].pads[p];
+                    // `PAD::GetLocalZoneConnection`: padstack ALL_LAYERS props.
                     let local = pad_ref
                         .padstack
+                        .copper_layer(kicad_pcb::padstack::ALL_LAYERS)
                         .zone_connection
                         .unwrap_or(ZoneConnection::Inherited);
 
@@ -241,7 +236,12 @@ impl<'a> ZoneFiller<'a> {
             DrcConstraintType::ThermalReliefGap => {
                 if let Some((f, p)) = pad {
                     let pad_ref = &self.board.footprints[f].pads[p];
-                    let gap_override = pad_ref.padstack.thermal_gap.unwrap_or(0);
+                    // `PAD::GetLocalThermalGapOverride`: ALL_LAYERS props.
+                    let gap_override = pad_ref
+                        .padstack
+                        .copper_layer(kicad_pcb::padstack::ALL_LAYERS)
+                        .thermal_gap
+                        .unwrap_or(0);
 
                     if gap_override > 0 {
                         constraint.name = "pad".to_string();
@@ -253,7 +253,12 @@ impl<'a> ZoneFiller<'a> {
             DrcConstraintType::ThermalSpokeWidth => {
                 if let Some((f, p)) = pad {
                     let pad_ref = &self.board.footprints[f].pads[p];
-                    let mut spoke_override = pad_ref.padstack.thermal_spoke_width.unwrap_or(0);
+                    // `PAD::GetLocalSpokeWidthOverride`: ALL_LAYERS props.
+                    let mut spoke_override = pad_ref
+                        .padstack
+                        .copper_layer(kicad_pcb::padstack::ALL_LAYERS)
+                        .thermal_spoke_width
+                        .unwrap_or(0);
 
                     if spoke_override > 0 {
                         if let Some(z) = zone {
@@ -441,7 +446,8 @@ impl<'a> ZoneFiller<'a> {
 
     /// `PAD::FlashLayer( aLayer )` (pad.cpp:443), using the pre-computed
     /// non-zone connectivity answers.
-    fn pad_flash_layer(&self, f: usize, p: usize, layer: PcbLayerId) -> bool {
+    /// `PAD::FlashLayer` (exposed for tests/verification harnesses).
+    pub fn pad_flash_layer(&self, f: usize, p: usize, layer: PcbLayerId) -> bool {
         let pad = &self.board.footprints[f].pads[p];
 
         if !pad_is_on_layer(pad, layer) {
@@ -460,10 +466,13 @@ impl<'a> ZoneFiller<'a> {
                 if offset == Vector2I::new(0, 0) && drill.x >= size.x {
                     return false;
                 }
-            } else if shape == PadShape::Oval && !drill_circle {
-                if offset == Vector2I::new(0, 0) && drill.x >= size.x && drill.y >= size.y {
-                    return false;
-                }
+            } else if shape == PadShape::Oval
+                && !drill_circle
+                && offset == Vector2I::new(0, 0)
+                && drill.x >= size.x
+                && drill.y >= size.y
+            {
+                return false;
             }
         }
 
@@ -496,7 +505,8 @@ impl<'a> ZoneFiller<'a> {
     }
 
     /// `PCB_VIA::FlashLayer` (pcb_track.cpp), same structure as the pad case.
-    fn via_flash_layer(&self, via: &PcbVia, layer: PcbLayerId) -> bool {
+    /// `PCB_VIA::FlashLayer` (exposed for tests/verification harnesses).
+    pub fn via_flash_layer(&self, via: &PcbVia, layer: PcbLayerId) -> bool {
         if !layer.is_copper() {
             return true;
         }
@@ -511,7 +521,15 @@ impl<'a> ZoneFiller<'a> {
                 return Some(layer) == via.padstack.drill.start
                     || Some(layer) == via.padstack.drill.end;
             }
-            _ => {}
+            UnconnectedLayerMode::RemoveExceptStartAndEnd => {
+                if Some(layer) == via.padstack.drill.start
+                    || Some(layer) == via.padstack.drill.end
+                {
+                    return true;
+                }
+                // else check for removal below
+            }
+            UnconnectedLayerMode::RemoveAll => {}
         }
 
         if via.zone_layer_overrides.get(&layer) == Some(&ZoneLayerOverride::ForceFlashed) {
@@ -832,10 +850,10 @@ impl ZoneFiller<'_> {
                     }
                     let area = poly.outline(idx).area(true);
 
-                    if mode == IslandRemovalMode::Always {
-                        poly.delete_polygon(idx);
-                        zones_with_removed_island_layers.insert((zi, layer));
-                    } else if mode == IslandRemovalMode::Area && area < min_area as f64 {
+                    // C++ keeps the Always and Area cases as separate arms.
+                    if mode == IslandRemovalMode::Always
+                        || (mode == IslandRemovalMode::Area && area < min_area as f64)
+                    {
                         poly.delete_polygon(idx);
                         zones_with_removed_island_layers.insert((zi, layer));
                     } else {
@@ -1754,8 +1772,6 @@ impl ZoneFiller<'_> {
         // Ensure additive changes do not add copper outside the zone
         // boundary, inside the clearance holes, or between otherwise isolated
         // islands
-        let mut clearance_holes = clearance_holes;
-
         for item in &thermal_connection_pads {
             if let PadOrVia::Pad(f, p) = *item {
                 let pad = &self.board.footprints[f].pads[p];
@@ -1823,7 +1839,8 @@ impl ZoneFiller<'_> {
         {
             let board: &Board = self.board;
 
-            let mut knockout_text = |text: &kicad_pcb::pcb_field::PcbField| {
+            let knockout_text = |text: &kicad_pcb::pcb_field::PcbField,
+                                 holes: &mut ShapePolySet| {
                 let t = &text.text;
                 if t.item.is_knockout
                     && t.item.layer == layer
@@ -1834,17 +1851,17 @@ impl ZoneFiller<'_> {
                         0,
                         self.max_error,
                         ErrorLoc::Inside,
-                        &mut clearance_holes,
+                        holes,
                     );
                 }
             };
 
             for fp in &board.footprints {
                 if let Some(r) = fp.reference_field() {
-                    knockout_text(r);
+                    knockout_text(r, &mut clearance_holes);
                 }
                 if let Some(v) = fp.value_field() {
-                    knockout_text(v);
+                    knockout_text(v, &mut clearance_holes);
                 }
 
                 for item in &fp.drawings {
@@ -1996,7 +2013,7 @@ fn connect_nearby_polys(polys: &mut ShapePolySet, distance: f64) {
     for (outline, mut vertices) in insertion_points {
         // Stable sort: highest index first, insertion order preserved within
         // equal indices.
-        vertices.sort_by(|a, b| b.0.cmp(&a.0));
+        vertices.sort_by_key(|v| std::cmp::Reverse(v.0));
 
         let line = polys.outline_mut(outline as i32);
 
@@ -2031,19 +2048,12 @@ fn add_knockout_if_knockout_item(
                 );
             }
         }
-        FootprintGraphicItem::Text(t) => {
+        FootprintGraphicItem::Text(t)
             if t.item.is_knockout
                 && t.item.layer == layer
-                && xform::text_bounding_box(t).intersects(zone_bbox)
-            {
-                xform::text_transform_text_to_polyset(
-                    t,
-                    0,
-                    max_error,
-                    ErrorLoc::Inside,
-                    holes,
-                );
-            }
+                && xform::text_bounding_box(t).intersects(zone_bbox) =>
+        {
+            xform::text_transform_text_to_polyset(t, 0, max_error, ErrorLoc::Inside, holes);
         }
         _ => {}
     }
@@ -2081,10 +2091,11 @@ impl ZoneFiller<'_> {
                     // the pad shape in zone can be its convex hull or the
                     // shape itself
                     if pad.padstack.custom_shape_in_zone_mode == CustomShapeZoneMode::ConvexHull {
-                        let hull = build_convex_hull(&poly);
-                        let oi = holes.new_outline();
+                        let mut hull: Vec<Vector2I> = Vec::new();
+                        build_convex_hull_of_polyset(&mut hull, &poly);
+
+                        holes.new_outline();
                         for pt in hull {
-                            let _ = oi;
                             holes.append(pt);
                         }
                     } else {
@@ -3899,8 +3910,8 @@ impl ZoneFiller<'_> {
 
             let item_drc = self.drc_item_by_uuid(&item_uuid).cloned();
 
-            let mut thermal_relief_gap = 0;
-            let mut spoke_w = 0;
+            let thermal_relief_gap;
+            let mut spoke_w;
             let mut circular = false;
 
             let pad_idx = match item {
@@ -4063,10 +4074,8 @@ impl ZoneFiller<'_> {
                         let mut dummy = pad.clone();
                         dummy.padstack.orientation = ANGLE_0;
                         dummy.pos = Vector2I::new(0, 0);
-                        for l in [layer] {
-                            dummy.padstack.copper_layer_mut(l).shape.offset =
-                                Vector2I::new(0, 0);
-                        }
+                        dummy.padstack.copper_layer_mut(layer).shape.offset =
+                            Vector2I::new(0, 0);
 
                         (
                             pad_bounding_box_layer(&dummy, layer),
@@ -4433,7 +4442,8 @@ impl ZoneFiller<'_> {
         hole_base.set_closed(true);
 
         // Calculate minimal area of a grid hole.
-        let minimal_hole_area = hole_base.area(false) * zone.hatch_hole_min_area;
+        // C++ SHAPE_LINE_CHAIN::Area() defaults to absolute.
+        let minimal_hole_area = hole_base.area(true) * zone.hatch_hole_min_area;
 
         // Now convert this hole to a smoothed shape
         if zone.hatch_smoothing_level > 0 {
@@ -4557,7 +4567,7 @@ impl ZoneFiller<'_> {
         // Now filter truncated holes to avoid small holes in pattern
         let mut ii = 0;
         while ii < holes.outline_count() {
-            let area = holes.outline(ii).area(false);
+            let area = holes.outline(ii).area(true);
 
             if area < minimal_hole_area {
                 holes.delete_polygon(ii);
@@ -5197,9 +5207,10 @@ impl ZoneFiller<'_> {
                     }
                     let area = poly.outline(idx).area(true);
 
-                    if mode == IslandRemovalMode::Always {
-                        poly.delete_polygon(idx);
-                    } else if mode == IslandRemovalMode::Area && area < min_area as f64 {
+                    // C++ keeps the Always and Area cases as separate arms.
+                    if mode == IslandRemovalMode::Always
+                        || (mode == IslandRemovalMode::Area && area < min_area as f64)
+                    {
                         poly.delete_polygon(idx);
                     } else {
                         zone.insulated_islands.entry(*layer).or_default().insert(idx);
@@ -5481,19 +5492,12 @@ fn add_board_knockout_if_knockout_item(
                 );
             }
         }
-        BoardDrawingItem::Text(t) => {
+        BoardDrawingItem::Text(t)
             if t.item.is_knockout
                 && t.item.layer == layer
-                && xform::text_bounding_box(t).intersects(zone_bbox)
-            {
-                xform::text_transform_text_to_polyset(
-                    t,
-                    0,
-                    max_error,
-                    ErrorLoc::Inside,
-                    holes,
-                );
-            }
+                && xform::text_bounding_box(t).intersects(zone_bbox) =>
+        {
+            xform::text_transform_text_to_polyset(t, 0, max_error, ErrorLoc::Inside, holes);
         }
         _ => {}
     }

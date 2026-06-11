@@ -17,3 +17,6 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+
+[dev-dependencies.serde_json]
+workspace = true

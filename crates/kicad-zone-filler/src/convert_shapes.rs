@@ -1032,9 +1032,11 @@ mod tests {
             + get_circle_to_poly_correction(circle_to_end_segment_delta_radius(radius, num_segs));
         assert!(corrected > radius, "ERROR_OUTSIDE must push the radius out");
 
-        // The chain has num_segs distinct points; the "Finish circle" point
-        // is a duplicate of the first one and is deduped by Append.
-        assert_eq!(poly.outline(0).point_count(), num_segs);
+        // The chain has num_segs distinct points plus the "Finish circle"
+        // point, which duplicates the *first* point (SHAPE_LINE_CHAIN::Append
+        // only dedupes against the *last* point, so it is kept — C++ parity).
+        assert_eq!(poly.outline(0).point_count(), num_segs + 1);
+        assert_eq!(poly.outline(0).cpoint(0), poly.outline(0).cpoint(num_segs));
 
         // First vertex: (corrected, 0) rotated by delta/2.
         let delta_2 = EdaAngle::from_degrees(360.0 / num_segs as f64 / 2.0);
@@ -1156,8 +1158,8 @@ mod tests {
         // with sx=500000 sy=300000 dx=50000 dy=0, moved by (10,20).
         assert_eq!(outline.cpoint(0), Vector2I::new(-500_000 + 10, -350_000 + 20));
         assert_eq!(outline.cpoint(1), Vector2I::new(500_000 + 10, -250_000 + 20));
-        assert_eq!(outline.cpoint(2), Vector2I::new(500_000 + 10, 350_000 + 20));
-        assert_eq!(outline.cpoint(3), Vector2I::new(-500_000 + 10, 250_000 + 20));
+        assert_eq!(outline.cpoint(2), Vector2I::new(500_000 + 10, 250_000 + 20));
+        assert_eq!(outline.cpoint(3), Vector2I::new(-500_000 + 10, 350_000 + 20));
     }
 
     /// Ring with positive inner radius produces a fractured outline that

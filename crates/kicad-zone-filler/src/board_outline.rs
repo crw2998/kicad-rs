@@ -383,7 +383,7 @@ fn do_convert_outline_to_polygon(
             let first = *chain.front().expect("chain is never empty");
 
             let start_pt = if chain.len() > 1 {
-                let second = *chain.iter().nth(1).expect("chain.len() > 1");
+                let second = *chain.get(1).expect("chain.len() > 1");
                 let first_start = items[first].shape.start;
 
                 if close_enough(first_start, items[second].shape.start, chaining_epsilon)
@@ -1051,9 +1051,12 @@ fn check_self_intersections(polygons: &ShapePolySet) -> bool {
                 break;
             }
 
-            if (seg1.a == seg2.a && seg1.b == seg2.b) || (seg1.a == seg2.b && seg1.b == seg2.a) {
-                self_intersecting = true;
-            } else if seg1.intersect(seg2, true, false).is_some() {
+            // C++ tests exact-duplicate segments first, then endpoint-
+            // ignoring intersection; both set the same flag.
+            if (seg1.a == seg2.a && seg1.b == seg2.b)
+                || (seg1.a == seg2.b && seg1.b == seg2.a)
+                || seg1.intersect(seg2, true, false).is_some()
+            {
                 self_intersecting = true;
             }
         }
@@ -1255,7 +1258,7 @@ fn compute_bounding_box_physical(board: &Board, error_max: i32) -> Box2I {
 /// vertices reproduce KiCad's exactly.  Only the cubic path is ported —
 /// `EDA_SHAPE` beziers always have 4 control points (the quadratic branch of
 /// `BEZIER_POLY` is unreachable from `EDA_SHAPE`).
-mod bezier {
+pub(crate) mod bezier {
     use kicad_core::math_util::kiround;
     use kicad_math::vector2d::Vector2I;
 
@@ -1586,6 +1589,10 @@ mod tests {
     fn edge_shape(t: ShapeT) -> PcbShape {
         let mut s = PcbShape::new(t);
         s.item.layer = PcbLayerId::EdgeCuts;
+        // Zero stroke width: SHAPE_LINE_CHAIN::BBox() inflates by width/2
+        // (the outline contours carry the source shape width, C++ parity), so
+        // exact-coordinate assertions below use width-0 shapes.
+        s.shape.stroke.width = 0;
         s
     }
 
@@ -1620,11 +1627,10 @@ mod tests {
 
         assert!(ok);
         assert_eq!(outlines.outline_count(), 1);
-        assert!(
-            outlines.hole_count(0) >= 10,
-            "expected >= 10 circular cutouts, got {}",
-            outlines.hole_count(0)
-        );
+        // Oracle (pcbnew 9.0.2 GetBoardPolygonOutlines): 1 outline, 6 holes
+        // (5 gr_circle + 1 fp_circle on Edge.Cuts; the arcs round the outline
+        // and slot cutouts).
+        assert_eq!(outlines.hole_count(0), 6);
 
         // Plausible bbox: the outline spans roughly 285.75 x 88.9 mm.
         let bb = outlines.bbox(0);

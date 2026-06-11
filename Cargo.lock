@@ -906,6 +906,7 @@ dependencies = [
  "kicad-math",
  "kicad-pcb",
  "proptest",
+ "serde_json",
  "thiserror",
 ]
 

@@ -4,7 +4,6 @@
 //! on (`ZONE::HigherPriority`, `ZONE::SameNet`).
 
 use kicad_math::box2::Box2I;
-use kicad_math::shape::Shape;
 use kicad_math::shape_poly_set::{CornerStrategy, ShapePolySet};
 use kicad_pcb::board::Board;
 use kicad_pcb::layer_ids::PcbLayerId;
