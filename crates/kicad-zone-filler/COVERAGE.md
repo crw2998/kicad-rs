@@ -33,6 +33,7 @@ geometry it needs from `pcbnew`/`common`.
 | `knockoutThermalReliefs` (incl. hatch-zone via thermals) | Ported |
 | `addKnockout` (pads/vias incl. custom-pad convex hull, text incl. knockout text, shapes, textboxes, tables, targets, dimensions+text hull) | Ported |
 | `buildThermalSpokes`: templates incl. custom pads, spoke angle/width via `EvalRules`, re-connection test, DRC epsilon | Ported; spoke data exposed via `ZoneFiller::thermal_spokes` |
+| Constraint-resolution accessors for the `kicad-drc` starved-thermal provider | Added (public): `eval_zone_connection_for` (= `DRC_ENGINE::EvalZoneConnection`), `eval_thermal_relief_gap_for` (= `EvalRules(THERMAL_RELIEF_GAP)`), `pad_flashes_layer`, `drc_item_for_uuid` — surface the filler's inheritance-aware resolution to the DRC provider |
 | Smoothing (chamfer/fillet) | Ported (`smoothed_poly.rs`) |
 | Hatch fill (`addHatchFillTypeOnZone`) | Ported |
 | Copper thieving (dots/squares/hatch stamps, stagger) | Ported |
@@ -115,7 +116,8 @@ i.e. within the fill's own arc-approximation tolerance), **structural**
 | large_b (issue11814, issue22826) | 2 | 0 | 0 | 549 | 50 |
 | large_c (pns pic_programmer, stickhub-extra-via, ultrasound) | 3 | 0 | 1 | 1 | 7 |
 | large_d (video-v10) | 1 | 0 | 0 | 0 | 2 |
-| **total** | **31** | **0** | **7** | **587** | **122** |
+| issue7325 (re-enabled after the i_overlay fix, own `#[test]`) | 1 | 0 | 0 | 4 | 1 |
+| **total** | **32** | **0** | **7** | **591** | **123** |
 
 Caveats on the *structural* bucket here:
 * qa fixtures frequently carry **stale stored fills** (saved without a
@@ -131,13 +133,27 @@ Caveats on the *structural* bucket here:
 * genuinely large deltas were investigated individually; the only
   reproducible *defect* found is the i_overlay robustness failure below.
 
-**Excluded board / known i_overlay failure:** refilling
-`qa/data/pcbnew/issue7325.kicad_pcb` zone 3 on B.Cu makes i_overlay 7.0.0
-(`OverlayGraph::extract::find_contour`) grow a contour Vec without bound
-(aborts at a single ~2.0 GB allocation) inside
-`ShapePolySet::boolean_subtract` (fill minus clearance holes). Clipper2
-performs the same subtraction without trouble. Repro:
-`tests/debug_clearance.rs::debug_issue7325_fill` (`#[ignore]`).
+**issue7325 (formerly excluded / known i_overlay failure) — FIXED:**
+refilling `qa/data/pcbnew/issue7325.kicad_pcb` zone 3 on B.Cu used to make
+i_overlay 7.0.0 grow a contour Vec without bound (~2.0 GB allocation) inside
+`ShapePolySet::boolean_subtract` (fill minus clearance holes). Root cause —
+a fragmentation-split bug (collinear-overlap split points dropped for
+operands >16k segments) that corrupted winding counts, plus an unguarded
+dead-end in the contour walk — is fixed in the vendored
+`third_party/i_overlay` (see `crates/kicad-math/COVERAGE.md` for the full
+analysis and the upstreamable diff). The board now runs in the differential
+(`stored_fill_differential_issue7325`, no longer `#[ignore]`d):
+4 sliver + 1 structural; the structural entry is zone 3 B.Cu itself at
+rel-area-delta 3.6e-5 (XOR fragments wider than the 10 µm sliver bound, the
+usual vertex-placement class; was 1.2e-1 with the truncated i_overlay
+result). Clearance DRC on our refill of this board: 0 violations — same as
+the stored fills. A focused fill-sanity test
+(`tests/debug_clearance.rs::issue7325_zone3_bcu_fill_completes_and_is_sane`)
+asserts the fill completes, is non-empty, and stays inside both the board
+outline and the zone outline; the kicad-math-level regression on the exact
+fatal operands is `kicad-math/tests/test_boolean_issue7325_regression.rs`.
+(The board's 20250926 file version postdates pcbnew 9.0.2, so no 9.0.2
+python-refill oracle comparison is possible for it.)
 
 Invariants (checked on every refilled board): fills stay inside the board
 outline; same-net zones of different priority don't overlap (teardrop areas
@@ -193,9 +209,16 @@ See the final report; summary:
 * **DRC parity holds** after that fix: all 46 ported C++ zone-fill QA tests
   (including the clearance-sensitive regressions) pass; invariants hold;
   fills deterministic.
-* **One robustness defect**: i_overlay 7.0.0 `find_contour` unbounded growth
-  on issue7325 (1 of ~750 corpus zone-layer fills) — must be fixed upstream
-  or guarded before production use.
-* Recommendation: **conditional GO** (no clipper2 fork needed for DRC-grade
-  parity), with the issue7325 i_overlay defect escalated; NO-GO only if
+* **One robustness defect (now fixed)**: i_overlay 7.0.0 `find_contour`
+  unbounded growth on issue7325 (1 of ~750 corpus zone-layer fills), rooted
+  in a fragmentation-split bug that dropped collinear-overlap split points on
+  operands >16k segments. Fixed in the vendored `third_party/i_overlay`
+  (workspace `[patch.crates-io]`); root cause, verification against KiCad
+  9.0.2's Clipper2 and the upstreamable diff are documented in
+  `crates/kicad-math/COVERAGE.md`. All 655 boolean ops of the previously
+  failing fill now match Clipper2 areas (residual deltas ≤ 2.7e-7 are the
+  vertex-rounding class); differential and oracle totals are unchanged on all
+  other boards.
+* Recommendation: **GO** (no clipper2 fork needed for DRC-grade parity), with
+  the vendored i_overlay patch submitted upstream; NO-GO only if
   byte-identical fills to KiCad are a requirement.

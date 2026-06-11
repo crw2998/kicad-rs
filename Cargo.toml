@@ -1,5 +1,9 @@
 [workspace]
 resolver = "2"
+# third_party/i_overlay is a vendored copy of the crates.io 7.0.0 package with
+# a robustness fix (see [patch.crates-io] at the bottom of this file and
+# crates/kicad-math/COVERAGE.md).
+exclude = ["third_party/i_overlay"]
 members = [
     "crates/kicad-core",
     "crates/kicad-math",
@@ -75,3 +79,10 @@ approx = "0.5"
 
 [profile.release]
 lto = "thin"
+
+# Vendored i_overlay 7.0.0 with a fix for an unbounded contour walk in
+# OverlayGraph extraction (hang/OOM on degenerate fill topologies; hit by
+# qa/data/pcbnew/issue7325 zone fills). Root cause, regression test and the
+# upstreamable diff are documented in crates/kicad-math/COVERAGE.md.
+[patch.crates-io]
+i_overlay = { path = "third_party/i_overlay" }

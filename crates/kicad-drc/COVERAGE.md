@@ -175,7 +175,7 @@ Wave-2 connectivity + parity providers (this agent). C++ sources under
 | C++ source | Rust module | DRCE codes | Status |
 |---|---|---|---|
 | `drc_test_provider_connectivity.cpp` | `providers/connectivity.rs` | `ISOLATED_COPPER`, `UNCONNECTED_ITEMS`; (deferred: `DANGLING_TRACK`/`DANGLING_VIA`, `TRACK_ON_POST_MACHINED_LAYER`, `TRACK_NOT_CENTERED_ON_VIA`) | **Ported (partial)** |
-| `drc_test_provider_zone_connections.cpp` | `providers/zone_connections.rs` | `STARVED_THERMAL` | **Stub (documented)** |
+| `drc_test_provider_zone_connections.cpp` | `providers/zone_connections.rs` | `STARVED_THERMAL` | **Ported** (spoke-counting + decision; host-supplied refilled geometry) |
 | `drc_test_provider_diff_pair_coupling.cpp` | `providers/diff_pair_coupling.rs` | `DIFF_PAIR_GAP_OUT_OF_RANGE`, `DIFF_PAIR_UNCOUPLED_LENGTH_TOO_LONG` | **Ported (geometry + comparison; segment path)** |
 | `drc_test_provider_matched_length.cpp` | `providers/matched_length.rs` | `LENGTH_OUT_OF_RANGE`, `SKEW_OUT_OF_RANGE`, `VIA_COUNT_OUT_OF_RANGE` (space domain); (deferred: `NET_CHAIN_STUB_TOO_LONG`, `NET_CHAIN_RETURN_PATH_BREAK`) | **Ported (space-domain comparison)** |
 | `drc_test_provider_schematic_parity.cpp` | `providers/schematic_parity.rs` | `DUPLICATE_FOOTPRINT`, `MISSING_FOOTPRINT`, `EXTRA_FOOTPRINT`, `NET_CONFLICT`; (deferred: `SCHEMATIC_PARITY`, `FOOTPRINT_FILTERS`, `SCHEMATIC_FIELDS_PARITY`) | **Ported (reference/net subset)** |
@@ -192,11 +192,32 @@ Wave-2 connectivity + parity providers (this agent). C++ sources under
   track/via (no `TestTrackEndpointDangling` in `kicad-connectivity`), post-
   machined-layer (`IsBackdrilledOrPostMachined` not modelled), not-centered-on-
   via (needs the `CN_ITEM` neighbour walk with via hit-testing).
-* **zone_connections** — stub: the thermal-spoke-starvation check is a filled-
-  zone geometry computation needing a thermal-relief pad-polygon builder,
-  `EvalZoneConnection` (per-pad/zone `ZONE_CONNECTION` resolution, not in the
-  engine), and `THERMAL_RELIEF_GAP_CONSTRAINT` resolution. None exist in
-  wave-1. No-op (returns success).
+* **zone_connections** — **ported** (the wave-1 blocker is gone now that
+  `kicad-zone-filler` is complete and exposes thermal-spoke + fill geometry).
+  The provider ports `testZoneLayer` **bug-for-bug**: the per-fill-outline
+  spoke count (`Intersect(padOutline)` → unique-point pairing → `n/2` spokes),
+  the single-connection-isolated-island discount
+  (`m_SingleConnectionOutlines`), the custom-pad-proxy-spoke vs
+  min-resolved-spoke decision, the manual-spoke additions (connected tracks +
+  the **master-only copper-graphic-shape** `GetConnectionPoints` path), the
+  "only connected to isolated islands → count them" tail, and the exact C++
+  messages/positions/item lists (`(layer %s; %s {min,custom} spoke count %d;
+  actual %d)` and the isolated-island variant; affected items = zone + pad).
+  The provider consumes an owned `ZoneConnectionsInput` (per
+  `(zone,layer,pad)` `ThermalCandidate` + per-`(zone,layer)` `ZoneLayerFill`)
+  the **host** builds: refill with `kicad-zone-filler`, resolve
+  `ZONE_CONNECTION` / `THERMAL_RELIEF_GAP` (the filler's inheritance-aware
+  `EvalZoneConnection` / `EvalRules`, surfaced via new public accessors —
+  `eval_zone_connection_for` / `eval_thermal_relief_gap_for` /
+  `pad_flashes_layer` / `drc_item_for_uuid`), `MIN_RESOLVED_SPOKES` (engine
+  `eval_rules`), build the pad thermal-relief outline
+  (`pad_transform_shape_to_polygon`, `mid_gap = gap/2`, `ARC_LOW_DEF`,
+  `ERROR_OUTSIDE`), and gather single-connection islands + connected
+  tracks/shapes from `kicad-connectivity`. The DRC-quick-test pad/zone bbox
+  pre-filter is omitted (pure optimization — non-overlapping pads produce zero
+  spokes and are skipped anyway). The constraint name follows **master**
+  (`"board setup constraints zone fill strategy"`), where 9.0.2 prints
+  `"zone"`; this only affects the message string, not the violation set.
 * **diff_pair_coupling** — ports the straight-segment coupling geometry
   (`commonParallelProjection` → `common_parallel_projection`, the
   `NearestPoints` gap), and the gap/uncoupled comparison (`couplingFailMin/Max`
@@ -254,6 +275,16 @@ Wave-2 connectivity + parity providers (this agent). C++ sources under
     `test_drc_skew.cpp`: skew group-matched pattern (5 violations), length
     in/out of range, via-count messages, diff-pair gap geometry + check,
     diff-pair uncoupled-length check.
+  - `zone_connections_provider.rs` — ports
+    `test_drc_starved_thermal.cpp::DRCStarvedThermal`: `test_starved_thermal`
+    → **2** `STARVED_THERMAL` (master; mixes a custom-pad-spoke pad and a
+    min-spoke pad) and `issue19090/issue19090` → **0** (copper graphic shapes
+    count as spokes). Both refill via `kicad-zone-filler` first
+    (`KI_TEST::FillZones`). Plus 5 synthetic unit tests for the ported
+    counting/decision logic (`one_spoke_below_min_reports`,
+    `enough_spokes_passes`, `isolated_island_spokes_discounted`,
+    `no_connection_skipped`, `manual_track_spoke_counts`).
+    `oracle_starved_thermal_diff` (ignored) is the differential below.
 
 ### Oracle whitelist (connectivity group)
 
@@ -262,6 +293,29 @@ No per-board whitelist entries were needed for the compared codes
 subset): all 7+1 compared boards matched exactly. Boards that kicad-cli 9.0.2
 cannot load (newer `version 20241229` fixtures such as `length_calculations`,
 `via_dangling`) are skipped by the oracle harness, not whitelisted.
+
+**`STARVED_THERMAL` oracle differential** (`oracle_starved_thermal_diff`,
+ignored): 8 thermal-relief corpus boards refilled (`iterative_refill: false`,
+matching 9.0.2) and compared by `(zone_uuid, pad_uuid)` against
+`kicad-cli pcb drc --format json --severity-all`. **5 exact matches**
+(`issue5830` 1, `interf_u` 2, `net_tie_drc` 0, `issue2528` 0, `padstacks` 0);
+3 boards differ, every difference explained by one of two documented gaps:
+
+| board | provider | oracle | whitelist reason |
+|---|---|---|---|
+| issue5830 | 1 | 1 | exact |
+| interf_u/interf_u | 2 | 2 | exact |
+| net_tie_drc | 0 | 0 | exact |
+| issue2528 | 0 | 0 | exact |
+| padstacks | 0 | 0 | exact |
+| test_starved_thermal | 2 | 3 | **copper-graphics gap** (master counts the gr-line spoke; 9.0.2 doesn't) — matches C++ qa expected 2 |
+| issue19090/issue19090 | 0 | 1 | **copper-graphics gap** — matches C++ qa expected 0 |
+| stonehenge | 2 | 0 | **fill-algorithm gap**: 2 tiny 45°-rotated SMD GND pads (coincident B1/A12) resolve 1 spoke on our i_overlay fill vs 2 on 9.0.2's Clipper2 fill (the thermal-spoke-placement structural delta documented in `kicad-zone-filler/COVERAGE.md`) |
+
+Zero *unexplained* differences. The copper-graphics gap is `oracle - provider`
+(master `drc_test_provider_zone_connections.cpp:244-269` suppresses it; 9.0.2
+predates that path); the fill-algorithm gap is `provider - oracle` (near-
+threshold spoke count flips on our refilled fill).
 
 ### Oracle inventory (kicad-cli 9.0.2, `qa/data/pcbnew` + `demos`)
 `kicad-cli pcb drc --format json --severity-all` over 43 corpus boards; 24

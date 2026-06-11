@@ -523,8 +523,6 @@ checksum = "d73d122b937fca067feb0ad74f62388920272b27c356d4df2d0cfdd59e044cf0"
 [[package]]
 name = "i_overlay"
 version = "7.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd4e3fcd31bcb1bfa09ea7863303f0197a0d60061b1f97e5438daa760aab888f"
 dependencies = [
  "i_float",
  "i_key_sort",
@@ -719,6 +717,7 @@ dependencies = [
  "kicad-sch-conn",
  "kicad-settings",
  "kicad-sexpr",
+ "kicad-zone-filler",
  "rstar",
  "serde",
  "serde_json",

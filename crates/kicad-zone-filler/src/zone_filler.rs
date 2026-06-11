@@ -185,6 +185,77 @@ impl<'a> ZoneFiller<'a> {
     }
 
     // ---------------------------------------------------------------------
+    // Accessors for the `kicad_drc` zone-connections (starved-thermal) DRC
+    // provider. These surface the *exact* constraint resolution the filler
+    // uses (incl. the pad→footprint→zone inheritance the generic engine does
+    // not model), mirroring `DRC_ENGINE::EvalZoneConnection` /
+    // `EvalRules(THERMAL_RELIEF_GAP_CONSTRAINT, pad, zone, layer)` as called by
+    // `DRC_TEST_PROVIDER_ZONE_CONNECTIONS`.
+    // ---------------------------------------------------------------------
+
+    /// `DRC_ENGINE::EvalZoneConnection( pad, zone, layer )` — the resolved
+    /// `ZONE_CONNECTION` for a pad/zone pair on a layer (THT_THERMAL already
+    /// folded to THERMAL/FULL per pad attribute, exactly as the C++).
+    pub fn eval_zone_connection_for(
+        &self,
+        zone_idx: usize,
+        f: usize,
+        p: usize,
+        layer: PcbLayerId,
+    ) -> ZoneConnection {
+        let pad_uuid = self.board.footprints[f].pads[p].item.uuid.as_string();
+        let zone_uuid = self.board.zones[zone_idx].item.uuid.as_string();
+        let pad_item = self.drc_item_by_uuid(&pad_uuid).cloned();
+        let zone_item = self.drc_item_by_uuid(&zone_uuid).cloned();
+
+        self.eval_zone_connection(
+            pad_item.as_ref(),
+            zone_item.as_ref(),
+            Some((f, p)),
+            &self.board.zones[zone_idx],
+            layer,
+        )
+    }
+
+    /// `DRC_ENGINE::EvalRules( THERMAL_RELIEF_GAP_CONSTRAINT, pad, zone, layer
+    /// ).Min()` — the resolved thermal-relief gap for a pad/zone pair.
+    pub fn eval_thermal_relief_gap_for(
+        &self,
+        zone_idx: usize,
+        f: usize,
+        p: usize,
+        layer: PcbLayerId,
+    ) -> i32 {
+        let pad_uuid = self.board.footprints[f].pads[p].item.uuid.as_string();
+        let zone_uuid = self.board.zones[zone_idx].item.uuid.as_string();
+        let pad_item = self.drc_item_by_uuid(&pad_uuid).cloned();
+        let zone_item = self.drc_item_by_uuid(&zone_uuid).cloned();
+
+        self.eval_rules(
+            DrcConstraintType::ThermalReliefGap,
+            pad_item.as_ref(),
+            zone_item.as_ref(),
+            Some((f, p)),
+            Some(&self.board.zones[zone_idx]),
+            layer,
+        )
+        .value
+        .min()
+    }
+
+    /// `PAD::FlashLayer` for a pad index (already public as `pad_flash_layer`;
+    /// re-exposed here under the C++ name for the provider harness).
+    pub fn pad_flashes_layer(&self, f: usize, p: usize, layer: PcbLayerId) -> bool {
+        self.pad_flash_layer(f, p, layer)
+    }
+
+    /// The DRC `DrcItem` snapshot for a board item UUID (the engine operand the
+    /// provider passes to `engine.eval_rules` for MIN_RESOLVED_SPOKES).
+    pub fn drc_item_for_uuid(&self, uuid: &str) -> Option<&DrcItem> {
+        self.drc_item_by_uuid(uuid)
+    }
+
+    // ---------------------------------------------------------------------
     // DRC engine glue
     // ---------------------------------------------------------------------
 

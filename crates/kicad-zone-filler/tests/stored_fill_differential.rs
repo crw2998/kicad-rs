@@ -469,16 +469,18 @@ fn stored_fill_differential_large_b() {
     ]);
 }
 
-// KNOWN FAILURE (i_overlay robustness): refilling issue7325 zone 3 on B.Cu
-// triggers unbounded memory growth (a single ~2 GB Vec allocation) inside
-// i_overlay 7.0.0 `OverlayGraph::extract::find_contour` during
-// `ShapePolySet::boolean_subtract` (fill minus clearance holes) — the
-// contour walk fails to terminate on this input. Clipper2 handles the same
-// operation. The board is excluded from the differential; the repro lives in
-// tests/debug_clearance.rs (`debug_issue7325_fill`, #[ignore]d).
+// Formerly a KNOWN FAILURE: refilling issue7325 zone 3 on B.Cu made stock
+// i_overlay 7.0.0 grow a contour Vec without bound (~2 GB) inside
+// `OverlayGraph::extract::find_contour` during `ShapePolySet::boolean_subtract`
+// (fill minus clearance knockouts). Fixed by the vendored
+// `third_party/i_overlay` (workspace `[patch.crates-io]`; root cause and the
+// upstreamable diff are documented in crates/kicad-math/COVERAGE.md). The
+// kicad-math-level minimal repro is
+// crates/kicad-math/tests/test_boolean_issue7325_regression.rs; the focused
+// fill sanity test is tests/debug_clearance.rs
+// (`issue7325_zone3_bcu_fill_completes_and_is_sane`).
 #[test]
-#[ignore = "i_overlay 7.0.0 find_contour blows up on issue7325 zone 3 B.Cu (see comment)"]
-fn stored_fill_differential_issue7325_known_failure() {
+fn stored_fill_differential_issue7325() {
     run_differential(&["qa/data/pcbnew/issue7325.kicad_pcb"]);
 }
 

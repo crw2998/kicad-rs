@@ -189,3 +189,426 @@ subtract-notch/subtract-split).
 10. No `wxASSERT`/`wxCHECK` logging anywhere; release-mode fallback behaviour
     is kept (e.g. boolean ops on multi-outline curved polysets proceed
     without the debug assert).
+
+## Vendored i_overlay 7.0.0 (`third_party/i_overlay`) — issue7325 robustness fix
+
+`ShapePolySet` boolean ops are backed by i_overlay 7.0.0. The corpus
+zone-fill keystone found one NO-GO-grade defect: refilling
+`qa/data/pcbnew/issue7325.kicad_pcb` zone 3 on B.Cu (the fill minus its
+clearance knockouts, 347 contours / ~18.5k vertices) hung inside
+`OverlayGraph::extract::find_contour`, growing a contour `Vec` without
+bound (~2 GB single allocation before abort). 1 of ~750 corpus zone-layer
+fills. The workspace now builds against a vendored copy of the crate
+(`[patch.crates-io]` in the root `Cargo.toml`; upstream license
+MIT OR Apache-2.0, license texts preserved in `third_party/i_overlay/`).
+
+### Root cause (three layers)
+
+1. **Fragmentation split solver drops collinear-overlap split points**
+   (`src/split/solver_fragment.rs`, `cross_fragments`, `CrossType::Overlay`
+   branch). For inputs above 16,000 segments (or explicit `Solver::FRAG`)
+   i_overlay splits segments into grid-column *fragments* and only tests
+   fragment pairs per column. For a **partial collinear overlap** the code
+   gated *all four* candidate split marks on a single containment test of
+   `fi.x_segment.a` (an endpoint of the *full* segment) against the current
+   *column windows*. When the overlap's endpoints fall in different grid
+   columns that gate is false in every column — in `fi.a`'s own column the
+   other segment has no fragment at all, so the pair is never tested there —
+   and the overlap split marks are silently lost. The two exactly-coincident
+   sub-segments are then never split.
+   The list and tree split strategies do not window the segments and are
+   unaffected, which is why only large operands (>16k segments) failed.
+2. **Unsplit coincident segments corrupt the winding counts** computed by the
+   sweep, so the boolean-rule link filter selects *open* "whisker" chains —
+   links whose far endpoint is a degree-1 node — that can never close a
+   contour.
+3. **The contour walk does not handle dead ends**
+   (`src/core/extract.rs`). A walk entering a whisker gets stranded at a node
+   where every link is already visited; `GraphUtil::find_nearest_link_to`
+   then fell through and returned `first_index = 0` — an arbitrary, unrelated
+   link — making the walk teleport and bounce between two nodes forever while
+   pushing points (the unbounded allocation).
+
+Validation against ground truth: KiCad 9.0.2's Clipper2 (pcbnew python
+bindings) on the captured fatal operands returns net area 6.195451e15 nm² /
+113 contours; stock i_overlay's `LIST` and `TREE` strategies return exactly
+the same; stock `FRAG`/`AUTO` hung (or with only the termination guards
+applied, returned 6.941325e15 nm² over 1307 shattered contours — i.e. missing
+clearance knockouts worth ~0.75 mm² and 217 DRC clearance violations). All
+655 boolean ops of the zone-3-B.Cu fill match Clipper2 areas after the fix
+(two residual sub-ppm deltas, rel ≤ 2.7e-7, are the documented cross-engine
+vertex-rounding class; all i_overlay strategies agree with each other there).
+
+### Fix (in the vendored copy)
+
+* **`split/solver_fragment.rs`** — the real fix: gate each collinear-overlap
+  mark point *individually* on the column windows of both fragments (the
+  same rule the point-cross paths already use), so every mark is emitted by
+  exactly the column(s) containing it.
+* **`core/extract.rs`** (defence in depth, keeps extraction total even on
+  inputs with inconsistent winding):
+  - `prune_dead_end_links`: after the overlay-rule filter, iteratively drop
+    links incident to filtered-degree-1 nodes (they can never belong to a
+    closed contour, so this is loss-free);
+  - `GraphUtil::next_link` returns a `DEAD_END` sentinel instead of garbage
+    when a walk is stranded (also covers degenerate `Bridge([i, i])`
+    self-loops); `find_contour` (and the OGC/vector walkers in
+    `core/extract_ogc.rs`, `vector/extract.rs`) abort the degenerate contour
+    instead of looping forever.
+* **`tests/fragment_tests.rs`** — 16-point regression test
+  (`test_frag_partial_collinear_overlap`, delta-debug reduced from the
+  issue7325 operands): on stock 7.0.0 it hangs/OOMs with `Solver::FRAG`.
+
+Not touched: `string/extract.rs` has a separate walker with its own fill
+bookkeeping (not reachable from kicad-math's boolean/offset usage).
+
+### Verification
+
+* Vendored crate's own suite: 347 unit + 313 integration + 18 doc tests pass.
+* `kicad-math` regression test
+  `tests/test_boolean_issue7325_regression.rs` runs the exact fatal operand
+  pair (fixture `tests/geom_fixtures/issue7325_zone3_bcu_subtract.txt`)
+  through `ShapePolySet::boolean_subtract_of` and asserts the Clipper2
+  reference area/contour count and determinism. The operands are kept
+  full-size on purpose — the buggy code path needs >16k segments. Runtime
+  ~0.05 s, peak memory well inside the CI container.
+* Zone-filler: `qa/data/pcbnew/issue7325` re-enabled in the stored-fill
+  differential (zone 3 B.Cu went from hang/OOM to rel-area-delta 3.6e-5 vs
+  the stored fill; clearance DRC on our refill: 0 violations, same as the
+  stored fills). See `crates/kicad-zone-filler/COVERAGE.md`.
+
+### Upstreamable patch (vendored copy vs crates.io 7.0.0)
+
+```diff
+diff -ur '--exclude=LICENSE-MIT' '--exclude=LICENSE-APACHE' '--exclude=Cargo.toml.orig' '--exclude=.cargo-ok' '--exclude=Cargo.lock' '--exclude=target' a/src/core/extract.rs b/src/core/extract.rs
+--- a/src/core/extract.rs	2006-07-24 01:21:28.000000000 +0000
++++ b/src/core/extract.rs	2026-06-11 12:41:44.685689305 +0000
+@@ -71,6 +71,7 @@
+     ) -> IntShapes<I> {
+         self.links
+             .filter_by_overlay_into(overlay_rule, &mut buffer.visited);
++        self.prune_dead_end_links(&mut buffer.visited);
+         if self.options.ogc {
+             self.extract_ogc(overlay_rule, buffer)
+         } else {
+@@ -98,9 +99,63 @@
+     ) {
+         self.links
+             .filter_by_overlay_into(overlay_rule, &mut buffer.visited);
++        self.prune_dead_end_links(&mut buffer.visited);
+         self.extract_contours(overlay_rule, buffer, output);
+     }
+ 
++    /// KICAD-RS PATCH(dead-end): iteratively remove links that cannot belong to any
++    /// closed contour from the filtered link set.
++    ///
++    /// On degenerate fill topologies (e.g. an almost-zero-width "whisker" of a polygon
++    /// that collapses to a single dangling segment after intersection splitting and
++    /// rounding) the overlay-rule filter can select a link whose endpoint is a degree-1
++    /// node. A contour walk that enters such a link gets stranded at its far end and —
++    /// before this patch set — looped forever (see `DEAD_END`). Any link incident to a
++    /// node with filtered degree 1 can never be part of a closed tour, so dropping it
++    /// (and propagating: its removal may expose the next dangling link of a whisker
++    /// chain) is loss-free for the extracted shapes.
++    fn prune_dead_end_links(&self, visited: &mut [VisitState]) {
++        // Filtered degree (number of unvisited links) per node.
++        let mut degree = vec![0u32; self.nodes.len()];
++        for (link, state) in self.links.iter().zip(visited.iter()) {
++            if *state == VisitState::Unvisited {
++                degree[link.a.id] += 1;
++                degree[link.b.id] += 1;
++            }
++        }
++
++        let mut stack: Vec<usize> = (0..self.nodes.len())
++            .filter(|&node_id| degree[node_id] == 1)
++            .collect();
++
++        while let Some(node_id) = stack.pop() {
++            if degree[node_id] != 1 {
++                continue;
++            }
++            let link_index = match &self.nodes[node_id] {
++                OverlayNode::Bridge(bridge) => {
++                    bridge.iter().copied().find(|&i| visited.is_not_visited(i))
++                }
++                OverlayNode::Cross(indices) => {
++                    indices.iter().copied().find(|&i| visited.is_not_visited(i))
++                }
++            };
++            let Some(link_index) = link_index else {
++                continue;
++            };
++
++            visited.visit_edge(link_index, VisitState::Skipped);
++            degree[node_id] = 0;
++
++            let link = &self.links[link_index];
++            let other = if link.a.id == node_id { link.b.id } else { link.a.id };
++            degree[other] = degree[other].saturating_sub(1);
++            if degree[other] == 1 {
++                stack.push(other);
++            }
++        }
++    }
++
+     pub(crate) fn extract(
+         &self,
+         overlay_rule: OverlayRule,
+@@ -215,6 +270,14 @@
+         while node_id != last_node_id {
+             link_id = GraphUtil::next_link(self.links, self.nodes, link_id, node_id, clockwise, visited);
+ 
++            // KICAD-RS PATCH(dead-end): the walk got stranded (no unvisited link at this
++            // node); the tour cannot be closed. Drop the degenerate contour — an empty
++            // point list fails `validate()` and is skipped by every caller.
++            if link_id == DEAD_END {
++                points.clear();
++                return;
++            }
++
+             let link = unsafe {
+                 // Safety: `link_id` is always derived from a previous in-bounds index or
+                 // from `find_left_top_link`, so it remains in `0..self.links.len()`.
+@@ -394,6 +457,13 @@
+     }
+ }
+ 
++/// KICAD-RS PATCH(dead-end): sentinel returned by [`GraphUtil::next_link`] when the
++/// contour walk reaches a node with no usable (unvisited) link. This happens on
++/// degenerate fill topologies — e.g. a dangling "whisker" segment whose far endpoint
++/// is a degree-1 node — where the walk can enter a node it can never leave.
++/// Callers must abort the current contour when they see this value.
++pub(crate) const DEAD_END: usize = usize::MAX;
++
+ pub(crate) struct GraphUtil;
+ 
+ impl GraphUtil {
+@@ -497,10 +567,16 @@
+         };
+         match node {
+             OverlayNode::Bridge(bridge) => {
+-                if bridge[0] == link_id {
+-                    bridge[1]
++                let other = if bridge[0] == link_id { bridge[1] } else { bridge[0] };
++                // KICAD-RS PATCH(dead-end): a well-formed walk only arrives at a bridge
++                // node when its second link is still unvisited; on degenerate topology
++                // (e.g. a zero-length self-loop link, `bridge == [i, i]`) the "other"
++                // link can already be consumed and the walk would re-traverse links
++                // forever. Report the dead end instead.
++                if visited.is_not_visited(other) {
++                    other
+                 } else {
+-                    bridge[0]
++                    DEAD_END
+                 }
+             }
+             OverlayNode::Cross(indices) => {
+@@ -538,6 +614,14 @@
+             }
+         }
+ 
++        if is_first {
++            // KICAD-RS PATCH(dead-end): no unvisited link is left at this node, so the
++            // contour walk cannot continue. The previous code fell through and returned
++            // `first_index == 0` (an arbitrary, unrelated link), which made the walk
++            // teleport across the graph and bounce between two nodes forever, growing
++            // the contour Vec without bound (OOM). Signal the dead end instead.
++            return DEAD_END;
++        }
+         if second_index == usize::MAX {
+             return first_index;
+         }
+diff -ur '--exclude=LICENSE-MIT' '--exclude=LICENSE-APACHE' '--exclude=Cargo.toml.orig' '--exclude=.cargo-ok' '--exclude=Cargo.lock' '--exclude=target' a/src/core/extract_ogc.rs b/src/core/extract_ogc.rs
+--- a/src/core/extract_ogc.rs	2006-07-24 01:21:28.000000000 +0000
++++ b/src/core/extract_ogc.rs	2026-06-11 11:58:29.965349339 +0000
+@@ -1,7 +1,7 @@
+ use crate::bind::segment::{ContourIndex, IdSegment};
+ use crate::bind::solver::{JoinHoles, LeftBottomSegment};
+ use crate::core::extract::{
+-    BooleanExtractionBuffer, GraphContour, GraphUtil, StartPathData, Visit, VisitState,
++    BooleanExtractionBuffer, GraphContour, GraphUtil, StartPathData, Visit, VisitState, DEAD_END,
+ };
+ use crate::core::graph::OverlayGraph;
+ use crate::core::overlay::ContourDirection;
+@@ -202,6 +202,12 @@
+         while node_id != last_node_id {
+             link_id = GraphUtil::next_link(self.links, self.nodes, link_id, node_id, clockwise, visited);
+ 
++            // KICAD-RS PATCH(dead-end): stranded walk; the links marked so far stay
++            // consumed, the (degenerate) contour is simply not closed.
++            if link_id == DEAD_END {
++                return;
++            }
++
+             let link = unsafe {
+                 // Safety: `link_id` is always derived from a previous in-bounds index or
+                 // from `find_left_top_link`, so it remains in `0..self.links.len()`.
+@@ -250,6 +256,19 @@
+                 global_visited,
+             );
+ 
++            // KICAD-RS PATCH(dead-end): stranded walk — this shape cannot be closed.
++            // Re-skip the contour edges recorded so far in `contour_visited` (they were
++            // marked `Unvisited` as "belongs to this contour") so the leftover marks
++            // cannot leak into a later shape's self-touch hole pass.
++            if link_id == DEAD_END {
++                for state in contour_visited.iter_mut() {
++                    if *state == VisitState::Unvisited {
++                        *state = VisitState::Skipped;
++                    }
++                }
++                return None;
++            }
++
+             let link = unsafe {
+                 // Safety: `link_id` is always derived from a previous in-bounds index or
+                 // from `find_left_top_link`, so it remains in `0..self.links.len()`.
+diff -ur '--exclude=LICENSE-MIT' '--exclude=LICENSE-APACHE' '--exclude=Cargo.toml.orig' '--exclude=.cargo-ok' '--exclude=Cargo.lock' '--exclude=target' a/src/split/solver_fragment.rs b/src/split/solver_fragment.rs
+--- a/src/split/solver_fragment.rs	2006-07-24 01:21:28.000000000 +0000
++++ b/src/split/solver_fragment.rs	2026-06-11 12:39:40.374635248 +0000
+@@ -242,34 +242,46 @@
+                     return false;
+                 }
+ 
+-                if !(fi.rect.contains_with_radius(fi.x_segment.a, r)
+-                    || fj.rect.contains_with_radius(fi.x_segment.a, r))
+-                {
+-                    return false;
+-                }
++                // KICAD-RS PATCH(frag-overlay): `fi.rect`/`fj.rect` are the *grid-column
++                // windows* of the two segments, while the mask points are endpoints of the
++                // *full* segments. The previous code pushed either all four candidate marks
++                // or none, gated on a single test of `fi.x_segment.a` against this column's
++                // rects. For a partial collinear overlap whose endpoints fall in different
++                // grid columns that gate is false in every column (in `fi.x_segment.a`'s own
++                // column the other segment has no fragment, so the pair is never even
++                // tested), and the overlap split points are silently lost. The resulting
++                // unsplit coincident segments corrupt the winding counts downstream
++                // (dangling "whisker" links, missing knockout holes).
++                //
++                // Gate each mark point individually on the column windows of both
++                // fragments — the same rule the point-cross paths below use — so every
++                // mark is emitted exactly by the column(s) that contain it.
++                let in_window = |p| {
++                    fi.rect.contains_with_radius(p, r) && fj.rect.contains_with_radius(p, r)
++                };
+ 
+-                if mask.is_target_a() {
++                if mask.is_target_a() && in_window(fi.x_segment.a) {
+                     marks.push(LineMark {
+                         index: fj.index,
+                         point: fi.x_segment.a,
+                     });
+                 }
+ 
+-                if mask.is_target_b() {
++                if mask.is_target_b() && in_window(fi.x_segment.b) {
+                     marks.push(LineMark {
+                         index: fj.index,
+                         point: fi.x_segment.b,
+                     });
+                 }
+ 
+-                if mask.is_other_a() {
++                if mask.is_other_a() && in_window(fj.x_segment.a) {
+                     marks.push(LineMark {
+                         index: fi.index,
+                         point: fj.x_segment.a,
+                     });
+                 }
+ 
+-                if mask.is_other_b() {
++                if mask.is_other_b() && in_window(fj.x_segment.b) {
+                     marks.push(LineMark {
+                         index: fi.index,
+                         point: fj.x_segment.b,
+diff -ur '--exclude=LICENSE-MIT' '--exclude=LICENSE-APACHE' '--exclude=Cargo.toml.orig' '--exclude=.cargo-ok' '--exclude=Cargo.lock' '--exclude=target' a/src/vector/extract.rs b/src/vector/extract.rs
+--- a/src/vector/extract.rs	2006-07-24 01:21:28.000000000 +0000
++++ b/src/vector/extract.rs	2026-06-11 11:59:04.286233767 +0000
+@@ -1,7 +1,7 @@
+ use crate::bind::segment::{ContourIndex, IdSegment, IdSegments};
+ use crate::bind::solver::{ShapeBinder, SortByAngle};
+ use crate::core::edge_data::OverlayEdgeData;
+-use crate::core::extract::{BooleanExtractionBuffer, GraphUtil, Visit, VisitState};
++use crate::core::extract::{BooleanExtractionBuffer, GraphUtil, Visit, VisitState, DEAD_END};
+ use crate::core::graph::OverlayGraph;
+ use crate::core::link::{OverlayLink, OverlayLinkFilter};
+ use crate::core::overlay::ContourDirection;
+@@ -156,6 +156,13 @@
+         while node_id != last_node_id {
+             link_id = GraphUtil::next_link(self.links, self.nodes, link_id, node_id, clockwise, visited);
+ 
++            // KICAD-RS PATCH(dead-end): stranded walk; drop the degenerate contour
++            // (an empty path is rejected by the caller's validation).
++            if link_id == DEAD_END {
++                contour.clear();
++                return contour;
++            }
++
+             let link = unsafe {
+                 // SAFETY: `link_id` is always a valid link index obtained from the
+                 // traversal helpers, so this stays in-bounds.
+diff -ur '--exclude=LICENSE-MIT' '--exclude=LICENSE-APACHE' '--exclude=Cargo.toml.orig' '--exclude=.cargo-ok' '--exclude=Cargo.lock' '--exclude=target' a/tests/fragment_tests.rs b/tests/fragment_tests.rs
+--- a/tests/fragment_tests.rs	2006-07-24 01:21:28.000000000 +0000
++++ b/tests/fragment_tests.rs	2026-06-11 12:43:40.376538870 +0000
+@@ -118,6 +118,58 @@
+         }
+     }
+ 
++    // KICAD-RS PATCH(frag-overlay) regression: a partial collinear overlap whose
++    // endpoints fall in different grid columns. Before the fix the fragment
++    // solver dropped the overlap split marks (the gate tested only
++    // `fi.x_segment.a` against one column window), the coincident segments were
++    // never split, the winding counts became inconsistent, and the contour
++    // extraction looped forever growing an unbounded point Vec.
++    //
++    // Reduced (delta-debug) from refilling KiCad's qa/data/pcbnew/issue7325
++    // board, zone 3 on B.Cu (coordinates are i32 nanometres).
++    #[test]
++    fn test_frag_partial_collinear_overlap() {
++        let subj: Vec<IntContour<i32>> = vec![vec![
++            IntPoint::new(104753339, 61703419),
++            IntPoint::new(104762750, 61706274),
++            IntPoint::new(104900346, 61732660),
++            IntPoint::new(175134654, 61732660),
++        ]];
++        let clip: Vec<IntContour<i32>> = vec![vec![
++            IntPoint::new(175781200, 60950864),
++            IntPoint::new(175781200, 61091056),
++            IntPoint::new(175753850, 61228555),
++            IntPoint::new(175700201, 61358077),
++            IntPoint::new(175622314, 61474643),
++            IntPoint::new(175523183, 61573774),
++            IntPoint::new(175406617, 61651661),
++            IntPoint::new(175277095, 61705310),
++            IntPoint::new(175139596, 61732660),
++            IntPoint::new(161042596, 61732660),
++            IntPoint::new(160902404, 61732660),
++            IntPoint::new(147072596, 61732660),
++        ]];
++
++        let options = keep_all_points_options();
++
++        let list_result =
++            Overlay::with_contours_custom(&subj, &clip, options, Solver::LIST)
++                .overlay(OverlayRule::Difference, FillRule::NonZero);
++        let frag_result =
++            Overlay::with_contours_custom(&subj, &clip, options, Solver::FRAG)
++                .overlay(OverlayRule::Difference, FillRule::NonZero);
++        let tree_result =
++            Overlay::with_contours_custom(&subj, &clip, options, Solver::TREE)
++                .overlay(OverlayRule::Difference, FillRule::NonZero);
++
++        assert_eq!(list_result, frag_result);
++        assert_eq!(list_result, tree_result);
++    }
++
++    fn keep_all_points_options() -> i_overlay::core::overlay::IntOverlayOptions<u64> {
++        i_overlay::core::overlay::IntOverlayOptions::keep_all_points()
++    }
++
+     #[test]
+     fn test_crosses() {
+         let n = 10;
+```

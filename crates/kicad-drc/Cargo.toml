@@ -22,3 +22,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+# Dev-only (test harness) dependency: the zone-connections provider oracle test
+# refills zones with the filler and builds the provider inputs from a real
+# board. Cargo permits dev-dependency cycles (they only affect test targets).
+kicad-zone-filler = { workspace = true }

@@ -482,33 +482,70 @@ fn debug_hatch_thermal_holes() {
     }
 }
 
+/// Regression coverage for the i_overlay 7.0.0 `find_contour` unbounded-growth
+/// defect: filling issue7325 zone 3 on B.Cu used to hang/OOM (a single ~2 GB
+/// contour Vec) inside `ShapePolySet::boolean_subtract` (fill minus clearance
+/// knockouts). Fixed in the vendored `third_party/i_overlay` (workspace
+/// `[patch.crates-io]`); the kicad-math-level minimal repro lives in
+/// `crates/kicad-math/tests/test_boolean_issue7325_regression.rs`.
+///
+/// The board's file version (20250926) postdates pcbnew 9.0.2, so a 9.0.2
+/// python-refill oracle comparison is not possible; the stored-fill
+/// differential (`stored_fill_differential_issue7325`) classifies the refill
+/// against the board's stored fills instead.
 #[test]
-#[ignore]
-fn debug_issue7325_fill() {
+fn issue7325_zone3_bcu_fill_completes_and_is_sane() {
+    use kicad_pcb::layer_ids::PcbLayerId;
+
     let path = format!("{QA}/issue7325.kicad_pcb");
     let mut board = parse(&path);
     let prepared =
         kicad_drc::board_adapter::prepare_drc(&board, None, None, true).expect("prepare");
-    println!("prepared ok, zones={}", board.zones.len());
-    let n = board.zones.len();
-    for zi in 0..n {
-        let layers: Vec<_> = board.zones[zi].layer_set.iter().collect();
-        for layer in layers {
-            if !layer.is_copper() {
-                continue;
-            }
-            println!("fill zone {zi} layer {layer:?} ...");
-            let mut filler = kicad_zone_filler::ZoneFiller::new(
-                &mut board,
-                &prepared.engine,
-                prepared.snapshot.clone(),
-                kicad_zone_filler::zone_filler::FillOptions { iterative_refill: false },
-            );
-            let fill = filler.fill_single_zone(zi, layer);
-            println!(
-                "  -> outlines {}",
-                fill.as_ref().map(|f| f.outline_count()).unwrap_or(-1)
-            );
-        }
-    }
+
+    let mut board_outline = kicad_math::shape_poly_set::ShapePolySet::new();
+    let outline_valid = kicad_zone_filler::board_outline::board_polygon_outlines(
+        &board,
+        &mut board_outline,
+    );
+    assert!(outline_valid, "issue7325 board outline must be valid");
+    let zone_outline = board.zones[3].poly.clone();
+
+    // Full fill pipeline (including island removal — `fill_single_zone` alone
+    // returns the pre-island-removal polys, which legitimately stick out of
+    // the board outline until unconnected islands are dropped).
+    let mut filler = kicad_zone_filler::ZoneFiller::new(
+        &mut board,
+        &prepared.engine,
+        prepared.snapshot.clone(),
+        kicad_zone_filler::zone_filler::FillOptions { iterative_refill: false },
+    );
+    filler.fill(&[3], false);
+    drop(filler);
+    let fill = board.zones[3]
+        .filled_polys_list
+        .get(&PcbLayerId::BCu)
+        .expect("zone 3 B.Cu fill must exist")
+        .clone();
+
+    assert!(fill.outline_count() > 0, "zone 3 B.Cu fill must be non-empty");
+    assert!(fill.area() > 0.0);
+
+    // fill ⊆ board outline (same tolerance as the differential invariants:
+    // integer-rounded boundary clipping can leave sub-µm² slivers).
+    let mut outside_board = fill.clone_drop_triangulation();
+    outside_board.boolean_subtract(&board_outline);
+    assert!(
+        outside_board.area().abs() < 1e6,
+        "fill extends {} nm² outside the board outline",
+        outside_board.area()
+    );
+
+    // fill ⊆ zone outline.
+    let mut outside_zone = fill.clone_drop_triangulation();
+    outside_zone.boolean_subtract(&zone_outline);
+    assert!(
+        outside_zone.area().abs() < 1e6,
+        "fill extends {} nm² outside the zone outline",
+        outside_zone.area()
+    );
 }
