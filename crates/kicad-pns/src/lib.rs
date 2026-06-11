@@ -69,7 +69,9 @@
 //! router-specific and kicad-math does not provide it.
 
 pub mod direction45;
+pub mod pns_algo_base;
 pub mod pns_arc;
+pub mod pns_diff_pair;
 pub mod pns_hole;
 pub mod pns_index;
 pub mod pns_item;
@@ -77,16 +79,26 @@ pub mod pns_itemset;
 pub mod pns_joint;
 pub mod pns_layerset;
 pub mod pns_line;
+pub mod pns_mouse_trail_tracer;
 pub mod pns_node;
 pub mod pns_routing_settings;
 pub mod pns_segment;
 pub mod pns_sizes_settings;
 pub mod pns_solid;
+pub mod pns_topology;
 pub mod pns_utils;
 pub mod pns_via;
+pub mod pns_walkaround;
+pub mod time_limit;
 
 pub use direction45::{CornerMode, Direction, Direction45};
+pub use pns_algo_base::{AlgoBase, DebugDecorator, Logger, NullDebugDecorator, NullLogger};
 pub use pns_arc::Arc;
+pub use pns_diff_pair::DiffPair;
+pub use pns_mouse_trail_tracer::MouseTrailTracer;
+pub use pns_topology::{Cluster, NullRouterIface, RouterIface, Topology};
+pub use pns_walkaround::{Status, Walkaround, WalkaroundResult, WalkPolicy};
+pub use time_limit::TimeLimit;
 pub use pns_hole::Hole;
 pub use pns_index::Index;
 pub use pns_item::{

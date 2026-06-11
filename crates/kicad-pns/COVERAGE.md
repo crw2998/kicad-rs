@@ -73,8 +73,14 @@ C++. A `LINE`'s end via is `LineVia::Owned` (C++ `m_via->BelongsTo(this)`) or
 | `pns_routing_settings.h/.cpp` | `pns_routing_settings.rs` | data + defaults ported; JSON persistence (`NESTED_SETTINGS`) deliberately omitted (belongs to the settings/interface layer) |
 | `pns_sizes_settings.h/.cpp` | `pns_sizes_settings.rs` | ported (data only; `ImportCurrent(BOARD_DESIGN_SETTINGS)` belongs to the iface layer) |
 | `libs/kimath/.../direction45.h/direction_45.cpp` (`DIRECTION_45`) | `direction45.rs` | ported here (router concept; kicad-math has no port). All four corner modes of `BuildInitialTrace` |
+| `pns_algo_base.h/.cpp` (`ALGO_BASE`) | `pns_algo_base.rs` | ported as plumbing that fits the arch: the router-backed `Settings()`/`VisibleViewArea()` are dropped (settings live on `World`); `DEBUG_DECORATOR`/`LOGGER` are no-op traits (`NullDebugDecorator`/`NullLogger`) with optional slots on `AlgoBase`. The algorithms read settings from the `World` directly rather than through a base-class accessor |
+| `pns_walkaround.h/.cpp` (`WALKAROUND`) | `pns_walkaround.rs` | ported (full): the three-policy (`Cw`/`Ccw`/`Shortest`) status machine (`InProgress`/`AlmostDone`/`Done`/`Stuck`/`None`), `start`/`singleStep`/`Route`, `nearestObstacle` (item-mask + restricted-set filter + clearance epsilon), the per-cluster hull walk (incl. `MITERED_90`/`ROUNDED_90` bbox hull), the shortest-path collision/length arbitration + check-back against `m_processedItems`, the length-expansion early-out, and the post-walk start/end-point policy fixups, all bug-for-bug. `RestrictToCluster`, `SetForceWinding`, `SetSolidsOnly`, `SetAllowedPolicies` ported. `route_single` (the `Route(LINE&,LINE&,bool)` overload) accepts but ignores `aOptimize` (OPTIMIZER is a later agent). The via-in-middle `#if 0` special case is omitted (dead in C++). Debug `PNS_DBG`/`processCluster` wallclock timeout dropped (UI/perf) |
+| `pns_topology.h/.cpp` (`TOPOLOGY`) | `pns_topology.rs` | ported: `ConnectedJoints`, `NearestUnconnectedItem`, `NearestUnconnectedAnchorPoint` (branches the world), `LeadingRatLine`, `SimplifyLine`, `AssembleTrivialPath` (`followBranch` longest-branch DFS + `followTrivialPath`), `AssembleTuningPath` (`findLinesFromVia` + `walkTuningPath` via-hop DFS + pad-exit/via-clip trimming + intermediate-pad scan), `AssembleCluster`. Board-backed trimming/layer-mapping (`LENGTH_DELAY_CALCULATION`, `ROUTER_IFACE`) is behind the `RouterIface` trait (default = no-op; `NullRouterIface`); the anchor-inside-via test uses the via's PNS circle shape (C++ fallback). `ConnectedItems` returns empty (stub in C++ too). **`AssembleDiffPair` deferred** — needs `commonParallelProjection` (in `pns_diff_pair.cpp`, not yet ported); only the `DiffPair` data type is provided |
+| `pns_diff_pair.h` (`DIFF_PAIR` result aggregate) | `pns_diff_pair.rs` | minimal data-only port (`DiffPair`: p/n lines + width/gap/layers) so `AssembleDiffPair` has a return type. The full class (`DP_GATEWAY`/`DP_PRIMITIVE`/coupled optimizer/`commonParallelProjection`) is deferred to the diff-pair placer agent |
+| `pns_mouse_trail_tracer.h/.cpp` (`MOUSE_TRAIL_TRACER`) | `pns_mouse_trail_tracer.rs` | ported (full): `AddTrailPoint` (self-intersection pruning + `Simplify`), `GetPosture` (area-ratio posture solve, lock/unlock-distance hysteresis, last-seg-direction correction with the half-full/acute/right angle cases), `FlipPosture`, `GetTrailLeadVector`, `SetMouseDisabled`. UI/debug side-channel (`PNS_DBG`, router-singleton decorator lookup) dropped |
+| `time_limit.h/.cpp` (`TIME_LIMIT`) | `time_limit.rs` | ported (data + behaviour) on `std::time::Instant` (monotonic) instead of `wxGetLocalTimeMillis`; same `Expired`/`Restart`/`Set`/`Get` contract |
 | `pns_kicad_iface.cpp` (`RULE_RESOLVER` impl, `IsFlashedOnLayer`, board sync) | — | out of scope (later agent); the `RuleResolver` trait mirrors the full `RULE_RESOLVER` interface incl. `QueryConstraint`/`CONSTRAINT`/`MINOPTMAX`, DP nets, net ties, keepouts, hull cache, clearance epsilon |
-| `pns_router/walkaround/shove/optimizer/topology/placers/draggers/meander/logger/...` | — | out of scope (subsequent agents) |
+| `pns_router/shove/optimizer/placers/draggers/meander/logger/...` | — | out of scope (subsequent agents) |
 
 ## Verification
 
@@ -101,9 +107,30 @@ C++. A `LINE`'s end via is `LineVia::Owned` (C++ `m_via->BelongsTo(this)`) or
   (incl. no dangling arena entries); `AssembleLine` determinism from any
   starting link; joint-map consistency under random add/remove (both
   directions: item→joints and joint→items).
+* `tests/test_walkaround.rs` — WALKAROUND scenarios on hand-built scenes
+  (no upstream qa cases exist — `test_pns_basics.cpp` is world-model only):
+  CW/CCW single-via walks asserting the **exact** 45°-hull-following vertex
+  list (derived from the via octagon, see
+  `via_hull_octagon_matches_hand_computation`), collision-free + endpoints
+  preserved; shortest-policy collision-free pick; `Stuck` on an enclosed
+  start; iteration-limit termination (cap 0 ⇒ not `Done`); no-obstacle ⇒
+  `Done` with the line unchanged.
+* `tests/test_walkaround_props.rs` — WALKAROUND invariants: a `Done` walk is
+  always collision-free against the same resolver and preserves both
+  endpoints; routing is deterministic; the walk always terminates in a legal
+  terminal state for any iteration cap.
+* `tests/test_topology.rs` — trivial-path assembly across a collinear joint
+  (single assembled LINE, terminal joints at both ends) and through a T-joint
+  (longest-branch wins over a stub); tuning-path pad-exit trimming on a
+  pad–track–pad scene (a recording `RouterIface` proves the pad-exit pass ran
+  on both pad anchors and the assembled LINE was trimmed to them).
+* `tests/test_mouse_trail.rs` — posture solver: default direction with a short
+  trail, last-seg-direction seeding (mouse on/off ⇒ `Right()` flip),
+  `FlipPosture` (manual force + right turn), `GetTrailLeadVector`.
 
-Final: `cargo test -p kicad-pns`: 39 tests, all green;
-`cargo clippy -p kicad-pns --all-targets -- -D warnings`: clean.
+Final: `cargo test -p kicad-pns`: 56 tests, all green (39 pre-existing world
+model + 6 walkaround scenarios + 3 walkaround proptests + 3 topology + 5
+mouse-trail); `cargo clippy -p kicad-pns --all-targets -- -D warnings`: clean.
 kicad-math untouched.
 
 ## Semantic deviations (all marked `NOTE(kicad parity)` in code)
@@ -147,6 +174,20 @@ kicad-math untouched.
   through the removed via's layer span; `collideSimple` returns `false`
   (discarding found collisions) when either shape is null; `VIA::Clone()` of
   a `VVIA` yields a plain `VIA` (`HasHole()` true again).
+* **Walkaround/topology (wave 4):**
+  * `TOPOLOGY::WALK_RESULT::m_length` starts at `-1`, so a zero-length walk
+    (a pad right at the endpoint) still registers as best — ported as-is.
+  * `Topology` joint identity is `(pos, net)` + overlapping layers (C++
+    compares `JOINT*`); `findLinesFromVia`/`NearestUnconnectedItem` iterate
+    obstacle/net sets in `ItemId` order (C++ is heap-pointer-ordered) — same
+    results, deterministic.
+  * `Walkaround::route_single` picks the single policy from
+    `force_winding`/`force_cw`/`use_shortest_path` (defaulting to `Cw`); the
+    multi-policy `route` defaults all three policies enabled. `aOptimize` is
+    accepted but unused (OPTIMIZER deferred).
+  * The shortest-policy check-back queries the chosen line's colliding
+    obstacles once and tests membership in `m_processedItems` (C++ collides
+    the line against each processed item individually — same boolean).
 
 ## Notes for the next agents (walkaround/topology, shove, placers)
 
@@ -159,12 +200,23 @@ kicad-math untouched.
 * `RuleResolver` is the place to implement board rules (`pns_kicad_iface`):
   implement `clearance`, `query_constraint`, `is_keepout`, net-tie methods,
   `is_flashed_on_layer` and (optionally) a caching `hull_cache`.
+* Walkaround/topology (wave 4) are now **done** and exported:
+  `Walkaround` (`route`/`route_single`, policies, `restrict_to_cluster`),
+  `Topology` (trivial/tuning path assembly, clusters, rat lines,
+  `simplify_line`), `MouseTrailTracer` (posture), `AlgoBase`/`NullLogger`/
+  `NullDebugDecorator`, `TimeLimit`, `DiffPair`, `RouterIface`/`NullRouterIface`.
 * Still missing for shove: `VIA::PushoutForce` (port against
   `check_colliding_with_options` + `collide_shapes(..., Some(&mut mtv))`),
-  springback/optimizer machinery, `TIME_LIMIT` wall-clock behaviour.
-* Missing for walkaround: the algorithm itself (`pns_walkaround.cpp`);
-  `LINE::walkaround`, `hull_intersection`, `nearest_obstacle` and the hull
-  builders are here.
+  springback/optimizer machinery. `TimeLimit` is available (monotonic clock).
+* Exposed for the shove/placer agents: walk a head with
+  `Walkaround::new(&world)` → `set_allowed_policies` → `route(&world, node,
+  &line)`; the `RESULT` carries per-policy `Status` + walked `Line`. Cluster
+  assembly is `Topology::new(&world, node).assemble_cluster(...)`. Posture is
+  `MouseTrailTracer`. Optimizer trimming hooks into `RouterIface`
+  (`optimise_trace_in_pad`/`_via`) — the board agent supplies the real impl.
+* Still deferred for the diff-pair placer: `AssembleDiffPair`'s body
+  (`commonParallelProjection`, arc parallelism) — the `DiffPair` result type is
+  ready; `RuleResolver::dp_coupled_net`/`dp_net_polarity` already exist.
 * Missing for placers/draggers: `DIRECTION_45` is exported from this crate;
   mouse-trail/posture and `LINE` drag entry points (`drag_corner`,
   `drag_segment`) are ready.

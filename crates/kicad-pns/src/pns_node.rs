@@ -863,6 +863,14 @@ impl World {
         self.find_joint(node, pos, layer, net)
     }
 
+    /// `NODE::FindJoint( aPos, const LINE* )` — resolves layer/net from the
+    /// line (which is never an arena item).
+    pub fn find_joint_for_line(&self, node: NodeId, pos: Vector2I, line: &Line) -> Option<&Joint> {
+        let layer = line.base.layers.start();
+        let net = line.base.net;
+        self.find_joint(node, pos, layer, net)
+    }
+
     /// `NODE::LockJoint`
     pub fn lock_joint(&mut self, node: NodeId, pos: Vector2I, item: ItemId, lock: bool) {
         let layers = self.arena.item(item).base().layers;

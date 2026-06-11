@@ -26,8 +26,24 @@ pub enum LineVia {
     Linked(ItemId),
 }
 
+impl Clone for LineVia {
+    fn clone(&self) -> Self {
+        match self {
+            // `VIA::Clone()` regenerates the uid / resets the VVIA flag.
+            LineVia::Owned(v) => LineVia::Owned(Box::new(v.clone_item())),
+            LineVia::Linked(id) => LineVia::Linked(*id),
+        }
+    }
+}
+
 /// `PNS::LINE`.
-#[derive(Debug)]
+///
+/// NOTE(kicad parity): `Clone` clones an `Owned` end-via through
+/// `VIA::Clone()` (regenerating its uid) and leaves a `Linked` via pointing at
+/// the same arena id. This matches `LINE`'s copy constructor for everything
+/// except that resolving a `Linked` via to an owned copy still needs the arena
+/// (use [`Line::clone_item`] when that promotion is required).
+#[derive(Debug, Clone)]
 pub struct Line {
     pub base: ItemBase,
     line: ShapeLineChain,

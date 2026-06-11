@@ -12,7 +12,7 @@ use crate::pns_line::Line;
 use crate::pns_node::Arena;
 
 /// A member of an [`ItemSet`].
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum SetEntry {
     /// An item stored in the world arena.
     Item(ItemId),
@@ -58,7 +58,7 @@ impl SetEntry {
 }
 
 /// `PNS::ITEM_SET`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ItemSet {
     items: Vec<SetEntry>,
 }

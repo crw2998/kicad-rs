@@ -15,7 +15,7 @@ pub struct JointTag {
 }
 
 /// `PNS::JOINT`: a point on given layers/net linking several items.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Joint {
     tag: JointTag,
     layers: LayerRange,
