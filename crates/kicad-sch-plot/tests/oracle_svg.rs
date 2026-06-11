@@ -15,21 +15,29 @@
 //! `style`), because the SVG plotter puts the colour on the `<path>` for
 //! symbol body / pin geometry but on a wrapping `<g>` for wires.
 //!
+//! kicad-cli's SVG backend renders text as an invisible `<text opacity=0>`
+//! element followed by a `<g class="stroked-text">` of visible glyph `<path>`s,
+//! so text *is* path-comparable: our stroked-glyph output is checked against
+//! the oracle's stroked-text paths.
+//!
 //! * `#009600` wire — **exact** (fully ported).
 //! * `#000084` bus — subset (bus *colour* on wires needs connectivity; the
 //!   pure bus segments we emit must be a subset).
 //! * `#840000` device / pin / sheet — subset (strict: zero extras; DNP symbols
 //!   are not plotted, matching the 9.0.2 oracle).
 //! * `#FF0000` rule area — subset.
-//! * `#725600` hier-label / sheet-pin graphic shape — subset.
+//! * `#725600` hier-label / sheet-pin graphic shape **+ hier-label text** —
+//!   subset of `#725600 ∪ #000084` (bus-connected labels get the bus colour;
+//!   our positioning is exact).
+//! * `#A90000` pin-number text, `#0F0F0F` local-label text — **exact**.
+//! * `#0000C2` symbol-reference text — subset (no extras).
 //!
 //! ## Whitelisted / normalized (volatile or deferred)
 //!
 //! * `<title>` / wall-clock date — volatile, never compared.
-//! * Text-colour groups (`#006464` pin names, `#A90000` pin numbers,
-//!   `#840084` fields, `#0F0F0F` local-label text, `#0000C2` symbol-reference
-//!   text): the per-item *text* renderers are deferred (see COVERAGE.md), so
-//!   these groups are not asserted.
+//! * `#006464` (pin-name + value/footprint field text) and `#840084` (generic
+//!   field text): glyph shapes correct, but the field bbox-centre anchor on
+//!   rotated/mirrored symbols is offset (documented gap), so not asserted.
 //! * `stroke:none` fill-only paths: fill tessellation differs between 9.0.2 and
 //!   master; not asserted.
 //! * Coordinate formatting (`M x,y` vs `Mx y`) is normalised away.
@@ -45,8 +53,21 @@ use kicad_sch_plot::{SchPlotOpts, SchPlotter};
 const WIRE: &str = "#009600";
 
 /// Geometry colours for which we require `ours ⊆ oracle` (no extra paths):
-/// wire, bus, device/pin/sheet, rule area, hier-label/sheet-pin shape.
-const GEOMETRY_COLORS: &[&str] = &["#009600", "#000084", "#840000", "#FF0000", "#725600"];
+/// wire, bus, device/pin/sheet, rule area.  (`#725600` hier-label/sheet-pin is
+/// handled specially below because it now also carries hier-label *text*, which
+/// for bus-connected labels the oracle re-colours to the bus colour.)
+const GEOMETRY_COLORS: &[&str] = &["#009600", "#000084", "#840000", "#FF0000"];
+
+/// Text colours rendered as stroked glyph paths that match the oracle
+/// **exactly** (no missing, no extra) — the positioning is byte-for-byte:
+/// pin numbers (`LAYER_PINNUM`) and local-label text (`LAYER_LOCLABEL`).
+const TEXT_EXACT_COLORS: &[&str] = &["#A90000", "#0F0F0F"];
+
+/// Text colours where our glyph paths are a strict subset of the oracle (no
+/// extras): symbol reference designators (`LAYER_REFERENCEPART`).  These are
+/// exact wherever we emit them; the "missing" remainder is `${...}` field text
+/// we do not yet variable-resolve (documented gap).
+const TEXT_SUBSET_COLORS: &[&str] = &["#0000C2"];
 
 fn have_kicad_cli() -> bool {
     Command::new("kicad-cli")
@@ -238,6 +259,68 @@ fn check(sch_rel: &str) {
             extra.iter().take(6).collect::<Vec<_>>(),
         );
     }
+
+    // 3) Hier-label / sheet-pin colour `#725600`: graphic *shape* + label
+    //    *text* glyphs.  For a bus-connected hierarchical label the oracle
+    //    re-colours the text to the bus colour (`#000084`) — a connectivity
+    //    decision we do not run during plotting (documented gap).  Our
+    //    positioning is exact, so we require every `#725600` path we emit to
+    //    appear in the oracle *either* as `#725600` or as `#000084`.
+    {
+        let mut allowed = in_color(&oracle, "#725600");
+        allowed.extend(in_color(&oracle, "#000084"));
+        let r = in_color(&ours, "#725600");
+        let extra: Vec<_> = r.difference(&allowed).collect();
+        assert!(
+            extra.is_empty(),
+            "unexpected extra #725600 (hier-label) paths for {sch_rel} ({}): {:?}",
+            extra.len(),
+            extra.iter().take(6).collect::<Vec<_>>(),
+        );
+    }
+
+    // 4) Exact text classes: pin numbers + local-label text must match the
+    //    oracle byte-for-byte (no missing, no extra).
+    for &color in TEXT_EXACT_COLORS {
+        let o = in_color(&oracle, color);
+        let r = in_color(&ours, color);
+        if o.is_empty() && r.is_empty() {
+            continue;
+        }
+        let missing: Vec<_> = o.difference(&r).collect();
+        let extra: Vec<_> = r.difference(&o).collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "{color} text mismatch for {sch_rel}\n  missing ({}): {:?}\n  extra ({}): {:?}",
+            missing.len(),
+            missing.iter().take(6).collect::<Vec<_>>(),
+            extra.len(),
+            extra.iter().take(6).collect::<Vec<_>>(),
+        );
+    }
+
+    // 5) Subset text classes: every glyph path we emit must appear in the
+    //    oracle (no extras); the missing remainder is un-resolved `${...}`
+    //    field text.
+    for &color in TEXT_SUBSET_COLORS {
+        let o = in_color(&oracle, color);
+        let r = in_color(&ours, color);
+        let extra: Vec<_> = r.difference(&o).collect();
+        assert!(
+            extra.is_empty(),
+            "unexpected extra {color} text paths for {sch_rel} ({}): {:?}",
+            extra.len(),
+            extra.iter().take(6).collect::<Vec<_>>(),
+        );
+    }
+
+    // NOTE(documented gap): `#006464` (pin-name + value/footprint field text)
+    // and `#840084` (generic field text) are *not* asserted here.  Their glyph
+    // shapes are correct, but the bbox-centre anchor for fields on **rotated /
+    // mirrored** symbols is offset (the symbol-TRANSFORM ∘ text-angle
+    // composition in `SCH_FIELD::GetBoundingBox` does not yet reproduce the
+    // oracle for those cases); pin-name placement for vertical pins shares the
+    // same gap.  Tracked in COVERAGE.md.
 }
 
 fn sanitize(s: &str) -> String {

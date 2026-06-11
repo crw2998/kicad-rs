@@ -490,6 +490,160 @@ pub fn plot_hier_label_shape(
     plotter.plot_poly(&pts, FillType::NoFill, pen, None);
 }
 
+/// `SCH_TEXT::Plot` (schematic branch) — free notes/text on the sheet.
+/// (`eeschema/sch_text.cpp:643`).  Uses the `(0, -2500)` KiCad-6 fudge offset
+/// plus the multiline `GetLinePositions` layout.
+pub fn plot_text_item(
+    plotter: &mut dyn Plotter,
+    text: &kicad_sch::sch_text::SchText,
+    color_mode: bool,
+) {
+    if text.common.private {
+        return;
+    }
+
+    // GetTextColor(): override colour, else layer colour (bus colour requires
+    // connectivity — a documented gap; notes/text never carry the bus colour).
+    let col = if color_mode && !is_unspecified(text.text.color) {
+        to_plot_color(text.text.color)
+    } else {
+        default_layer_color(text.common.layer)
+    };
+
+    // GetSchematicTextOffset for a plain SCH_TEXT is the (0, -2500) fudge.
+    let offset = Vector2I::new(0, crate::text::SCH_TEXT_FUDGE_Y);
+    crate::text::plot_sch_text(plotter, false, &text.text, col, offset);
+}
+
+/// `SCH_LABEL_BASE::Plot` text portion (`eeschema/sch_label.cpp:1490`).  The
+/// graphic shape is plotted separately (hier-label / sheet-pin); here we emit
+/// the label *text* at `GetTextPos() + GetSchematicTextOffset()`.
+/// Which label kind owns the `GetSchematicTextOffset` override.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LabelKind {
+    /// `SCH_LABEL` / base — `dist = GetTextOffset() + GetPenWidth()` on the
+    /// perpendicular axis.
+    Local,
+    /// `SCH_HIERLABEL` / `SCH_SHEET_PIN` — `dist = GetTextOffset() +
+    /// GetTextWidth()` along the spin axis.
+    Hier,
+    /// `SCH_GLOBALLABEL` — body-length offset (font-measured); see
+    /// [`global_label_text_offset`].
+    Global,
+}
+
+pub fn plot_label_text(
+    plotter: &mut dyn Plotter,
+    label: &kicad_sch::sch_label::SchLabelBase,
+    color_mode: bool,
+) {
+    plot_label_text_kind(plotter, label, color_mode, LabelKind::Local);
+}
+
+/// `SCH_LABEL_BASE::Plot` text portion with the kind-specific
+/// `GetSchematicTextOffset`.
+pub fn plot_label_text_kind(
+    plotter: &mut dyn Plotter,
+    label: &kicad_sch::sch_label::SchLabelBase,
+    color_mode: bool,
+    kind: LabelKind,
+) {
+    let eda = &label.text.text;
+    let shown = crate::text::get_shown_text(&eda.text);
+    if shown.is_empty() {
+        return;
+    }
+
+    // Colour: layer colour (bus colour omitted — documented gap), override wins.
+    let col = if color_mode && !is_unspecified(eda.color) {
+        to_plot_color(eda.color)
+    } else {
+        default_layer_color(label.text.common.layer)
+    };
+
+    let pen = crate::text::eff_pen_width(eda);
+    let offset = match kind {
+        LabelKind::Local => label_schematic_text_offset(label),
+        LabelKind::Hier => hier_label_schematic_text_offset(label),
+        LabelKind::Global => global_label_text_offset(label),
+    };
+    let textpos = eda.pos + offset;
+
+    let attrs = crate::text::attrs_single(
+        eda.attrs.size,
+        eda.attrs.angle,
+        eda.attrs.halign,
+        eda.attrs.valign,
+        pen,
+        eda.attrs.bold,
+        eda.attrs.italic,
+        eda.attrs.mirrored,
+    );
+
+    crate::text::plot_one_text(plotter, textpos, col, &shown, &attrs);
+}
+
+/// `SCH_LABEL_BASE::GetSchematicTextOffset` (`eeschema/sch_label.cpp:448`).
+/// `dist = GetTextOffset() + GetPenWidth()`, offset on x (vertical spin) or y
+/// (horizontal spin).  `GetTextOffset` = `round(0.15 * size.y)`.
+fn label_schematic_text_offset(label: &kicad_sch::sch_label::SchLabelBase) -> Vector2I {
+    use kicad_sch::sch_label::SpinStyle;
+
+    let eda = &label.text.text;
+    let size_y = eda.attrs.size.y;
+    let text_offset = (0.15 * size_y as f64).round() as i32;
+    // GetPenWidth() = GetEffectiveTextPenWidth() (default pen width 0, unclamped).
+    let dist = text_offset + eda.get_effective_text_pen_width(0);
+
+    match label.get_spin_style() {
+        SpinStyle::Up | SpinStyle::Bottom => Vector2I::new(-dist, 0),
+        _ => Vector2I::new(0, -dist),
+    }
+}
+
+/// `SCH_HIERLABEL::GetSchematicTextOffset` (`eeschema/sch_label.cpp:2509`):
+/// `dist = GetTextOffset() + GetTextWidth()` along the spin axis (no pen).
+fn hier_label_schematic_text_offset(label: &kicad_sch::sch_label::SchLabelBase) -> Vector2I {
+    use kicad_sch::sch_label::SpinStyle;
+
+    let eda = &label.text.text;
+    let text_offset = (0.15 * eda.attrs.size.y as f64).round() as i32;
+    let dist = text_offset + eda.attrs.size.x; // GetTextWidth() = size.x
+
+    match label.get_spin_style() {
+        SpinStyle::Up => Vector2I::new(0, -dist),
+        SpinStyle::Right => Vector2I::new(dist, 0),
+        SpinStyle::Bottom => Vector2I::new(0, dist),
+        SpinStyle::Left => Vector2I::new(-dist, 0),
+    }
+}
+
+/// `SCH_GLOBALLABEL::GetSchematicTextOffset` (`eeschema/sch_label.cpp:2203`).
+fn global_label_text_offset(label: &kicad_sch::sch_label::SchLabelBase) -> Vector2I {
+    use kicad_sch::sch_label::{LabelFlagShape, SpinStyle};
+
+    let eda = &label.text.text;
+    let size_y = eda.attrs.size.y;
+    // GetLabelBoxExpansion = round(0.375 * size.y).
+    let mut horiz = (0.375 * size_y as f64).round() as i32;
+    // vert = size.y * 0.0715  (truncates: int = double).
+    let vert = (size_y as f64 * 0.0715) as i32;
+
+    match label.shape {
+        LabelFlagShape::Input | LabelFlagShape::Bidi | LabelFlagShape::Tristate => {
+            horiz += size_y * 3 / 4;
+        }
+        _ => {}
+    }
+
+    match label.get_spin_style() {
+        SpinStyle::Up => Vector2I::new(vert, -horiz),
+        SpinStyle::Right => Vector2I::new(horiz, vert),
+        SpinStyle::Bottom => Vector2I::new(vert, horiz),
+        SpinStyle::Left => Vector2I::new(-horiz, vert),
+    }
+}
+
 /// `SCH_SHEET_PIN::Plot` graphic-shape branch
 /// (`eeschema/sch_sheet_pin.cpp:355` `CreateGraphicShape`): identical to
 /// `SCH_HIERLABEL` but with the INPUT/OUTPUT icon swapped.

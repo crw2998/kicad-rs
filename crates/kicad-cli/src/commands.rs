@@ -377,14 +377,50 @@ fn build_sch_erc() -> Parser {
     p
 }
 
+fn opt_variants() -> Arg {
+    // addVariantsArg (command.cpp:227)
+    Arg {
+        names: vec!["--variant".into()],
+        metavar: None,
+        help: "The variant name(s) to output, can be used multiple times to specify \
+multiple variants.\nWhen specifying multiple variants, use ${VARIANT} in the output path to \
+generate separate files for each variant.\nWhen no --variant argument is provided, the default \
+variant is output."
+            .into(),
+        nargs: NArgs::ZeroOrOne,
+        default: DefaultRepr::EmptyMap,
+        repeatable: true,
+    }
+}
+
+fn build_sch_export_netlist() -> Parser {
+    // command_sch_export_netlist.cpp
+    let mut p = Parser::new("netlist");
+    p.description = "Export a netlist".into();
+    p.add_positional(pos_input_file());
+    p.add_optional(opt_output_file());
+    p.add_optional(opt_variants());
+    p.add_optional(Arg {
+        names: vec!["--format".into()],
+        metavar: Some("FORMAT".into()),
+        help: "Netlist output format, valid options: kicadsexpr, kicadxml, \
+cadstar, orcadpcb2, spice, spicemodel, pads, allegro"
+            .into(),
+        nargs: NArgs::ZeroOrOne,
+        default: DefaultRepr::Str("kicadsexpr".into()),
+        repeatable: false,
+    });
+    p
+}
+
 fn build_sch_export() -> Parser {
     let mut p = Parser::new("export");
     p.description = "Export utilities (netlist, pdf, bom, etc)".into();
+    p.add_subparser(build_sch_export_netlist());
     for (name, desc) in [
         ("bom", "Generate a Bill of Materials (BOM)"),
         ("dxf", "Export DXF"),
         ("hpgl", "Export HPGL"),
-        ("netlist", "Export a netlist"),
         ("pdf", "Export PDF"),
         ("ps", "Export PS"),
         (
@@ -419,6 +455,8 @@ fn build_jobset() -> Parser {
     p.description = "Jobset".into();
     let mut run = Parser::new("run");
     run.description = "Runs a jobset file".into();
+    // command_jobset_run.cpp:44 addCommonArgs( true, false, FILE, FILE ) adds the
+    // positional INPUT_FILE.
     run.add_positional(Arg {
         names: vec!["input".into()],
         metavar: Some("INPUT_FILE".into()),
@@ -427,15 +465,30 @@ fn build_jobset() -> Parser {
         default: DefaultRepr::None,
         repeatable: false,
     });
+    // command_jobset_run.cpp:48
+    run.add_optional(flag(
+        vec!["--stop-on-error"],
+        "Stops processing jobs as they are executed sequentially on the first failure of a job",
+    ));
+    // command_jobset_run.cpp:53 — ARG_JOB_FILE, "-f", metavar JOB_FILE.
     run.add_optional(Arg {
-        names: vec!["-f".into(), "--file".into()],
-        metavar: Some("FILE".into()),
-        help: "Jobset file".into(),
+        names: vec!["--file".into(), "-f".into()],
+        metavar: Some("JOB_FILE".into()),
+        help: "Jobset file to be run".into(),
         nargs: NArgs::ZeroOrOne,
         default: DefaultRepr::Str(String::new()),
         repeatable: false,
     });
-    run.add_optional(opt_output_file_or_dir());
+    // command_jobset_run.cpp:58 — ARG_OUTPUT, metavar OUTPUT.
+    run.add_optional(Arg {
+        names: vec!["--output".into()],
+        metavar: Some("OUTPUT".into()),
+        help: "Jobset file output to generate, leave blank for all outputs defined in the jobset"
+            .into(),
+        nargs: NArgs::ZeroOrOne,
+        default: DefaultRepr::Str(String::new()),
+        repeatable: false,
+    });
     p.add_subparser(run);
     p
 }

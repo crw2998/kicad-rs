@@ -7,9 +7,13 @@
 //!
 //! As for the SVG oracle, the **wire** colour (0,0.588,0 → `0 0.5882 0`) is the
 //! fully-ported, connectivity-independent geometry: we require every wire-stroke
-//! sub-path we emit to also appear in the oracle (`ours ⊆ oracle`).  Symbol /
-//! pin / label *text* and connectivity-dependent colours are out of scope here
-//! (see COVERAGE.md); only the wire group is asserted.
+//! sub-path we emit to also appear in the oracle (`ours ⊆ oracle`).
+//!
+//! With stroke text now plotted we additionally assert the **pin-number** text
+//! colour (`LAYER_PINNUM`, 0.6627,0,0): the glyph sub-paths we emit must be a
+//! subset of the oracle's (zero extras) with non-trivial overlap — confirming
+//! the text pipeline lands the right glyph geometry in the PDF content stream.
+//! Other text/connectivity colours are out of scope here (see COVERAGE.md).
 //!
 //! Gated on `kicad-cli`; skipped (not failed) when it is absent or OOMs.
 
@@ -23,6 +27,12 @@ use kicad_sch_plot::{SchPlotOpts, SchPlotter};
 /// Wire stroke colour in PDF operand form (`LAYER_WIRE` 0,150,0 → 0,0.5882,0).
 fn is_wire_color(rgb: (f64, f64, f64)) -> bool {
     (rgb.0).abs() < 1e-3 && (rgb.1 - 0.588).abs() < 2e-3 && (rgb.2).abs() < 1e-3
+}
+
+/// Pin-number text colour (`LAYER_PINNUM` 169,0,0 → 0.6627,0,0).  Rendered as
+/// stroked glyph paths in the PDF, identical to the SVG stroked text.
+fn is_pinnum_color(rgb: (f64, f64, f64)) -> bool {
+    (rgb.0 - 0.6627).abs() < 2e-3 && (rgb.1).abs() < 1e-3 && (rgb.2).abs() < 1e-3
 }
 
 fn have_kicad_cli() -> bool {
@@ -82,6 +92,13 @@ fn round_num(tok: &str) -> String {
 /// operator (`S`, `f`, `B`, `b`, `n`) emitted under the wire colour, records
 /// the normalised `m`/`l`/`re`/`c` operand stream.
 fn wire_subpaths(content: &str) -> BTreeSet<String> {
+    color_subpaths(content, is_wire_color)
+}
+
+/// Extract path-operator sub-strings emitted under a stroke colour matched by
+/// `pred`.  Tracks the current `RG` stroke colour; for every path-construction
+/// run terminated by a paint operator, records the normalised operand stream.
+fn color_subpaths(content: &str, pred: fn((f64, f64, f64)) -> bool) -> BTreeSet<String> {
     let mut set = BTreeSet::new();
     let mut cur_rg = (f64::NAN, f64::NAN, f64::NAN);
     let mut path_toks: Vec<String> = Vec::new();
@@ -111,7 +128,7 @@ fn wire_subpaths(content: &str) -> BTreeSet<String> {
                 path_toks.push(piece);
             }
             "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n" => {
-                if !path_toks.is_empty() && is_wire_color(cur_rg) {
+                if !path_toks.is_empty() && pred(cur_rg) {
                     set.insert(path_toks.join(" "));
                 }
                 path_toks.clear();
@@ -193,6 +210,30 @@ fn check(sch_rel: &str) {
         "wire PDF overlap too low for {sch_rel}: {common}/{} oracle sub-paths",
         oracle.len(),
     );
+
+    // Pin-number stroked text (`#A90000`): exact in the SVG oracle; in the PDF
+    // backend the rounding/ordering differs slightly, so we require zero extras
+    // (ours ⊆ oracle) plus non-trivial overlap — proving the text glyph paths
+    // are emitted in the right place in the PDF content stream too.
+    let our_content = decode_streams(&outputs[0].bytes);
+    let oracle_content = decode_streams(&oracle_pdf);
+    let o_num = color_subpaths(&oracle_content, is_pinnum_color);
+    let r_num = color_subpaths(&our_content, is_pinnum_color);
+    if !o_num.is_empty() {
+        let extra: Vec<_> = r_num.difference(&o_num).collect();
+        assert!(
+            extra.is_empty(),
+            "pin-number PDF text we emit but oracle does not for {sch_rel} ({}): {:?}",
+            extra.len(),
+            extra.iter().take(6).collect::<Vec<_>>(),
+        );
+        let common_num = r_num.intersection(&o_num).count();
+        assert!(
+            common_num * 2 >= o_num.len(),
+            "pin-number PDF text overlap too low for {sch_rel}: {common_num}/{} oracle",
+            o_num.len(),
+        );
+    }
 }
 
 fn sanitize(s: &str) -> String {

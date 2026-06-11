@@ -35,12 +35,14 @@ Legend: **done** = implemented & tested; **stub(X)** = parses args, routed to
 | `fp upgrade` | **done** | native `.pretty` dir of `.kicad_mod`; per-footprint resave when any `< SEXPR_BOARD_FILE_VERSION` or `--force`. |
 | `sym export svg` | **stub(kicad-sch-plot)** | arg set ported; seam = `SymExportSvg` trait below. |
 | `fp export svg` | **skel/stub(kicad-pcb-plot)** | minimal args; seam = `FpExportSvg`. |
-| `pcb drc` | **stub(kicad-drc)** | full master arg set parsed (incl. master-only `--refill-zones`, `--save-board`); seam = `PcbDrc`. |
-| `pcb export {brep,drill,dxf,gencad,gerber,gerbers,glb,ipc2581,ipcd356,odb,pdf,ply,pos,step,stl,svg,vrml,xao}` | **skel/stub(kicad-pcb-plot)** | registered with input/output args for help/usage; per-format arg sets are wave-B. |
-| `pcb render` | **skel/stub** | registered. |
-| `sch erc` | **stub(kicad-erc)** | full master arg set parsed; seam = `SchErc`. |
-| `sch export {bom,dxf,hpgl,netlist,pdf,ps,python-bom,svg}` | **skel/stub(kicad-sch-plot/kicad-netlist)** | registered. |
-| `jobset run` | **skel/stub** | registered (`-f/--file`, input, `-o`). |
+| `pcb drc` | **wired (partial, kicad-drc)** | Full option translation: units (mm/in/mils + `Invalid units specified`), format (report/json + `Invalid report format`), severity mask, `--all-track-errors`, `--exit-code-violations`, master-only `--refill-zones`/`--save-board` (accepted; refill/save not performed), default `<name>-drc.{rpt,json}` naming, stdout `Found N violations` / `Found 0 unconnected items` / (parity) `Found 0 schematic parity issues` / `Saved DRC Report to …`, exit codes (3/4/5). **Runs only the uniformly-constructible clearance-family providers** (copper/physical/hole-to-hole/edge/solder-mask/sliver/disallow/creepage) — `kicad-drc` exposes the other providers (connectivity, connection_width, zone-connections, dimensional, parity) with per-provider input-extraction constructors and no unified driver, so they are not yet run here. The clearance-family violation `(type,uuids)` multiset is **oracle-byte-exact**; report affected-item *descriptions/positions* are bounded by the engine port (UUIDs only). `--schematic-parity` accepted but netlist fetch not wired. |
+| `sch erc` | **wired (kicad-erc)** | Full option translation: units, format, severity mask, `--exit-code-violations`, default `<name>-erc.{rpt,json}`, stdout `Found N violations` / `Saved ERC Report to …`, exit codes (3/4/5). Violation `(type,uuids)` multiset matches the oracle after filtering the engine's documented deferred checks (lib_symbol/footprint/sim/text-var/net-chain/netclass). Project-specific severity overrides not loaded (defaults only); affected-item descriptions / non-mm coordinate units bounded by the `kicad-erc` report port. |
+| `sch export netlist` | **wired (kicad-netlist)** | All six writer formats (`kicadsexpr`, `kicadxml`, `cadstar`, `orcadpcb2`, `pads`, `allegro`) — output **oracle-byte-exact** after the same volatile/whitelist normalizations the `kicad-netlist` oracle documents (date/tool, cwd-relative `Sheetfile`, legacy `~` datasheet sentinel). `spice`/`spicemodel` → documented not-implemented diagnostic + non-zero exit (no file). `--variant` parsed (master-only); single-variant default path only. `Invalid format`/missing-file (`Schematic file does not exist or is not accessible`) parity. |
+| `sch export python-bom` | **wired (kicad-netlist)** | XML BOM via the `kicad-netlist` XML exporter; default `<name>-bom.xml`; stdout `Wrote bill of materials to '…'.`. Oracle-byte-exact for schematics with no `exclude_from_bom`/`exclude_from_board` symbols (the GNL_OPT_BOM-vs-GNL_OPT_KICAD symbol-omission divergence is not modeled — see deviation). |
+| `pcb export {brep,drill,dxf,gencad,gerber,gerbers,glb,ipc2581,ipcd356,odb,pdf,ply,pos,step,stl,svg,vrml,xao}` | **stub(kicad-pcb-plot/kicad-fab)** | registered with input/output args; per-format arg sets + plot/fab wiring still wave-B. `ipc2581`/`odb`/`step`/`glb` are unsupported-in-port: route to the not-implemented stub (`ERR_UNKNOWN`/2) for the closer to whitelist. |
+| `pcb render` | **stub** | unsupported-in-port: not-implemented stub (`ERR_UNKNOWN`/2). |
+| `sch export {bom,dxf,hpgl,pdf,ps,svg}` | **stub(kicad-sch-plot)** | registered; plot wiring still wave-B. |
+| `jobset run` | **wired (sibling)** | owned by the jobset sibling. |
 
 Master adds `pcb import`/`pcb upgrade`/gerber subcommands and `pcb export hpgl`
 to the tree; these are present in `kicad_cli.cpp` behind feature paths. Wave-A
@@ -103,7 +105,19 @@ Per task policy we emit **master** text and whitelist these deltas:
 
 ## Verification
 
-- `cargo test -p kicad-cli-rs`: **21 passed** (15 golden + 6 corpus).
+- `cargo test -p kicad-cli-rs`: **60 passed** across all targets (15 lib +
+  15 golden + 4 jobset_command + 5 jobset_runner + 6 upgrade + 15 wireup).
+- Wave-B oracle tests (`tests/wireup_corpus.rs`, vs `kicad-cli` 9.0.2):
+  - `sch export netlist`: all six writer formats byte-exact (normalized) on
+    `issue7203`; missing-file / bad-format / spice-not-implemented / default
+    output-name.
+  - `sch export python-bom`: XML byte-exact (normalized); default output-name.
+  - `sch erc`: violation `(type,uuids)` multiset (deferred-checks filtered)
+    on `NoConnectOnPin` / `erc_pin_not_connected_basic` / `ground_pin_test_error`;
+    units/format validation; default output-name + summary lines.
+  - `pcb drc`: clearance-family `(type,uuids)` multiset byte-exact on
+    `issue8003` / `intersectingzones`; units/format validation; missing-file;
+    `--exit-code-violations` → 5; default output-name + summary lines.
 - Golden tests (`tests/cli_golden.rs`) byte-compare root/`version`/`sym`/`sym
   upgrade` help, all error messages and exit codes.
 - Corpus tests (`tests/upgrade_corpus.rs`, port of `test_sym.py` /
@@ -122,6 +136,92 @@ Per task policy we emit **master** text and whitelist these deltas:
   `test_help` all pass. Full-suite closure (drc/erc/export image diffs) is
   wave-B.
 
+## Jobset subsystem (`src/jobs/`) — wave-B
+
+Rust port of `common/jobs/*` (the `.kicad_jobset` model + registry + output
+handlers), `kicad/jobs_runner.cpp` (`JOBS_RUNNER`) and
+`kicad/cli/command_jobset_run.cpp` (`jobset run`).
+
+| Rust file | C++ source | Status |
+|---|---|---|
+| `src/jobs/jobset.rs` | `common/jobs/jobset.{h,cpp}` (`JOBSET`, `JOBSET_JOB`, `JOBSET_DESTINATION`, the `to_json`/`from_json` of each, `FindDestination`, `GetJobsForDestination`) | **done** |
+| `src/jobs/registry.rs` | `common/jobs/job_registry.{h,cpp}` + the `REGISTER_JOB`/`REGISTER_DEPRECATED_JOB` table across `common/jobs/job_*.cpp`; plus each job's `GetDefaultDescription()` | **done** (metadata only — no typed factory; see below) |
+| `src/jobs/output.rs` | `common/jobs/jobs_output_{folder,archive}.cpp` (`OutputPrecheck`, `HandleOutputs`) + `gestfich.cpp` `CopyDirectory`/`CopyFilesOrDirectory` | **done** |
+| `src/jobs/textvars.rs` | `common/common.cpp` `ExpandTextVars`/`ExpandEnvVarSubstitutions` (the `${TOKEN}` subset used by output paths) | **partial** — see gaps |
+| `src/jobs/runner.rs` | `kicad/jobs_runner.cpp` (`RunJobsAllDestinations`, `RunJobsForDestination`, `runSpecialExecute`, `runSpecialCopyFiles`) | **done** (kiface dispatch via `JobExecutor` seam) |
+| `src/jobs/run_command.rs` | `kicad/cli/command_jobset_run.cpp` (`doPerform`) | **done** |
+| `src/commands.rs` `build_jobset` | `command_jobset_run.cpp` ctor arg set (`--stop-on-error`, `--file`/`-f` `JOB_FILE`, `--output` `OUTPUT`, positional `INPUT_FILE`) | **done** — byte-matches 9.0.2 oracle `--help` |
+
+### Round-trip / unknown-field fidelity
+
+Each job/output `settings` blob is kept as an opaque `serde_json::Value`, so
+every field — including ones the runner never reads — round-trips verbatim
+(the kicad-settings unknown-field-preservation convention). Serialization uses
+`kicad_settings::json_settings::dump_pretty_sorted` (alphabetical keys, 2-space
+indent, trailing newline) to match nlohmann's `std::setw(2)` writer. Unknown
+**top-level** keys are also preserved by overlaying the typed `jobs`/`outputs`/
+`meta.version` onto the loaded document. Verified semantically equal +
+idempotent against the only `.kicad_jobset` in the corpus.
+
+### Engine seam (`JobExecutor`)
+
+The kiface-backed jobs (DRC/ERC/export/plot) live in the sibling-owned
+`src/handlers/*`. The runner dispatches them through the `JobExecutor` trait so
+it can stay decoupled. `run_command::UnwiredExecutor` is the live placeholder:
+it reports "not yet wired" and returns `ERR_UNKNOWN` for any real job (so a run
+never silently "succeeds" without artifacts). **SEAM(jobs):** the closer agent
+should replace `UnwiredExecutor` with a dispatcher that, given a `Kiface` +
+`JobsetJob`, deserializes the job's `settings` into the matching CLI option
+struct and calls the corresponding `handlers::*` function (e.g.
+`sch_export_netlist`, `pcb_drc`), writing into the supplied `temp_dir` per
+`JOB::GetFullOutputPath` (configured `output_filename`/`output_dir` resolved
+under the temp dir). The two **special** jobs (`special_execute`,
+`special_copyfiles`) are fully handled inline by the runner and need no seam.
+
+### Console reporter parity (MASTER text)
+
+The runner emits the **master** `jobs_runner.cpp` strings (`Running jobs for
+destination <id>`, `Running job N: <desc>`, the ANSI `\033[3x;1m…` success/fail
+lines, and `N jobs succeeded, M job failed`). The installed 9.0.2 oracle uses
+older text (`Performing jobs for output <id>`, `Running job N, <desc>` with a
+comma) — per task policy we follow master source.
+
+### Exit codes
+
+`jobset run` returns `ERR_INVALID_INPUT_FILE` (3) on project-load failure,
+`ERR_JOBS_RUN_FAILED` (6) when a destination fails or `--output` names a
+non-existent destination, else `SUCCESS` (0). Per-job `ERR_RC_VIOLATIONS` (5)
+marks the run failed but still generates the destination's outputs (mirroring
+jobs_runner.cpp:314); any other non-zero suppresses outputs.
+
+### Known gaps / deviations
+
+- **Oracle e2e**: the corpus board (`issue24474`) is master-format; the
+  installed 9.0.2 `kicad-cli` cannot load it ("Failed to load board") so a
+  full byte-compare of produced artifacts against the 9.0.2 binary is not
+  possible for this fixture. The runner orchestration (selection, temp dirs,
+  folder/archive output, token resolution, stop-on-error, exit codes) is
+  verified against the upstream pytest oracle's expectations
+  (`test_jobset_run_relative_project_path`: archive at
+  `output/${PROJECTNAME}-gerber.zip`, exit 0) using a mock executor for the
+  kiface jobs (the closer wires the real ones).
+- **`ExpandTextVars` subset**: only single-pass `${TOKEN}` substitution is
+  ported (all jobset output paths use it). `@{…}` math expressions, `\${…}`
+  escape markers, and recursive expansion are not ported (no fixture uses
+  them). Token resolution covers `${PROJECTNAME}` + project `text_variables`;
+  `${CURRENT_DATE}`/`${VCSHASH}`/etc. are not wired.
+- **Archive compression**: uses the `zip` crate (Deflate). wx's
+  `wxZipOutputStream` also deflates, but the exact compressed bytes are not
+  guaranteed identical to wx's zlib settings; archive *contents* (member names
+  + bytes) match. Folder-output bytes are exact (plain file copy).
+- **Project loading**: `text_variables` are read directly from the
+  `.kicad_pro` JSON rather than via the full `ProjectFile`/`SETTINGS_MANAGER`
+  machinery (only the name + text vars are needed for path resolution).
+- **`special_execute` env**: `OUTPUT_TMP_PATH_VAR_NAME` is exported as
+  `KICAD_OUTPUT_TMP_DIR`; commands run via `/bin/sh -c` (Unix only).
+- **Registry**: stores dispatch metadata + default descriptions, not a typed
+  job factory — unnecessary because settings are opaque JSON.
+
 ## Deliberate omissions
 
 - `gerber *`, `pcb import`, `pcb upgrade`, `sch upgrade`, IPC-API server: not in
@@ -129,4 +229,26 @@ Per task policy we emit **master** text and whitelist these deltas:
 - Legacy/non-KiCad library conversion in `sym`/`fp upgrade` (`SCH_IO_MGR::
   ConvertLibrary`): out of scope; the C++ legacy-path diagnostics are emitted.
 - `--variant` / `${VARIANT}` multi-output plumbing (`COMMAND::Perform`): not
-  wired (no wave-A command uses it).
+  wired (only `sch export netlist`'s single-variant default path is honoured).
+- **SPICE netlist** (`spice`/`spicemodel`): the `NETLIST_EXPORTER_SPICE`
+  simulation pipeline is not ported; the handler emits
+  `SPICE netlist export is not implemented in kicad-cli-rs` to stderr and
+  returns `ERR_UNKNOWN` (2). For the closer: whitelist this exit/message.
+- **python-bom symbol omission** (`GNL_OPT_BOM` vs `GNL_OPT_KICAD`): the
+  `kicad-netlist` XML exporter does not filter out `exclude_from_bom` /
+  `exclude_from_board` symbols, so `python-bom` and `kicadxml` output is
+  identical and only matches the BOM oracle when no symbol carries those flags
+  (the verified corpus case). Schematics with excluded symbols will diverge.
+- **DRC provider coverage**: only the clearance-family providers run (see the
+  command table); `pcb drc` therefore under-reports for boards whose only
+  violations come from the other provider groups (e.g. `issue9870`:
+  connectivity / connection_width / via_diameter). `--exit-code-violations`
+  reflects the clearance-family count only. Wiring the remaining providers
+  needs a unified "run all providers" driver in `kicad-drc` (each provider
+  currently has a bespoke input-extraction constructor).
+- **DRC/ERC report-document parity**: affected-item `description` strings are
+  empty and `coordinate_units` is fixed to `mm` in the engine report ports, so
+  the full `.json`/`.rpt` document is *not* byte-exact; the CLI tests assert
+  the violation `(type,uuids)` multiset, counts, and exit codes instead. For
+  the closer: full report parity needs `GetItemDescription` / units-aware
+  position formatting in `kicad-drc`/`kicad-erc`.

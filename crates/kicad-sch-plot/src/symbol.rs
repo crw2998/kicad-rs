@@ -1,16 +1,15 @@
 //! `SCH_SYMBOL::Plot` + `LIB_SYMBOL::Plot` + `SCH_PIN` geometry
 //! (`eeschema/sch_symbol.cpp`, `lib_symbol.cpp`, `sch_pin.cpp`).
 //!
-//! This module ports the *geometry* of symbol plotting: the library body
-//! graphics (run through the symbol `TRANSFORM` + position offset), the pin
-//! lines and their electrical-shape decorations (`PlotPinType`), and the
-//! DNP cross-out (`PlotDNP`).
+//! This module ports symbol plotting: the library body graphics (run through
+//! the symbol `TRANSFORM` + position offset), the pin lines and their
+//! electrical-shape decorations (`PlotPinType`), pin name/number *text*
+//! (`PlotPinTexts`), instance field text (`SCH_FIELD::Plot`), and the DNP
+//! cross-out (`PlotDNP`, behind the `plot_dnp_master` deviation switch).
 //!
-//! NOTE(kicad parity / scope): pin name / number *text* (`PlotPinTexts`),
-//! symbol field text (`SCH_FIELD::Plot`) and library-symbol embedded text
-//! (`SCH_TEXT::Plot` on `LAYER_DEVICE`) are **not** emitted here — those need
-//! the schematic text-positioning pipeline (`GetDrawPos` / `GetLinePositions`
-//! / bounding-box centering) which is not yet ported.  See COVERAGE.md.
+//! NOTE(kicad parity / scope): library-symbol embedded text (`SCH_TEXT::Plot`
+//! on `LAYER_DEVICE`) is not yet emitted.  Field bbox-centring on rotated /
+//! mirrored symbols carries a known anchor offset (see COVERAGE.md).
 
 use kicad_math::Vector2I;
 use kicad_plot::types::FillType;
@@ -29,18 +28,23 @@ use crate::theme::default_layer_color;
 /// `SCH_SYMBOL::Plot` (`eeschema/sch_symbol.cpp`).  Background pass is a no-op
 /// for the (currently ported) body graphics; the fills are emitted by the
 /// `SCH_SHAPE` background pass below.
-pub fn plot_symbol(plotter: &mut dyn Plotter, background: bool, sym: &SchSymbol, color_mode: bool) {
+pub fn plot_symbol(
+    plotter: &mut dyn Plotter,
+    background: bool,
+    sym: &SchSymbol,
+    color_mode: bool,
+    plot_dnp_master: bool,
+) {
     let Some(part) = sym.lib_symbol.as_deref() else {
         return;
     };
 
-    // NOTE(kicad parity): DNP symbols are *not* plotted.  This matches the
-    // kicad-cli 9.0.2 oracle, which omits DNP symbol bodies/pins entirely.
-    // Master plots the DNP body plus a cross-out marker (`PlotDNP`), but that
-    // marker needs `GetBodyBoundingBox`/`GetBodyAndPinsBoundingBox` (un-ported,
-    // text-extent dependent), so the whole symbol is skipped here.  Documented
-    // deviation; see COVERAGE.md.
-    if sym.symbol.dnp {
+    // NOTE(kicad parity / deviation switch): DNP symbols.  `kicad-cli` 9.0.2
+    // (our oracle) omits DNP symbol bodies/pins entirely; that is the default
+    // (`plot_dnp_master == false`).  KiCad *master* plots the DNP body plus a
+    // cross-out marker (`PlotDNP`); enable that with `plot_dnp_master`.  See
+    // COVERAGE.md.
+    if sym.symbol.dnp && !plot_dnp_master {
         return;
     }
     let transform = sym.symbol.transform;
@@ -60,6 +64,201 @@ pub fn plot_symbol(plotter: &mut dyn Plotter, background: bool, sym: &SchSymbol,
     // Pins are foreground-only.
     if !background {
         plot_symbol_pins(plotter, sym, part, &transform, offset);
+    }
+
+    // Symbol field text (reference / value / user) — both passes (the field
+    // plot is a no-op on the background pass).
+    plot_symbol_fields(plotter, background, sym, &transform);
+
+    // DNP cross-out marker (master behaviour) — foreground-only.
+    if sym.symbol.dnp && plot_dnp_master && !background {
+        plot_dnp(plotter, sym, part, &transform, offset);
+    }
+}
+
+/// `SCH_SYMBOL::PlotDNP` (`eeschema/sch_symbol.cpp`).  Draws the DNP cross-out
+/// over the inflated body bounding box.  Master-only (see the deviation switch).
+fn plot_dnp(
+    plotter: &mut dyn Plotter,
+    sym: &SchSymbol,
+    part: &LibSymbol,
+    transform: &Transform,
+    offset: Vector2I,
+) {
+    use kicad_core::base_units::SCH_IU_SCALE;
+
+    let unit = sym.common.unit;
+    let body_style = sym.common.body_style;
+
+    let Some(bbox) = body_bounding_box(part, unit, body_style, transform, offset, false) else {
+        return;
+    };
+    let pins = body_bounding_box(part, unit, body_style, transform, offset, true).unwrap_or(bbox);
+
+    let (bx0, by0, bx1, by1) = bbox;
+    let (px0, py0, px1, py1) = pins;
+
+    let mut margin_x = (bx0 - px0).max(px1 - bx1) as f64;
+    let mut margin_y = (by0 - py0).max(py1 - by1) as f64;
+
+    let stroke_width = 3 * SCH_IU_SCALE.mils_to_iu(rs::DEFAULT_LINE_WIDTH_MILS);
+
+    margin_x = (margin_x * 0.6).max(margin_y * 0.3);
+    margin_y = (margin_y * 0.6).max(margin_x * 0.3);
+
+    let inf_x = margin_x.round() as i32;
+    let inf_y = margin_y.round() as i32;
+
+    let o = Vector2I::new(bx0 - inf_x, by0 - inf_y);
+    let e = Vector2I::new(bx1 + inf_x, by1 + inf_y);
+    let w = e.x - o.x;
+    let h = e.y - o.y;
+
+    plotter.set_color(default_layer_color(SchLayerId::DnpMarker));
+    plotter.set_current_line_width(stroke_width, None);
+    // Two diagonals of the (inflated) bbox — ThickSegment.
+    plotter.move_to(o);
+    plotter.finish_to(e);
+    plotter.move_to(Vector2I::new(o.x + w, o.y));
+    plotter.finish_to(Vector2I::new(o.x, o.y + h));
+}
+
+/// `SCH_SYMBOL::GetBodyBoundingBox` / `GetBodyAndPinsBoundingBox`
+/// (geometry-only): the min/max of the library body shapes (and, when
+/// `with_pins`, the pin endpoints) mapped through the symbol transform +
+/// offset.  Text drawings are excluded (matching `GetBodyBoundingBox`, which
+/// excludes fields).  Returns `(x0, y0, x1, y1)` or `None` if empty.
+fn body_bounding_box(
+    part: &LibSymbol,
+    unit: i32,
+    body_style: i32,
+    transform: &Transform,
+    offset: Vector2I,
+    with_pins: bool,
+) -> Option<(i32, i32, i32, i32)> {
+    let xf = |p: Vector2I| transform.transform_coordinate(p) + offset;
+
+    let mut min = Vector2I::new(i32::MAX, i32::MAX);
+    let mut max = Vector2I::new(i32::MIN, i32::MIN);
+    let mut seen = false;
+
+    let mut acc = |p: Vector2I| {
+        min.x = min.x.min(p.x);
+        min.y = min.y.min(p.y);
+        max.x = max.x.max(p.x);
+        max.y = max.y.max(p.y);
+    };
+
+    for item in &part.drawings {
+        match item {
+            LibSymbolDrawing::Shape(shape) => {
+                if shape.common.private {
+                    continue;
+                }
+                if unit != 0 && shape.common.unit != 0 && shape.common.unit != unit {
+                    continue;
+                }
+                if body_style != 0
+                    && shape.common.body_style != 0
+                    && shape.common.body_style != body_style
+                {
+                    continue;
+                }
+                for p in shape_extent_points(&shape.shape) {
+                    seen = true;
+                    acc(xf(p));
+                }
+            }
+            LibSymbolDrawing::Pin(pin) if with_pins => {
+                if unit != 0 && pin.common.unit != 0 && pin.common.unit != unit {
+                    continue;
+                }
+                // Pin root + endpoint.
+                let root = pin.position;
+                let len = pin.resolved_length(None);
+                let end = match pin.resolved_orientation(None) {
+                    PinOrientation::Right => Vector2I::new(root.x + len, root.y),
+                    PinOrientation::Left => Vector2I::new(root.x - len, root.y),
+                    PinOrientation::Up => Vector2I::new(root.x, root.y + len),
+                    PinOrientation::Down => Vector2I::new(root.x, root.y - len),
+                    PinOrientation::Inherit => root,
+                };
+                seen = true;
+                acc(xf(root));
+                acc(xf(end));
+            }
+            _ => {}
+        }
+    }
+
+    if seen {
+        Some((min.x, min.y, max.x, max.y))
+    } else {
+        None
+    }
+}
+
+/// Corner / extreme points of a library body shape, in lib coordinates.
+fn shape_extent_points(s: &kicad_eda::eda_shape::EdaShape) -> Vec<Vector2I> {
+    use kicad_eda::eda_shape::ShapeT;
+    match s.shape {
+        ShapeT::Segment | ShapeT::Bezier => vec![s.start, s.end],
+        ShapeT::Rectangle => vec![s.start, s.end],
+        ShapeT::Circle => {
+            let c = s.get_center();
+            let r = s.get_radius();
+            vec![
+                Vector2I::new(c.x - r, c.y - r),
+                Vector2I::new(c.x + r, c.y + r),
+            ]
+        }
+        ShapeT::Arc => vec![s.start, s.get_arc_mid(), s.end],
+        ShapeT::Poly => {
+            let mut pts = Vec::new();
+            if s.poly.outline_count() > 0 {
+                let o = s.poly.outline(0);
+                for i in 0..o.point_count() {
+                    pts.push(o.cpoint(i));
+                }
+            }
+            pts
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Plot the symbol's instance fields (`SCH_FIELD::Plot` with a SCH_SYMBOL
+/// parent: forced CENTER/CENTER on the bbox centre).
+fn plot_symbol_fields(
+    plotter: &mut dyn Plotter,
+    background: bool,
+    sym: &SchSymbol,
+    transform: &Transform,
+) {
+    use crate::convert::{color as to_plot_color, is_unspecified};
+    use crate::text::plot_symbol_field;
+
+    let parent_pos = sym.pos;
+    let transform_y1 = transform.y1;
+
+    for field in &sym.fields {
+        // GetLayerColor(GetLayer()) with text-colour override.
+        let color = if !is_unspecified(field.text.color) {
+            to_plot_color(field.text.color)
+        } else {
+            default_layer_color(field.default_layer())
+        };
+
+        plot_symbol_field(
+            plotter,
+            background,
+            &field.text,
+            field.text.visible,
+            color,
+            transform_y1,
+            parent_pos,
+            transform,
+        );
     }
 }
 
@@ -101,7 +300,8 @@ fn plot_lib_body(
     }
 }
 
-/// Plot every graphical pin's line + decorations (`SCH_PIN::PlotPinType`).
+/// Plot every graphical pin's line + decorations (`SCH_PIN::PlotPinType`) and
+/// its name/number text (`SCH_PIN::PlotPinTexts`).
 fn plot_symbol_pins(
     plotter: &mut dyn Plotter,
     sym: &SchSymbol,
@@ -111,10 +311,69 @@ fn plot_symbol_pins(
 ) {
     let unit = sym.common.unit;
     let body_style = sym.common.body_style;
+    let text_inside = part.symbol.pin_name_offset;
+    let show_names = part.symbol.show_pin_names;
+    let show_numbers = part.symbol.show_pin_numbers;
 
     for lib_pin in part.graphical_pins(unit, body_style) {
         plot_pin_type(plotter, lib_pin, transform, offset);
+        plot_pin_text(
+            plotter,
+            lib_pin,
+            transform,
+            offset,
+            text_inside,
+            show_names,
+            show_numbers,
+        );
     }
+}
+
+/// `SCH_PIN::PlotPinTexts` wiring (`sch_pin.cpp:1454`).
+fn plot_pin_text(
+    plotter: &mut dyn Plotter,
+    lib_pin: &SchPin,
+    transform: &Transform,
+    offset: Vector2I,
+    text_inside: i32,
+    show_names: bool,
+    show_numbers: bool,
+) {
+    use crate::text::{plot_pin_texts, PinTextOrient};
+
+    if !lib_pin.resolved_visible(None) {
+        return;
+    }
+
+    let orient = match pin_draw_orient(lib_pin.resolved_orientation(None), transform) {
+        PinOrientation::Left => PinTextOrient::Left,
+        PinOrientation::Up => PinTextOrient::Up,
+        PinOrientation::Down => PinTextOrient::Down,
+        _ => PinTextOrient::Right,
+    };
+    let pos = transform.transform_coordinate(lib_pin.position) + offset;
+    let length = lib_pin.resolved_length(None);
+
+    let name = lib_pin.resolved_name(None);
+    let number = &lib_pin.number;
+    let name_size = lib_pin.name_text_size.unwrap_or(0);
+    let num_size = lib_pin.num_text_size.unwrap_or(0);
+
+    plot_pin_texts(
+        plotter,
+        pos,
+        orient,
+        length,
+        text_inside,
+        show_numbers,
+        show_names,
+        name,
+        number,
+        name_size,
+        num_size,
+        default_layer_color(SchLayerId::PinNam),
+        default_layer_color(SchLayerId::PinNum),
+    );
 }
 
 /// `SCH_PIN::PinDrawOrient( const TRANSFORM& )` (`eeschema/sch_pin.cpp`).
@@ -313,5 +572,60 @@ mod tests {
     #[test]
     fn pin_deco_size_matches_render_default() {
         assert_eq!(pin_deco_size(), 6350);
+    }
+
+    use kicad_eda::eda_shape::{FillT, ShapeT};
+    use kicad_plot::page_info::{PageInfo, PageSizeType};
+    use kicad_plot::SvgPlotter;
+    use kicad_sch::lib_symbol::LibSymbol;
+    use kicad_sch::sch_shape::SchShape;
+
+    /// Build a 1-symbol SVG and return the document text.  The symbol carries a
+    /// single rectangular body and the `dnp` flag.
+    fn render_dnp_symbol(plot_dnp_master: bool) -> String {
+        use kicad_core::base_units::SCH_IU_SCALE;
+
+        let mut p = SvgPlotter::new();
+        p.state_mut().color_mode = true;
+        p.state_mut().page_info = PageInfo::new(PageSizeType::A4, false);
+        p.state_mut().render_settings.default_pen_width = SCH_IU_SCALE.mils_to_iu(6);
+        p.set_viewport(Vector2I::new(0, 0), SCH_IU_SCALE.iu_per_mils / 10.0, 1.0, false);
+        p.start_plot("1");
+
+        // Library symbol with one rectangle body (10 mm square around origin).
+        let mut part = LibSymbol::new("DNP_TEST");
+        let mut shape = SchShape::new(ShapeT::Rectangle, SchLayerId::Device, 0, FillT::NoFill);
+        shape.shape.start = Vector2I::new(-SCH_IU_SCALE.mils_to_iu(200), -SCH_IU_SCALE.mils_to_iu(200));
+        shape.shape.end = Vector2I::new(SCH_IU_SCALE.mils_to_iu(200), SCH_IU_SCALE.mils_to_iu(200));
+        part.drawings.push(LibSymbolDrawing::Shape(shape));
+
+        let mut sym = SchSymbol::new();
+        sym.pos = Vector2I::new(SCH_IU_SCALE.mils_to_iu(2000), SCH_IU_SCALE.mils_to_iu(2000));
+        sym.symbol.dnp = true;
+        sym.lib_symbol = Some(Box::new(part));
+
+        plot_symbol(&mut p, false, &sym, true, plot_dnp_master);
+
+        p.end_plot();
+        String::from_utf8(p.into_output()).unwrap()
+    }
+
+    /// DNP cross-out: with the master deviation switch *off* (oracle/9.0.2
+    /// behaviour) the symbol — body and marker — is omitted entirely.  With the
+    /// switch *on*, the `LAYER_DNP_MARKER` cross (css 220,9,13 → `#DC090D`) is
+    /// plotted.
+    #[test]
+    fn dnp_cross_only_with_master_switch() {
+        let off = render_dnp_symbol(false);
+        assert!(
+            !off.contains("#DC090D"),
+            "DNP marker should be absent when plot_dnp_master is false"
+        );
+
+        let on = render_dnp_symbol(true);
+        assert!(
+            on.contains("#DC090D"),
+            "DNP marker (#DC090D) should be plotted when plot_dnp_master is true"
+        );
     }
 }

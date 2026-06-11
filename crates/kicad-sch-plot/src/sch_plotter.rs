@@ -292,11 +292,17 @@ impl SchPlotter {
         }
 
         // Schematic items: background pass, then foreground, then junctions.
-        self.plot_screen(plotter, screen_idx, color_mode);
+        self.plot_screen(plotter, screen_idx, color_mode, opts.plot_dnp_master);
     }
 
     /// `SCH_SCREEN::Plot` — ordered passes over the screen items.
-    fn plot_screen(&self, plotter: &mut dyn Plotter, screen_idx: usize, color_mode: bool) {
+    fn plot_screen(
+        &self,
+        plotter: &mut dyn Plotter,
+        screen_idx: usize,
+        color_mode: bool,
+        plot_dnp_master: bool,
+    ) {
         let screen = &self.schematic.screens[screen_idx];
         // `SCHEMATIC_SETTINGS::GetJunctionSize()` with the default junction
         // size choice (3 → multiplier 6.0) and the default net-class wire
@@ -312,7 +318,7 @@ impl SchPlotter {
                     items::plot_shape(plotter, true, s, color_mode, items::identity);
                 }
                 SchItem::Symbol(sym) => {
-                    crate::symbol::plot_symbol(plotter, true, sym, color_mode);
+                    crate::symbol::plot_symbol(plotter, true, sym, color_mode, plot_dnp_master);
                 }
                 SchItem::RuleArea(ra) => {
                     items::plot_rule_area(plotter, true, ra, color_mode);
@@ -328,12 +334,25 @@ impl SchPlotter {
                 SchItem::NoConnect(nc) => items::plot_no_connect(plotter, false, nc),
                 SchItem::BusEntry(be) => items::plot_bus_entry(plotter, false, be, color_mode),
                 SchItem::Shape(s) => items::plot_shape(plotter, false, s, color_mode, items::identity),
-                SchItem::Symbol(sym) => crate::symbol::plot_symbol(plotter, false, sym, color_mode),
+                SchItem::Symbol(sym) => crate::symbol::plot_symbol(plotter, false, sym, color_mode, plot_dnp_master),
                 SchItem::RuleArea(ra) => items::plot_rule_area(plotter, false, ra, color_mode),
-                SchItem::HierLabel(h) => items::plot_hier_label_shape(plotter, false, h, color_mode),
+                SchItem::HierLabel(h) => {
+                    items::plot_hier_label_shape(plotter, false, h, color_mode);
+                    items::plot_label_text_kind(
+                        plotter, &h.label, color_mode, items::LabelKind::Hier,
+                    );
+                }
+                SchItem::Label(l) => items::plot_label_text(plotter, &l.label, color_mode),
+                SchItem::GlobalLabel(g) => items::plot_label_text_kind(
+                    plotter, &g.label, color_mode, items::LabelKind::Global,
+                ),
+                SchItem::Text(t) => items::plot_text_item(plotter, t, color_mode),
                 SchItem::Sheet(sh) => {
                     for pin in &sh.pins {
                         items::plot_sheet_pin_shape(plotter, false, pin, color_mode);
+                        items::plot_label_text_kind(
+                            plotter, &pin.label, color_mode, items::LabelKind::Hier,
+                        );
                     }
                 }
                 _ => {}

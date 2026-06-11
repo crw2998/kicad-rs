@@ -14,6 +14,7 @@ pub mod argparse;
 pub mod commands;
 pub mod exit_codes;
 pub mod handlers;
+pub mod jobs;
 pub mod string_utils;
 
 use argparse::{Dispatch, ParsedArgs};
@@ -56,6 +57,13 @@ fn route(root: &argparse::Parser, path: &str, args: &ParsedArgs) -> Output {
         "kicad-cli version" => handlers::version::run(args, false),
         "sym upgrade" => handlers::sym_upgrade::run(args),
         "fp upgrade" => handlers::fp_upgrade::run(args),
+        "jobset run" => jobs::run_command::run(args),
+
+        // Checks / exports wired to the engine crates.
+        "pcb drc" => handlers::pcb_drc::run(args),
+        "sch erc" => handlers::sch_erc::run(args),
+        "export netlist" => handlers::sch_export_netlist::run(args),
+        "export python-bom" => handlers::sch_export_pythonbom::run(args),
 
         // Container commands invoked without a subcommand: COMMAND::doPerform
         // prints help and returns OK (e.g. `kicad-cli sym`).

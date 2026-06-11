@@ -65,6 +65,13 @@ pub struct SchPlotOpts {
     pub png_dpi: i32,
     /// `m_pngAntialias` (PNG only).
     pub png_antialias: bool,
+
+    /// **Deviation switch (not in `SCH_PLOT_OPTS`).**  When `true`, plot
+    /// Do-Not-Populate symbols the way KiCad *master* does — the symbol body /
+    /// pins plus the `PlotDNP` cross-out marker.  `kicad-cli` 9.0.2 (our oracle)
+    /// omits DNP symbols entirely, so this defaults to `false` to preserve
+    /// oracle parity.  See COVERAGE.md.
+    pub plot_dnp_master: bool,
 }
 
 impl Default for SchPlotOpts {
@@ -88,6 +95,7 @@ impl Default for SchPlotOpts {
             dxf_file_unit: DxfUnits::Inch,
             png_dpi: 300,
             png_antialias: true,
+            plot_dnp_master: false,
         }
     }
 }

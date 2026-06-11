@@ -16,5 +16,19 @@ path = "src/lib.rs"
 [dependencies]
 kicad-sch = { workspace = true }
 kicad-pcb = { workspace = true }
+kicad-settings = { workspace = true }
+kicad-sch-conn = { workspace = true }
+kicad-netlist = { workspace = true }
+kicad-erc = { workspace = true }
+kicad-drc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+# Crate-local dep (not in workspace map): used by the jobset archive output
+# handler to pack a destination's temp dir into a .zip, mirroring
+# JOBS_OUTPUT_ARCHIVE (wxZipOutputStream). Store/deflate only.
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
+tempfile = "3"

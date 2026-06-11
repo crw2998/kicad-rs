@@ -1,7 +1,12 @@
 //! Command handlers (the `doPerform` bodies of the C++ `CLI::*_COMMAND`s).
 
 pub mod fp_upgrade;
+pub mod pcb_drc;
+pub mod sch_erc;
+pub mod sch_export_netlist;
+pub mod sch_export_pythonbom;
 pub mod sym_upgrade;
+pub mod util;
 pub mod version;
 
 use crate::argparse::ParsedArgs;
@@ -31,6 +36,12 @@ impl Output {
 
     pub fn err(mut self, s: impl Into<String>) -> Self {
         self.stderr.push_str(&s.into());
+        self
+    }
+
+    /// Override the exit code, preserving accumulated stdout/stderr.
+    pub fn code_set(mut self, code: i32) -> Self {
+        self.code = code;
         self
     }
 }
