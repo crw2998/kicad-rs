@@ -66,6 +66,13 @@ pub enum CornerStrategy {
     RoundAllCorners,
 }
 
+/// `SHAPE_POLY_SET::CORNER_MODE` (corner chamfering/filleting).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum CornerMode {
+    Chamfered,
+    Filleted,
+}
+
 /// `SHAPE_POLY_SET::VERTEX_INDEX`
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct VertexIndex {
@@ -2279,6 +2286,202 @@ impl ShapePolySet {
     }
 
     /// `Format()`
+    /// `SHAPE_POLY_SET::ChamferPolygon` (corner_operations.cpp).
+    pub fn chamfer_polygon(&mut self, distance: u32, index: i32) -> PolySetPolygon {
+        self.chamfer_fillet_polygon(CornerMode::Chamfered, distance, index, 0)
+    }
+
+    /// `SHAPE_POLY_SET::FilletPolygon` (corner_operations.cpp).
+    pub fn fillet_polygon(&mut self, radius: u32, error_max: i32, index: i32) -> PolySetPolygon {
+        self.chamfer_fillet_polygon(CornerMode::Filleted, radius, index, error_max)
+    }
+
+    /// `SHAPE_POLY_SET::Chamfer`.
+    pub fn chamfer(&mut self, distance: i32) -> ShapePolySet {
+        let mut chamfered = ShapePolySet::new();
+        for idx in 0..self.outline_count() {
+            // NOTE(kicad parity): the C++ passes an `int` to an `unsigned`
+            // parameter; negative distances wrap.  Zone code never passes
+            // negatives, so clamp at 0 instead of wrapping.
+            let poly = self.chamfer_polygon(distance.max(0) as u32, idx);
+            chamfered.polys.push(poly);
+        }
+        chamfered
+    }
+
+    /// `SHAPE_POLY_SET::Fillet`.
+    pub fn fillet(&mut self, radius: i32, error_max: i32) -> ShapePolySet {
+        let mut filleted = ShapePolySet::new();
+        for idx in 0..self.outline_count() {
+            let poly = self.fillet_polygon(radius.max(0) as u32, error_max, idx);
+            filleted.polys.push(poly);
+        }
+        filleted
+    }
+
+    /// `SHAPE_POLY_SET::chamferFilletPolygon` (corner_operations.cpp), ported
+    /// line-for-line (float math and KiROUND included) for fill parity.
+    fn chamfer_fillet_polygon(
+        &mut self,
+        mode: CornerMode,
+        distance: u32,
+        index: i32,
+        error_max: i32,
+    ) -> PolySetPolygon {
+        // Null segments create serious issues in calculations. Remove them:
+        self.remove_null_segments();
+
+        let current_poly: PolySetPolygon = self.polygon(index).clone();
+        let mut new_poly: PolySetPolygon = Vec::new();
+
+        // If the chamfering distance is zero, then the polygon remains intact.
+        if distance == 0 {
+            return current_poly;
+        }
+
+        // Iterate through all the contours (outline and holes) of the polygon.
+        for curr_contour in &current_poly {
+            let mut new_contour = ShapeLineChain::new();
+            let point_count = curr_contour.point_count();
+
+            for curr_vertex in 0..point_count {
+                // Current vertex
+                let x1 = curr_contour.cpoint(curr_vertex).x;
+                let y1 = curr_contour.cpoint(curr_vertex).y;
+
+                let prev_vertex = if curr_vertex == 0 { point_count - 1 } else { curr_vertex - 1 };
+                let next_vertex = if curr_vertex == point_count - 1 { 0 } else { curr_vertex + 1 };
+
+                let xa = (curr_contour.cpoint(prev_vertex).x - x1) as f64;
+                let ya = (curr_contour.cpoint(prev_vertex).y - y1) as f64;
+                let xb = (curr_contour.cpoint(next_vertex).x - x1) as f64;
+                let yb = (curr_contour.cpoint(next_vertex).y - y1) as f64;
+
+                // Avoid segments that will generate NaNs below
+                if (xa + xb).abs() < f64::EPSILON && (ya + yb).abs() < f64::EPSILON {
+                    continue;
+                }
+
+                let lena = xa.hypot(ya);
+                let lenb = xb.hypot(yb);
+
+                match mode {
+                    CornerMode::Chamfered => {
+                        let mut dist = distance as f64;
+
+                        // Chamfer one half of an edge at most
+                        if 0.5 * lena < dist {
+                            dist = 0.5 * lena;
+                        }
+                        if 0.5 * lenb < dist {
+                            dist = 0.5 * lenb;
+                        }
+
+                        let nx1 = kiround_i32(dist * xa / lena);
+                        let ny1 = kiround_i32(dist * ya / lena);
+                        new_contour.append_xy(x1 + nx1, y1 + ny1);
+
+                        let nx2 = kiround_i32(dist * xb / lenb);
+                        let ny2 = kiround_i32(dist * yb / lenb);
+                        new_contour.append_xy(x1 + nx2, y1 + ny2);
+                    }
+                    CornerMode::Filleted => {
+                        let cosine = (xa * xb + ya * yb) / (lena * lenb);
+                        let mut radius = distance as f64;
+                        let denom = (2.0 / (1.0 + cosine) - 1.0).sqrt();
+
+                        // Do nothing in case of parallel edges
+                        if denom.is_infinite() {
+                            continue;
+                        }
+
+                        // Limit rounding distance to one half of an edge
+                        if 0.5 * lena * denom < radius {
+                            radius = 0.5 * lena * denom;
+                        }
+                        if 0.5 * lenb * denom < radius {
+                            radius = 0.5 * lenb * denom;
+                        }
+
+                        // Calculate fillet arc absolute center point (xc, yc)
+                        let mut k = radius / (0.5 * (1.0 - cosine)).sqrt();
+                        let lenab = ((xa / lena + xb / lenb) * (xa / lena + xb / lenb)
+                            + (ya / lena + yb / lenb) * (ya / lena + yb / lenb))
+                            .sqrt();
+                        let xc = x1 as f64 + k * (xa / lena + xb / lenb) / lenab;
+                        let yc = y1 as f64 + k * (ya / lena + yb / lenb) / lenab;
+
+                        // Calculate arc start and end vectors
+                        k = radius / (2.0 / (1.0 + cosine) - 1.0).sqrt();
+                        let xs = x1 as f64 + k * xa / lena - xc;
+                        let ys = y1 as f64 + k * ya / lena - yc;
+                        let xe = x1 as f64 + k * xb / lenb - xc;
+                        let ye = y1 as f64 + k * yb / lenb - yc;
+
+                        // Cosine of arc angle
+                        let mut argument = (xs * xe + ys * ye) / (radius * radius);
+                        argument = argument.clamp(-1.0, 1.0);
+
+                        let arc_angle = argument.acos();
+                        // NOTE(kicad parity): C++ implicitly converts the
+                        // double radius to int here (truncation toward zero).
+                        let segments = get_arc_to_segment_count(
+                            radius as i32,
+                            error_max,
+                            EdaAngle::from_radians(arc_angle),
+                        );
+
+                        let mut delta_angle = arc_angle / segments as f64;
+                        let start_angle = (-ys).atan2(xs);
+
+                        // Flip arc for inner corners
+                        if xa * yb - ya * xb <= 0.0 {
+                            delta_angle *= -1.0;
+                        }
+
+                        let nx = xc + xs;
+                        let ny = yc + ys;
+
+                        if nx.is_nan() || ny.is_nan() {
+                            continue;
+                        }
+
+                        new_contour.append_xy(kiround_i32(nx), kiround_i32(ny));
+
+                        // Store the previous added corner to make a sanity check
+                        let mut prev_x = kiround_i32(nx);
+                        let mut prev_y = kiround_i32(ny);
+
+                        for j in 0..segments {
+                            let nx =
+                                xc + (start_angle + (j + 1) as f64 * delta_angle).cos() * radius;
+                            let ny =
+                                yc - (start_angle + (j + 1) as f64 * delta_angle).sin() * radius;
+
+                            if nx.is_nan() || ny.is_nan() {
+                                continue;
+                            }
+
+                            // Sanity check: the rounding can produce repeated corners;
+                            // do not add them.
+                            if kiround_i32(nx) != prev_x || kiround_i32(ny) != prev_y {
+                                new_contour.append_xy(kiround_i32(nx), kiround_i32(ny));
+                                prev_x = kiround_i32(nx);
+                                prev_y = kiround_i32(ny);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Close the current contour and add it to the new polygon
+            new_contour.set_closed(true);
+            new_poly.push(new_contour);
+        }
+
+        new_poly
+    }
+
     pub fn format(&self) -> String {
         let mut ss = String::from("SHAPE_LINE_CHAIN poly; \n");
 

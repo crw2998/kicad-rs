@@ -869,6 +869,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kicad-teardrop"
+version = "0.1.0"
+dependencies = [
+ "kicad-connectivity",
+ "kicad-core",
+ "kicad-math",
+ "kicad-pcb",
+ "kicad-plot",
+ "kicad-sexpr",
+ "proptest",
+]
+
+[[package]]
 name = "kicad-wks"
 version = "0.1.0"
 dependencies = [
@@ -877,6 +890,21 @@ dependencies = [
  "kicad-math",
  "kicad-settings",
  "kicad-sexpr",
+ "proptest",
+ "thiserror",
+]
+
+[[package]]
+name = "kicad-zone-filler"
+version = "0.1.0"
+dependencies = [
+ "kicad-connectivity",
+ "kicad-core",
+ "kicad-drc",
+ "kicad-eda",
+ "kicad-font",
+ "kicad-math",
+ "kicad-pcb",
  "proptest",
  "thiserror",
 ]

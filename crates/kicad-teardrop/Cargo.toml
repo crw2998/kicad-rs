@@ -1,0 +1,17 @@
+[package]
+name = "kicad-teardrop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+kicad-core = { workspace = true }
+kicad-math = { workspace = true }
+kicad-pcb = { workspace = true }
+kicad-connectivity = { workspace = true }
+kicad-plot = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+kicad-sexpr = { workspace = true }
