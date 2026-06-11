@@ -23,6 +23,7 @@ members = [
     "crates/kicad-erc",
     "crates/kicad-zone-filler",
     "crates/kicad-teardrop",
+    "crates/kicad-pns",
 ]
 
 [workspace.package]
@@ -51,6 +52,7 @@ kicad-netlist = { path = "crates/kicad-netlist" }
 kicad-erc = { path = "crates/kicad-erc" }
 kicad-zone-filler = { path = "crates/kicad-zone-filler" }
 kicad-teardrop = { path = "crates/kicad-teardrop" }
+kicad-pns = { path = "crates/kicad-pns" }
 
 # Geometry (integer-native engines chosen for KiCad's i32-nanometer model)
 i_overlay = "7"

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c6e022ee081e90c27a705b5483a386d089376a3e1443c3193c50041de0035e32 # shrinks to initial = [SegSpec { a: (0, 0), b: (0, 1) }], ops = [Remove(0)]

@@ -1,0 +1,13 @@
+[package]
+name = "kicad-pns"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+kicad-math = { workspace = true }
+rstar = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
