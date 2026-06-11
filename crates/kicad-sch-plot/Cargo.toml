@@ -1,0 +1,21 @@
+[package]
+name = "kicad-sch-plot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+kicad-core = { workspace = true }
+kicad-math = { workspace = true }
+kicad-eda = { workspace = true }
+kicad-font = { workspace = true }
+kicad-plot = { workspace = true }
+kicad-settings = { workspace = true }
+kicad-sch = { workspace = true }
+kicad-sch-conn = { workspace = true }
+kicad-wks = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+roxmltree = "0.21"

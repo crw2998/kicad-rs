@@ -1036,6 +1036,14 @@ fn flatten_cubic_bezier(
     flatten_cubic_bezier(mid, p123, p23, p3, tolerance, depth + 1, out);
 }
 
+/// `VECTOR2I( VECTOR2D )` casting constructor: truncation with clamping
+/// (`vector2d.h:88`).
+fn vector2d_to_i_cast(p: Vector2D) -> Vector2I {
+    let min = i32::MIN as f64;
+    let max = i32::MAX as f64;
+    Vector2I::new(p.x.clamp(min, max) as i32, p.y.clamp(min, max) as i32)
+}
+
 fn point_line_distance(p: Vector2D, a: Vector2D, b: Vector2D) -> f64 {
     let ab = b - a;
     let len = ab.euclidean_norm();
@@ -1109,8 +1117,13 @@ pub fn draw_text_with_font(
                                 plotter.set_current_line_width(pen_width, data);
                             }
 
-                            plotter.move_to(Vector2I::new(kiround(w[0].x), kiround(w[0].y)));
-                            plotter.line_to(Vector2I::new(kiround(w[1].x), kiround(w[1].y)));
+                            // NOTE(kicad parity): the C++ stroke callback
+                            // receives VECTOR2I built from the glyph's
+                            // VECTOR2D points via the VECTOR2 casting
+                            // constructor, which truncates (vector2d.h:88),
+                            // not KiROUND.
+                            plotter.move_to(vector2d_to_i_cast(w[0]));
+                            plotter.line_to(vector2d_to_i_cast(w[1]));
                             plotter.pen_finish();
                         }
                     }

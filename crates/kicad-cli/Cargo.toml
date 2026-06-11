@@ -1,0 +1,20 @@
+[package]
+name = "kicad-cli-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "kicad-cli-rs"
+path = "src/main.rs"
+
+[lib]
+name = "kicad_cli_rs"
+path = "src/lib.rs"
+
+[dependencies]
+kicad-sch = { workspace = true }
+kicad-pcb = { workspace = true }
+
+[dev-dependencies]

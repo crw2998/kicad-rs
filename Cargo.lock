@@ -679,6 +679,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kicad-cli-rs"
+version = "0.1.0"
+dependencies = [
+ "kicad-pcb",
+ "kicad-sch",
+]
+
+[[package]]
 name = "kicad-connectivity"
 version = "0.1.0"
 dependencies = [
@@ -760,6 +768,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kicad-fab"
+version = "0.1.0"
+dependencies = [
+ "kicad-core",
+ "kicad-eda",
+ "kicad-math",
+ "kicad-pcb",
+ "kicad-plot",
+]
+
+[[package]]
 name = "kicad-font"
 version = "0.1.0"
 dependencies = [
@@ -795,6 +814,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kicad-pads"
+version = "0.1.0"
+
+[[package]]
 name = "kicad-pcb"
 version = "0.1.0"
 dependencies = [
@@ -806,6 +829,22 @@ dependencies = [
  "kicad-sexpr",
  "proptest",
  "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "kicad-pcb-plot"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "kicad-core",
+ "kicad-eda",
+ "kicad-font",
+ "kicad-math",
+ "kicad-pcb",
+ "kicad-plot",
+ "kicad-zone-filler",
+ "roxmltree",
  "thiserror",
 ]
 
@@ -861,6 +900,23 @@ dependencies = [
  "kicad-sch",
  "kicad-sexpr",
  "proptest",
+ "thiserror",
+]
+
+[[package]]
+name = "kicad-sch-plot"
+version = "0.1.0"
+dependencies = [
+ "kicad-core",
+ "kicad-eda",
+ "kicad-font",
+ "kicad-math",
+ "kicad-plot",
+ "kicad-sch",
+ "kicad-sch-conn",
+ "kicad-settings",
+ "kicad-wks",
+ "roxmltree",
  "thiserror",
 ]
 

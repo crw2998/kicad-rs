@@ -1,0 +1,393 @@
+//! `SCH_PLOTTER` orchestration (`eeschema/sch_plotter.cpp`).
+//!
+//! Headless multi-page schematic plotting.  The CLI front-end
+//! (`kicad/cli/command_sch_export_plot.cpp`) builds a [`SchPlotOpts`] and a
+//! [`PlotFormat`] and calls [`SchPlotter::plot`]; the produced bytes are
+//! returned per output file so the caller can persist them.
+
+use std::path::{Path, PathBuf};
+
+use kicad_math::Vector2I;
+use kicad_plot::page_info::{PageInfo, PageSizeType};
+use kicad_plot::types::{Color4D, PlotFormat};
+use kicad_plot::{DxfPlotter, Plotter, PsPlotter, SvgPlotter};
+use kicad_sch::sch_screen::SchItem;
+use kicad_sch_conn::schematic::{LoadError, Schematic};
+use kicad_sch_conn::sch_sheet_path::{SheetList, SheetPath};
+
+use crate::items;
+use crate::plot_opts::{PageFormatReq, SchPlotOpts};
+use crate::render_settings as rs;
+use crate::theme;
+
+/// Schematic IU per mil = 254 (`schIUScale.IU_PER_MILS`).
+fn iu_per_mils() -> f64 {
+    rs::iu_per_mils()
+}
+
+/// The value passed to `Plotter::set_viewport` as `ius_per_decimil`:
+/// `schIUScale.IU_PER_MILS / 10` = 25.4.
+fn ius_per_decimil() -> f64 {
+    iu_per_mils() / 10.0
+}
+
+/// One produced output file: its path and the rendered bytes.
+#[derive(Debug, Clone)]
+pub struct PlotOutput {
+    /// Absolute path the file should be written to.
+    pub path: PathBuf,
+    /// Rendered bytes (SVG/PS/DXF text, or PDF binary).
+    pub bytes: Vec<u8>,
+}
+
+/// Errors raised by the schematic plotter.
+#[derive(Debug, thiserror::Error)]
+pub enum SchPlotError {
+    /// The schematic (or one of its sub-sheets) failed to load.
+    #[error("failed to load schematic: {0}")]
+    Load(#[from] LoadError),
+    /// No sheets matched the requested page selection.
+    #[error("no sheets to plot")]
+    NoSheets,
+    /// The requested format is not supported headless.
+    #[error("unsupported plot format: {0:?}")]
+    Unsupported(PlotFormat),
+}
+
+/// `SCH_PLOTTER`.
+pub struct SchPlotter {
+    schematic: Schematic,
+    last_output_file_path: Option<PathBuf>,
+}
+
+impl SchPlotter {
+    /// Load a schematic from its root `.kicad_sch` file.
+    pub fn load(root: &Path) -> Result<SchPlotter, SchPlotError> {
+        let schematic = Schematic::load(root)?;
+        Ok(SchPlotter { schematic, last_output_file_path: None })
+    }
+
+    /// Construct from an already-loaded [`Schematic`].
+    pub fn new(schematic: Schematic) -> SchPlotter {
+        SchPlotter { schematic, last_output_file_path: None }
+    }
+
+    /// `SCH_PLOTTER::GetLastOutputFilePath()`.
+    pub fn last_output_file_path(&self) -> Option<&Path> {
+        self.last_output_file_path.as_deref()
+    }
+
+    /// `SCH_PLOTTER::Plot` — render every requested sheet for the given
+    /// format and return one [`PlotOutput`] per produced file.
+    ///
+    /// SVG/PS/DXF produce one file per sheet; PDF produces a single
+    /// multi-page file.
+    pub fn plot(
+        &mut self,
+        format: PlotFormat,
+        opts: &SchPlotOpts,
+    ) -> Result<Vec<PlotOutput>, SchPlotError> {
+        match format {
+            PlotFormat::Svg => self.create_per_sheet(opts, PlotFormat::Svg),
+            PlotFormat::Post => self.create_per_sheet(opts, PlotFormat::Post),
+            PlotFormat::Dxf => self.create_per_sheet(opts, PlotFormat::Dxf),
+            PlotFormat::Pdf => self.create_pdf(opts),
+            other => Err(SchPlotError::Unsupported(other)),
+        }
+    }
+
+    /// Build the ordered list of sheet paths to plot, honouring `plot_all`
+    /// and the explicit page selection.
+    fn sheet_list(&self, opts: &SchPlotOpts) -> SheetList {
+        let mut list = SheetList::build(&self.schematic);
+        list.sort_by_page_numbers(&self.schematic, true);
+
+        if !opts.plot_pages.is_empty() {
+            list.paths.retain(|p| {
+                let n = p.page_number(&self.schematic);
+                opts.plot_pages.iter().any(|sel| sel == &n)
+            });
+        }
+
+        list
+    }
+
+    /// The screen index backing a sheet path's last node.
+    fn screen_of(&self, path: &SheetPath) -> Option<usize> {
+        path.last_screen()
+    }
+
+    /// `getUniqueFilenameForCurrentSheet` + separator sanitisation.
+    fn sheet_filename(&self, path: &SheetPath) -> String {
+        // Root sheet → the schematic's own base name; sub-sheets → the
+        // human-readable path with separators replaced.
+        let human = path.path_human_readable(&self.schematic, true, false);
+
+        let base = if path.size() <= 1 {
+            // Root: use the root screen's file stem.
+            self.schematic
+                .screens
+                .get(self.schematic.root_screen)
+                .and_then(|s| s.abs_path.file_stem())
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Schematic".to_owned())
+        } else {
+            human
+        };
+
+        // `fname.Replace( "/", "_" ); fname.Replace( "\\", "_" );`
+        base.replace(['/', '\\'], "_")
+    }
+
+    fn output_path(&self, opts: &SchPlotOpts, fname: &str, ext: &str) -> PathBuf {
+        if !opts.output_file.is_empty() {
+            return PathBuf::from(&opts.output_file);
+        }
+
+        let dir = if opts.output_directory.is_empty() {
+            PathBuf::from(".")
+        } else {
+            PathBuf::from(&opts.output_directory)
+        };
+
+        dir.join(format!("{fname}.{ext}"))
+    }
+
+    /// Compute the plot page given the page-size-select option.
+    fn plot_page(&self, actual: &PageInfo, select: PageFormatReq) -> PageInfo {
+        match select {
+            PageFormatReq::A => PageInfo::new(PageSizeType::A, actual.is_portrait()),
+            PageFormatReq::A4 => PageInfo::new(PageSizeType::A4, actual.is_portrait()),
+            PageFormatReq::Auto => actual.clone(),
+        }
+    }
+
+    /// SVG / PS / DXF: one file per sheet.
+    fn create_per_sheet(
+        &mut self,
+        opts: &SchPlotOpts,
+        format: PlotFormat,
+    ) -> Result<Vec<PlotOutput>, SchPlotError> {
+        let list = self.sheet_list(opts);
+        if list.paths.is_empty() {
+            return Err(SchPlotError::NoSheets);
+        }
+
+        let ext = kicad_plot::plotter::get_default_plot_extension(format);
+        let mut outputs = Vec::new();
+
+        // Collect (screen_idx, fname) first to avoid borrow conflicts.
+        let jobs: Vec<(usize, String, SheetPath)> = list
+            .paths
+            .iter()
+            .filter_map(|p| self.screen_of(p).map(|s| (s, self.sheet_filename(p), p.clone())))
+            .collect();
+
+        for (screen_idx, fname, path) in jobs {
+            let bytes = self.render_one_sheet(format, screen_idx, &path, opts);
+            let out_path = self.output_path(opts, &fname, ext);
+            self.last_output_file_path = Some(out_path.clone());
+            outputs.push(PlotOutput { path: out_path, bytes });
+        }
+
+        Ok(outputs)
+    }
+
+    /// Render a single sheet to a fresh plotter of the requested format.
+    fn render_one_sheet(
+        &self,
+        format: PlotFormat,
+        screen_idx: usize,
+        path: &SheetPath,
+        opts: &SchPlotOpts,
+    ) -> Vec<u8> {
+        match format {
+            PlotFormat::Svg => {
+                let mut p = SvgPlotter::new();
+                p.state_mut().creator = "Eeschema-SVG".to_owned();
+                self.run_one_sheet(&mut p, screen_idx, path, opts);
+                p.into_output()
+            }
+            PlotFormat::Post => {
+                let mut p = PsPlotter::new();
+                p.state_mut().creator = "Eeschema-PS".to_owned();
+                self.run_one_sheet(&mut p, screen_idx, path, opts);
+                p.into_output()
+            }
+            PlotFormat::Dxf => {
+                let mut p = DxfPlotter::new();
+                p.state_mut().creator = "Eeschema-DXF".to_owned();
+                self.run_one_sheet(&mut p, screen_idx, path, opts);
+                p.into_output()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Configure a concrete plotter, start it, plot the sheet and end it.
+    fn run_one_sheet<P: Plotter>(
+        &self,
+        plotter: &mut P,
+        screen_idx: usize,
+        path: &SheetPath,
+        opts: &SchPlotOpts,
+    ) {
+        let screen = &self.schematic.screens[screen_idx];
+        let actual = &screen.file.paper;
+        let plot_page = self.plot_page(actual, opts.page_size_select);
+
+        let scalex = plot_page.get_width_mils() / actual.get_width_mils();
+        let scaley = plot_page.get_height_mils() / actual.get_height_mils();
+        let scale = scalex.min(scaley);
+
+        let color_mode = !opts.black_and_white;
+        {
+            let st = plotter.state_mut();
+            st.color_mode = color_mode;
+            st.page_info = plot_page.clone();
+            st.render_settings.default_pen_width = rs::default_pen_width();
+            st.render_settings.min_pen_width = rs::min_pen_width();
+            st.render_settings.background_color = theme::SCHEMATIC_BACKGROUND;
+        }
+
+        plotter.set_viewport(Vector2I::new(0, 0), ius_per_decimil(), scale, false);
+        let page_no = path.page_number(&self.schematic);
+        plotter.open_file("");
+        plotter.start_plot(&page_no);
+
+        self.plot_sheet_contents(plotter, screen_idx, opts, color_mode);
+
+        plotter.end_plot();
+    }
+
+    /// Shared body: background fill, drawing sheet, then the screen items.
+    fn plot_sheet_contents(
+        &self,
+        plotter: &mut dyn Plotter,
+        screen_idx: usize,
+        opts: &SchPlotOpts,
+        color_mode: bool,
+    ) {
+        let screen = &self.schematic.screens[screen_idx];
+        let actual = &screen.file.paper;
+
+        // Background fill.
+        if opts.use_background_color && color_mode {
+            let end = Vector2I::new(
+                actual.get_width_iu(iu_per_mils()),
+                actual.get_height_iu(iu_per_mils()),
+            );
+            items::plot_background_rect(plotter, theme::SCHEMATIC_BACKGROUND, end);
+        }
+
+        // Drawing sheet (title block + frame).
+        if opts.plot_drawing_sheet {
+            let color = if color_mode { theme::DRAWINGSHEET } else { Color4D::BLACK };
+            crate::drawing_sheet::plot_drawing_sheet(
+                plotter,
+                actual,
+                &screen.file.title_block,
+                color,
+            );
+        }
+
+        // Schematic items: background pass, then foreground, then junctions.
+        self.plot_screen(plotter, screen_idx, color_mode);
+    }
+
+    /// `SCH_SCREEN::Plot` — ordered passes over the screen items.
+    fn plot_screen(&self, plotter: &mut dyn Plotter, screen_idx: usize, color_mode: bool) {
+        let screen = &self.schematic.screens[screen_idx];
+        // `SCHEMATIC_SETTINGS::GetJunctionSize()` with the default junction
+        // size choice (3 → multiplier 6.0) and the default net-class wire
+        // width (6 mils): 6 × 6.0 = 36 mils.  Matches
+        // `mils_to_iu(DEFAULT_JUNCTION_DIAM)`.
+        let junction_diam = kicad_core::base_units::SCH_IU_SCALE
+            .mils_to_iu(kicad_sch::sch_junction::DEFAULT_JUNCTION_DIAM);
+
+        // Background pass (fills first).
+        for item in &screen.file.items {
+            if let SchItem::Shape(s) = item {
+                items::plot_shape(plotter, true, s, color_mode, items::identity);
+            }
+        }
+
+        // Foreground pass for non-junction items.
+        for item in &screen.file.items {
+            match item {
+                SchItem::Line(l) => items::plot_line(plotter, false, l, color_mode),
+                SchItem::NoConnect(nc) => items::plot_no_connect(plotter, false, nc),
+                SchItem::BusEntry(be) => items::plot_bus_entry(plotter, false, be, color_mode),
+                SchItem::Shape(s) => items::plot_shape(plotter, false, s, color_mode, items::identity),
+                _ => {}
+            }
+        }
+
+        // Junctions last so they sit on top of the wires.
+        for item in &screen.file.items {
+            if let SchItem::Junction(j) = item {
+                items::plot_junction(plotter, false, j, color_mode, junction_diam);
+            }
+        }
+    }
+
+    /// PDF: single multi-page document.
+    fn create_pdf(&mut self, opts: &SchPlotOpts) -> Result<Vec<PlotOutput>, SchPlotError> {
+        use kicad_plot::PdfPlotter;
+
+        let list = self.sheet_list(opts);
+        if list.paths.is_empty() {
+            return Err(SchPlotError::NoSheets);
+        }
+
+        let jobs: Vec<(usize, SheetPath)> = list
+            .paths
+            .iter()
+            .filter_map(|p| self.screen_of(p).map(|s| (s, p.clone())))
+            .collect();
+
+        let color_mode = !opts.black_and_white;
+        let mut plotter = PdfPlotter::new();
+        plotter.state_mut().color_mode = color_mode;
+        plotter.state_mut().render_settings.default_pen_width = rs::default_pen_width();
+        plotter.state_mut().render_settings.min_pen_width = rs::min_pen_width();
+        plotter.state_mut().render_settings.background_color = theme::SCHEMATIC_BACKGROUND;
+        plotter.state_mut().creator = "Eeschema-PDF".to_owned();
+        plotter.open_file("");
+
+        let fname = jobs
+            .first()
+            .map(|(_, p)| self.sheet_filename(p))
+            .unwrap_or_else(|| "Schematic".to_owned());
+
+        for (i, (screen_idx, path)) in jobs.iter().enumerate() {
+            let screen = &self.schematic.screens[*screen_idx];
+            let actual = &screen.file.paper;
+            let plot_page = self.plot_page(actual, opts.page_size_select);
+            let scalex = plot_page.get_width_mils() / actual.get_width_mils();
+            let scaley = plot_page.get_height_mils() / actual.get_height_mils();
+            let scale = scalex.min(scaley);
+
+            plotter.state_mut().page_info = plot_page.clone();
+            plotter.set_viewport(Vector2I::new(0, 0), ius_per_decimil(), scale, false);
+
+            let page_no = path.page_number(&self.schematic);
+            if i == 0 {
+                plotter.start_plot(&page_no);
+            } else {
+                plotter.close_page();
+                plotter.start_page(&page_no, "", "", "");
+            }
+
+            self.plot_sheet_contents(&mut plotter, *screen_idx, opts, color_mode);
+        }
+
+        plotter.end_plot();
+
+        let out_path = self.output_path(opts, &fname, "pdf");
+        self.last_output_file_path = Some(out_path.clone());
+
+        Ok(vec![PlotOutput { path: out_path, bytes: plotter.into_output() }])
+    }
+}
+

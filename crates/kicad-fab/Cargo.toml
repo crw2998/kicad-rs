@@ -1,0 +1,15 @@
+[package]
+name = "kicad-fab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+kicad-core = { workspace = true }
+kicad-math = { workspace = true }
+kicad-pcb = { workspace = true }
+kicad-plot = { workspace = true }
+kicad-eda = { workspace = true }
+
+[dev-dependencies]
