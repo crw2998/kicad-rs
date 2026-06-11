@@ -3,8 +3,11 @@
 //!
 //! Port of the foundation layer of `pcbnew/router/` (the "world model"):
 //! items, the NODE overlay world, the spatial index, joints, lines, hulls
-//! and the routing settings. The router algorithms (walkaround, shove,
-//! optimizer, placers, draggers) build on top of this crate.
+//! and the routing settings — plus the first router algorithms built on it:
+//! [`pns_walkaround`], [`pns_topology`], [`pns_mouse_trail_tracer`] and the
+//! SHOVE engine ([`pns_shove`], with `VIA::PushoutForce` in [`pns_via`]).
+//! The remaining algorithms (optimizer, placers, draggers) build on top of
+//! this crate.
 //!
 //! ## Architecture (read this before porting more of the router)
 //!
@@ -83,6 +86,7 @@ pub mod pns_mouse_trail_tracer;
 pub mod pns_node;
 pub mod pns_routing_settings;
 pub mod pns_segment;
+pub mod pns_shove;
 pub mod pns_sizes_settings;
 pub mod pns_solid;
 pub mod pns_topology;
@@ -115,6 +119,10 @@ pub use pns_node::{
 };
 pub use pns_routing_settings::{OptimizationEffort, PnsMode, RoutingSettings};
 pub use pns_segment::Segment;
+pub use pns_shove::{
+    Shove, ShoveStatus, SHP_DEFAULT, SHP_DONT_LOCK_ENDPOINTS, SHP_DONT_OPTIMIZE, SHP_IGNORE,
+    SHP_REVERSED, SHP_SHOVE, SHP_WALK_BACK, SHP_WALK_FORWARD,
+};
 pub use pns_sizes_settings::SizesSettings;
 pub use pns_solid::Solid;
 pub use pns_via::{StackMode, UnconnectedLayerMode, Via, ViaHandle, ViaType};

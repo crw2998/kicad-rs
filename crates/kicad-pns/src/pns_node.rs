@@ -181,6 +181,20 @@ impl Arena {
     pub fn net_of(&self, id: ItemId) -> Option<NetHandle> {
         self.view(id).net()
     }
+
+    /// `LINKED_ITEM::Uid()` of an arena item, when it is a LINKED_ITEM
+    /// (segment/arc/via). Solids and holes are not LINKED_ITEMs in C++;
+    /// callers that static_cast them anyway (SHOVE's collision filter) read
+    /// garbage uids there — `None` reproduces the practical effect (the
+    /// root-line map never matches).
+    pub fn uid_of(&self, id: ItemId) -> Option<u64> {
+        match self.get(id)? {
+            ItemData::Segment(s) => Some(s.uid),
+            ItemData::Arc(a) => Some(a.uid),
+            ItemData::Via(v) => Some(v.uid),
+            _ => None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -680,6 +694,14 @@ impl World {
         self.release_children(node);
     }
 
+    /// `delete aNode` on a branch (the C++ NODE destructor): releases the
+    /// node's children and the node itself. Must not be called on the root.
+    pub fn destroy_branch(&mut self, node: NodeId) {
+        debug_assert!(!self.is_root(node), "destroy_branch on the root node");
+        self.release_children(node);
+        self.destroy_node(node);
+    }
+
     fn release_children(&mut self, node: NodeId) {
         let kids = self.node(node).children.clone();
 
@@ -876,6 +898,15 @@ impl World {
         let layers = self.arena.item(item).base().layers;
         let net = self.arena.net_of(item);
         let (tag, idx) = self.touch_joint(node, pos, layers, net);
+        if let Some(list) = self.node_mut(node).joints.get_mut(&tag) {
+            list[idx].lock(lock);
+        }
+    }
+
+    /// `NODE::LockJoint` for a transient LINE (the C++ overload resolves
+    /// layers/net through the `ITEM*`; a LINE is never an arena item here).
+    pub fn lock_joint_line(&mut self, node: NodeId, pos: Vector2I, line: &Line, lock: bool) {
+        let (tag, idx) = self.touch_joint(node, pos, line.base.layers, line.base.net);
         if let Some(list) = self.node_mut(node).joints.get_mut(&tag) {
             list[idx].lock(lock);
         }
@@ -2303,9 +2334,27 @@ impl World {
     }
 
     fn line_via_operand<'a>(&'a self, line: &'a Line, via: &'a Via) -> Operand<'a> {
+        self.line_via_operand_in(line, via, false)
+    }
+
+    /// Operand for a LINE's end via, in the handle family of the line itself
+    /// (`Head*` for query heads, `Other*` for the second operand of
+    /// `World::collide`). A linked via keeps its arena identity.
+    fn line_via_operand_in<'a>(
+        &'a self,
+        line: &'a Line,
+        via: &'a Via,
+        other_family: bool,
+    ) -> Operand<'a> {
         let handle = match line.line_via() {
             Some(LineVia::Linked(id)) => ItemHandle::World(*id),
-            _ => ItemHandle::HeadVia,
+            _ => {
+                if other_family {
+                    ItemHandle::OtherVia
+                } else {
+                    ItemHandle::HeadVia
+                }
+            }
         };
         Operand { view: ItemView::Via(via), handle }
     }
@@ -2564,6 +2613,8 @@ impl World {
                         view: ItemView::Hole { hole: h, parent: Some(HoleParent::Via(v)) },
                         handle: match op.handle {
                             ItemHandle::HeadVia => ItemHandle::HeadViaHole,
+                            ItemHandle::OtherVia => ItemHandle::OtherViaHole,
+                            ItemHandle::Other => ItemHandle::OtherHole,
                             _ => ItemHandle::HeadHole,
                         },
                     }),
@@ -2575,7 +2626,10 @@ impl World {
                 }
                 HoleRef::Inline(h) => Some(Operand {
                     view: ItemView::Hole { hole: h, parent: Some(HoleParent::Solid(s)) },
-                    handle: ItemHandle::HeadHole,
+                    handle: match op.handle {
+                        ItemHandle::Other => ItemHandle::OtherHole,
+                        _ => ItemHandle::HeadHole,
+                    },
                 }),
             },
             _ => None,
@@ -2598,6 +2652,12 @@ impl World {
             }
             ItemHandle::HeadViaHole => {
                 parent.map(|p| Operand { view: p.as_view(), handle: ItemHandle::HeadVia })
+            }
+            ItemHandle::OtherHole => {
+                parent.map(|p| Operand { view: p.as_view(), handle: ItemHandle::Other })
+            }
+            ItemHandle::OtherViaHole => {
+                parent.map(|p| Operand { view: p.as_view(), handle: ItemHandle::OtherVia })
             }
             _ => None,
         }
@@ -2642,7 +2702,12 @@ impl World {
         true
     }
 
-    /// `ITEM::Collide`
+    /// `ITEM::Collide` (`item.Collide( head, node, layer )`).
+    ///
+    /// NOTE(kicad parity): the C++ distinguishes two transient operands by
+    /// raw-pointer identity; the second operand is therefore tagged with the
+    /// `Other` handle family so two distinct transient items never compare
+    /// equal (arena items keep their `World(id)` identity in both positions).
     pub fn collide(
         &self,
         node: NodeId,
@@ -2651,8 +2716,25 @@ impl World {
         layer: i32,
     ) -> bool {
         let item_op = self.head_operand(item);
-        let head_op = self.head_operand(head);
+        let head_op = self.other_operand(head);
         self.collide_simple(node, item_op, head_op, layer, None)
+    }
+
+    /// Like [`World::head_operand`] but tags transient operands with the
+    /// `Other` family (see [`World::collide`]).
+    fn other_operand<'a>(&'a self, head: &'a QueryHead<'a>) -> Operand<'a> {
+        match head {
+            QueryHead::Item(id) => {
+                Operand { view: self.arena.view(*id), handle: ItemHandle::World(*id) }
+            }
+            QueryHead::Line(l) => Operand { view: ItemView::Line(l), handle: ItemHandle::Other },
+            QueryHead::Via(v) => Operand { view: ItemView::Via(v), handle: ItemHandle::Other },
+            QueryHead::Segment(s) => {
+                Operand { view: ItemView::Segment(s), handle: ItemHandle::Other }
+            }
+            QueryHead::Solid(s) => Operand { view: ItemView::Solid(s), handle: ItemHandle::Other },
+            QueryHead::Arc(a) => Operand { view: ItemView::Arc(a), handle: ItemHandle::Other },
+        }
     }
 
     /// `ITEM::collideSimple` — `this_op` plays the C++ `this` (the obstacle
@@ -2698,7 +2780,11 @@ impl World {
         if let ItemView::Line(line) = this_op.view {
             if line.ends_with_via() {
                 if let Some(via) = line.via(&self.arena) {
-                    let via_op = self.line_via_operand(line, via);
+                    let via_op = self.line_via_operand_in(
+                        line,
+                        via,
+                        matches!(this_op.handle, ItemHandle::Other),
+                    );
                     collisions_found |=
                         self.collide_simple(node, via_op, head_op, layer, ctx.as_deref_mut());
                 }
@@ -2708,7 +2794,11 @@ impl World {
         if let ItemView::Line(line) = head_op.view {
             if line.ends_with_via() {
                 if let Some(via) = line.via(&self.arena) {
-                    let via_op = self.line_via_operand(line, via);
+                    let via_op = self.line_via_operand_in(
+                        line,
+                        via,
+                        matches!(head_op.handle, ItemHandle::Other),
+                    );
                     collisions_found |=
                         self.collide_simple(node, via_op, this_op, layer, ctx.as_deref_mut());
                 }

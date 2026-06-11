@@ -1,17 +1,14 @@
-//! Ported from `pcbnew/router/pns_via.h/.cpp` — `PNS::VIA` and `PNS::VVIA`.
-//!
-//! Via force propagation (`PushoutForce`) is deferred to the shove agent —
-//! it depends on the debug decorator / router singleton and is only used by
-//! the shove algorithm.
+//! Ported from `pcbnew/router/pns_via.h/.cpp` — `PNS::VIA` and `PNS::VVIA`,
+//! including the force propagation (`PushoutForce`) used by the SHOVE engine.
 
 use std::collections::BTreeMap;
 
-use kicad_math::{Box2I, Shape, ShapeCircle, ShapeLineChain, ShapeRef, Vector2I};
+use kicad_math::{collide_shapes, Box2I, Shape, ShapeCircle, ShapeLineChain, ShapeRef, Vector2I};
 
 use crate::pns_hole::Hole;
-use crate::pns_item::{ItemBase, NetHandle};
+use crate::pns_item::{ItemBase, ItemHandle, ItemView, NetHandle};
 use crate::pns_layerset::LayerRange;
-use crate::pns_node::HoleRef;
+use crate::pns_node::{CollisionSearchOptions, HoleRef, NodeId, QueryHead, World};
 use crate::pns_segment::gen_next_uid;
 use crate::pns_utils::octagonal_hull;
 
@@ -497,5 +494,123 @@ impl Via {
     /// `VIA::MakeHandle`
     pub fn make_handle(&self) -> ViaHandle {
         ViaHandle { valid: true, pos: self.pos, layers: self.base.layers, net: self.base.net }
+    }
+
+    /// `VIA::PushoutForce( NODE* aNode, const ITEM* aOther, VECTOR2I& aForce )`
+    /// — single-obstacle MTV.
+    ///
+    /// NOTE(kicad parity): like the C++, `elementForce` is *not* reset
+    /// between layers — a layer that does not collide leaves the previous
+    /// layer's MTV in place (the collision routine only writes the MTV when
+    /// shapes actually collide).
+    pub fn pushout_force_from_item(
+        &self,
+        world: &World,
+        other: &ItemView,
+        force: &mut Vector2I,
+    ) -> bool {
+        let self_view = ItemView::Via(self);
+        let clearance = world.get_clearance(&self_view, Some(other), false);
+        let mut element_force = Vector2I::new(0, 0);
+
+        for layer in self_view.relevant_shape_layers(other) {
+            if let (Some(other_shape), Some(my_shape)) = (other.shape(layer), self.shape(layer)) {
+                collide_shapes(
+                    &other_shape,
+                    &my_shape,
+                    clearance,
+                    None,
+                    None,
+                    Some(&mut element_force),
+                );
+            }
+
+            if element_force.squared_euclidean_norm() > force.squared_euclidean_norm() {
+                *force = element_force;
+            }
+        }
+
+        *force != Vector2I::new(0, 0)
+    }
+
+    /// `VIA::PushoutForce( NODE*, const VECTOR2I& aDirection, VECTOR2I&
+    /// aForce, int aCollisionMask = ANY_T, int aMaxIterations = 10 )` — the
+    /// iterative force propagation: keep nudging a via copy out of the way of
+    /// the nearest obstacle until it stops colliding, accumulating the total
+    /// translation.
+    pub fn pushout_force(
+        &self,
+        world: &World,
+        node: NodeId,
+        direction: Vector2I,
+        force_out: &mut Vector2I,
+        collision_mask: i32,
+        max_iterations: i32,
+    ) -> bool {
+        let mut iter = 0;
+        let mut mv = self.clone_item();
+        let mut total_force = Vector2I::new(0, 0);
+
+        while iter < max_iterations {
+            let opt = CollisionSearchOptions {
+                limit_count: 1,
+                kind_mask: collision_mask,
+                use_clearance_epsilon: false,
+                ..Default::default()
+            };
+
+            let obs = world.check_colliding_with_options(node, &QueryHead::Via(&mv), &opt);
+
+            let Some(obs) = obs else { break };
+
+            let mut force = Vector2I::new(0, 0);
+            let coll_found = match obs.item {
+                ItemHandle::World(id) => {
+                    let other = world.arena().view(id);
+                    mv.pushout_force_from_item(world, &other, &mut force)
+                }
+                // Transient obstacles cannot be reported when the head is a
+                // plain via query.
+                _ => false,
+            };
+
+            if !coll_found {
+                // might happen (although rarely) that we see a collision, but
+                // the MTV is zero... Assume force propagation has failed in
+                // such case.
+                return false;
+            }
+
+            // TODO(JE/C++) padstacks -- what is the correct logic here?
+            let threshold = self.diameter(self.effective_layer(0)) / 4; // another stupid heuristic.
+            let force_mag = force.euclidean_norm();
+
+            // We've been through a lot of iterations already and our pushout
+            // force is still too big? Perhaps the barycentric force goes in
+            // the wrong direction, let's try to move along the 'lead' vector
+            // instead (usually backwards to the cursor)
+            if iter > max_iterations / 2 && force_mag > threshold {
+                let l = direction.resize(threshold);
+                total_force += l;
+                mv.set_pos(mv.pos() + l);
+            } else {
+                // push along the minimum translation vector.
+                // NOTE(kicad parity): the C++ contains `force.Resize(
+                // threshold );` intended to clamp the force magnitude, but
+                // `VECTOR2::Resize` is const and the result is discarded —
+                // the clamp never happens. Ported bug-for-bug (no clamp).
+                total_force += force;
+                mv.set_pos(mv.pos() + force);
+            }
+
+            iter += 1;
+        }
+
+        if iter == max_iterations {
+            return false;
+        }
+
+        *force_out = total_force;
+        true
     }
 }

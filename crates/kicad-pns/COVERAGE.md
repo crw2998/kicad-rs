@@ -62,7 +62,7 @@ C++. A `LINE`'s end via is `LineVia::Owned` (C++ `m_via->BelongsTo(this)`) or
 | `pns_solid.h/.cpp` (`SOLID`) | `pns_solid.rs` | ported (shape, hole, pos, padToDie(+delay), orientation, offset, anchors, hull, clone) |
 | `pns_segment.h` (`SEGMENT`) | `pns_segment.rs` | ported |
 | `pns_arc.h/.cpp` (`ARC`) | `pns_arc.rs` | ported |
-| `pns_via.h/.cpp` (`VIA`, `VVIA`, `VIA_HANDLE`, `STACK_MODE`) | `pns_via.rs` | ported, **except** `PushoutForce` (deferred to the shove agent: uses debug decorator + router singleton; the building blocks — `CheckColliding` with options, per-layer shapes, MTV via `collide_shapes(..., mtv)` — are all available) |
+| `pns_via.h/.cpp` (`VIA`, `VVIA`, `VIA_HANDLE`, `STACK_MODE`) | `pns_via.rs` | ported (full), incl. both `PushoutForce` overloads (`pushout_force_from_item` = single-obstacle MTV over `RelevantShapeLayers`; `pushout_force` = the iterative force propagation with the lead-vector fallback after `aMaxIterations/2`, default mask/iterations `ANY_T`/10 supplied by callers). NOTE(kicad parity): the C++ `force.Resize( threshold );` clamp is a no-op (`Resize` is const, result discarded) — ported without the clamp; `elementForce` is not reset between layers, as in C++ |
 | `pns_hole.h/.cpp` (`HOLE`) | `pns_hole.rs` | ported |
 | `pns_line.h/.cpp` (`LINE`) | `pns_line.rs` | ported: shape/width/via-at-end semantics, link holder, markers/rank via arena, `Reverse`, `ClipVertexRange`, `CountCorners`, `CompareGeometry`, `HasLoops`, `HasLockedSegments`, `ChangedArea`, `Walkaround` (graph version), `DragCorner`/`DragSegment` (45°/free) + snap helpers + `dragCornerInternal`, `FindSegment`, `AppendVia`/`LinkVia`/`RemoveVia`. `ClipToNearestObstacle` is `World::clip_line_to_nearest_obstacle` (needs the world) |
 | `pns_joint.h` (`JOINT`) | `pns_joint.rs` | ported (tag hashing via `HashMap<JointTag, Vec<Joint>>` multimap; `IsLineCorner`, `NextSegment`, locked semantics, `Merge`, …) |
@@ -79,8 +79,9 @@ C++. A `LINE`'s end via is `LineVia::Owned` (C++ `m_via->BelongsTo(this)`) or
 | `pns_diff_pair.h` (`DIFF_PAIR` result aggregate) | `pns_diff_pair.rs` | minimal data-only port (`DiffPair`: p/n lines + width/gap/layers) so `AssembleDiffPair` has a return type. The full class (`DP_GATEWAY`/`DP_PRIMITIVE`/coupled optimizer/`commonParallelProjection`) is deferred to the diff-pair placer agent |
 | `pns_mouse_trail_tracer.h/.cpp` (`MOUSE_TRAIL_TRACER`) | `pns_mouse_trail_tracer.rs` | ported (full): `AddTrailPoint` (self-intersection pruning + `Simplify`), `GetPosture` (area-ratio posture solve, lock/unlock-distance hysteresis, last-seg-direction correction with the half-full/acute/right angle cases), `FlipPosture`, `GetTrailLeadVector`, `SetMouseDisabled`. UI/debug side-channel (`PNS_DBG`, router-singleton decorator lookup) dropped |
 | `time_limit.h/.cpp` (`TIME_LIMIT`) | `time_limit.rs` | ported (data + behaviour) on `std::time::Instant` (monotonic) instead of `wxGetLocalTimeMillis`; same `Expired`/`Restart`/`Set`/`Get` contract |
+| `pns_shove.h/.cpp` (`SHOVE`) | `pns_shove.rs` | ported (full, wave 4): the multi-head API (`ClearHeads`/`AddHeads(LINE)`/`AddHeads(VIA_HANDLE)`/`Run`), the springback stack (`pushSpringback`/`reduceSpringback` incl. the `size() > 1` floor, dragged-via restore, `AddLockedSpringbackNode`/`UnlockSpringbackNode`/`RewindSpringbackTo`/`RewindToLastLockedNode`, `SetSpringbackDoNotTouchNode`), the root-line map (`m_rootLineHistory` as `HashMap<uid, Rc<RefCell<RootLineEntry>>>`, `findRootLine`/`touchRootLine`/`pruneRootLines`, `replaceLine`/`replaceItems` bookkeeping), all collision handlers (`onCollidingSegment`/`Arc`/`Line`/`Solid`/`Via`/`onReverseCollidingVia`, `pushOrShoveVia` incl. the joint-overlap nudge loop and the stitching-via proxy line), `shoveLineToHullSet` (4 traversal attempts, endpoint adjustment with `c_ENDPOINT_ON_HULL_THRESHOLD`=1000, `cHullFailureExpansionFactor`=1000 hull expansion ×3), `shoveLineFromLoneVia`, `checkShoveDirection` (incl. a private port of kimath's `POINT_INSIDE_TRACKER`), `ShoveObstacleLine` (public), shove policies (`SHP_*` incl. `SHP_REVERSED`/`SHP_IGNORE` filter and `SHP_DONT_LOCK_ENDPOINTS`), `fixupViaCollisions`, `patchTadpoleVia`, `preShoveCleanup`/`assembleLine`, line-stack/optimizer-queue maintenance (`pushLineStack`/`popLineStack`/`unwindLineStack` incl. the tadpole-via preservation, `pruneLineFromOptimizerQueue`), `shoveIteration`/`shoveMainLoop` (search order SOLID/VIA/SEGMENT/HOLE, rank-based reverse dispatch, iteration + `TIME_LIMIT` caps), head reconstruction (`reconstructHeads`/`removeHeads`/`HeadsModified`/`GetModifiedHead(Via)`), restore-on-failure (prune + branch destroy + via restore). **Omitted** (see notes): `runOptimizer` body (OPTIMIZER = later agent; queue fully maintained), `m_draggedVia` proxy push (never assigned in master — dead), `m_restrictSpringbackTagId` (never read), `formatPolicy` (debug string), file-static `removeHead` (unused in C++). `ShoveDraggingVia` is declared but **not defined** in C++ master; ported as a wrapper around `AddHeads(VIA_HANDLE)+Run()` mirroring `pns_dragger.cpp` usage |
 | `pns_kicad_iface.cpp` (`RULE_RESOLVER` impl, `IsFlashedOnLayer`, board sync) | — | out of scope (later agent); the `RuleResolver` trait mirrors the full `RULE_RESOLVER` interface incl. `QueryConstraint`/`CONSTRAINT`/`MINOPTMAX`, DP nets, net ties, keepouts, hull cache, clearance epsilon |
-| `pns_router/shove/optimizer/placers/draggers/meander/logger/...` | — | out of scope (subsequent agents) |
+| `pns_router/optimizer/placers/draggers/meander/logger/...` | — | out of scope (subsequent agents) |
 
 ## Verification
 
@@ -127,10 +128,41 @@ C++. A `LINE`'s end via is `LineVia::Owned` (C++ `m_via->BelongsTo(this)`) or
 * `tests/test_mouse_trail.rs` — posture solver: default direction with a short
   trail, last-seg-direction seeding (mouse on/off ⇒ `Right()` flip),
   `FlipPosture` (manual force + right turn), `GetTrailLeadVector`.
+* `tests/test_shove.rs` — SHOVE scenarios on hand-built scenes (no upstream
+  qa cases exist — `test_pns_basics.cpp` is world-model only, and no shove
+  regression data exists under `qa/` or `tools/`):
+  * single colliding segment pushed to the **exact** hull-offset vertex list
+    (hand-derived from `SegmentHull`: octagon top edge + 45° chamfer
+    crossings), rank = head−1, root untouched, head unmodified;
+  * chained shove (head→B→C): exact apexes (300000 / 600000), endpoints
+    preserved, ranks head−1/head−2, no residual collisions;
+  * `VIA::PushoutForce`: exact hand-computed MTV (−75000,0) for a via beside
+    a wall (and the moved via is minimally clear: +2 nm re-collides), and
+    failure (`iter == aMaxIterations`) for a via squeezed between two walls;
+  * `pushOrShoveVia` via `onCollidingVia`: via pushed to the exact
+    hole-aware clearance offset (85000 = 210000 hole-to-copper + widths −
+    initial 200000), fan-out segment dragged coherently, via rank head−1;
+  * lone stitching via (the proxy tmp-line path);
+  * `ShoveDraggingVia` wrapper: via + fan-out follow the drag target;
+  * springback: shove, then a far-away head pops the frame — the popped node
+    is destroyed and geometry restores **exactly** (with the locked base
+    frame, as `LINE_PLACER` sets up);
+  * failure outcomes: head ending inside a large solid ⇒ `SH_INCOMPLETE` +
+    branch destroyed + root untouched; zero iteration budget ⇒
+    `SH_INCOMPLETE` + restore;
+  * springback stack API (`RewindSpringbackTo` kills children but not the
+    node, unknown node ⇒ false).
+* `tests/test_shove_props.rs` — SHOVE invariants: a successful `Run` leaves
+  the resulting node collision-free at the resolver's clearances with all
+  obstacle endpoints preserved, and a failed `Run` restores the pre-shove
+  state exactly (the root is never modified either way); springback
+  push/pop is an exact inverse on the world state (geometry signatures);
+  shoving is deterministic across identical runs.
 
-Final: `cargo test -p kicad-pns`: 56 tests, all green (39 pre-existing world
-model + 6 walkaround scenarios + 3 walkaround proptests + 3 topology + 5
-mouse-trail); `cargo clippy -p kicad-pns --all-targets -- -D warnings`: clean.
+Final: `cargo test -p kicad-pns`: 70 tests, all green (56 pre-existing —
+39 world model + 6 walkaround scenarios + 3 walkaround proptests + 3 topology
++ 5 mouse-trail — plus 11 shove scenarios + 3 shove proptests);
+`cargo clippy -p kicad-pns --all-targets -- -D warnings`: clean.
 kicad-math untouched.
 
 ## Semantic deviations (all marked `NOTE(kicad parity)` in code)
@@ -188,6 +220,50 @@ kicad-math untouched.
   * The shortest-policy check-back queries the chosen line's colliding
     obstacles once and tests membership in `m_processedItems` (C++ collides
     the line against each processed item individually — same boolean).
+* **Shove (wave 4):**
+  * `ItemHandle` gained an `Other*` family: `World::collide` tags its second
+    transient operand `Other`/`OtherVia`/`OtherHole`/`OtherViaHole` so two
+    distinct transient items never compare equal (C++ compares raw `ITEM*`;
+    SHOVE collides transient-vs-transient in `shoveLineToHullSet`,
+    `shoveLineFromLoneVia` and `fixupViaCollisions`). All query paths keep
+    using the `Head*` family — behaviour of existing callers is unchanged.
+  * `m_rootLineHistory` values are `Rc<RefCell<RootLineEntry>>` (multiple
+    uids share one mutable entry, as with the C++ raw pointers); `LINE*
+    rootLine` is an owned `Line` clone, `VIA* oldVia/newVia` are `ItemId`s
+    (removed-but-uncommitted items stay alive in the arena, so the handles
+    stay valid exactly where the C++ pointers do).
+  * The C++ collision filter static_casts SOLID/HOLE obstacles to
+    `LINKED_ITEM` and reads garbage uids (the map lookup practically never
+    hits); `Arena::uid_of` returns `None` for them — same effect, no UB.
+    Likewise `pruneRootLines`/`removeHeads`.
+  * `unwindLineStack( const ITEM* )` ignores VIAs (C++ static dispatch sends
+    `VIA*` to the `LINKED_ITEM*` overload only where the static type is
+    `VIA*`); ported as two functions with the same reachability.
+  * `VIA::PushoutForce`'s `force.Resize( threshold );` clamp is a no-op in
+    C++ (`Resize` is const, result discarded) — ported without the clamp.
+    `m_draggedVia` (shoveMainLoop proxy push) is never assigned in master —
+    dead code, omitted. `m_restrictSpringbackTagId` never read — omitted.
+    `SPRINGBACK_TAG::m_length`/`m_p` never written — omitted.
+  * `runOptimizer` is a stub: the post-shove OPTIMIZER pass belongs to a
+    later agent. The optimizer queue is maintained exactly as in C++
+    (`pushLineStack`/`unwindLineStack`/`pruneLineFromOptimizerQueue`), so
+    the pass can be dropped in without touching the algorithm. Shoved
+    geometry keeps the raw hull-walk shape (collision-free, less pretty).
+  * `ShoveDraggingVia` is a dead declaration in C++ master (no definition);
+    ported as a thin `AddHeads(VIA_HANDLE)+Run()` wrapper matching how
+    `pns_dragger.cpp` drives via dragging.
+  * `onReverseCollidingVia`/`pushOrShoveVia` bail out with `SH_INCOMPLETE`
+    where the C++ would dereference a null joint; `shoveLineFromLoneVia`
+    treats a missing via hole (VVIA) as "no extra hole clearance" where the
+    C++ would pass a null `HOLE*` to `GetClearance`.
+  * The shove search order (`SOLID_T, VIA_T, SEGMENT_T, HOLE_T`) does not
+    include `ARC_T` — arc obstacles are only reached through the reverse
+    (rank) path, as in C++.
+  * Known C++ instability ported bug-for-bug: odd obstacle widths make
+    `SegmentHull` (floors `width/2`) half a unit tighter than
+    `SHAPE_SEGMENT::Collide` (ceils `(width+1)/2`), so a freshly shoved line
+    can immediately re-register as colliding and the shove churns (usually
+    to `SH_INCOMPLETE`). See the parity note in `test_shove_props.rs`.
 
 ## Notes for the next agents (walkaround/topology, shove, placers)
 
@@ -205,9 +281,36 @@ kicad-math untouched.
   `Topology` (trivial/tuning path assembly, clusters, rat lines,
   `simplify_line`), `MouseTrailTracer` (posture), `AlgoBase`/`NullLogger`/
   `NullDebugDecorator`, `TimeLimit`, `DiffPair`, `RouterIface`/`NullRouterIface`.
-* Still missing for shove: `VIA::PushoutForce` (port against
-  `check_colliding_with_options` + `collide_shapes(..., Some(&mut mtv))`),
-  springback/optimizer machinery. `TimeLimit` is available (monotonic clock).
+* **Shove (wave 4) is done and exported** (`Shove`, `ShoveStatus`, `SHP_*`):
+  * construct `Shove::new(node)` (node = the world node to shove in, usually
+    the root); every method that touches the world takes `&mut World`.
+  * routing flow (what `LINE_PLACER` does): optionally
+    `add_locked_springback_node(start_node)` (the springback floor — without
+    it the first speculative node is never popped, mirroring
+    `reduceSpringback`'s `size() > 1`), then per cursor move: `clear_heads()`,
+    `add_heads_line(&world, &head, SHP_SHOVE)` (or `add_heads_via(handle,
+    new_pos, policy)` for via drags), `run(&mut world)`. On `ShoveStatus::Ok`
+    read `current_node()` (the new speculative branch — commit it with
+    `world.commit(...)` to fix, or leave it for the next `run` to spring
+    back), `heads_modified(-1)`, `modified_head(i)`/`modified_head_via(i)`.
+    On failure the branch is destroyed and `current_node()` is the pre-shove
+    parent.
+  * via dragging: `shove_dragging_via(&mut world, old_handle, where)` (the
+    `AddHeads(VIA_HANDLE)+Run` wrapper) returns `(status, new_handle)`.
+  * `shove_obstacle_line` (public, as in C++) shoves one line away from
+    another without touching the node — the draggers use it directly.
+  * springback management: `rewind_springback_to`, `rewind_to_last_locked_node`,
+    `unlock_springback_node`, `set_springback_do_not_touch_node`,
+    `disable_post_shove_optimizations` (mask kept for the optimizer agent),
+    `force_clearance`, `set_default_shove_policy`, `set_shove_policy_*`.
+  * `VIA::pushout_force(world, node, direction, &mut force, mask, max_iter)`
+    and `pushout_force_from_item` are on `Via` (used directly by
+    `pns_dragger.cpp`/`pns_line_placer.cpp` with
+    `settings.via_force_prop_iteration_limit`).
+  * `World` gained `destroy_branch` (C++ `delete NODE`), `lock_joint_line`
+    and `Arena::uid_of` for the shove bookkeeping.
+* Still missing: the post-shove `OPTIMIZER` pass (`runOptimizer` is a stub;
+  the optimizer queue is fully maintained inside `Shove`).
 * Exposed for the shove/placer agents: walk a head with
   `Walkaround::new(&world)` → `set_allowed_policies` → `route(&world, node,
   &line)`; the `RESULT` carries per-policy `Status` + walked `Line`. Cluster

@@ -151,6 +151,17 @@ pub enum ItemHandle {
     HeadHole,
     /// The hole of the via attached to the end of a transient head LINE.
     HeadViaHole,
+    /// Second transient operand of `World::collide` (the C++ compares raw
+    /// pointers, so two distinct transient items never alias; the `Other`
+    /// family preserves that distinction for transient-vs-transient
+    /// collisions — e.g. SHOVE's `vtest.Collide( aCurrent, ... )`).
+    Other,
+    /// The via attached to the end of a transient `Other` LINE.
+    OtherVia,
+    /// The hole owned by the transient `Other` item.
+    OtherHole,
+    /// The hole of the via attached to the end of a transient `Other` LINE.
+    OtherViaHole,
 }
 
 /// Common data shared by every item — the fields of the C++ `ITEM` base
