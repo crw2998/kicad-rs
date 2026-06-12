@@ -1,10 +1,28 @@
 //! Port of `pcbnew/zone_filler.cpp` (`ZONE_FILLER`).
 //!
 //! Differences from the C++ (all documented in COVERAGE.md):
-//! * NOTE(rayon): the C++ runs fill waves on a thread pool; here every wave is
-//!   a sequential loop over the same deterministic DAG, which produces the
-//!   same results (the C++ snapshot machinery exists precisely to make wave
-//!   results order-independent).
+//! * NOTE(rayon): the C++ runs fill waves on a thread pool. The optional
+//!   `parallel` feature (default OFF) parallelizes the engine-free loops that
+//!   are provably `Sync`-safe and produce index-ordered output — the O(N²)
+//!   `build_fill_dag` dependency scan and the two conditional-flashing passes
+//!   (`resolve_conditional_via_flashing` / `resolve_conditional_pad_flashing`).
+//!   See `crate::par` for the order-preserving determinism contract.
+//!
+//!   The per-zone fill *wave* itself (`run_fill_waves` / `fill_single_zone`)
+//!   stays a SEQUENTIAL loop over the deterministic DAG. The C++ snapshot
+//!   machinery exists precisely to make wave results order-independent, so the
+//!   *results* would be identical under parallelism — but the Rust fill path
+//!   threads through the shared DRC engine + `BoardSnapshot`, which are `!Sync`
+//!   by construction (`Rc`, plus `RefCell` memoization caches —
+//!   `intersects_area_cache` / `deflated_outline_cache` — populated during the
+//!   fill). Making that graph `Sync` would mean converting ~100 `Rc`/`RefCell`
+//!   sites across the parity-locked kicad-drc crate (incl. the pcbexpr VM
+//!   context) to `Arc`/`Mutex`. That is not a clean, low-risk win, so the wave
+//!   is left sequential by design. The mutations a single fill makes
+//!   (`spoke_records` / `pre_knockout_fill_cache` / `need_refill`) are all
+//!   keyed by the unique `(zone, layer)` pair and applied after the wave, so a
+//!   future `Sync` kicad-drc could parallelize the wave with no further
+//!   filler-side refactor.
 //! * Progress reporting and the GUI `COMMIT` machinery are not ported.
 //! * The `POLY_YSTRIPES_INDEX` spatial accelerators are replaced by direct
 //!   polygon containment queries (pure acceleration, same predicate).
@@ -978,58 +996,72 @@ impl ZoneFiller<'_> {
 
     /// First-pass conditional via flashing (zone_filler.cpp:528-580).
     fn resolve_conditional_via_flashing(&mut self, board_cu_mask: Lset) {
-        // Collect decisions first (immutable pass), then apply.
-        let mut decisions: Vec<(usize, PcbLayerId, ZoneLayerOverride)> = Vec::new();
+        // Collect decisions first (immutable, engine-free pass), then apply.
+        // The per-via work reads only `&self.board` geometry + connectivity
+        // effective shapes (Sync), so under the `parallel` feature each via is
+        // evaluated on the rayon pool. Bind `board` as a local so the closure
+        // captures only the Sync `&Board`, not the `!Sync` `&self`. Output is
+        // flattened in track-index then layer order — identical to the
+        // sequential walk (see `crate::par`).
+        let board = &*self.board;
+        let n = board.tracks.len();
 
-        for (ti, track) in self.board.tracks.iter().enumerate() {
-            let TrackItem::Via(via) = track else { continue };
+        let per_track: Vec<Vec<(usize, PcbLayerId, ZoneLayerOverride)>> =
+            crate::par::par_map_range(n, |ti| {
+                let mut out = Vec::new();
+                let TrackItem::Via(via) = &board.tracks[ti] else { return out };
 
-            if via.padstack.unconnected_layer_mode == UnconnectedLayerMode::KeepAll {
-                continue; // !GetRemoveUnconnected()
-            }
-
-            let bbox = via_bounding_box(via);
-            let center = via.track.start;
-            let hole_radius = via_drill_value(via) / 2 + 1;
-            let netcode = via.track.connected.net_code;
-            let layers = via_layer_set(via) & board_cu_mask;
-
-            for layer in layers.iter() {
-                // ConditionallyFlashed( layer )
-                if !kicad_connectivity::effective_shape::via_conditionally_flashed(via, layer) {
-                    continue;
+                if via.padstack.unconnected_layer_mode == UnconnectedLayerMode::KeepAll {
+                    return out; // !GetRemoveUnconnected()
                 }
 
-                let zlo = if self.is_in_pour_keepout_area(&bbox, layer, center) {
-                    ZoneLayerOverride::ForceNoZoneConnection
-                } else {
-                    // Checking if the via hole touches the zone outline
-                    let zone = self.find_highest_priority_zone(&bbox, layer, netcode, |z| {
-                        z.poly.contains(center, -1, hole_radius, false)
-                    });
+                let bbox = via_bounding_box(via);
+                let center = via.track.start;
+                let hole_radius = via_drill_value(via) / 2 + 1;
+                let netcode = via.track.connected.net_code;
+                let layers = via_layer_set(via) & board_cu_mask;
 
-                    let force_flash = match zone {
-                        Some(zi) => {
-                            let z = &self.board.zones[zi];
-                            z.connected.net_code == netcode
-                                && (via.padstack.unconnected_layer_mode
-                                    != UnconnectedLayerMode::StartEndOnly
-                                    || Some(layer) == via.padstack.drill.start
-                                    || Some(layer) == via.padstack.drill.end)
+                for layer in layers.iter() {
+                    // ConditionallyFlashed( layer )
+                    if !kicad_connectivity::effective_shape::via_conditionally_flashed(via, layer) {
+                        continue;
+                    }
+
+                    let zlo = if is_in_pour_keepout_area(board, &bbox, layer, center) {
+                        ZoneLayerOverride::ForceNoZoneConnection
+                    } else {
+                        // Checking if the via hole touches the zone outline
+                        let zone = find_highest_priority_zone(board, &bbox, layer, netcode, |z| {
+                            z.poly.contains(center, -1, hole_radius, false)
+                        });
+
+                        let force_flash = match zone {
+                            Some(zi) => {
+                                let z = &board.zones[zi];
+                                z.connected.net_code == netcode
+                                    && (via.padstack.unconnected_layer_mode
+                                        != UnconnectedLayerMode::StartEndOnly
+                                        || Some(layer) == via.padstack.drill.start
+                                        || Some(layer) == via.padstack.drill.end)
+                            }
+                            None => false,
+                        };
+
+                        if force_flash {
+                            ZoneLayerOverride::ForceFlashed
+                        } else {
+                            ZoneLayerOverride::ForceNoZoneConnection
                         }
-                        None => false,
                     };
 
-                    if force_flash {
-                        ZoneLayerOverride::ForceFlashed
-                    } else {
-                        ZoneLayerOverride::ForceNoZoneConnection
-                    }
-                };
+                    out.push((ti, layer, zlo));
+                }
 
-                decisions.push((ti, layer, zlo));
-            }
-        }
+                out
+            });
+
+        let decisions: Vec<(usize, PcbLayerId, ZoneLayerOverride)> =
+            per_track.into_iter().flatten().collect();
 
         // ClearZoneLayerOverrides + apply.
         for track in self.board.tracks.iter_mut() {
@@ -1047,46 +1079,63 @@ impl ZoneFiller<'_> {
 
     /// First-pass conditional pad flashing (zone_filler.cpp:582-628).
     fn resolve_conditional_pad_flashing(&mut self, board_cu_mask: Lset) {
-        let mut decisions: Vec<(usize, usize, PcbLayerId, ZoneLayerOverride)> = Vec::new();
+        // Engine-free (geometry + connectivity effective shapes on
+        // `&self.board`); parallelize over footprint index under `parallel`,
+        // flattening in (footprint, pad, layer) order — identical to the
+        // sequential walk (see `crate::par`). Bind `board` locally so the
+        // closure captures only the Sync `&Board`, not the `!Sync` `&self`.
+        let board = &*self.board;
+        let n = board.footprints.len();
 
-        for (f, fp) in self.board.footprints.iter().enumerate() {
-            for (p, pad) in fp.pads.iter().enumerate() {
-                if pad.padstack.unconnected_layer_mode == UnconnectedLayerMode::KeepAll {
-                    continue;
-                }
+        let per_fp: Vec<Vec<(usize, usize, PcbLayerId, ZoneLayerOverride)>> =
+            crate::par::par_map_range(n, |f| {
+                let mut out = Vec::new();
+                let fp = &board.footprints[f];
 
-                let bbox = pad_bounding_box(pad);
-                let center = pad.pos;
-                let netcode = pad.connected.net_code;
-                let layers = pad.padstack.layer_set & board_cu_mask;
-
-                for layer in layers.iter() {
-                    if !kicad_connectivity::effective_shape::pad_conditionally_flashed(pad, layer)
-                    {
+                for (p, pad) in fp.pads.iter().enumerate() {
+                    if pad.padstack.unconnected_layer_mode == UnconnectedLayerMode::KeepAll {
                         continue;
                     }
 
-                    let zlo = if self.is_in_pour_keepout_area(&bbox, layer, center) {
-                        ZoneLayerOverride::ForceNoZoneConnection
-                    } else {
-                        let zone = self.find_highest_priority_zone(&bbox, layer, netcode, |z| {
-                            z.poly.contains(center, -1, 0, false)
-                        });
+                    let bbox = pad_bounding_box(pad);
+                    let center = pad.pos;
+                    let netcode = pad.connected.net_code;
+                    let layers = pad.padstack.layer_set & board_cu_mask;
 
-                        match zone {
-                            Some(zi)
-                                if self.board.zones[zi].connected.net_code == netcode =>
-                            {
-                                ZoneLayerOverride::ForceFlashed
-                            }
-                            _ => ZoneLayerOverride::ForceNoZoneConnection,
+                    for layer in layers.iter() {
+                        if !kicad_connectivity::effective_shape::pad_conditionally_flashed(
+                            pad, layer,
+                        ) {
+                            continue;
                         }
-                    };
 
-                    decisions.push((f, p, layer, zlo));
+                        let zlo = if is_in_pour_keepout_area(board, &bbox, layer, center) {
+                            ZoneLayerOverride::ForceNoZoneConnection
+                        } else {
+                            let zone =
+                                find_highest_priority_zone(board, &bbox, layer, netcode, |z| {
+                                    z.poly.contains(center, -1, 0, false)
+                                });
+
+                            match zone {
+                                Some(zi)
+                                    if board.zones[zi].connected.net_code == netcode =>
+                                {
+                                    ZoneLayerOverride::ForceFlashed
+                                }
+                                _ => ZoneLayerOverride::ForceNoZoneConnection,
+                            }
+                        };
+
+                        out.push((f, p, layer, zlo));
+                    }
                 }
-            }
-        }
+
+                out
+            });
+
+        let decisions: Vec<(usize, usize, PcbLayerId, ZoneLayerOverride)> =
+            per_fp.into_iter().flatten().collect();
 
         for fp in self.board.footprints.iter_mut() {
             for pad in fp.pads.iter_mut() {
@@ -1099,114 +1148,44 @@ impl ZoneFiller<'_> {
         }
     }
 
-    /// `findHighestPriorityZone` (zone_filler.cpp:451).
-    fn find_highest_priority_zone(
-        &self,
-        bbox: &Box2I,
-        item_layer: PcbLayerId,
-        netcode: i32,
-        test_fn: impl Fn(&Zone) -> bool,
-    ) -> Option<usize> {
-        let mut highest_priority = 0u32;
-        let mut highest: Option<usize> = None;
-
-        for (zi, zone) in self.board.zones.iter().enumerate() {
-            // Rule areas are not filled
-            if zone.is_rule_area {
-                continue;
-            }
-
-            if zone.priority < highest_priority {
-                continue;
-            }
-
-            if !zone.layer_set.test(item_layer) {
-                continue;
-            }
-
-            // Degenerate zones will cause trouble; skip them
-            if zone_num_corners(zone) <= 2 {
-                continue;
-            }
-
-            if !zone_bounding_box(zone).intersects(bbox) {
-                continue;
-            }
-
-            if !test_fn(zone) {
-                continue;
-            }
-
-            // Prefer highest priority and matching netcode
-            if zone.priority > highest_priority || zone.connected.net_code == netcode {
-                highest_priority = zone.priority;
-                highest = Some(zi);
-            }
-        }
-
-        highest
-    }
-
-    /// `isInPourKeepoutArea` (zone_filler.cpp:492).
-    fn is_in_pour_keepout_area(
-        &self,
-        bbox: &Box2I,
-        item_layer: PcbLayerId,
-        test_point: Vector2I,
-    ) -> bool {
-        for zone in &self.board.zones {
-            if !zone.is_rule_area {
-                continue;
-            }
-
-            if !zone_has_keepout_parameters_set(zone) {
-                continue;
-            }
-
-            if !zone.do_not_allow_zone_fills {
-                continue;
-            }
-
-            if !zone.layer_set.test(item_layer) {
-                continue;
-            }
-
-            // Degenerate zones will cause trouble; skip them
-            if zone_num_corners(zone) <= 2 {
-                continue;
-            }
-
-            if !zone_bounding_box(zone).intersects(bbox) {
-                continue;
-            }
-
-            if zone.poly.contains(test_point, -1, 0, false) {
-                return true;
-            }
-        }
-
-        false
-    }
-
     /// `zone_fill_dependency` / `build_fill_dag` (zone_filler.cpp:664, 797).
     fn build_fill_dag(&self, items: &[(usize, PcbLayerId)]) -> FillDag {
-        let mut dag = FillDag {
-            successors: vec![Vec::new(); items.len()],
-            in_degree: vec![0; items.len()],
-            current_wave: Vec::new(),
-        };
+        let n = items.len();
 
-        for i in 0..items.len() {
-            for j in 0..items.len() {
+        // The O(N²) dependency scan is engine-free — `fill_item_dependency`
+        // reads only `&Board` zone geometry (Sync) and `worst_clearance` (Copy).
+        // Bind both as locals so the parallel closure captures only Sync data
+        // (not `&self`, which holds the `!Sync` Rc<BoardSnapshot>).
+        // Parallelize over the outer index `i`, producing each row's successor
+        // list independently and in index order (see `crate::par`). The result
+        // is byte-identical to the sequential build: `successors[i]` is filled
+        // in ascending `j` order within each row exactly as before, and the
+        // in-degree merge below is a deterministic fold over rows in `i` order.
+        let board = &*self.board;
+        let worst_clearance = self.worst_clearance;
+        let successors: Vec<Vec<usize>> = crate::par::par_map_range(n, |i| {
+            let mut row = Vec::new();
+            for j in 0..n {
                 if i == j {
                     continue;
                 }
-
                 // Does items[j] (waiter) depend on items[i] (dependency)?
-                if self.fill_item_dependency(items[j], items[i]) {
-                    dag.successors[i].push(j);
-                    dag.in_degree[j] += 1;
+                if fill_item_dependency(board, worst_clearance, items[j], items[i]) {
+                    row.push(j);
                 }
+            }
+            row
+        });
+
+        let mut dag = FillDag {
+            in_degree: vec![0; n],
+            current_wave: Vec::new(),
+            successors,
+        };
+
+        for row in &dag.successors {
+            for &j in row {
+                dag.in_degree[j] += 1;
             }
         }
 
@@ -1217,56 +1196,6 @@ impl ZoneFiller<'_> {
         }
 
         dag
-    }
-
-    /// `fill_item_dependency` (zone_filler.cpp:713).
-    fn fill_item_dependency(
-        &self,
-        waiter: (usize, PcbLayerId),
-        dependency: (usize, PcbLayerId),
-    ) -> bool {
-        if waiter.0 == dependency.0 || waiter.1 != dependency.1 {
-            return false;
-        }
-
-        let zone = &self.board.zones[waiter.0];
-        let other = &self.board.zones[dependency.0];
-        let layer = waiter.1;
-
-        // (check_fill_dependency with aRequireCompletedOtherFill = true; at
-        // DAG-build time nothing is filled yet, so the fill-flag test is
-        // always false.)
-
-        if other.is_rule_area {
-            return false;
-        }
-
-        if zone_num_corners(other) <= 2 {
-            return false;
-        }
-
-        if !other.layer_set.test(layer) {
-            return false;
-        }
-
-        if higher_priority(zone, other) {
-            return false;
-        }
-
-        // Same-net zones always use outlines to produce determinate results
-        if same_net(other, zone) {
-            return false;
-        }
-
-        let mut inflated_bbox = zone_bounding_box(zone);
-        inflated_bbox.inflate(self.worst_clearance);
-
-        if !inflated_bbox.intersects(&zone_bounding_box(other)) {
-            return false;
-        }
-
-        // Outline()->Collide( other->Outline(), m_worstClearance )
-        polysets_collide_with_clearance(&zone.poly, &other.poly, self.worst_clearance)
     }
 
     /// `run_fill_waves` (zone_filler.cpp:835) — sequential (NOTE(rayon)).
@@ -1336,6 +1265,151 @@ struct FillDag {
     successors: Vec<Vec<usize>>,
     in_degree: Vec<i32>,
     current_wave: Vec<usize>,
+}
+
+/// `findHighestPriorityZone` (zone_filler.cpp:451). Free function (reads only
+/// `&Board`) so the conditional-flashing closures can run on the rayon pool
+/// without capturing the `!Sync` `ZoneFiller`.
+fn find_highest_priority_zone(
+    board: &Board,
+    bbox: &Box2I,
+    item_layer: PcbLayerId,
+    netcode: i32,
+    test_fn: impl Fn(&Zone) -> bool,
+) -> Option<usize> {
+    let mut highest_priority = 0u32;
+    let mut highest: Option<usize> = None;
+
+    for (zi, zone) in board.zones.iter().enumerate() {
+        // Rule areas are not filled
+        if zone.is_rule_area {
+            continue;
+        }
+
+        if zone.priority < highest_priority {
+            continue;
+        }
+
+        if !zone.layer_set.test(item_layer) {
+            continue;
+        }
+
+        // Degenerate zones will cause trouble; skip them
+        if zone_num_corners(zone) <= 2 {
+            continue;
+        }
+
+        if !zone_bounding_box(zone).intersects(bbox) {
+            continue;
+        }
+
+        if !test_fn(zone) {
+            continue;
+        }
+
+        // Prefer highest priority and matching netcode
+        if zone.priority > highest_priority || zone.connected.net_code == netcode {
+            highest_priority = zone.priority;
+            highest = Some(zi);
+        }
+    }
+
+    highest
+}
+
+/// `isInPourKeepoutArea` (zone_filler.cpp:492). Free function (reads only
+/// `&Board`) for the same reason as `find_highest_priority_zone`.
+fn is_in_pour_keepout_area(
+    board: &Board,
+    bbox: &Box2I,
+    item_layer: PcbLayerId,
+    test_point: Vector2I,
+) -> bool {
+    for zone in &board.zones {
+        if !zone.is_rule_area {
+            continue;
+        }
+
+        if !zone_has_keepout_parameters_set(zone) {
+            continue;
+        }
+
+        if !zone.do_not_allow_zone_fills {
+            continue;
+        }
+
+        if !zone.layer_set.test(item_layer) {
+            continue;
+        }
+
+        // Degenerate zones will cause trouble; skip them
+        if zone_num_corners(zone) <= 2 {
+            continue;
+        }
+
+        if !zone_bounding_box(zone).intersects(bbox) {
+            continue;
+        }
+
+        if zone.poly.contains(test_point, -1, 0, false) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// `fill_item_dependency` (zone_filler.cpp:713). Free function (reads only
+/// `&Board` + `worst_clearance`) so the DAG-build closure can run on the rayon
+/// pool without capturing the `!Sync` `ZoneFiller`.
+fn fill_item_dependency(
+    board: &Board,
+    worst_clearance: i32,
+    waiter: (usize, PcbLayerId),
+    dependency: (usize, PcbLayerId),
+) -> bool {
+    if waiter.0 == dependency.0 || waiter.1 != dependency.1 {
+        return false;
+    }
+
+    let zone = &board.zones[waiter.0];
+    let other = &board.zones[dependency.0];
+    let layer = waiter.1;
+
+    // (check_fill_dependency with aRequireCompletedOtherFill = true; at
+    // DAG-build time nothing is filled yet, so the fill-flag test is
+    // always false.)
+
+    if other.is_rule_area {
+        return false;
+    }
+
+    if zone_num_corners(other) <= 2 {
+        return false;
+    }
+
+    if !other.layer_set.test(layer) {
+        return false;
+    }
+
+    if higher_priority(zone, other) {
+        return false;
+    }
+
+    // Same-net zones always use outlines to produce determinate results
+    if same_net(other, zone) {
+        return false;
+    }
+
+    let mut inflated_bbox = zone_bounding_box(zone);
+    inflated_bbox.inflate(worst_clearance);
+
+    if !inflated_bbox.intersects(&zone_bounding_box(other)) {
+        return false;
+    }
+
+    // Outline()->Collide( other->Outline(), m_worstClearance )
+    polysets_collide_with_clearance(&zone.poly, &other.poly, worst_clearance)
 }
 
 /// `SHAPE_POLY_SET::Collide( other, clearance )` used by the fill-dependency

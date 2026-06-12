@@ -15,15 +15,20 @@
 //! * `vertex_set` — the `VERTEX_CONNECTOR` used by `connect_nearby_polys`.
 //! * `zone_filler` — the `ZONE_FILLER` itself.
 //!
-//! Deliberately deferred (documented in COVERAGE.md): thread-pool parallelism
-//! (NOTE(rayon): every fill wave is a sequential loop here), progress
-//! reporting, and the GUI `COMMIT` machinery.
+//! Parallelism: the optional `parallel` feature (default OFF) uses rayon for
+//! the engine-free, `Sync`-safe loops (the O(N²) fill-dependency DAG build and
+//! the conditional pad/via flashing passes), via the order-preserving helpers
+//! in `par`. The per-zone fill *wave* stays sequential — see the NOTE(rayon)
+//! block at the top of `zone_filler.rs` for why (the DRC engine/snapshot graph
+//! it threads through is `!Sync`). Progress reporting and the GUI `COMMIT`
+//! machinery are not ported.
 
 #![forbid(unsafe_code)]
 
 pub mod board_outline;
 pub mod convert_shapes;
 pub mod item_transforms;
+pub(crate) mod par;
 pub mod smoothed_poly;
 pub mod vertex_set;
 pub mod zone_filler;

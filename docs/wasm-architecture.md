@@ -288,6 +288,96 @@ parallelize pure compute (zone fill, DRC providers) on the rayon pool;
 all IO happens before/after, on the dispatching thread. `MemFs` is
 `Send+Sync` (Mutex), so the IDB tier tolerates threads if ever needed.
 
+### 9.1 Status: rayon `parallel` feature landed (agent 6)
+
+The optional `parallel` cargo feature now exists on `kicad-zone-filler`
+(default **OFF**). What it parallelizes, and the threading contract, native
+and wasm:
+
+**What ships parallel.** Only the engine-free, `Sync`-safe loops inside the
+zone filler: the O(N²) fill-dependency DAG build
+(`build_fill_dag`/`fill_item_dependency`) and the two conditional pad/via
+flashing passes (`resolve_conditional_*_flashing`). These read only
+`&Board` geometry + connectivity effective shapes (all `Sync`), produce
+index-ordered output via `crate::par` (rayon `IndexedParallelIterator::
+collect`, no float reduction), and their board mutations are applied
+sequentially afterward — so the result is **byte-identical** to the
+sequential build (proven by `scripts/check-parallel-determinism.sh`, which
+diffs refilled-board serializations of 7 corpus boards off vs on).
+
+**What stays sequential, and why.** The per-zone fill *wave* itself
+(`run_fill_waves`/`fill_single_zone`) is NOT parallelized, even though the
+C++ runs it on a thread pool. The Rust fill path threads through the shared
+DRC engine + `BoardSnapshot`, which are `!Sync` by construction (`Rc`, plus
+`RefCell` memoization caches populated *during* the fill). Making that graph
+`Sync` means converting ~100 `Rc`/`RefCell` sites across the parity-locked
+`kicad-drc` crate (incl. the pcbexpr VM context) to `Arc`/`Mutex` — not a
+clean, low-risk win, so it is deferred. **kicad-drc providers are likewise
+left sequential** for the same reason (the C++ parallelizes some providers
+on the pool; ours share the same `!Sync` snapshot graph). If a future wave
+makes `kicad-drc` `Sync`, the wave can be parallelized with no further
+filler-side change: every single-fill mutation is already keyed by the
+unique `(zone, layer)` pair and applied post-wave.
+
+**wasm32 threading path — and the stable-toolchain conflict.** The
+`wasm-bindgen ^0.2.99` requirement of **`wasm-bindgen-rayon` 1.3.0** is
+satisfied by the workspace lock's `wasm-bindgen 0.2.123`, so adding it did
+**not** disturb the lockfile (only `wasm-bindgen-rayon`, `crossbeam-channel`,
+`wasm_sync` were added; no version bumps). The *version* path is clean.
+
+The *build-environment* path is not: wasm-bindgen-rayon `compile_error!`s
+unless std itself is built with `+atomics`/`+bulk-memory`, which needs a
+**nightly** toolchain plus `-Z build-std` and
+`-C target-feature=+atomics,+bulk-memory`. This container is stable-only with
+no `rust-src`, and — more importantly — forcing those flags on *every* wasm
+build would break the stable `scripts/check-wasm.sh` gate that the rest of
+Phase 5 relies on. Per the agent-6 brief ("do not destabilize the lockfile
+[or, here, the stable wasm gate] fighting it"), the feature is split:
+
+| Feature | wasm32 effect | Toolchain |
+|---|---|---|
+| `parallel` | Compiles, but rayon is **not** linked → sequential fallback (byte-identical results, no speedup) | **stable** ✓ |
+| `parallel-wasm-threads` (implies `parallel`) | Links `wasm-bindgen-rayon`; real web-worker pool | **nightly + atomics build-std** |
+
+So `cargo check --target wasm32-unknown-unknown -p kicad-zone-filler
+--features parallel` **passes on stable** (verified), and the threaded wasm
+path is opt-in and compile-gated rather than documented-out: `cargo build
+--target wasm32-unknown-unknown -p kicad-zone-filler
+--features parallel-wasm-threads -Z build-std=std,panic_abort
+--config 'build.rustflags=["-C","target-feature=+atomics,+bulk-memory"]'`
+(nightly) is the command the web build adopts when it wants threads.
+
+Runtime requirements the **web layer** must satisfy before the wasm thread
+pool does anything (left to the web layer by design — the Rust side only
+compiles the plumbing):
+
+1. **Cross-origin isolation (COOP/COEP).** wasm threads use
+   `SharedArrayBuffer`, which the browser only exposes to a
+   cross-origin-isolated context. The serving document (and the worker that
+   hosts the engine) must be sent with:
+   - `Cross-Origin-Opener-Policy: same-origin`
+   - `Cross-Origin-Embedder-Policy: require-corp`
+   and `self.crossOriginIsolated` must read `true`. Without these,
+   `SharedArrayBuffer` is undefined and the thread pool cannot start.
+2. **`initThreadPool(n)`.** wasm-bindgen-rayon does not spawn workers
+   automatically. After the module is instantiated, JS must `await
+   initThreadPool(navigator.hardwareConcurrency)` (the export name comes from
+   the `init_thread_pool` symbol that wasm-bindgen-rayon generates). Until
+   that call completes, rayon runs single-threaded — which is still
+   *correct* (the determinism contract above holds regardless of thread
+   count), just not faster.
+3. **Worker hosting.** wasm-bindgen-rayon's helper workers are themselves
+   web workers; the bundler must be able to emit them (e.g. Vite/webpack with
+   the worker plugin). This intersects the `web/` worker setup owned by the
+   kicad-wasm/web agents — the only cross-cutting concern is that the OPFS
+   tier already does **not** need COOP/COEP (§5), so enabling threads is the
+   sole reason a deployment would adopt cross-origin isolation.
+
+**VFS interaction (unchanged from §9):** `OpfsFs`/`VfsHandle` are `!Send` on
+wasm; all VFS IO stays on the worker's dispatching thread. The parallelized
+filler loops are pure compute over an already-loaded `&Board`, so they touch
+no VFS — there is no IO inside the rayon region.
+
 ## 10. Open questions / asks
 
 - **Q1 (to agent 4, blocking hierarchical sch on wasm):** land the

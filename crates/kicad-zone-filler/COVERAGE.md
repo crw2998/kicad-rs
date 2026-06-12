@@ -25,7 +25,7 @@ geometry it needs from `pcbnew`/`common`.
 
 | C++ | Status |
 |---|---|
-| `Fill` orchestration: priority order, fill waves, dirty-zone selection | Ported (sequential; `NOTE(rayon)` for the C++ thread pool) |
+| `Fill` orchestration: priority order, fill waves, dirty-zone selection | Ported (fill *wave* sequential; `NOTE(rayon)` for the C++ thread pool — see "Optional parallelism") |
 | Same-net-higher-priority knockouts (`subtractHigherPriorityZones`) | Ported |
 | Island removal modes via `kicad-connectivity` `fill_isolated_islands` | Ported |
 | Iterative refill (issue 21746) incl. convergence cap | Ported (`FillOptions::iterative_refill`, default true like master) |
@@ -41,7 +41,7 @@ geometry it needs from `pcbnew`/`common`.
 | Final Simplify/Fracture sequence | Ported in C++ order |
 | Arc approximation constants | Identical (`max_error` from board settings, `ARC_HIGH_DEF` = 5000) |
 | Single zone+layer entry (`fillSingleZone`) | Ported (`ZoneFiller::fill_single_zone`) |
-| Thread-pool parallelism | Deferred (`NOTE(rayon)`) — sequential, same wave order |
+| Thread-pool parallelism | Partial via optional `parallel` feature (default OFF) — see "Optional parallelism (`parallel` feature)" below |
 | Progress reporter / GUI `COMMIT` machinery | Deferred (out of scope) |
 | Backdrill / post-machining hole knockouts | Not modeled (`NOTE(kicad parity)` at the knockout sites) |
 | `PCB_BARCODE` knockouts | Not modeled (no barcode support in kicad-pcb model) |
@@ -222,3 +222,43 @@ See the final report; summary:
 * Recommendation: **GO** (no clipper2 fork needed for DRC-grade parity), with
   the vendored i_overlay patch submitted upstream; NO-GO only if
   byte-identical fills to KiCad are a requirement.
+
+## Optional parallelism (`parallel` feature, default OFF)
+
+The C++ filler runs fill waves and tessellation on a thread pool
+(`pcbnew/zone_filler.cpp`, `GetKiCadThreadPool()`/`tp.submit_task`). The
+optional `parallel` cargo feature mirrors this **only where it is a clean,
+byte-deterministic win**:
+
+| Loop | Parallel? | Notes |
+|---|---|---|
+| `build_fill_dag` (O(N²) `fill_item_dependency` scan) | **Yes** | Engine-free (`&Board` geometry only). Parallelized over the outer index; each row's successor list is built independently and merged in `i`-order. |
+| `resolve_conditional_via_flashing` | **Yes** | Engine-free; per-via decisions collected then applied in `(track,layer)` order. |
+| `resolve_conditional_pad_flashing` | **Yes** | Engine-free; per-footprint decisions collected then applied in `(fp,pad,layer)` order. |
+| Per-zone fill *wave* (`run_fill_waves`/`fill_single_zone`) | **No** | Threads through the shared DRC engine + `BoardSnapshot`, which are `!Sync` (`Rc` + `RefCell` memo caches populated *during* the fill). Making them `Sync` = ~100 `Rc`/`RefCell` → `Arc`/`Mutex` conversions across parity-locked `kicad-drc` (incl. the pcbexpr VM). Not a clean win; deferred. The single-fill mutations (`spoke_records`/`pre_knockout_fill_cache`/`need_refill`) are already `(zone,layer)`-keyed and applied post-wave, so a future `Sync` kicad-drc could parallelize the wave with no filler-side change. |
+| Tessellation (`CacheTriangulation`) | n/a | Not ported — the data model does not triangulate (see `run_fill_waves`). |
+| Island detection (`FindIsolatedCopperIslands`, multi-threaded in C++) | n/a | Lives in `kicad-connectivity`, out of this crate. |
+
+**Determinism contract.** Every parallel loop uses `crate::par`
+(order-preserving `IndexedParallelIterator::collect` — no float reduction);
+mutations are applied sequentially afterward. Proven by
+`scripts/check-parallel-determinism.sh`: refilled-board serializations of 7
+corpus boards (incl. issue7325) are **byte-identical** between the feature off
+and on builds. The feature-gated test `tests/parallel_determinism.rs` also
+asserts within-process refill determinism and emits the per-feature
+artifacts the script diffs.
+
+**Benchmark (4-core/3.8 GiB VM, opt-level 1).** Because the parallelized
+loops are a small fraction of total fill time (the bulk is the sequential,
+engine-bound per-zone fill), the wall-clock win is **marginal** on most
+boards — see the run notes in the Phase-5 status. The feature exists so the
+fast loops scale on boards with very many zones/pads/vias and as scaffolding
+for a future `Sync`-kicad-drc wave parallelization.
+
+**wasm32.** `--features parallel` compiles on **stable** for
+`wasm32-unknown-unknown` but does *not* link rayon there (it stays
+sequential), keeping `scripts/check-wasm.sh` green. Real web-worker threads
+need `--features parallel-wasm-threads`, which pulls `wasm-bindgen-rayon`
+1.3.0 (satisfies the locked `wasm-bindgen 0.2.123`; lockfile undisturbed) and
+a **nightly atomics build-std** toolchain plus COOP/COEP + `initThreadPool`
+from the web layer. Full rationale in `docs/wasm-architecture.md` §9.1.

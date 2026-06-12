@@ -5,6 +5,33 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Optional rayon parallelism for the engine-free, Sync-safe fill loops
+# (default OFF). Results are byte-identical to the sequential path: every
+# parallel loop collects into index-ordered slots and applies all board
+# mutations sequentially afterward. The per-zone fill *itself* stays
+# sequential by design — see the NOTE(rayon) block at the top of
+# src/zone_filler.rs.
+#
+# * On NATIVE targets, `parallel` enables real `rayon` (via `_parallel_rayon`).
+# * On wasm32, `parallel` ALONE does NOT pull rayon — it stays sequential but
+#   compiles cleanly on stable. This is deliberate: `wasm-bindgen-rayon`
+#   requires an atomics-enabled std, which needs a nightly toolchain plus
+#   `-Z build-std` and `-C target-feature=+atomics,+bulk-memory` (it
+#   `compile_error!`s otherwise). Forcing that on every wasm build would
+#   break the stable `scripts/check-wasm.sh` gate. See
+#   docs/wasm-architecture.md §9.1.
+# * To actually get wasm web-worker threads, additionally enable
+#   `parallel-wasm-threads` AND build with the nightly atomics flags above.
+#   That feature compile-gates `wasm-bindgen-rayon` in.
+parallel = ["_parallel_rayon"]
+parallel-wasm-threads = ["parallel", "dep:wasm-bindgen-rayon"]
+
+# Internal: pulls native rayon. `parallel` maps to it only off-wasm (see the
+# target-gated optional dep below); on wasm it is inert unless
+# parallel-wasm-threads is also on.
+_parallel_rayon = ["dep:rayon"]
+
 [dependencies]
 kicad-core = { workspace = true }
 kicad-math = { workspace = true }
@@ -14,6 +41,18 @@ kicad-drc = { workspace = true }
 kicad-connectivity = { workspace = true }
 kicad-font = { workspace = true }
 thiserror = { workspace = true }
+
+# Native rayon. Optional; only present off-wasm, so enabling `parallel` on
+# wasm32 does not try to compile it (the feature is a no-op there).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = { workspace = true, optional = true }
+
+# wasm32 web-worker thread pool. Pulled in ONLY by `parallel-wasm-threads`
+# (which requires the nightly atomics build). Re-exports a rayon-compatible
+# API plus `init_thread_pool` (called from JS once SharedArrayBuffer is
+# available).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen-rayon = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

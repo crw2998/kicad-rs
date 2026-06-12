@@ -79,6 +79,18 @@ uuid = { version = "1", features = ["v4", "serde"] }
 natord = "1"
 thiserror = "2"
 
+# Optional parallelism (feature `parallel` on the heavy engines; default OFF).
+# rayon 1.x is already in the lock (proptest/insta pull it transitively); we
+# pin the same minor here so the `parallel` feature reuses the locked build.
+# wasm-bindgen-rayon is the wasm32 web-worker thread pool, pulled in ONLY by
+# the opt-in `parallel-wasm-threads` feature (it needs a nightly atomics
+# build-std toolchain; plain `parallel` stays sequential on wasm so the stable
+# scripts/check-wasm.sh gate keeps passing). Its `wasm-bindgen ^0.2.99`
+# requirement is satisfied by the lock's wasm-bindgen 0.2.123 — lockfile
+# undisturbed. See docs/wasm-architecture.md §9.1.
+rayon = "1"
+wasm-bindgen-rayon = "1.3"
+
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
