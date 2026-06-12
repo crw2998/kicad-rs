@@ -16,8 +16,8 @@ use crate::erc_settings::{ErcSettings, Severity};
 pub struct AffectedItem {
     pub uuid: String,
     pub description: String,
-    /// Position in report units (mm).
-    pub pos: (f64, f64),
+    /// Position in schematic internal units (10 um IU).
+    pub pos_iu: (i32, i32),
 }
 
 /// A resolved violation: a [`Violation`] paired with its severity and the
@@ -96,7 +96,7 @@ pub struct ErcReport {
 }
 
 impl ErcReport {
-    fn to_json_violation(v: &ResolvedViolation) -> JsonViolation {
+    fn to_json_violation(v: &ResolvedViolation, json_divisor: f64) -> JsonViolation {
         JsonViolation {
             violation_type: item_info(v.violation.code).settings_key.to_string(),
             description: if v.violation.message.is_empty() {
@@ -111,14 +111,29 @@ impl ErcReport {
                 .map(|a| JsonAffectedItem {
                     uuid: a.uuid.clone(),
                     description: a.description.clone(),
-                    pos: Coordinate { x: a.pos.0, y: a.pos.1 },
+                    // NOTE(kicad parity): WriteJsonReport constructs its
+                    // UNITS_PROVIDER with *pcbIUScale* over schematic IUs
+                    // (erc_report.cpp:160), so JSON positions come out 100x
+                    // smaller than the text report. Mirrored bug-for-bug.
+                    pos: Coordinate {
+                        x: a.pos_iu.0 as f64 / json_divisor,
+                        y: a.pos_iu.1 as f64 / json_divisor,
+                    },
                 })
                 .collect(),
         }
     }
 
-    /// `WriteJsonReport()` — produce the pretty-printed JSON string.
+    /// `WriteJsonReport()` — produce the pretty-printed JSON string
+    /// (nlohmann `dump(4)`: sorted keys, 4-space indent).
     pub fn to_json_string(&self) -> String {
+        // pcbIUScale ToUserUnit: divide (not multiply by a reciprocal) so the
+        // double matches the C++ rounding exactly.
+        let json_divisor = match self.coordinate_units.as_str() {
+            "in" => 25_400_000.0,
+            "mils" => 25_400.0,
+            _ => 1_000_000.0,
+        };
         let report = JsonErcReport {
             schema: "https://schemas.kicad.org/erc.v1.json".to_string(),
             source: self.source.clone(),
@@ -131,7 +146,10 @@ impl ErcReport {
                 .map(|(path, uuid_path, vios)| JsonSheet {
                     path: path.clone(),
                     uuid_path: uuid_path.clone(),
-                    violations: vios.iter().map(Self::to_json_violation).collect(),
+                    violations: vios
+                        .iter()
+                        .map(|v| Self::to_json_violation(v, json_divisor))
+                        .collect(),
                 })
                 .collect(),
             included_severities: self
@@ -157,7 +175,11 @@ impl ErcReport {
                 .collect(),
         };
 
-        serde_json::to_string_pretty(&report).unwrap_or_default()
+        let value = serde_json::to_value(&report).unwrap_or_default();
+        let mut out = String::new();
+        dump_sorted(&value, 0, &mut out);
+        out.push('\n');
+        out
     }
 
     /// `WriteTextReport()` — the plain `.rpt` text report.
@@ -188,18 +210,15 @@ impl ErcReport {
                 } else {
                     v.violation.message.clone()
                 };
-                let sev = match v.severity {
-                    Severity::Error => "Error: ",
-                    Severity::Warning => "Warning: ",
-                    _ => "",
-                };
-                out.push_str(&format!("[{}]: {}{}\n", info.settings_key, sev, msg));
-                let u = &self.coordinate_units;
-                for a in &v.affected {
+                // RC_ITEM::ShowReport (rc_item.cpp:109):
+                // "[key]: message\n    ruleDesc; severity\n    @(x, y): desc\n"
+                out.push_str(&format!("[{}]: {}\n", info.settings_key, msg));
+                out.push_str(&format!("    ; {}\n", v.severity.to_str()));
+                for a in v.affected.iter().take(2) {
                     out.push_str(&format!(
-                        "    @({} {u}, {} {u}): {}\n",
-                        format_coord(a.pos.0),
-                        format_coord(a.pos.1),
+                        "    @({}, {}): {}\n",
+                        message_text_from_value(&self.coordinate_units, a.pos_iu.0),
+                        message_text_from_value(&self.coordinate_units, a.pos_iu.1),
                         a.description
                     ));
                 }
@@ -260,31 +279,49 @@ pub fn build_report(
         .iter()
         .fold(0u32, |acc, s| acc | (*s as u32));
 
-    let (units_label, scale) = units_label_and_scale(units);
+    let (units_label, _scale) = units_label_and_scale(units);
 
     // Group by sheet (report order = sheet-list order).
     let n_sheets = graph.sheets().paths.len();
     let mut per_sheet: Vec<Vec<ResolvedViolation>> = vec![Vec::new(); n_sheets];
 
-    for v in violations {
+    // SHEETLIST_ERC_ITEMS_PROVIDER ordering (erc_settings.cpp:328): markers
+    // are visited in (x, y) position order per screen, then stable-sorted so
+    // errors come before warnings (SetSeverities).
+    let mut ordered: Vec<&crate::erc::Violation> = violations.iter().collect();
+    ordered.sort_by(|a, b| {
+        (a.pos.x, a.pos.y).cmp(&(b.pos.x, b.pos.y))
+    });
+    ordered.sort_by_key(|v| std::cmp::Reverse(settings.severity(v.code) as u32));
+
+    let item_index = build_item_index(graph);
+
+    for v in ordered {
         let sev = settings.severity(v.code);
         if (sev as u32) & mask == 0 {
             continue;
         }
 
         // The C++ `GetJsonViolation` emits only the main and aux affected
-        // items (max 2), each at its own `GetPosition()`. The Rust violation
-        // does not resolve per-item geometry yet, so we use the marker
-        // position for the main item (which the C++ places at the main item)
-        // and cap to the first two ids. See COVERAGE.md "report descriptions".
+        // items (max 2), each at its own `GetPosition()` with its
+        // `GetItemDescription`. Items not in the index (labels/wires whose
+        // descriptions are not yet ported) fall back to the marker position
+        // with an empty description.
         let affected = v
             .item_uuids
             .iter()
             .take(2)
-            .map(|u| AffectedItem {
-                uuid: u.as_string(),
-                description: String::new(),
-                pos: (v.pos.x as f64 * scale, v.pos.y as f64 * scale),
+            .map(|u| match item_index.get(u) {
+                Some((desc, pos)) => AffectedItem {
+                    uuid: u.as_string(),
+                    description: desc.clone(),
+                    pos_iu: (pos.x, pos.y),
+                },
+                None => AffectedItem {
+                    uuid: u.as_string(),
+                    description: String::new(),
+                    pos_iu: (v.pos.x, v.pos.y),
+                },
             })
             .collect();
 
@@ -320,16 +357,92 @@ pub fn build_report(
     }
 }
 
-/// Lower-precision readable coordinate (`MessageTextFromValue`): up to 4
-/// fractional digits with trailing zeros trimmed.
-fn format_coord(v: f64) -> String {
-    let s = format!("{v:.4}");
-    let s = s.trim_end_matches('0');
-    let s = s.trim_end_matches('.');
-    if s.is_empty() || s == "-" {
-        "0".to_string()
-    } else {
-        s.to_string()
+/// `EDA_UNIT_UTILS::UI::MessageTextFromValue` over **schIUScale** (the text
+/// report's units provider, `erc_report.cpp:63`), with the unit label
+/// appended: short-form mm = `%.3f` with at most one trailing zero trimmed
+/// (`eda_units.cpp:497`), inch = `%.3f`, mils = `%.0f`.
+pub fn message_text_from_value(units: &str, iu: i32) -> String {
+    const SCH_IU_PER_MM: f64 = 10_000.0;
+
+    let (value, mut text, label) = match units {
+        "in" => {
+            let v = iu as f64 / (SCH_IU_PER_MM * 25.4);
+            (v, format!("{v:.3}"), " in")
+        }
+        "mils" => {
+            let v = iu as f64 / (SCH_IU_PER_MM * 0.0254);
+            (v, format!("{v:.0}"), " mils")
+        }
+        _ => {
+            let v = iu as f64 / SCH_IU_PER_MM;
+            (v, format!("{v:.3}"), " mm")
+        }
+    };
+
+    let _ = value;
+
+    // Trim to 2-1/2 digits after the decimal place for short-form mm.
+    if units != "in" && units != "mils" {
+        let bytes: Vec<char> = text.chars().collect();
+        let len = bytes.len();
+        if len > 4 && bytes[len - 4] == '.' && bytes[len - 1] == '0' {
+            text.truncate(text.len() - 1);
+        }
+    }
+
+    format!("{text}{label}")
+}
+
+/// nlohmann-json `dump(4)`-compatible writer: objects with sorted keys,
+/// 4-space indent.
+fn dump_sorted(value: &serde_json::Value, indent: usize, out: &mut String) {
+    use serde_json::Value;
+
+    let pad = " ".repeat(indent);
+    let pad_in = " ".repeat(indent + 4);
+
+    match value {
+        Value::Object(map) => {
+            if map.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            out.push_str("{\n");
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for (i, k) in keys.iter().enumerate() {
+                out.push_str(&pad_in);
+                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push_str(": ");
+                dump_sorted(&map[*k], indent + 4, out);
+                if i + 1 < keys.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str(&pad);
+            out.push('}');
+        }
+        Value::Array(items) => {
+            if items.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            out.push_str("[\n");
+            for (i, item) in items.iter().enumerate() {
+                out.push_str(&pad_in);
+                dump_sorted(item, indent + 4, out);
+                if i + 1 < items.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str(&pad);
+            out.push(']');
+        }
+        other => {
+            out.push_str(&other.to_string());
+        }
     }
 }
 
@@ -345,6 +458,105 @@ fn format_severities(sevs: &[Severity]) -> String {
         parts.push("Exclusions");
     }
     parts.join(", ")
+}
+
+/// `SCH_SHEET_LIST::FillItemMap` + per-type `GetItemDescription`: a UUID →
+/// (description, position) index for the item kinds the report can describe
+/// (symbols + pins; the corpus violations reference only those).
+pub fn build_item_index(
+    graph: &kicad_sch_conn::connection_graph::ConnectionGraph,
+) -> std::collections::HashMap<kicad_core::kiid::Kiid, (String, kicad_math::vector2d::Vector2I)> {
+    use kicad_sch::pin_type::{ElectricalPinType, GraphicPinShape};
+    use kicad_sch::sch_screen::SchItem;
+    use kicad_sch::template_fieldnames::FieldT;
+
+    let mut index = std::collections::HashMap::new();
+    let sch = graph.schematic();
+
+    // `ElectricalPinTypeGetText` (`pin_type.cpp:84`).
+    fn pin_type_text(t: ElectricalPinType) -> &'static str {
+        match t {
+            ElectricalPinType::Input => "Input",
+            ElectricalPinType::Output => "Output",
+            ElectricalPinType::Bidi => "Bidirectional",
+            ElectricalPinType::Tristate => "Tri-state",
+            ElectricalPinType::Passive => "Passive",
+            ElectricalPinType::Nic => "Free",
+            ElectricalPinType::PowerIn => "Power input",
+            ElectricalPinType::PowerOut => "Power output",
+            ElectricalPinType::OpenCollector => "Open collector",
+            ElectricalPinType::OpenEmitter => "Open emitter",
+            ElectricalPinType::Nc => "Unconnected",
+            _ => "Unspecified",
+        }
+    }
+
+    // `PinShapeGetText` (`pin_type.cpp:100`).
+    fn pin_shape_text(s: GraphicPinShape) -> &'static str {
+        match s {
+            GraphicPinShape::Line => "Line",
+            GraphicPinShape::Inverted => "Inverted",
+            GraphicPinShape::Clock => "Clock",
+            GraphicPinShape::InvertedClock => "Inverted clock",
+            GraphicPinShape::InputLow => "Input low",
+            GraphicPinShape::ClockLow => "Clock low",
+            GraphicPinShape::OutputLow => "Output low",
+            GraphicPinShape::FallingEdgeClock => "Falling edge clock",
+            GraphicPinShape::Nonlogic => "NonLogic",
+            GraphicPinShape::Inherit => "Unspecified",
+        }
+    }
+
+    for screen in &sch.screens {
+        for entry in &screen.symbols {
+            let SchItem::Symbol(symbol) = &screen.file.items[entry.item_idx] else {
+                continue;
+            };
+
+            let reference = symbol
+                .fields
+                .iter()
+                .find(|f| f.id == FieldT::Reference)
+                .map(|f| f.text.text.clone())
+                .unwrap_or_default();
+
+            // SCH_SYMBOL::GetItemDescription (`sch_symbol.cpp:3310`).
+            index.insert(
+                symbol.common.uuid,
+                (
+                    format!("Symbol {} [{}]", reference, symbol.lib_id.item_name),
+                    symbol.pos,
+                ),
+            );
+
+            for pin in &entry.pins {
+                // SCH_PIN::GetItemDescription (`sch_pin.cpp:1747`):
+                // "Symbol %s <lib pin desc>", with the visible/hidden + name
+                // variants of `getItemDescription` (`sch_pin.cpp:1774`).
+                let name = pin.shown_name().to_owned();
+                let etype = pin_type_text(pin.pin_type());
+                let shape = pin_shape_text(pin.lib_pin.shape);
+                let number = &pin.number;
+
+                let pin_desc = match (pin.is_visible(), name.is_empty()) {
+                    (true, false) => format!("Pin {number} [{name}, {etype}, {shape}]"),
+                    (true, true) => format!("Pin {number} [{etype}, {shape}]"),
+                    (false, false) => format!("Hidden pin {number} [{name}, {etype}, {shape}]"),
+                    (false, true) => format!("Hidden pin {number} [{etype}, {shape}]"),
+                };
+
+                index.insert(
+                    pin.uuid,
+                    (
+                        format!("Symbol {reference} {pin_desc}"),
+                        kicad_sch_conn::connection_graph::symbol_pin_position(symbol, pin),
+                    ),
+                );
+            }
+        }
+    }
+
+    index
 }
 
 #[cfg(test)]
@@ -378,7 +590,7 @@ mod tests {
                     affected: vec![AffectedItem {
                         uuid: "u".into(),
                         description: "Label 'x'".into(),
-                        pos: (0.254, 0.254),
+                        pos_iu: (2540, 2540),
                     }],
                 }],
             )],

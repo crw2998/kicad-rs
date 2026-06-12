@@ -1,7 +1,10 @@
-//! `allegro` netlist (`netlist_exporter_allegro.cpp`), matching the **9.0.2**
-//! binary output (which differs from current master: no leading `(NETLIST)`
-//! line, package lines `!{device}!{value};,`, and `$A_PROPERTIES` written with
-//! bare `ROOM` entries).
+//! `allegro` netlist (`netlist_exporter_allegro.cpp`), matching current
+//! **master** output: leading `(NETLIST)` line, section order
+//! `$PACKAGES` → `$A_PROPERTIES` → `$NETS` → `$END`, quoted package lines
+//! `! 'device' ! 'value' ; R1,` and quoted `'ROOM' '/' ; …` properties.
+//! (The installed 9.0.2 binary emits an older flavour — unquoted
+//! `!device!value;,` lines, `$NETS` before `$PACKAGES`, no `$END` — so the
+//! oracle test compares it set-wise; see `tests/oracle.rs`.)
 //!
 //! The per-device `devices/*.txt` files written as a side effect by the C++
 //! exporter are NOT produced here — only the netlist text, which is what is
@@ -21,6 +24,8 @@ struct Comp {
     value: String,
     footprint: String,
     sheet_human: String,
+    /// All field (name, shown-text) pairs for `getGroupField` lookups.
+    fields: Vec<(String, String)>,
 }
 
 /// Serialize the allegro netlist (9.0.2 flavour).
@@ -33,6 +38,7 @@ pub fn write(graph: &ConnectionGraph<'_>, date: &str) -> String {
         .unwrap_or_default();
 
     let mut out = String::new();
+    out.push_str("(NETLIST)\n");
     out.push_str(&format!("(Source: {})\n", source));
     out.push_str(&format!("(Date: {})\n", date));
 
@@ -81,6 +87,7 @@ pub fn write(graph: &ConnectionGraph<'_>, date: &str) -> String {
                 value: symbol_value_raw(symbol),
                 footprint: footprint_raw(symbol),
                 sheet_human: path.path_human_readable(sch, false, false),
+                fields: symbol_fields(symbol),
             });
         }
     }
@@ -89,15 +96,51 @@ pub fn write(graph: &ConnectionGraph<'_>, date: &str) -> String {
     // order, producing device types; then emit sorted by deviceType.
     write_packages(&comps, &mut out);
 
-    // $NETS
-    write_nets(graph, &mut out);
-
-    out.push_str("$PACKAGES\n");
-
     // $A_PROPERTIES
     write_properties(&comps, &mut out);
 
+    // $NETS
+    write_nets(graph, &mut out);
+
+    out.push_str("$END\n");
+
     out
+}
+
+/// All fields (canonical mandatory names + user names) with their text, for
+/// `getGroupField` case-insensitive lookups.
+fn symbol_fields(symbol: &kicad_sch::sch_symbol::SchSymbol) -> Vec<(String, String)> {
+    symbol
+        .fields
+        .iter()
+        .map(|f| {
+            let name = if f.id == FieldT::User {
+                f.name.clone()
+            } else {
+                kicad_sch::template_fieldnames::get_canonical_field_name(f.id)
+            };
+            (name, f.text.text.clone())
+        })
+        .collect()
+}
+
+/// `getGroupField` — first non-empty case-insensitive match across the
+/// group's symbols, sanitized through `formatText`.
+fn get_group_field(group: &[&Comp], field_names: &[&str]) -> String {
+    for comp in group {
+        for want in field_names {
+            if let Some((_, v)) = comp
+                .fields
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(want))
+            {
+                if !v.is_empty() {
+                    return format_text(v);
+                }
+            }
+        }
+    }
+    String::new()
 }
 
 fn symbol_value_raw(symbol: &kicad_sch::sch_symbol::SchSymbol) -> String {
@@ -115,12 +158,11 @@ fn footprint_raw(symbol: &kicad_sch::sch_symbol::SchSymbol) -> String {
 }
 
 fn write_packages(comps: &[Comp], out: &mut String) {
-    // Build groups greedily, faithfully reproducing `toAllegroPackages`,
-    // including its C++ iterator bug: after a match is `erase`d the loop does
-    // `it--` and the `for`'s `++it` then SKIPS the element immediately after
-    // the erased one, so that element is not collected into the current group
-    // (it forms / joins a later group instead).  Mirroring the bug is required
-    // for byte parity with 9.0.2.
+    // Build groups greedily, reproducing master `toAllegroPackages`
+    // (`netlist_exporter_allegro.cpp:300`): a component joins the open group
+    // when its value, footprint and tail-digit-stripped reference all match
+    // the group's first element. (Master's `it = erase(it); it--;` walk
+    // re-examines every element — the 9.0.2 skip-after-erase quirk is gone.)
     let mut remaining: Vec<&Comp> = comps.iter().collect();
     let mut groups: Vec<Vec<&Comp>> = Vec::new();
 
@@ -134,25 +176,10 @@ fn write_packages(comps: &[Comp], out: &mut String) {
                 && remove_tail_digits(&c.reference) == remove_tail_digits(&first.reference)
         };
 
-        // Index-based replication of the iterator walk.  `erase(it); it--;`
-        // followed by the for-loop's `++it` is a net no-op for any element
-        // except `begin()`: there `it--` underflows so the for-loop's `++it`
-        // lands one element PAST the new begin, skipping it this pass.  That
-        // skipped element keeps its own (duplicate device-type) group, which is
-        // then dropped by the device-type map's first-wins insertion.
         let mut i = 0usize;
         while i < remaining.len() {
             if matches(remaining[i]) {
-                let at_begin = i == 0;
                 group.push(remaining.remove(i));
-                if remaining.is_empty() {
-                    break;
-                }
-                if at_begin {
-                    // Skip the element now at index 0.
-                    i = 1;
-                }
-                // else: re-examine index `i` (no advance).
             } else {
                 i += 1;
             }
@@ -160,8 +187,10 @@ fn write_packages(comps: &[Comp], out: &mut String) {
         groups.push(group);
     }
 
-    // Map deviceType -> (value, sorted refs); std::map ordering by deviceType.
-    let mut by_device: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+    // Map deviceType -> (value, tolerance, sorted refs); std::map ordering by
+    // deviceType (first-wins on duplicate keys).
+    type PackageEntry = (String, String, Vec<String>);
+    let mut by_device: BTreeMap<String, PackageEntry> = BTreeMap::new();
 
     for group in &groups {
         let first = group[0];
@@ -171,17 +200,35 @@ fn write_packages(comps: &[Comp], out: &mut String) {
         }
         let device_type = format_device(&device_type);
 
+        // getGroupField( { "Spice_Model", "VALUE" } ) / ( { "TOLERANCE", "TOL" } ).
+        let value = get_group_field(group, &["Spice_Model", "VALUE"]);
+        let tol = get_group_field(group, &["TOLERANCE", "TOL"]);
+
         let mut refs: Vec<String> = group.iter().map(|c| c.reference.clone()).collect();
         refs.sort_by(compare_symbol_ref);
 
         by_device
             .entry(device_type)
-            .or_insert_with(|| (first.value.clone(), refs));
+            .or_insert_with(|| (value, tol, refs));
     }
 
-    for (device_type, (value, refs)) in &by_device {
-        // 9.0.2: `!{deviceType}!{formatText(value)};,` then tab-indented refs.
-        out.push_str(&format!("!{}!{};,", device_type, format_text(value)));
+    out.push_str("$PACKAGES\n");
+
+    for (device_type, (value, tolerance, refs)) in &by_device {
+        // Strip quotes formatText may have added (the print supplies them).
+        let mut value = value.clone();
+        if value.starts_with('\'') && value.ends_with('\'') && value.len() >= 2 {
+            value = value[1..value.len() - 1].to_owned();
+        }
+
+        if value.is_empty() && tolerance.is_empty() {
+            out.push_str(&format!("! '{device_type}' ; "));
+        } else if tolerance.is_empty() {
+            out.push_str(&format!("! '{device_type}' ! '{value}' ; "));
+        } else {
+            out.push_str(&format!("! '{device_type}' ! '{value}' ! {tolerance} ; "));
+        }
+
         push_joined_refs(out, refs);
     }
 }
@@ -237,7 +284,7 @@ fn write_nets(graph: &ConnectionGraph<'_>, out: &mut String) {
         nodes.dedup_by(|a, b| a.reference == b.reference && a.pin == b.pin);
 
         let name = format_text(&raw_name).to_uppercase();
-        out.push_str(&format!("{};,", name));
+        out.push_str(&format!("{name}; "));
         let conns: Vec<String> = nodes
             .iter()
             .map(|n| format!("{}.{}", n.reference, n.pin))
@@ -280,21 +327,24 @@ fn write_properties(comps: &[Comp], out: &mut String) {
 
     for (room, mut refs) in by_room {
         refs.sort_by(compare_symbol_ref);
-        // 9.0.2: `ROOM {formatText(room)};,` then tab-indented refs.
-        out.push_str(&format!("ROOM {};,", format_text(&room)));
+        // Master: `'ROOM' '{room}' ; ` then the joined refs.
+        let mut room_text = format_text(&room);
+        if room_text.starts_with('\'') && room_text.ends_with('\'') && room_text.len() >= 2 {
+            room_text = room_text[1..room_text.len() - 1].to_owned();
+        }
+        out.push_str(&format!("'ROOM' '{room_text}' ; "));
         push_joined_refs(out, &refs);
     }
 }
 
-/// The refs block: each ref on its own tab-indented line, comma-separated,
-/// terminated by a newline (`;,\n` + `fmt::join(refs, ",\n\t")` with a leading
-/// `\t` from the `;,\n\t` the C++ prints).
+/// `fmt::join( refs, ",\n\t" )`: the first entry continues the current line,
+/// later entries are comma-separated on tab-indented lines; terminated by a
+/// newline.
 fn push_joined_refs(out: &mut String, refs: &[String]) {
     for (i, r) in refs.iter().enumerate() {
         if i > 0 {
-            out.push(',');
+            out.push_str(",\n\t");
         }
-        out.push_str("\n\t");
         out.push_str(r);
     }
     out.push('\n');

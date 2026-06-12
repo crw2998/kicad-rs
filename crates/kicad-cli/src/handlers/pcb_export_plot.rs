@@ -1,7 +1,7 @@
-//! `pcb export {svg,pdf,dxf,ps}` — port of the
-//! `command_pcb_export_{svg,pdf,dxf,ps}.cpp` option translation + the matching
-//! `PCBNEW_JOBS_HANDLER::JobExport{Svg,Pdf,Dxf,Ps}` plot calls. Wired to
-//! `kicad-pcb-plot` (`PcbPlotter::plot`).
+//! `pcb export {svg,pdf,dxf,ps,png}` — port of the
+//! `command_pcb_export_{svg,pdf,dxf,ps,png}.cpp` option translation + the
+//! matching `PCBNEW_JOBS_HANDLER::JobExport{Svg,Pdf,Dxf,Ps,Png}` plot calls.
+//! Wired to `kicad-pcb-plot` (`PcbPlotter::plot`).
 //!
 //! Per the `kicad-pcb-plot` COVERAGE: SVG is structural-parity, PDF is
 //! path-geometry parity, DXF diverges at the file level (master skeleton), PS
@@ -25,6 +25,7 @@ pub enum Kind {
     Pdf,
     Dxf,
     Ps,
+    Png,
 }
 
 impl Kind {
@@ -34,6 +35,7 @@ impl Kind {
             Kind::Pdf => PlotFormat::Pdf,
             Kind::Dxf => PlotFormat::Dxf,
             Kind::Ps => PlotFormat::Post,
+            Kind::Png => PlotFormat::Png,
         }
     }
 
@@ -43,6 +45,7 @@ impl Kind {
             Kind::Pdf => "pdf",
             Kind::Dxf => "dxf",
             Kind::Ps => "ps",
+            Kind::Png => "png",
         }
     }
 }
@@ -71,6 +74,32 @@ pub fn run(args: &ParsedArgs, kind: Kind) -> Output {
     opts.subtract_mask_from_silk = args.flag("--subtract-soldermask");
     opts.use_aux_origin = args.flag("--use-drill-origin");
     opts.svg_fit_page_to_board = args.flag("--fit-page-to-board");
+
+    // command_pcb_export_png.cpp: --dpi (clamped 72..2400 with an exact
+    // stderr message) and --no-antialias.
+    if matches!(kind, Kind::Png) {
+        let dpi: i32 = args.get_or_default("--dpi", "300").parse().unwrap_or(300);
+
+        if !(kicad_plot::png_plotter::MIN_PNG_DPI..=kicad_plot::png_plotter::MAX_PNG_DPI)
+            .contains(&dpi)
+        {
+            return Output::code(exit_codes::ERR_ARGS).err(format!(
+                "DPI must be between {} and {}\n",
+                kicad_plot::png_plotter::MIN_PNG_DPI,
+                kicad_plot::png_plotter::MAX_PNG_DPI
+            ));
+        }
+
+        opts.png_dpi = dpi;
+        opts.png_antialias = !args.flag("--no-antialias");
+    }
+
+    // command_pcb_export_svg.cpp ARG_PAGE_SIZE ("legacy compat"): only
+    // mode 2 has a lasting effect (m_plotDrawingSheet set by it is
+    // overwritten by the --exclude-drawing-sheet translation below it).
+    if matches!(kind, Kind::Svg) && args.get_or_default("--page-size-mode", "0") == "2" {
+        opts.svg_fit_page_to_board = true;
+    }
 
     // --drill-shape-option: 0=none, 1=small, 2=full (default 2).
     let drill_shape: i32 = args.get_or_default("--drill-shape-opt", "2").parse().unwrap_or(2);
@@ -109,9 +138,19 @@ pub fn run(args: &ParsedArgs, kind: Kind) -> Output {
         seq
     };
 
-    // Output mode: single file vs multi (per-layer files).
-    let single = args.flag("--mode-single")
-        || (!args.flag("--mode-multi") && !args.flag("--mode-separate") && !args.flag("--mode-multipage"));
+    // PCBNEW_JOBS_HANDLER::JobExportPng: at least one layer is required
+    // (the PNG job never falls back to all enabled layers).
+    if matches!(kind, Kind::Png) && (layers_arg.is_empty() || layers.is_empty()) {
+        return Output::code(exit_codes::ERR_ARGS)
+            .out(diagnostics)
+            .err("At least one layer must be specified\n");
+    }
+
+    // Output mode: single file vs multi (per-layer files). PNG is always
+    // one file per layer (JOB_EXPORT_PCB_PNG has no gen mode).
+    let single = !matches!(kind, Kind::Png)
+        && (args.flag("--mode-single")
+            || (!args.flag("--mode-multi") && !args.flag("--mode-separate") && !args.flag("--mode-multipage")));
 
     let configured = args.get_or_default("--output", "");
     let output_path = if !configured.is_empty() {

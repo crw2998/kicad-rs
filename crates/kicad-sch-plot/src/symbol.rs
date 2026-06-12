@@ -128,7 +128,7 @@ fn plot_dnp(
 /// `with_pins`, the pin endpoints) mapped through the symbol transform +
 /// offset.  Text drawings are excluded (matching `GetBodyBoundingBox`, which
 /// excludes fields).  Returns `(x0, y0, x1, y1)` or `None` if empty.
-fn body_bounding_box(
+pub fn body_bounding_box(
     part: &LibSymbol,
     unit: i32,
     body_style: i32,

@@ -1,5 +1,6 @@
 //! Command handlers (the `doPerform` bodies of the C++ `CLI::*_COMMAND`s).
 
+pub mod fp_export_svg;
 pub mod fp_upgrade;
 pub mod pcb_drc;
 pub mod pcb_export;
@@ -7,10 +8,13 @@ pub mod pcb_export_drill;
 pub mod pcb_export_gerber;
 pub mod pcb_export_pos;
 pub mod pcb_export_plot;
+pub mod pcb_import;
 pub mod sch_export_plot;
 pub mod sch_erc;
+pub mod sch_export_bom;
 pub mod sch_export_netlist;
 pub mod sch_export_pythonbom;
+pub mod sym_export_svg;
 pub mod sym_upgrade;
 pub mod util;
 pub mod version;

@@ -73,13 +73,30 @@ pub fn run(args: &ParsedArgs) -> Output {
     // Load default severities + the project (.kicad_pro) `erc` overrides
     // (rule_severities + pin_map), mirroring SCHEMATIC::ErcSettings().
     let (settings, _exclusions) = load_settings_for_schematic(Path::new(input));
-    let violations = run_erc(&graph, &settings, false);
+    let mut violations = run_erc(&graph, &settings, false);
+
+    // TestLibSymbolIssues (library-presence subset) — the settings dir is
+    // <major.minor> under KICAD_CONFIG_HOME.
+    let settings_version = {
+        let mut it = crate::handlers::version::MAJOR_MINOR_PATCH.split('.');
+        match (it.next(), it.next()) {
+            (Some(maj), Some(min)) => format!("{maj}.{min}"),
+            _ => String::new(),
+        }
+    };
+    violations.extend(kicad_erc::lib_symbol_issues::test_lib_symbol_issues(
+        &graph,
+        &settings,
+        &settings_version,
+    ));
 
     let date = iso8601_now();
+    // WriteJsonReport: source = wxFileName( sch->GetFileName() ).GetFullName()
+    // (file name with extension, no directory).
     let source = Path::new(input)
-        .canonicalize()
+        .file_name()
         .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| input.to_string());
+        .unwrap_or_else(|| input.to_string());
 
     let report = build_report(
         &graph,

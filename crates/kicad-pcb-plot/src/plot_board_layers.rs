@@ -1079,7 +1079,7 @@ pub fn plot_layer_outlines(
                 if via_layer_set(board, via).test(layer) {
                     itemplotter.plotter.circle(
                         via.track.start,
-                        via_drill_value(via),
+                        via_drill_value(board, via),
                         FillType::NoFill,
                         kicad_plot::types::USE_DEFAULT_LINE_WIDTH,
                     );
@@ -1312,6 +1312,26 @@ pub fn start_plot_board(
         PcbPlotFormat::Pdf => AnyPlotter::Pdf(PdfPlotter::new()),
         PcbPlotFormat::Gerber => AnyPlotter::Gerber(GerberPlotter::new()),
         PcbPlotFormat::Svg => AnyPlotter::Svg(SvgPlotter::new()),
+        PcbPlotFormat::Png => {
+            // `StartPlotBoard` PNG branch (`plot_board_layers.cpp:1346`):
+            // pixel size from the page size at the requested DPI.
+            const IU_PER_MILS: f64 = 25400.0;
+            let mut p = kicad_plot::PngPlotter::new();
+            let page_info = &board.page_settings;
+            let size_iu = Vector2I::new(
+                page_info.get_width_iu(IU_PER_MILS),
+                page_info.get_height_iu(IU_PER_MILS),
+            );
+            let dpi = plot_opts.png_dpi;
+            let iu_per_inch = IU_PER_MILS * 1000.0;
+            p.set_pixel_size(
+                kiround(size_iu.x as f64 * dpi as f64 / iu_per_inch),
+                kiround(size_iu.y as f64 * dpi as f64 / iu_per_inch),
+            );
+            p.set_resolution(dpi);
+            p.set_antialias(plot_opts.png_antialias);
+            AnyPlotter::Png(p)
+        }
         _ => return None,
     };
 

@@ -59,12 +59,15 @@ fn route(root: &argparse::Parser, path: &str, args: &ParsedArgs) -> Output {
         "kicad-cli version" => handlers::version::run(args, false),
         "kicad-cli sym upgrade" => handlers::sym_upgrade::run(args),
         "kicad-cli fp upgrade" => handlers::fp_upgrade::run(args),
+        "kicad-cli sym export svg" => handlers::sym_export_svg::run(args),
+        "kicad-cli fp export svg" => handlers::fp_export_svg::run(args),
         "kicad-cli jobset run" => jobs::run_command::run(args),
 
         // Checks / exports wired to the engine crates.
         "kicad-cli pcb drc" => handlers::pcb_drc::run(args),
         "kicad-cli sch erc" => handlers::sch_erc::run(args),
         "kicad-cli sch export netlist" => handlers::sch_export_netlist::run(args),
+        "kicad-cli sch export bom" => handlers::sch_export_bom::run(args),
         "kicad-cli sch export python-bom" => handlers::sch_export_pythonbom::run(args),
 
         // PCB fab / plot exports.
@@ -76,12 +79,15 @@ fn route(root: &argparse::Parser, path: &str, args: &ParsedArgs) -> Output {
         "kicad-cli pcb export pdf" => pcb_export_plot::run(args, pcb_export_plot::Kind::Pdf),
         "kicad-cli pcb export dxf" => pcb_export_plot::run(args, pcb_export_plot::Kind::Dxf),
         "kicad-cli pcb export ps" => pcb_export_plot::run(args, pcb_export_plot::Kind::Ps),
+        "kicad-cli pcb export png" => pcb_export_plot::run(args, pcb_export_plot::Kind::Png),
+        "kicad-cli pcb import" => handlers::pcb_import::run(args),
 
         // Schematic plot exports.
         "kicad-cli sch export pdf" => sch_export_plot::run(args, sch_export_plot::Kind::Pdf),
         "kicad-cli sch export svg" => sch_export_plot::run(args, sch_export_plot::Kind::Svg),
         "kicad-cli sch export ps" => sch_export_plot::run(args, sch_export_plot::Kind::Ps),
         "kicad-cli sch export dxf" => sch_export_plot::run(args, sch_export_plot::Kind::Dxf),
+        "kicad-cli sch export png" => sch_export_plot::run(args, sch_export_plot::Kind::Png),
 
         // Container commands invoked without a subcommand: COMMAND::doPerform
         // prints help and returns OK (e.g. `kicad-cli sym`).

@@ -505,18 +505,45 @@ pub fn via_solder_mask_expansion(board: &Board) -> i32 {
 }
 
 /// `PCB_VIA::GetDrillValue` (`pcb_track.cpp:694`); the netclass fallback
-/// uses the stock NETCLASS defaults (0.3 mm via / 0.1 mm microvia) because
-/// netclasses live in the project file.
-pub fn via_drill_value(via: &PcbVia) -> i32 {
+/// resolves the via's effective netclass from the board's legacy netclass
+/// tables (pre-v6 boards store netclasses + `add_net` membership in the board
+/// file; modern boards always write an explicit `(drill …)`, so for them the
+/// fallback never fires). Project-file netclasses are out of scope, so an
+/// unresolved class falls back to the stock NETCLASS defaults (0.3 mm via /
+/// 0.1 mm microvia).
+pub fn via_drill_value(board: &Board, via: &PcbVia) -> i32 {
     if via.padstack.drill.size.x > 0 {
         return via.padstack.drill.size.x;
     }
 
-    if via.via_type == ViaType::Microvia {
-        DEFAULT_UVIA_DRILL_IU
-    } else {
-        DEFAULT_VIA_DRILL_IU
+    let micro = via.via_type == ViaType::Microvia;
+    let builtin = if micro { DEFAULT_UVIA_DRILL_IU } else { DEFAULT_VIA_DRILL_IU };
+
+    // Effective netclass: the legacy `add_net` membership for the via's net
+    // name, else the legacy Default class, else the built-in defaults.
+    let bds = &board.design_settings;
+    let net_name = board
+        .net_info
+        .net_by_code(via.track.connected.net_code)
+        .map(|n| n.net_name.as_str());
+
+    let class_drill = |nc: &kicad_pcb::board_design_settings::LegacyNetclass| {
+        if micro { nc.uvia_drill } else { nc.via_drill }
+    };
+
+    if let Some(name) = net_name {
+        if let Some((_, class_name)) =
+            bds.legacy_netclass_patterns.iter().find(|(net, _)| net == name)
+        {
+            if let Some(nc) = bds.legacy_netclasses.iter().find(|nc| &nc.name == class_name) {
+                if let Some(drill) = class_drill(nc) {
+                    return drill;
+                }
+            }
+        }
     }
+
+    class_drill(&bds.legacy_default_netclass).unwrap_or(builtin)
 }
 
 // ---------------------------------------------------------------------------

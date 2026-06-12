@@ -24,6 +24,7 @@ pub mod gerber_plotter;
 pub mod page_info;
 pub mod pdf_plotter;
 pub mod plotter;
+pub mod png_plotter;
 pub mod ps_plotter;
 pub mod pslike;
 pub mod svg_plotter;
@@ -38,6 +39,7 @@ pub use gerber_plotter::{Aperture, ApertureType, GerberPlotter};
 pub use page_info::{PageInfo, PageSizeType};
 pub use pdf_plotter::PdfPlotter;
 pub use plotter::{Plotter, PlotterState};
+pub use png_plotter::{PngPlotter, DEFAULT_PNG_DPI, MAX_PNG_DPI, MIN_PNG_DPI};
 pub use ps_plotter::PsPlotter;
 pub use svg_plotter::SvgPlotter;
 pub use types::{

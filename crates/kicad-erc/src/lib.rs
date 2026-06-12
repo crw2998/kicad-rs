@@ -13,6 +13,7 @@ pub mod erc;
 pub mod erc_item;
 pub mod erc_report;
 pub mod erc_settings;
+pub mod lib_symbol_issues;
 
 pub use erc::{ErcRunner, Violation};
 pub use erc_report::ErcReport;

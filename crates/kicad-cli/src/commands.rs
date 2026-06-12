@@ -389,10 +389,11 @@ fn build_pcb_export() -> Parser {
     pos.add_optional(opt_variants());
     p.add_subparser(pos);
 
-    // svg / pdf / dxf / ps (plot)
+    // svg / pdf / dxf / ps / png (plot)
     for (name, desc) in [
         ("dxf", "Generate a DXF from a list of layers"),
         ("pdf", "Generate PDF from a list of layers"),
+        ("png", "Generate PNG images of a given layer list"),
         ("ps", "Generate Postscript outputs of a given layer list"),
         ("svg", "Generate SVG outputs of a given layer list"),
     ] {
@@ -456,8 +457,29 @@ fn add_plot_args(c: &mut Parser, name: &str) {
         c.add_optional(flag(vec!["--mode-multi"], "Generates one file per layer as a prefixed within a output directory."));
     }
     if name == "svg" {
+        // command_pcb_export_svg.cpp ARG_PAGE_SIZE ("legacy compat" mode arg).
+        c.add_optional(Arg {
+            names: vec!["--page-size-mode".into()],
+            metavar: Some("MODE".into()),
+            help: "Set page sizing mode (0 = page with frame and title block, 1 = \
+current page size, 2 = board area only)"
+                .into(),
+            nargs: NArgs::ZeroOrOne,
+            default: DefaultRepr::Str("0".into()),
+            repeatable: false,
+        });
         c.add_optional(flag(vec!["--fit-page-to-board"], "Fit the page to the board"));
         c.add_optional(flag(vec!["--exclude-drawing-sheet"], "No drawing sheet"));
+    }
+    if name == "png" {
+        // command_pcb_export_png.cpp ARG_DPI / ARG_NO_ANTIALIAS.
+        c.add_optional(opt_str(
+            vec!["--dpi"],
+            Some("DPI"),
+            "Resolution in dots per inch (default 300)",
+            "300",
+        ));
+        c.add_optional(flag(vec!["--no-antialias"], "Disable anti-aliasing"));
     }
     if name == "dxf" {
         c.add_optional(flag(vec!["--uc", "--use-contours"], "Plot graphic items using their contours"));
@@ -466,11 +488,39 @@ fn add_plot_args(c: &mut Parser, name: &str) {
     }
 }
 
+fn build_pcb_import() -> Parser {
+    // command_pcb_import.cpp
+    let mut p = Parser::new("import");
+    p.description = "Import a non-KiCad PCB file to KiCad format".into();
+    p.add_positional(pos_input_file());
+    p.add_optional(opt_output_file());
+    p.add_optional(opt_str(
+        vec!["--format"],
+        Some("FORMAT"),
+        "Input format hint: auto, pads, altium, eagle, cadstar, fabmaster, pcad, solidworks (default: auto)",
+        "auto",
+    ));
+    p.add_optional(opt_str(
+        vec!["--report-format"],
+        Some("FORMAT"),
+        "Import report format: none, json, text (default: none)",
+        "none",
+    ));
+    p.add_optional(opt_str(
+        vec!["--report-file"],
+        Some("FILE"),
+        "File path for import report (default: stdout)",
+        "",
+    ));
+    p
+}
+
 fn build_pcb() -> Parser {
     let mut p = Parser::new("pcb");
     p.description = "PCB".into();
     p.add_subparser(build_pcb_drc());
     p.add_subparser(build_pcb_export());
+    p.add_subparser(build_pcb_import());
     let mut render = Parser::new("render");
     render.description = "Renders the PCB in 3D view to PNG or JPEG image".into();
     render.add_positional(pos_input_file());
@@ -572,6 +622,7 @@ fn build_sch_export_bom() -> Parser {
     p.description = "Generate a Bill of Materials (BOM)".into();
     p.add_positional(pos_input_file());
     p.add_optional(opt_output_file());
+    p.add_optional(opt_variants());
     p.add_optional(opt_str(vec!["--preset"], Some("PRESET"), "Use a named BOM preset setting from the schematic, e.g. \"Grouped By Value\"", ""));
     p.add_optional(opt_str(vec!["--format-preset"], Some("FMT_PRESET"), "Use a named BOM format preset setting from the schematic, e.g. CSV.", ""));
     p.add_optional(opt_str(vec!["--fields"], Some("FIELDS"), "An ordered list of fields to export. See documentation for special substitutions.", "Reference,Value,Footprint,QUANTITY,DNP"));
@@ -607,8 +658,21 @@ fn add_sch_plot_args(c: &mut Parser, name: &str) {
         c.add_optional(flag(vec!["--exclude-pdf-hierarchical-links"], "Do not generate hierarchical links in PDF"));
         c.add_optional(flag(vec!["--exclude-pdf-metadata"], "Do not generate PDF metadata from AUTHOR and SUBJECT variables"));
     }
-    if name == "svg" || name == "ps" || name == "dxf" {
+    // master: PDF | POST | SVG | PNG get -n/--no-background-color
+    // (command_sch_export_plot.cpp:103). DXF does not, but the pre-existing
+    // registration kept it there; retain for compatibility.
+    if name == "svg" || name == "ps" || name == "dxf" || name == "pdf" || name == "png" {
         c.add_optional(flag(vec!["-n", "--no-background-color"], "Avoid setting a background color (regardless of theme)"));
+    }
+    if name == "png" {
+        // command_sch_export_plot.cpp ARG_DPI / ARG_NO_ANTIALIAS.
+        c.add_optional(opt_str(
+            vec!["--dpi"],
+            Some("DPI"),
+            "Resolution in dots per inch (default 300)",
+            "300",
+        ));
+        c.add_optional(flag(vec!["--no-antialias"], "Disable anti-aliasing"));
     }
 }
 
@@ -621,6 +685,7 @@ fn build_sch_export() -> Parser {
     for (name, desc) in [
         ("dxf", "Export DXF"),
         ("pdf", "Export PDF"),
+        ("png", "Export PNG"),
         ("ps", "Export PS"),
         ("svg", "Export SVG"),
     ] {

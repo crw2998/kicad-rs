@@ -11,10 +11,11 @@ use kicad_math::{Box2I, EdaAngle, ShapeLineChain, ShapePolySet, Vector2D, Vector
 use kicad_plot::gbr_metadata::GbrMetadata;
 use kicad_plot::types::{Color4D, FillType, LineStyle, PlotData, PlotFormat, PlotTextMode};
 use kicad_plot::{
-    DxfPlotter, GerberPlotter, PdfPlotter, Plotter, PlotterState, PsPlotter, SvgPlotter,
+    DxfPlotter, GerberPlotter, PdfPlotter, PngPlotter, Plotter, PlotterState, PsPlotter,
+    SvgPlotter,
 };
 
-/// One of the five plot backends.
+/// One of the six plot backends.
 #[allow(clippy::large_enum_variant)]
 pub enum AnyPlotter {
     Gerber(GerberPlotter),
@@ -22,6 +23,7 @@ pub enum AnyPlotter {
     Ps(PsPlotter),
     Pdf(PdfPlotter),
     Dxf(DxfPlotter),
+    Png(PngPlotter),
 }
 
 macro_rules! delegate {
@@ -32,6 +34,7 @@ macro_rules! delegate {
             AnyPlotter::Ps($p) => $e,
             AnyPlotter::Pdf($p) => $e,
             AnyPlotter::Dxf($p) => $e,
+            AnyPlotter::Png($p) => $e,
         }
     };
 }
@@ -49,6 +52,7 @@ impl AnyPlotter {
             AnyPlotter::Ps(p) => p.into_output(),
             AnyPlotter::Pdf(p) => p.into_output(),
             AnyPlotter::Dxf(p) => p.into_output(),
+            AnyPlotter::Png(p) => p.into_output(),
         }
     }
 

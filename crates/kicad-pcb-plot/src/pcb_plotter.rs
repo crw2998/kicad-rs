@@ -381,6 +381,7 @@ fn map_format(format: PcbPlotFormat) -> PlotFormat {
         PcbPlotFormat::Dxf => PlotFormat::Dxf,
         PcbPlotFormat::Hpgl => PlotFormat::Hpgl,
         PcbPlotFormat::Pdf => PlotFormat::Pdf,
+        PcbPlotFormat::Png => PlotFormat::Png,
         _ => PlotFormat::Png,
     }
 }

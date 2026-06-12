@@ -91,6 +91,7 @@ impl SchPlotter {
             PlotFormat::Svg => self.create_per_sheet(opts, PlotFormat::Svg),
             PlotFormat::Post => self.create_per_sheet(opts, PlotFormat::Post),
             PlotFormat::Dxf => self.create_per_sheet(opts, PlotFormat::Dxf),
+            PlotFormat::Png => self.create_per_sheet(opts, PlotFormat::Png),
             PlotFormat::Pdf => self.create_pdf(opts),
             other => Err(SchPlotError::Unsupported(other)),
         }
@@ -217,6 +218,27 @@ impl SchPlotter {
             PlotFormat::Dxf => {
                 let mut p = DxfPlotter::new();
                 p.state_mut().creator = "Eeschema-DXF".to_owned();
+                self.run_one_sheet(&mut p, screen_idx, path, opts);
+                p.into_output()
+            }
+            PlotFormat::Png => {
+                // `SCH_PLOTTER::plotOneSheetPNG` (`sch_plotter.cpp:760`):
+                // pixel size from the plot page at the clamped DPI.
+                let mut p = kicad_plot::PngPlotter::new();
+                p.state_mut().creator = "Eeschema-PNG".to_owned();
+
+                let screen = &self.schematic.screens[screen_idx];
+                let plot_page = self.plot_page(&screen.file.paper, opts.page_size_select);
+                let dpi = opts
+                    .png_dpi
+                    .clamp(kicad_plot::png_plotter::MIN_PNG_DPI, kicad_plot::png_plotter::MAX_PNG_DPI);
+                let pixel_w =
+                    kicad_core::kiround(plot_page.get_width_mils() * dpi as f64 / 1000.0);
+                let pixel_h =
+                    kicad_core::kiround(plot_page.get_height_mils() * dpi as f64 / 1000.0);
+                p.set_pixel_size(pixel_w, pixel_h);
+                p.set_resolution(dpi);
+                p.set_antialias(opts.png_antialias);
                 self.run_one_sheet(&mut p, screen_idx, path, opts);
                 p.into_output()
             }

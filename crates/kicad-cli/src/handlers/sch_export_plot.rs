@@ -3,8 +3,8 @@
 //! (`SchPlotter::load` / `plot`, `SchPlotOpts` ≅ `SCH_PLOT_OPTS`).
 //!
 //! `--pages`, `--exclude-drawing-sheet`, `--no-background-color`,
-//! `-b/--black-and-white`, `-t/--theme` are translated 1:1. PNG / HPGL are not
-//! routed here (HPGL is rejected by the CLI; PNG backend not wired).
+//! `-b/--black-and-white`, `-t/--theme`, `--dpi`/`--no-antialias` (PNG) are
+//! translated 1:1. HPGL is not routed here (rejected by the CLI).
 
 use std::path::Path;
 
@@ -21,6 +21,7 @@ pub enum Kind {
     Svg,
     Ps,
     Dxf,
+    Png,
 }
 
 impl Kind {
@@ -30,6 +31,7 @@ impl Kind {
             Kind::Svg => PlotFormat::Svg,
             Kind::Ps => PlotFormat::Post,
             Kind::Dxf => PlotFormat::Dxf,
+            Kind::Png => PlotFormat::Png,
         }
     }
 }
@@ -49,6 +51,26 @@ pub fn run(args: &ParsedArgs, kind: Kind) -> Output {
     };
 
     let mut opts = SchPlotOpts::default();
+
+    // command_sch_export_plot.cpp PNG branch: --dpi range validation with the
+    // exact stderr message, then --no-antialias.
+    if matches!(kind, Kind::Png) {
+        let dpi: i32 = args.get_or_default("--dpi", "300").parse().unwrap_or(300);
+
+        if !(kicad_plot::png_plotter::MIN_PNG_DPI..=kicad_plot::png_plotter::MAX_PNG_DPI)
+            .contains(&dpi)
+        {
+            return Output::code(exit_codes::ERR_ARGS).err(format!(
+                "DPI must be between {} and {}\n",
+                kicad_plot::png_plotter::MIN_PNG_DPI,
+                kicad_plot::png_plotter::MAX_PNG_DPI
+            ));
+        }
+
+        opts.png_dpi = dpi;
+        opts.png_antialias = !args.flag("--no-antialias");
+    }
+
     opts.plot_drawing_sheet = !args.flag("--exclude-drawing-sheet");
     opts.black_and_white = args.flag("-b") || args.flag("--black-and-white");
     opts.use_background_color = !args.flag("--no-background-color");
@@ -80,6 +102,10 @@ pub fn run(args: &ParsedArgs, kind: Kind) -> Output {
         Err(_) => return Output::code(exit_codes::ERR_UNKNOWN),
     };
 
+    // SCH_PLOTTER per-file reporter line + the "Done." tail
+    // (sch_plotter.cpp:565 / :729).
+    let mut stdout = String::new();
+
     for out in &outputs {
         if let Some(parent) = out.path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -87,9 +113,12 @@ pub fn run(args: &ParsedArgs, kind: Kind) -> Output {
             }
         }
         if std::fs::write(&out.path, &out.bytes).is_err() {
-            return Output::code(exit_codes::ERR_INVALID_OUTPUT_CONFLICT);
+            return Output::code(exit_codes::ERR_INVALID_OUTPUT_CONFLICT).out(stdout);
         }
+        stdout.push_str(&format!("Plotted to '{}'.\n", out.path.display()));
     }
 
-    Output::code(exit_codes::OK)
+    stdout.push_str("Done.\n");
+
+    Output::code(exit_codes::OK).out(stdout)
 }

@@ -1516,7 +1516,7 @@ impl<'a> BrdItemsPlotter<'a> {
                 self.plot_one_drill_mark(
                     PadDrillShape::Circle,
                     via.track.start,
-                    Vector2I::new(via_drill_value(via), 0),
+                    Vector2I::new(via_drill_value(self.board, via), 0),
                     Vector2I::new(via.padstack.size(ALL_LAYERS).x, 0),
                     ANGLE_0,
                     small_drill,

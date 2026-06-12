@@ -17,6 +17,7 @@ path = "src/lib.rs"
 kicad-sch = { workspace = true }
 kicad-pcb = { workspace = true }
 kicad-pcb-plot = { workspace = true }
+kicad-pads = { workspace = true }
 kicad-fab = { workspace = true }
 kicad-sch-plot = { workspace = true }
 kicad-math = { workspace = true }
@@ -29,6 +30,7 @@ kicad-drc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
+natord = { workspace = true }
 thiserror = { workspace = true }
 # Crate-local dep (not in workspace map): used by the jobset archive output
 # handler to pack a destination's temp dir into a .zip, mirroring
