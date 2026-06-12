@@ -20,7 +20,7 @@ use crate::types::{
     BBoxMode, BoundingBox, DocInfo, DocType, DrcReport, ErcReport, FabOutput, ItemRef, ItemType,
     NetInfo, NetlistFormat, OutputFile, PlotFormat, PointNm, SchPlotFormat,
 };
-use crate::vfs::VfsHandle;
+use crate::vfs::SessionVfs;
 use crate::{board_api, engines, sch_api};
 
 /// Translate `ApiResult<T>` to the wasm-bindgen boundary type.
@@ -33,19 +33,21 @@ fn out<T>(r: Result<T, ApiError>) -> Result<T, JsValue> {
 #[wasm_bindgen]
 pub struct Session {
     registry: Registry,
-    vfs: VfsHandle,
+    vfs: SessionVfs,
 }
 
 #[wasm_bindgen]
 impl Session {
-    /// Construct a session backed by an in-memory VFS.
+    /// Construct a session backed by an in-memory VFS (the default).
     ///
-    /// NOTE (agent 4): when `kicad-vfs` lands, add a constructor that accepts a
-    /// real VFS handle from JS (e.g. an OPFS-backed one). The in-memory backend
-    /// keeps the worker functional for string-in/bytes-out flows and tests.
+    /// The OPFS/IndexedDB-backed sessions are wired by the worker through the
+    /// free-function seam (`vfs_mount_opfs` / `vfs_mount_memory`, see
+    /// `web/src/worker.ts`), which installs a process-global VFS the dispatch
+    /// layer hands to `Session`. This in-memory constructor keeps the worker
+    /// functional for string-in/bytes-out flows and is the native test backend.
     #[wasm_bindgen(constructor)]
     pub fn new() -> Session {
-        Session { registry: Registry::new(), vfs: VfsHandle::in_memory() }
+        Session { registry: Registry::new(), vfs: SessionVfs::in_memory() }
     }
 
     /// Stage a file into the session VFS (helper for the in-memory backend so
@@ -76,7 +78,8 @@ impl Session {
         out(board_api::parse_board_string(&self.registry, text, name))
     }
 
-    /// `OpenDocument(DOCTYPE_SCHEMATIC)` (blocked on A4; see `sch_api`).
+    /// `OpenDocument(DOCTYPE_SCHEMATIC)`: load a (possibly hierarchical)
+    /// schematic via the VFS-injectable loader (`Schematic::load_with`).
     #[wasm_bindgen(js_name = openSchematic)]
     pub fn open_schematic(&self, root_path: &str) -> Result<DocHandle, JsValue> {
         out(sch_api::open_schematic(&self.registry, &self.vfs, root_path))
@@ -95,7 +98,8 @@ impl Session {
         out(board_api::save_board(&self.registry, &self.vfs, handle, path.as_deref()))
     }
 
-    /// `SaveDocumentToString` (schematic root file; blocked on A4).
+    /// `SaveDocumentToString` (schematic root file; whole-hierarchy save is
+    /// deferred for v1).
     #[wasm_bindgen(js_name = schematicToString)]
     pub fn schematic_to_string(&self, handle: DocHandle) -> Result<String, JsValue> {
         out(sch_api::schematic_to_string(&self.registry, handle))
@@ -206,10 +210,11 @@ impl Session {
         ))
     }
 
-    /// Run ERC (blocked on A4).
+    /// Run ERC. `projectPath` is the optional `.kicad_pro` VFS companion (its
+    /// `erc` block tunes severities).
     #[wasm_bindgen(js_name = runErc)]
-    pub fn run_erc(&self, handle: DocHandle) -> Result<ErcReport, JsValue> {
-        out(engines::run_erc(&self.registry, handle))
+    pub fn run_erc(&self, handle: DocHandle, project_path: Option<String>) -> Result<ErcReport, JsValue> {
+        out(engines::run_erc(&self.registry, &self.vfs, handle, project_path.as_deref()))
     }
 
     /// `RefillZones`.
@@ -229,10 +234,10 @@ impl Session {
         out(engines::plot_board(&self.registry, handle, format, layers.as_deref()))
     }
 
-    /// Plot the schematic to bytes (blocked on A4).
+    /// Plot the schematic to bytes.
     #[wasm_bindgen(js_name = plotSchematic)]
     pub fn plot_schematic(&self, handle: DocHandle, format: SchPlotFormat) -> Result<Vec<OutputFile>, JsValue> {
-        out(engines::plot_schematic(&self.registry, handle, format))
+        out(engines::plot_schematic(&self.registry, &self.vfs, handle, format))
     }
 
     /// Produce a fabrication output to bytes.
@@ -251,5 +256,34 @@ impl Session {
 impl Default for Session {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Rust-side constructors (not exported to JS). `from_vfs` is used on every
+/// target (the wasm seam installs an OPFS/MemFs-backed session through it);
+/// `native_rooted`/`vfs` are native-only test helpers for the differential
+/// harness (chroot-style on a host dir).
+impl Session {
+    /// Build a session over an existing `kicad-vfs` handle.
+    pub fn from_vfs(vfs: SessionVfs) -> Session {
+        Session { registry: Registry::new(), vfs }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Session {
+    /// Build a session whose VFS is `NativeFs` rooted (chroot-style) at `root`.
+    /// API path strings resolve under that root — e.g. `open_board("a.kicad_pcb")`
+    /// reads `<root>/a.kicad_pcb`. Used by the differential tests so a Session
+    /// and a direct crate-API call see byte-identical inputs.
+    pub fn native_rooted(root: impl Into<std::path::PathBuf>) -> std::io::Result<Session> {
+        let native = kicad_vfs::NativeFs::new(root.into())
+            .map_err(std::io::Error::from)?;
+        Ok(Session::from_vfs(SessionVfs::new(crate::vfs::make_handle(native))))
+    }
+
+    /// Borrow the session VFS (tests stage files / read results through it).
+    pub fn vfs(&self) -> &SessionVfs {
+        &self.vfs
     }
 }

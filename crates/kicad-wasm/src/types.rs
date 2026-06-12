@@ -199,6 +199,66 @@ pub enum FabOutput {
     Gencad,
 }
 
+/// A filesystem-node kind for the VFS-mount seam (mirrors `web/src/protocol.ts`
+/// `SnapshotEntry.kind` and `kicad_vfs::FileKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+#[tsify(into_wasm_abi, from_wasm_abi)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeKind {
+    File,
+    Dir,
+}
+
+/// One node staged into the in-memory VFS at mount time (IndexedDB/Node tier).
+/// Mirrors `web/src/protocol.ts` `SnapshotEntry` and `kicad_vfs::SnapshotEntry`.
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[tsify(into_wasm_abi, from_wasm_abi)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotEntry {
+    pub path: String,
+    pub kind: NodeKind,
+    #[tsify(optional, type = "Uint8Array")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_bytes")]
+    pub data: Option<Vec<u8>>,
+    #[tsify(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_ms: Option<u64>,
+}
+
+/// One change drained from the in-memory VFS after a call (write-behind flush).
+/// Mirrors `web/src/protocol.ts` `DirtyChange` and `kicad_vfs::DirtyEntry`,
+/// with file bytes attached so the flusher needs no second round-trip.
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[tsify(into_wasm_abi, from_wasm_abi)]
+#[serde(rename_all = "camelCase")]
+pub struct DirtyChange {
+    pub path: String,
+    /// `put-file` | `put-dir` | `delete`.
+    pub kind: String,
+    #[tsify(optional, type = "Uint8Array")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_bytes")]
+    pub data: Option<Vec<u8>>,
+    #[tsify(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_ms: Option<u64>,
+}
+
+/// `Option<Vec<u8>>` <-> JS `Uint8Array | undefined` (serde-wasm-bindgen).
+mod opt_bytes {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+        match bytes {
+            Some(b) => s.serialize_bytes(b),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
+        Option::<Vec<u8>>::deserialize(d)
+    }
+}
+
 // Re-export `serde_bytes`-style helper without pulling the crate: a tiny inline
 // module so `OutputFile.bytes` serializes as a JS `Uint8Array` via
 // serde-wasm-bindgen (which maps `&[u8]`/`Vec<u8>` to typed arrays).

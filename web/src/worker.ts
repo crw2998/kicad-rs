@@ -13,13 +13,19 @@
  * names are negotiable, the worker centralizes them in `Seam` below):
  *
  *   init(module_or_path?)                       wasm-bindgen init (default export)
- *   dispatch(method: string, params: any): any  kiapi method router (sync)
+ *   Session                                     kiapi entry class (one method per RPC verb)
+ *   Session.mounted(): Session                  build a Session over the mounted VFS
  *   vfs_mount_opfs(dir: FileSystemDirectoryHandle, spares: number): Promise<void>
  *   vfs_opfs_spare_count(): number
  *   vfs_opfs_top_up(target: number): Promise<number>
  *   vfs_opfs_take_warnings(): string[]
  *   vfs_mount_memory(entries: SnapshotEntry[]): void
  *   vfs_take_dirty(): DirtyChange[]             (MemFs log + file bytes)
+ *
+ * The bindings ship a `Session` class (not a free `dispatch`), so the worker
+ * builds one with `Session.mounted()` after mounting storage and routes each
+ * RPC method to it (`session[method](...params)`). This adapter is the single
+ * place the seam shape is pinned (docs/wasm-architecture.md §7).
  */
 
 import {
@@ -38,9 +44,14 @@ import * as idb from "./storage/idb.js";
 
 // ---------------------------------------------------------------- seam ----
 
-/** Expected kicad-wasm surface (see header comment). */
+/** A constructed kiapi entry object: one method per RPC verb. */
+interface Session {
+  [method: string]: (...args: unknown[]) => unknown;
+}
+
+/** Expected kicad-wasm module surface (see header comment). */
 interface Seam {
-  dispatch(method: string, params: unknown): unknown;
+  Session: { mounted(): Session };
   vfs_mount_opfs(dir: FileSystemDirectoryHandle, spares: number): Promise<void>;
   vfs_opfs_spare_count(): number;
   vfs_opfs_top_up(target: number): Promise<number>;
@@ -69,6 +80,7 @@ type Storage =
   | { tier: "memory"; afterCall(): Promise<void> };
 
 let seam: Seam | null = null;
+let session: Session | null = null;
 let storage: Storage | null = null;
 const queue: RpcRequest[] = [];
 let processing = false;
@@ -165,11 +177,13 @@ async function boot(): Promise<void> {
       await mod.default(); // wasm-bindgen init
     }
     seam = mod as unknown as Seam;
-    if (typeof seam.dispatch !== "function") {
-      throw new Error("kicad-wasm pkg loaded but exports no dispatch() (bindings not built yet?)");
+    if (!seam.Session || typeof seam.Session.mounted !== "function") {
+      throw new Error("kicad-wasm pkg loaded but exports no Session.mounted() (bindings not built yet?)");
     }
     const mounted = await mountStorage(seam);
     storage = mounted.storage;
+    // Build the kiapi session over the VFS we just mounted.
+    session = seam.Session.mounted();
     const ready: ReadyMessage = {
       kind: "ready",
       protocolVersion: PROTOCOL_VERSION,
@@ -229,7 +243,14 @@ async function pump(): Promise<void> {
       let res: RpcResponse;
       let transfer: Transferable[] = [];
       try {
-        const result = seam!.dispatch(req.method, req.params); // sync engine call
+        // One method per RPC verb on the Session (sync engine call). params is
+        // the positional argument array for that method.
+        const fn = session![req.method];
+        if (typeof fn !== "function") {
+          throw { code: "bad_method", message: `unknown method: ${req.method}` };
+        }
+        const args = Array.isArray(req.params) ? req.params : [req.params];
+        const result = fn.apply(session, args);
         transfer = collectTransferables(result);
         res = { kind: "res", id: req.id, ok: true, result };
       } catch (e) {
@@ -252,7 +273,7 @@ async function pump(): Promise<void> {
 onmessage = (ev: MessageEvent<RpcRequest>) => {
   const msg = ev.data;
   if (!msg || msg.kind !== "req") return;
-  if (!seam || !storage) {
+  if (!seam || !session || !storage) {
     post({
       kind: "res", id: msg.id, ok: false,
       error: { code: "not_ready", message: "worker still booting (await client.ready)" },

@@ -32,4 +32,6 @@ pub use sch_connection::{
     is_bus_label, might_be_bus_label, ConnId, ConnectionType, ItemId, SchConnection, SheetKey,
 };
 pub use sch_sheet_path::{compare_page_num, SheetList, SheetNode, SheetPath};
-pub use schematic::{EffectivePin, LoadError, Schematic, Screen, SymbolEntry};
+pub use schematic::{
+    EffectivePin, LoadError, Schematic, Screen, SheetReader, StdFsReader, SymbolEntry,
+};

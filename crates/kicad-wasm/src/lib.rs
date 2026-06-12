@@ -23,10 +23,15 @@ pub mod session;
 pub mod types;
 pub mod vfs;
 
+/// The wasm32-only worker seam (VFS mount + write-behind free functions, global
+/// `Session`). On native this module is absent (the seam needs `web-sys`).
+#[cfg(target_arch = "wasm32")]
+pub mod wasm_seam;
+
 pub use error::{ApiError, ApiErrorKind, ApiResult};
 pub use registry::{CommitId, DocHandle, Registry};
 pub use session::Session;
-pub use vfs::{VfsBackend, VfsHandle};
+pub use vfs::SessionVfs;
 
 /// Install the panic hook so any *unexpected* internal panic surfaces in
 /// `console.error` with a backtrace instead of an opaque wasm trap. This is a

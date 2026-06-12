@@ -156,10 +156,55 @@ fn normalize_path(p: &Path) -> PathBuf {
     out
 }
 
+/// A pluggable backend for the bytes-and-existence side of hierarchy loading.
+///
+/// `Schematic::load` walks a sheet graph it discovers *during* parsing, reading
+/// each sub-sheet file by path and testing whether candidate paths exist. On
+/// native targets that is `std::fs`; on `wasm32` there is no OS filesystem, so
+/// the wasm bindings inject a reader backed by `kicad-vfs`. The two methods
+/// mirror exactly the two `std::fs` touchpoints in the loader
+/// (`std::fs::read` and `Path::is_file`), so a native reader that delegates to
+/// `std::fs` reproduces the original behavior byte-for-byte.
+pub trait SheetReader {
+    /// Read an entire file by absolute (lexically-normalized) path.
+    fn read(&mut self, path: &Path) -> std::io::Result<Vec<u8>>;
+    /// Whether `path` names a readable regular file (`Path::is_file`).
+    fn is_file(&mut self, path: &Path) -> bool;
+}
+
+/// The native [`SheetReader`]: plain `std::fs`. Reproduces the historical
+/// `Schematic::load` IO behavior exactly.
+pub struct StdFsReader;
+
+impl SheetReader for StdFsReader {
+    fn read(&mut self, path: &Path) -> std::io::Result<Vec<u8>> {
+        std::fs::read(path)
+    }
+    fn is_file(&mut self, path: &Path) -> bool {
+        path.is_file()
+    }
+}
+
 impl Schematic {
     /// Load a root `.kicad_sch` and the full hierarchy under it
-    /// (`SCH_IO_KICAD_SEXPR::loadHierarchy` + the `LoadSchematic` fixups).
+    /// (`SCH_IO_KICAD_SEXPR::loadHierarchy` + the `LoadSchematic` fixups),
+    /// reading every file through the OS filesystem.
+    ///
+    /// Thin wrapper over [`Schematic::load_with`] using [`StdFsReader`]; the
+    /// behavior is identical to the historical implementation.
     pub fn load(root: &Path) -> Result<Schematic, LoadError> {
+        Schematic::load_with(root, &mut StdFsReader)
+    }
+
+    /// Like [`Schematic::load`] but every file read and existence test goes
+    /// through the injected [`SheetReader`]. This is the wasm seam: the bindings
+    /// crate supplies a reader backed by `kicad-vfs` so hierarchical schematics
+    /// load without `std::fs`.
+    ///
+    /// `root` is still lexically normalized to an absolute path (via
+    /// `std::path::absolute`, which is pure on every target — it does not touch
+    /// the filesystem) so screens shared by several sheets unify by path key.
+    pub fn load_with(root: &Path, reader: &mut dyn SheetReader) -> Result<Schematic, LoadError> {
         let root = normalize_path(&std::path::absolute(root).map_err(|e| LoadError::Io(root.to_owned(), e))?);
 
         let mut sch = Schematic {
@@ -176,7 +221,7 @@ impl Schematic {
         };
 
         let mut by_path: HashMap<PathBuf, usize> = HashMap::new();
-        sch.load_screen(&root, &mut by_path)?;
+        sch.load_screen(&root, &mut by_path, reader)?;
         sch.root_uuid = sch.screens[0].file.uuid;
 
         // Prepare symbols (flattened lib symbols + effective pins).
@@ -238,13 +283,14 @@ impl Schematic {
         &mut self,
         abs_path: &Path,
         by_path: &mut HashMap<PathBuf, usize>,
+        reader: &mut dyn SheetReader,
     ) -> Result<usize, LoadError> {
         if let Some(&idx) = by_path.get(abs_path) {
             self.screens[idx].ref_count += 1;
             return Ok(idx);
         }
 
-        let bytes = std::fs::read(abs_path).map_err(|e| LoadError::Io(abs_path.to_owned(), e))?;
+        let bytes = reader.read(abs_path).map_err(|e| LoadError::Io(abs_path.to_owned(), e))?;
         let mut parser = SchIoKicadSexprParser::new(&bytes, abs_path.to_string_lossy());
         let file = parser
             .parse_schematic()
@@ -287,12 +333,12 @@ impl Schematic {
                 }
             };
 
-            let resolved = if target.is_file() {
+            let resolved = if reader.is_file(&target) {
                 // Simple recursion guard, mirroring the one in
                 // SCH_SHEET_LIST::BuildSheetList: a sheet cannot directly
                 // include its own file (deeper recursion is caught when
                 // building sheet paths).
-                Some(self.load_screen(&target, by_path)?)
+                Some(self.load_screen(&target, by_path, reader)?)
             } else {
                 None
             };

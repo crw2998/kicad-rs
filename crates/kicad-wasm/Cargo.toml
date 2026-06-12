@@ -23,7 +23,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 # Internal model + engine crates (workspace path deps; bodies wired by agent 4).
+kicad-vfs = { workspace = true }
 kicad-core = { workspace = true }
+kicad-math = { workspace = true }
+kicad-plot = { workspace = true }
 kicad-pcb = { workspace = true }
 kicad-sch = { workspace = true }
 kicad-sch-conn = { workspace = true }
@@ -36,8 +39,12 @@ kicad-pcb-plot = { workspace = true }
 kicad-sch-plot = { workspace = true }
 kicad-fab = { workspace = true }
 
-# NOTE: we deliberately do NOT depend on `kicad-vfs` directly. The skeleton
-# defines its own minimal `VfsBackend` trait (`src/vfs.rs`); agent 4 adds a
-# thin adapter `impl VfsBackend for kicad_vfs::Vfs` once that crate's trait is
-# final. This keeps `kicad-wasm` decoupled from the in-flight VFS crate and
-# lets it build/test independently. (design A1/§9)
+# wasm-only seam (OPFS/MemFs mount + dirty-log free functions the worker calls).
+# Pinned to match the locked versions (same as kicad-vfs).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3.100"
+wasm-bindgen-futures = "0.4.50"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
+version = "0.3.100"
+features = ["FileSystemDirectoryHandle"]
