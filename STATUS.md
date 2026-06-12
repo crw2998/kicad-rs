@@ -1,6 +1,6 @@
 # Status report
 
-_Last updated: 2026-06-11 (Phase 3 complete)_
+_Last updated: 2026-06-12 (Phase 4 complete)_
 
 ## Phase 0 — Infrastructure: DONE
 - kicad-cli 9.0.2 installed (oracle), gcc (C oracle programs), Rust stable 1.96.
@@ -83,10 +83,56 @@ providers; matched-length time domain; SPICE netlist (sim model lib); PNS
 multi/component draggers + DP/meander placer shells + text/dimension/edge
 sync; incremental connectivity/connection-graph recalculation.
 
-## Next up (Phase 4)
-- Headless kicad-cli clone passing upstream qa/tests/cli pytest suite
-  (drc/erc/netlist/export commands now have Rust engines behind them).
-- Close Phase-3 deferred items as needed by CLI parity.
+## Phase 4 — Headless CLI parity
+
+| Crate | Status | Verification |
+|---|---|---|
+| kicad-pcb-plot | **DONE** | PCB_PLOTTER/PlotStandardLayer/BRDITEMS_PLOTTER; 491 gerber files across 22 boards: 489 byte-exact (normalized), 2 semantic-whitelisted; SVG/PDF structural parity; qa plot test ports |
+| kicad-fab | **DONE** | Excellon/gerber drill, pos, IPC-D-356, GenCAD; 850 drill + 238 pos comparisons byte-exact vs kicad-cli, 68 gencad sections; IPC-2581/ODB deferred (not pytest-exercised) |
+| kicad-sch-plot | **DONE** | SCH_PLOTTER + all item renderers incl. stroke text (GetTextBox/PlotPinTexts ports); full-structural SVG oracle, pin-number/label text EXACT on 14 schematics; 5 real plot bugs found+fixed via image diffing |
+| kicad-pads | **DONE** | PADS ascii importer (81 C++-test ports); active pytest contract satisfied |
+| kicad-cli (bin kicad-cli-rs) | **DONE** | Hand-rolled argparse byte-matching C++ help/errors; full command tree; jobset subsystem + executor; gerbview subset (gerber info/diff/convert png, ~2.3k lines) for the test_gerber suite; legacy .brd reader wired |
+
+**PHASE 4 COMPLETE.** Workspace check (2026-06-12): `cargo test` in 4 batches
+(foundation+formats / engines / zone-filler+pns / plot+fab+cli) — 136 suite
+results, 0 failures. `cargo clippy --workspace --all-targets -- -D warnings`
+clean (23 crates).
+
+**KEYSTONE — upstream qa/tests/cli pytest suite vs kicad-cli-rs: 94 passed.**
+Non-passes, itemized: 1 failed = upstream's ZoneFill-Legacy B.Cu golden is
+unreproducible by ANY 9.0.2 tooling (we match 9.0.2 kicad-cli to 0.013%);
+4 env-blocked = 600-850dpi image diffs exceed this container's 1.9 GiB
+(verified EQUIVALENT at 300dpi with the suite's own algorithm); 5 = upstream's
+own skips. STEP/render/3D permanently out of scope (no OpenCascade path).
+Remaining wired-but-deferred: spice netlist, pos-gerber flavor, drill maps,
+gbrjob, full DRC provider wiring into run-all (dimensional/silk/courtyard
+groups verified standalone, not yet in the unified driver).
+
+## Next up (Phase 5) — NOT STARTED (handoff to a larger instance)
+- WASM port: wasm32 build enablement, OPFS/IndexedDB VFS in a worker,
+  wasm-bindgen/tsify handle-based API shaped like kiapi, Node differential
+  harness (native vs wasm byte-compare), optional wasm-bindgen-rayon.
+- Agreed subagent plan (6 agents: 1 Fable, 5 Opus): (1) wasm32 build
+  enablement [Opus]; (2) VFS + worker architecture [Fable — shapes
+  everything downstream]; (3) kiapi API surface design [Opus]; then
+  (4) bindings implementation [Opus] → (5) Node differential harness,
+  the phase keystone [Opus]; (6) optional rayon threading [Opus].
+  1-3 parallel, then 4 → 5; 6 anytime after 1.
+
+## Handoff notes for the next instance (more vCPU/RAM expected)
+- Everything below "Container/ops notes" was tuned for a 2-core/1.9 GiB/7.9 GiB
+  box. On bigger hardware: raise CARGO_BUILD_JOBS, drop --test-threads=1, and
+  the whole workspace may test in one pass again (keep CARGO_INCREMENTAL=0 +
+  DEBUG=0 unless disk is plentiful). The 600-850dpi pytest image comparisons
+  (4 env-blocked tests) should be re-run there — they were verified equivalent
+  at 300dpi and are expected to pass with ~2+ GiB headroom.
+- pytest harness: KICAD_CLI=<path to target/debug/kicad-cli-rs> selects our
+  binary for /root/workspace/kicad/qa/tests/cli.
+- Subagent conventions that worked: per-crate ownership (one agent per crate;
+  same-crate concurrency only with explicit file-ownership lists), every prompt
+  carries the resource preamble + "your final message is data", oracle-first
+  verification with explicit normalization/whitelist discipline, commit+push
+  per milestone (this repo's history is the audit trail).
 
 ## Known risks / deviations being tracked
 - i_overlay vs Clipper2: RESOLVED in Phase 3 (see Phase 3 section) — GO verdict,
