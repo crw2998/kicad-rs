@@ -20,7 +20,8 @@ pub const GENERATOR_VERSION: &str = "9.0.2";
 /// read/parse failure (→ `ERR_INVALID_INPUT_FILE`).
 pub fn load_board(input: &str) -> Option<Board> {
     let data = std::fs::read(input).ok()?;
-    let mut board = kicad_pcb::pcb_io_kicad_sexpr_parser::parse_board_bytes(&data, input).ok()?;
+    // Sniff format (legacy `.brd` vs s-expression `.kicad_pcb`) like IO_MGR.
+    let mut board = kicad_pcb::load_board_bytes(&data, input).ok()?;
     board.file_name = input.to_owned();
     Some(board)
 }

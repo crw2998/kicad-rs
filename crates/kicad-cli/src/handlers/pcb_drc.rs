@@ -85,7 +85,7 @@ pub fn run(args: &ParsedArgs) -> Output {
                 .err("Failed to load board\n");
         }
     };
-    let board = match kicad_pcb::pcb_io_kicad_sexpr_parser::parse_board_bytes(&bytes, "drc") {
+    let board = match kicad_pcb::load_board_bytes(&bytes, input) {
         Ok(b) => b,
         Err(_) => {
             return Output::code(exit_codes::ERR_INVALID_INPUT_FILE)

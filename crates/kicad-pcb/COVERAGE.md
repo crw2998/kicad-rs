@@ -237,11 +237,38 @@ deferrals are not repeated per row below.
   order); `ValueStringCompare` skips `UnescapeString`/`convertSeparators`
   (net_chains appear in 0 corpus files).
 
-## Deliberately omitted: legacy plain-text board format
+## Legacy plain-text board reader (`.brd`)
 
-The pre-sexpr legacy board reader (`pcbnew/pcb_io/kicad_legacy/`,
-`PCB_IO_KICAD_LEGACY`, ≈4.9 k lines — `PCBNEW-BOARD Version N` files such as
-`qa/data/cli/artwork_generation_regressions/ZoneFill-Legacy.brd`) is not
-ported.  Loading a `.brd` legacy board fails with an invalid-input error.
-This is the documented cause of the three `ZoneFill-Legacy.brd` failures in
-the upstream CLI pytest suite (`test_pcb.py`).
+| C++ source | Rust module | Status | Notes |
+|---|---|---|---|
+| `pcbnew/pcb_io/kicad_legacy/pcb_io_kicad_legacy.cpp/.h` `PCB_IO_KICAD_LEGACY` (read side) | `pcb_io_kicad_legacy` | **Ported (board read)** | Loads the pre-sexpr line-oriented `PCBNEW-BOARD Version N` format into a `Board`. Sections: `$GENERAL` (Units mm/decimil, LayerCount/Ly, Enabled/VisibleLayers, BoardThickness, Nnets/Nn), `$SHEETDESCR` (page type + custom mils + portrait, title block + 9 comments), `$SETUP` (per-layer name/type, default-netclass track/clearance/via/uvia values into `legacy_default_netclass`, track-width & via-dimension lists with the tail sort/dedup, line/text class widths & sizes, mask/paste clearances, aux/grid origin; `PcbPlotParams` block skipped), `$MODULE` (Po position/orient/layer/uuid/lock-place flags, Sc/At/AR/Cd/Kw, `.Solder*`/`.LocalClearance`/`.ZoneConnection`, pads with legacy shape codes C/R/O/T + Dr drill incl. oblong + At PTH/SMD/CONN/HOLE + layer mask + Ne netcode + Po FP-relative position, T-text ref/value/other incl. hidden→USER-field, D[SCAP] FP graphics with Rotate+Move into board coords, `$SHAPE3D` Na/Sc/Of/Ro), `$DRAWSEGMENT` (Po shape/coords + De layer/angle/uuid/bezier), `$EQUIPOT` net list with the net-code remap table, `$TEXTPCB` (Te/nl multi-line, Po, De layer/mirror/uuid/style/justify), `$TRACK` tracks+vias (legacy via type 1/2/3 → MICROVIA/BLIND/THROUGH, blind/buried layer-pair from `(num>>4)&0xf`/`num&0xf`, drill default), `$ZONE` old segment fills discarded, `$NCLASS` parsed+discarded (project data), `$CZONE_OUTLINE` (corners incl. hole contours, ZInfo/ZLayer/ZAux-hatch/ZSmoothing/ZKeepout/ZOptions/ZClearance/ZMinThickness/ZPriority, `$POLYSCORNERS` fill polys, `$FILLSEGMENTS` discarded, min-thickness `InflateWithLinkedHoles`), `$COTATION` aligned dimension (legacy `Ge/Te/Po/Sb/Sd/Sg`), `$PCB_TARGET`/`$MIREPCB` mires. BIU/decimil conversion mirrors `biuParse`/`init`: `diskToBiu` starts at `IU_PER_MILS/10` (decimils) and switches to `IU_PER_MM` on `Units mm`; angles are tenths-of-a-degree (`degParse`). Legacy layer numbering (`leg_layer2new`/`leg_mask2new`/`board_layer_from_legacy_id`, back-to-front copper, all-copper-mask shortcut) ported. Format detection: `is_legacy_board` (first line `PCBNEW-BOARD`) + `.brd` extension, wired through `kicad_pcb::load_board_bytes` used by the CLI export/DRC load paths (mirrors `IO_MGR`). |
+| — footprint *library* side (`FootprintEnumerate`/`FootprintLoad`, `LP_CACHE`, `$INDEX`) | — | **Omitted** | The legacy `.mod`/`.emp` footprint-library reader is not ported (no corpus need; the board reader is the Phase-4 gap). `CanReadFootprint`, `DeleteLibrary`, `IsLibraryWritable`, timestamps, progress reporter and the `$MODULE`-cache also omitted. |
+
+**Deliberate parity deviations (documented in code with `NOTE(kicad parity)`):**
+- `FOOTPRINT::FixUpPadsForBoard` (PTH pads → all board copper) is **not**
+  run by the legacy reader — exactly as in the C++ legacy plugin (only the
+  s-expression parser fixes pads up). A legacy PTH pad keeps the copper
+  layers from its `At` mask, which may be a single side, and pcbnew 9.0.2
+  plots it that way (gerber/svg goldens match). A later writer round-trip
+  re-reads through the sexpr parser, which then applies the fix-up; the
+  round-trip test re-applies it to both sides.
+- A zone's `m_layer` (BOARD_ITEM base) is left at its ctor default; the layer
+  set is the source of truth and is never serialized for zones (the sexpr
+  parser leaves `m_layer` at default too).
+- A dimension's computed crossbar/height geometry (`UpdateHeight`/`Update`)
+  is not recomputed (that geometry is not serialized; the sexpr parser
+  recomputes via the unported `updateGeometry`); `auto_units` resolves to mm
+  to match the AUTOMATIC-units resave.
+- The dead `endContour = false` store inside `ZCorner` (immediately
+  overwritten by the corner flag) is skipped.
+
+**Verification:** `tests/legacy_brd.rs` — every KiCad-legacy `.brd` under the
+tree loads (10 boards) and survives a writer round-trip (model deep-equality
+after `save_util` normalization, with the load-only legacy/sexpr differences
+re-applied to both sides). `tests/oracle_legacy.rs` — 5 legacy boards
+deep-compared against a pcbnew 9.0.2 `LoadBoard`+`SaveBoard` resave (only the
+redundant zone closing-vertex count whitelisted). The three upstream
+`ZoneFill-Legacy.brd` CLI pytest cases: `png` and `svg` pass; `gerber`'s
+B.Cu layer exceeds the 0.5 % area threshold against a committed golden that
+neither our reader **nor stock 9.0.2 kicad-cli** reproduces (see the
+report's known-gaps section) — F.Cu passes at 0.10 %.

@@ -204,6 +204,50 @@ pub fn copper_layer_range(copper_layer_count: i32) -> Vec<PcbLayerId> {
     out
 }
 
+/// `BoardLayerFromLegacyId( int )` (`common/layer_id.cpp:221`): the modern
+/// `PCB_LAYER_ID` for a board-file legacy copper/tech layer index. Returns
+/// `None` for `UNDEFINED_LAYER`. Used by the legacy `.brd` reader's
+/// `leg_layer2new` for inner copper layers.
+pub fn board_layer_from_legacy_id(legacy_id: i32) -> Option<PcbLayerId> {
+    use PcbLayerId::*;
+
+    match legacy_id {
+        0 => Some(FCu),
+        31 => Some(BCu),
+        n if n < 0 => PcbLayerId::from_i32(n),
+        n if n < 31 => PcbLayerId::from_i32(In1Cu as i32 + (n - 1) * 2),
+        32 => Some(BAdhes),
+        33 => Some(FAdhes),
+        34 => Some(BPaste),
+        35 => Some(FPaste),
+        36 => Some(BSilkS),
+        37 => Some(FSilkS),
+        38 => Some(BMask),
+        39 => Some(FMask),
+        40 => Some(DwgsUser),
+        41 => Some(CmtsUser),
+        42 => Some(Eco1User),
+        43 => Some(Eco2User),
+        44 => Some(EdgeCuts),
+        45 => Some(Margin),
+        46 => Some(BCrtYd),
+        47 => Some(FCrtYd),
+        48 => Some(BFab),
+        49 => Some(FFab),
+        50 => Some(User1),
+        51 => Some(User2),
+        52 => Some(User3),
+        53 => Some(User4),
+        54 => Some(User5),
+        55 => Some(User6),
+        56 => Some(User7),
+        57 => Some(User8),
+        58 => Some(User9),
+        59 => Some(Rescue),
+        _ => None,
+    }
+}
+
 /// `LAYER_T` (`pcbnew/board.h:185`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[repr(i8)]
