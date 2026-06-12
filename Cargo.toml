@@ -107,6 +107,20 @@ approx = "0.5"
 [profile.release]
 lto = "thin"
 
+# Phase-5 wasm differential harness (scripts/run-wasm-diff.sh): both the native
+# reference runner and the wasm32 cdylib are built with this profile so the two
+# sides compare at the SAME opt level. opt-level 2 keeps zone fills fast
+# (debug-profile fills are ~30x slower); LTO off keeps the build affordable on
+# the 4-core VM. Byte-equality between native and wasm must hold at any opt
+# level (integer-deterministic engine) — the profile is about runtime, not
+# about masking codegen differences.
+[profile.wasm-diff]
+inherits = "release"
+opt-level = 2
+lto = "off"
+codegen-units = 16
+debug = false
+
 # Vendored i_overlay 7.0.0 with a fix for an unbounded contour walk in
 # OverlayGraph extraction (hang/OOM on degenerate fill topologies; hit by
 # qa/data/pcbnew/issue7325 zone fills). Root cause, regression test and the

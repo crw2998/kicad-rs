@@ -80,8 +80,13 @@ fn read(path: &Path) -> Vec<u8> {
 }
 
 fn parse(path: &Path) -> Board {
-    kicad_pcb::parse_board_bytes(&read(path), &path.to_string_lossy())
-        .unwrap_or_else(|e| panic!("parse {}: {e:?}", path.display()))
+    let mut board = kicad_pcb::parse_board_bytes(&read(path), &path.to_string_lossy())
+        .unwrap_or_else(|e| panic!("parse {}: {e:?}", path.display()));
+    // Loaders set the runtime file name (kicad-cli does; the binding's
+    // open_board does) — plot/fab default output names derive from its base,
+    // so the direct reference must carry the same base as the Session side.
+    board.file_name = path.to_string_lossy().into_owned();
+    board
 }
 
 /// Open a board through a NativeFs-rooted Session (the full VFS path).
@@ -293,7 +298,10 @@ fn plot_board_equals_direct_plotter() {
         let layers = board.enabled_layers().seq_stackup_for_plotting();
         let mut plotter = PcbPlotter::new(&board, &opts);
         plotter.generator_version = "9.0.2".to_owned();
-        let direct = plotter.plot(".", &layers, &[], false, true, None, None, None).expect("direct plot");
+        // Single-mode output path `<base>.svg`, mirroring the binding (which
+        // mirrors kicad-cli's single-mode default file name).
+        let out_path = format!("{stem}.svg");
+        let direct = plotter.plot(&out_path, &layers, &[], false, true, None, None, None).expect("direct plot");
         // Normalize the embedded wall-clock timestamp so a 1-second boundary
         // between the two runs can't flake the byte comparison.
         let expected: Vec<(String, String)> = direct

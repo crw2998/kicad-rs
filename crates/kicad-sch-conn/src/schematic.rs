@@ -201,11 +201,25 @@ impl Schematic {
     /// crate supplies a reader backed by `kicad-vfs` so hierarchical schematics
     /// load without `std::fs`.
     ///
-    /// `root` is still lexically normalized to an absolute path (via
-    /// `std::path::absolute`, which is pure on every target — it does not touch
-    /// the filesystem) so screens shared by several sheets unify by path key.
+    /// `root` is still lexically normalized to an absolute path so screens
+    /// shared by several sheets unify by path key. An already-absolute `root`
+    /// is normalized purely lexically ([`normalize_path`]); only a relative
+    /// `root` consults `std::path::absolute` (which needs the OS cwd — and is
+    /// `Err(Unsupported)` on `wasm32-unknown-unknown`, so wasm callers must
+    /// pass an absolute, `/`-rooted VFS path; the bindings layer does).
     pub fn load_with(root: &Path, reader: &mut dyn SheetReader) -> Result<Schematic, LoadError> {
-        let root = normalize_path(&std::path::absolute(root).map_err(|e| LoadError::Io(root.to_owned(), e))?);
+        // `has_root()`, NOT `is_absolute()`: on wasm32-unknown-unknown
+        // `Path::is_absolute("/x")` is false (std requires a Windows-style
+        // prefix on targets outside its unix/wasi cfg set), while `has_root`
+        // is the portable "starts at /" predicate. On unix the two agree.
+        let root = if root.has_root() {
+            // Equivalent to `normalize_path(&std::path::absolute(root)?)` for
+            // rooted inputs, but pure — `std::path::absolute` itself is
+            // `Err(Unsupported)` on wasm32-unknown-unknown even for them.
+            normalize_path(root)
+        } else {
+            normalize_path(&std::path::absolute(root).map_err(|e| LoadError::Io(root.to_owned(), e))?)
+        };
 
         let mut sch = Schematic {
             screens: Vec::new(),
@@ -326,7 +340,8 @@ impl Schematic {
             let target = {
                 let p = Path::new(&file_name);
 
-                if p.is_absolute() {
+                // `has_root`, not `is_absolute`: see `load_with` (wasm32).
+                if p.has_root() {
                     normalize_path(p)
                 } else {
                     normalize_path(&dir.join(p))

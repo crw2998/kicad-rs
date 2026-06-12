@@ -1,1 +1,4 @@
 target/
+web/pkg/
+harness/wasm-diff/pkg-node/
+harness/wasm-diff/out/

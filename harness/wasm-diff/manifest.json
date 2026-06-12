@@ -1,0 +1,913 @@
+{
+  "cases": [
+    {
+      "id": "issue12609",
+      "kind": "board",
+      "root": "/root/workspace/kicad/qa/data/pcbnew",
+      "stem": "issue12609",
+      "files": [
+        "issue12609.kicad_pcb",
+        "issue12609.kicad_pro"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": "issue12609.kicad_pro",
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "issue1358",
+      "kind": "board",
+      "root": "/root/workspace/kicad/qa/data/pcbnew",
+      "stem": "issue1358",
+      "files": [
+        "issue1358.kicad_pcb",
+        "issue1358.kicad_pro"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": "issue1358.kicad_pro",
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "issue14130",
+      "kind": "board",
+      "root": "/root/workspace/kicad/qa/data/pcbnew",
+      "stem": "issue14130",
+      "files": [
+        "issue14130.kicad_pcb",
+        "issue14130.kicad_pro"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": "issue14130.kicad_pro",
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "issue14334",
+      "kind": "board",
+      "root": "/root/workspace/kicad/qa/data/pcbnew",
+      "stem": "issue14334",
+      "files": [
+        "issue14334.kicad_pcb",
+        "issue14334.kicad_pro"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": "issue14334.kicad_pro",
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "issue15280",
+      "kind": "board",
+      "root": "/root/workspace/kicad/qa/data/pcbnew",
+      "stem": "issue15280",
+      "files": [
+        "issue15280.kicad_pcb",
+        "issue15280.kicad_pro"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": "issue15280.kicad_pro",
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "issue16182",
+      "kind": "board",
+      "root": "/root/workspace/kicad/qa/data/pcbnew",
+      "stem": "issue16182",
+      "files": [
+        "issue16182.kicad_pcb",
+        "issue16182.kicad_pro",
+        "issue16182.kicad_dru"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": "issue16182.kicad_pro",
+      "dru": "issue16182.kicad_dru",
+      "stability_check": true
+    },
+    {
+      "id": "fill_bad",
+      "kind": "board",
+      "root": "/root/workspace/kicad/qa/data/pcbnew",
+      "stem": "fill_bad",
+      "files": [
+        "fill_bad.kicad_pcb",
+        "fill_bad.kicad_pro"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": "fill_bad.kicad_pro",
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "intersectingzones",
+      "kind": "board",
+      "root": "/root/workspace/kicad/qa/data/pcbnew",
+      "stem": "intersectingzones",
+      "files": [
+        "intersectingzones.kicad_pcb",
+        "intersectingzones.kicad_pro"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": "intersectingzones.kicad_pro",
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "issue12831",
+      "kind": "board",
+      "root": "/root/workspace/kicad/qa/data/pcbnew",
+      "stem": "issue12831",
+      "files": [
+        "issue12831.kicad_pcb",
+        "issue12831.kicad_pro"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": "issue12831.kicad_pro",
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "issue18142",
+      "kind": "board",
+      "root": "/root/workspace/kicad/qa/data/pcbnew",
+      "stem": "issue18142",
+      "files": [
+        "issue18142.kicad_pcb",
+        "issue18142.kicad_pro"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": "issue18142.kicad_pro",
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "ecc83-pp",
+      "kind": "board",
+      "root": "/root/workspace/kicad/demos/ecc83",
+      "stem": "ecc83-pp",
+      "files": [
+        "ecc83-pp.kicad_pcb",
+        "ecc83-pp.kicad_pro"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": "ecc83-pp.kicad_pro",
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "pic_programmer",
+      "kind": "board",
+      "root": "/root/workspace/kicad/demos/pic_programmer",
+      "stem": "pic_programmer",
+      "files": [
+        "pic_programmer.kicad_pcb",
+        "pic_programmer.kicad_pro"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": "pic_programmer.kicad_pro",
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "microwave",
+      "kind": "board",
+      "root": "/root/workspace/kicad/demos/microwave",
+      "stem": "microwave",
+      "files": [
+        "microwave.kicad_pcb",
+        "microwave.kicad_pro"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": "microwave.kicad_pro",
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "interf_u",
+      "kind": "board",
+      "root": "/root/workspace/kicad/demos/interf_u",
+      "stem": "interf_u",
+      "files": [
+        "interf_u.kicad_pcb",
+        "interf_u.kicad_pro"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": "interf_u.kicad_pro",
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "issue4257",
+      "kind": "board",
+      "root": "/root/workspace/kicad/qa/data/pcbnew",
+      "stem": "issue4257",
+      "files": [
+        "issue4257.kicad_pcb"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": null,
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "issue8003",
+      "kind": "board",
+      "root": "/root/workspace/kicad/qa/data/pcbnew",
+      "stem": "issue8003",
+      "files": [
+        "issue8003.kicad_pcb",
+        "issue8003.kicad_pro"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": "issue8003.kicad_pro",
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "issue12109",
+      "kind": "board",
+      "root": "/root/workspace/kicad/qa/data/pcbnew",
+      "stem": "issue12109",
+      "files": [
+        "issue12109.kicad_pcb",
+        "issue12109.kicad_pro"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": "issue12109.kicad_pro",
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "issue3812",
+      "kind": "board",
+      "root": "/root/workspace/kicad/qa/data/pcbnew",
+      "stem": "issue3812",
+      "files": [
+        "issue3812.kicad_pcb",
+        "issue3812.kicad_pro"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": "issue3812.kicad_pro",
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "padstacks",
+      "kind": "board",
+      "root": "/root/workspace/kicad/qa/data/pcbnew",
+      "stem": "padstacks",
+      "files": [
+        "padstacks.kicad_pcb",
+        "padstacks.kicad_pro"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": "padstacks.kicad_pro",
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "complex_hierarchy_pcb",
+      "kind": "board",
+      "root": "/root/workspace/kicad/qa/data/pcbnew",
+      "stem": "complex_hierarchy",
+      "files": [
+        "complex_hierarchy.kicad_pcb",
+        "complex_hierarchy.kicad_pro"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": "complex_hierarchy.kicad_pro",
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "soldermask_track_to_pad",
+      "kind": "board",
+      "root": "/root/workspace/kicad/qa/data/pcbnew",
+      "stem": "soldermask_track_to_pad",
+      "files": [
+        "soldermask_track_to_pad.kicad_pcb",
+        "soldermask_track_to_pad.kicad_pro"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": "soldermask_track_to_pad.kicad_pro",
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "component_classes_drc",
+      "kind": "board",
+      "root": "/root/workspace/kicad/qa/data/pcbnew",
+      "stem": "component_classes_drc",
+      "files": [
+        "component_classes_drc.kicad_pcb",
+        "component_classes_drc.kicad_pro",
+        "component_classes_drc.kicad_dru"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": "component_classes_drc.kicad_pro",
+      "dru": "component_classes_drc.kicad_dru",
+      "stability_check": true
+    },
+    {
+      "id": "issue5313",
+      "kind": "board",
+      "root": "/root/workspace/kicad/qa/data/pcbnew",
+      "stem": "issue5313",
+      "files": [
+        "issue5313.kicad_pcb"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": null,
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "stonehenge",
+      "kind": "board",
+      "root": "/root/workspace/kicad/qa/data/pcbnew",
+      "stem": "stonehenge",
+      "files": [
+        "stonehenge.kicad_pcb"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": null,
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "video_pcb",
+      "kind": "board",
+      "root": "/root/workspace/kicad/demos/video",
+      "stem": "video",
+      "files": [
+        "video.kicad_pcb",
+        "video.kicad_pro"
+      ],
+      "ops": [
+        "save",
+        "nets",
+        "items",
+        "drc",
+        "plot_svg",
+        "plot_gerber",
+        "plot_dxf",
+        "fab_excellon",
+        "fab_drillgbr",
+        "fab_pos",
+        "fab_ipc356",
+        "fab_gencad",
+        "zonefill_save"
+      ],
+      "pro": "video.kicad_pro",
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "vme-wren",
+      "kind": "board",
+      "root": "/root/workspace/kicad/demos/vme-wren",
+      "stem": "vme-wren",
+      "files": [
+        "vme-wren.kicad_pcb",
+        "vme-wren.kicad_pro",
+        "vme-wren.kicad_dru"
+      ],
+      "ops": [
+        "save",
+        "nets"
+      ],
+      "pro": "vme-wren.kicad_pro",
+      "dru": "vme-wren.kicad_dru",
+      "stability_check": false
+    },
+    {
+      "id": "sch_complex_hierarchy",
+      "kind": "sch",
+      "root": "/root/workspace/kicad/qa/data/eeschema/netlists/complex_hierarchy",
+      "stem": "complex_hierarchy",
+      "files": [
+        "ampli_ht.kicad_sch",
+        "complex_hierarchy.kicad_pro",
+        "complex_hierarchy.kicad_sch",
+        "sym-lib-table"
+      ],
+      "ops": [
+        "hierarchy",
+        "netlist_kicadsexpr",
+        "netlist_kicadxml",
+        "netlist_orcadpcb2",
+        "netlist_cadstar",
+        "netlist_pads",
+        "netlist_allegro",
+        "erc",
+        "sch_save"
+      ],
+      "pro": null,
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "sch_bus_connection",
+      "kind": "sch",
+      "root": "/root/workspace/kicad/qa/data/eeschema/netlists/bus_connection",
+      "stem": "bus_connection",
+      "files": [
+        "a.kicad_sch",
+        "a2.kicad_sch",
+        "b.kicad_sch",
+        "bus_connection.kicad_pro",
+        "bus_connection.kicad_sch"
+      ],
+      "ops": [
+        "hierarchy",
+        "netlist_kicadsexpr",
+        "netlist_kicadxml",
+        "netlist_orcadpcb2",
+        "netlist_cadstar",
+        "netlist_pads",
+        "netlist_allegro",
+        "erc",
+        "sch_save"
+      ],
+      "pro": null,
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "sch_issue24330",
+      "kind": "sch",
+      "root": "/root/workspace/kicad/qa/data/eeschema/netlists/issue24330",
+      "stem": "issue24330",
+      "files": [
+        "issue24330.kicad_pro",
+        "issue24330.kicad_sch"
+      ],
+      "ops": [
+        "hierarchy",
+        "netlist_kicadsexpr",
+        "netlist_kicadxml",
+        "netlist_orcadpcb2",
+        "netlist_cadstar",
+        "netlist_pads",
+        "netlist_allegro",
+        "erc",
+        "sch_save"
+      ],
+      "pro": null,
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "sch_top_level_hier_pins",
+      "kind": "sch",
+      "root": "/root/workspace/kicad/qa/data/eeschema/netlists/top_level_hier_pins",
+      "stem": "top_level_hier_pins",
+      "files": [
+        "subsheet.kicad_sch",
+        "subsubsheet.kicad_sch",
+        "top_level_hier_pins.kicad_pro",
+        "top_level_hier_pins.kicad_sch"
+      ],
+      "ops": [
+        "hierarchy",
+        "netlist_kicadsexpr",
+        "netlist_kicadxml",
+        "netlist_orcadpcb2",
+        "netlist_cadstar",
+        "netlist_pads",
+        "netlist_allegro",
+        "erc",
+        "sch_save"
+      ],
+      "pro": null,
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "sch_video",
+      "kind": "sch",
+      "root": "/root/workspace/kicad/qa/data/eeschema/netlists/video",
+      "stem": "video",
+      "files": [
+        "bus_pci.kicad_sch",
+        "esvideo.kicad_sch",
+        "graphic.kicad_sch",
+        "modul.kicad_sch",
+        "muxdata.kicad_sch",
+        "pal-ntsc.kicad_sch",
+        "rams.kicad_sch",
+        "video.kicad_pro",
+        "video.kicad_sch"
+      ],
+      "ops": [
+        "hierarchy",
+        "netlist_kicadsexpr",
+        "netlist_kicadxml",
+        "netlist_orcadpcb2",
+        "netlist_cadstar",
+        "netlist_pads",
+        "netlist_allegro",
+        "erc",
+        "sch_save"
+      ],
+      "pro": null,
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "sch_demo_complex_hierarchy",
+      "kind": "sch",
+      "root": "/root/workspace/kicad/demos/complex_hierarchy",
+      "stem": "complex_hierarchy",
+      "files": [
+        "ampli_ht.kicad_sch",
+        "complex_hierarchy.kicad_pro",
+        "complex_hierarchy.kicad_sch",
+        "complex_hierarchy.kicad_sym",
+        "sym-lib-table"
+      ],
+      "ops": [
+        "hierarchy",
+        "netlist_kicadsexpr",
+        "netlist_kicadxml",
+        "netlist_orcadpcb2",
+        "netlist_cadstar",
+        "netlist_pads",
+        "netlist_allegro",
+        "erc",
+        "sch_save",
+        "sch_plot_svg"
+      ],
+      "pro": null,
+      "dru": null,
+      "stability_check": true
+    },
+    {
+      "id": "sch_demo_kit_dev_coldfire",
+      "kind": "sch",
+      "root": "/root/workspace/kicad/demos/kit-dev-coldfire-xilinx_5213",
+      "stem": "kit-dev-coldfire-xilinx_5213",
+      "files": [
+        "in_out_conn.kicad_sch",
+        "kit-coldfire_schlib.kicad_sym",
+        "kit-dev-coldfire-xilinx_5213.kicad_pro",
+        "kit-dev-coldfire-xilinx_5213.kicad_sch",
+        "kit-dev-coldfire-xilinx_5213.kicad_sym",
+        "sym-lib-table",
+        "xilinx.kicad_sch"
+      ],
+      "ops": [
+        "hierarchy",
+        "netlist_kicadsexpr",
+        "netlist_kicadxml",
+        "netlist_orcadpcb2",
+        "netlist_cadstar",
+        "netlist_pads",
+        "netlist_allegro",
+        "erc",
+        "sch_save",
+        "sch_plot_svg"
+      ],
+      "pro": null,
+      "dru": null,
+      "stability_check": true
+    }
+  ]
+}

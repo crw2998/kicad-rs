@@ -28,14 +28,21 @@ use crate::vfs::SessionVfs;
 /// `OpenDocument(DOCTYPE_PCB)`: read bytes via VFS, parse, register.
 pub fn open_board(reg: &Registry, vfs: &SessionVfs, path: &str) -> ApiResult<DocHandle> {
     let bytes = vfs.read(path)?;
-    let board = kicad_pcb::parse_board_bytes(&bytes, path).map_err(|e| ApiError::parse(e.to_string()))?;
+    let mut board =
+        kicad_pcb::parse_board_bytes(&bytes, path).map_err(|e| ApiError::parse(e.to_string()))?;
+    // `parse_board_bytes` only uses `source` for error messages; the runtime
+    // `Board.file_name` must be set by the loader (kicad-cli does the same) —
+    // plot/fab default output names derive their base from it. Without this,
+    // every `OutputFile.file_name` came out as ".pos"/".d356"/".svg" etc.
+    board.file_name = path.to_string();
     Ok(reg.insert(DocSlot::Board(Box::new(BoardDoc { board, path: path.to_string() }))))
 }
 
 /// Open-from-buffer: parse a board from an in-memory string (no VFS read).
 pub fn parse_board_string(reg: &Registry, text: &str, name: &str) -> ApiResult<DocHandle> {
-    let board =
+    let mut board =
         kicad_pcb::parse_board_bytes(text.as_bytes(), name).map_err(|e| ApiError::parse(e.to_string()))?;
+    board.file_name = name.to_string();
     Ok(reg.insert(DocSlot::Board(Box::new(BoardDoc { board, path: String::new() }))))
 }
 

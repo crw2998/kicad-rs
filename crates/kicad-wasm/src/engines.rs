@@ -262,12 +262,28 @@ pub fn plot_board(
             plot_gerbers_job(board, &opts, &layer_seq, &[], ".", &colors, GENERATOR_VERSION)
                 .map_err(|e| ApiError::engine(format!("plot failed: {e}")))?
         } else {
-            // Single-file formats: SVG/PDF/DXF/PS into one document.
+            // Single-file formats: SVG/PDF/DXF/PS into one document. In single
+            // mode the output path IS the file path, so build `<base>.<ext>`
+            // exactly like kicad-cli's single-mode default — `OutputFile
+            // .file_name` must be a usable name, not the placeholder directory
+            // (a previous revision passed "." here, making every returned
+            // `file_name` the literal string ".").
             let single = !matches!(format, PlotFormat::Dxf);
+            let out_path = if single {
+                let ext = match format {
+                    PlotFormat::Svg => "svg",
+                    PlotFormat::Pdf => "pdf",
+                    PlotFormat::Postscript => "ps",
+                    PlotFormat::Dxf | PlotFormat::Gerber => unreachable!(),
+                };
+                format!("{}.{ext}", board_base(board))
+            } else {
+                ".".to_owned()
+            };
             let mut plotter = PcbPlotter::new(board, &opts);
             plotter.generator_version = GENERATOR_VERSION.to_owned();
             plotter
-                .plot(".", &layer_seq, &[], false, single, None, None, None)
+                .plot(&out_path, &layer_seq, &[], false, single, None, None, None)
                 .map_err(|e| ApiError::engine(format!("plot failed: {e}")))?
         };
 

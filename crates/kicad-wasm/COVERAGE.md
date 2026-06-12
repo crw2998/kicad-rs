@@ -106,6 +106,98 @@ v1, no method.
   emits `kicad_wasm.{js,d.ts}` — every v1 method present with real TS types, all
   worker seam free functions exported. `scripts/check-wasm.sh`: **25/25**.
 
+## KEYSTONE — Node wasm-vs-native differential harness (Phase 5, agent 5)
+
+The phase keystone: the REAL wasm32 build (cdylib + wasm-bindgen
+`--target nodejs`, run under Node 22) is byte-compared against a native
+reference runner across a corpus, over the full v1 operation surface.
+Harness: `harness/wasm-diff/` (README there); driver `scripts/run-wasm-diff.sh`;
+wasm pkg builder `scripts/build-wasm-pkg.sh`; native side
+`crates/kicad-wasm/src/bin/native-ref.rs`. Both sides consume ONE shared
+operation manifest (`harness/wasm-diff/manifest.json`) and are built at the
+same opt level (root `[profile.wasm-diff]`, opt-level 2, no LTO). The wasm side
+goes through the real worker seam: `vfs_mount_memory(SnapshotEntry[])` →
+`Session.mounted()` → ops → `vfs_take_dirty()` for saves (the IndexedDB-tier
+write-behind path).
+
+**Result (2026-06-12, full run): 392 (case, operation) comparisons —
+0 unexplained DIFFs.** Full table: `harness/wasm-diff/RESULTS.md`.
+
+| status | count | meaning |
+|---|---|---|
+| EQUAL | 244 | byte-identical |
+| NORMALIZED(ts) | 120 | identical after tokenizing wall-clock timestamps (wasm `unix_now()` is epoch-stubbed → 1970 headers; native emits the real date) |
+| NORMALIZED(uuid) | 25 | identical after positional-uuid tokens — ONLY on inputs whose native double-load probe proves unstable serialization (legacy files mint fresh v4 uuids per load) |
+| NORMALIZED(uuid-order) | 3 | as above + sorted-line multiset (legacy item order is uuid-derived); the 3 are legacy `sch_save` outputs |
+| DIFF | **0** | |
+
+Corpus: **26 boards** (agent-4's 14 + 12 more from the oracle_resave list,
+incl. stonehenge 1.9 MB, demos/video 5.8 MB full-ops, and vme-wren 69 MB with
+save+nets only; the 85 MB jetson is skipped — its model + serialized copies
+exceed this VM's 3.8 GiB under a Node-hosted wasm MemFs) + **7 hierarchical
+schematics** (agent-4's list). Ops per board: save (via dirty log), nets,
+items, drc (with `.kicad_pro`/`.kicad_dru` companions where present),
+plot_svg, plot_gerber, plot_dxf (timestamp-free, double-heavy text — all 25
+byte-EQUAL, a sharp float-formatting/codegen probe),
+fab_excellon/drillgbr/pos/ipc356/gencad,
+zonefill_save (refill + full board serialization). Ops per schematic:
+hierarchy, all 6 netlist formats, erc, sch_save, sch_plot_svg (modern-format
+demos only, matching the agent-4 restriction).
+
+Highlights: `zonefill_save` is byte-EQUAL on every load-stable board —
+including stonehenge and video — i.e. the whole zone-fill/DRC/geometry stack
+(incl. the vendored i_overlay booleans and f64 math) produces identical bytes
+on x86-64 native and wasm32. The 69 MB vme-wren round-trips byte-EQUAL through
+the wasm MemFs + dirty-log save path under Node.
+
+Envelope discipline: uuid normalization is gated per case by a native
+double-load probe (`_meta.json: load_stable`) written by native-ref — it is
+admitted only where two loads in the SAME native process already serialize
+differently, proving parser nondeterminism rather than a wasm/native
+divergence. Every uuid-normalized row in RESULTS.md is on a probe-unstable
+input; every load-stable input compares EQUAL (or ts-only).
+
+Bugs found by the harness and fixed (all in wave-2 code, called out per the
+agent-5 brief):
+
+1. `engines::plot_board` passed `"."` as the single-mode output path, so every
+   returned `OutputFile.file_name` for SVG/PDF/PS was the literal `"."`. Now
+   builds `<base>.<ext>` exactly like kicad-cli's single-mode default.
+2. `board_api::open_board`/`parse_board_string` left `Board.file_name` empty
+   (`parse_board_bytes` only uses its `source` for errors), so plot/fab
+   default names degenerated (`.pos`, `.d356`, `.svg`). The loader now sets it,
+   mirroring kicad-cli's `load_board`.
+3. `kicad-sch-conn::Schematic::load_with` was unusable on the real wasm32
+   target: (a) `std::path::absolute` is `Err(Unsupported)` on
+   wasm32-unknown-unknown (the doc comment claimed it is pure everywhere), and
+   (b) `Path::is_absolute("/x")` is FALSE there (std requires a Windows-style
+   prefix outside its unix/wasi cfg set). Rooted paths are now normalized
+   purely lexically and the predicate is `has_root()` (identical on unix).
+   This never showed up natively or at link level — only running the real
+   wasm module exposed it.
+
+Known limits / observations:
+- `PlotFormat::Pdf`/`Postscript` are wired in the API but not in the harness
+  ops (PDF embeds compressed streams + `D:` dates; PS a `ctime()` header —
+  both need their own normalizers; SVG/Gerber/DXF already cover the
+  single-doc, multi-file and double-formatting plot paths).
+- One transient Node **segfault** was observed once on issue3812's DXF pass
+  (75 MB of output buffers) under memory pressure; 4/4 immediate re-runs
+  passed and the bytes are EQUAL — a V8/wasm memory-growth flake, not a
+  determinism issue. Worth re-checking if it ever recurs.
+- `fab_drillgbr` legitimately produces ZERO files on 7 hole-less boards
+  (the gerber drill writer skips empty hole sets, matching C++); identical
+  zero-output on both sides counts as (vacuous) EQUAL.
+
+Runtime artifacts (gitignored): `harness/wasm-diff/pkg-node/` (nodejs pkg),
+`harness/wasm-diff/out/` (output trees), `web/pkg/` (browser pkg via
+`scripts/build-wasm-pkg.sh --web`).
+
+Still needing a real browser (documented since wave 1, unchanged): OPFS
+runtime verification (`OpfsFs` mount/pool/top-up/Busy/crash-heal — Q5 in
+docs/wasm-architecture.md) and the `vfs_mount_opfs` seam; this harness covers
+the MemFs/IndexedDB tier end to end.
+
 ## Notes
 
 - `OutputFile.bytes` / `SnapshotEntry.data` / `DirtyChange.data` serialize as JS
