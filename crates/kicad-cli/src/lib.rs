@@ -51,19 +51,37 @@ fn route(root: &argparse::Parser, path: &str, args: &ParsedArgs) -> Output {
         return Output::code(exit_codes::ERR_ARGS).out(root.help());
     }
 
-    // NOTE(kicad parity): nested parser paths use the *parent's name*, not the
-    // full path (see `Parser::add_subparser`), so e.g. `sym upgrade` here.
+    // Routing uses the full route path from the root (see `Parser::route_path`),
+    // so e.g. `kicad-cli pcb export svg` and `kicad-cli sch export svg` are
+    // distinguishable (their *usage* text is still the shared `export svg`).
+    use handlers::{pcb_export_plot, sch_export_plot};
     match path {
         "kicad-cli version" => handlers::version::run(args, false),
-        "sym upgrade" => handlers::sym_upgrade::run(args),
-        "fp upgrade" => handlers::fp_upgrade::run(args),
-        "jobset run" => jobs::run_command::run(args),
+        "kicad-cli sym upgrade" => handlers::sym_upgrade::run(args),
+        "kicad-cli fp upgrade" => handlers::fp_upgrade::run(args),
+        "kicad-cli jobset run" => jobs::run_command::run(args),
 
         // Checks / exports wired to the engine crates.
-        "pcb drc" => handlers::pcb_drc::run(args),
-        "sch erc" => handlers::sch_erc::run(args),
-        "export netlist" => handlers::sch_export_netlist::run(args),
-        "export python-bom" => handlers::sch_export_pythonbom::run(args),
+        "kicad-cli pcb drc" => handlers::pcb_drc::run(args),
+        "kicad-cli sch erc" => handlers::sch_erc::run(args),
+        "kicad-cli sch export netlist" => handlers::sch_export_netlist::run(args),
+        "kicad-cli sch export python-bom" => handlers::sch_export_pythonbom::run(args),
+
+        // PCB fab / plot exports.
+        "kicad-cli pcb export gerbers" => handlers::pcb_export_gerber::run_gerbers(args),
+        "kicad-cli pcb export gerber" => handlers::pcb_export_gerber::run_gerber(args),
+        "kicad-cli pcb export drill" => handlers::pcb_export_drill::run(args),
+        "kicad-cli pcb export pos" => handlers::pcb_export_pos::run(args),
+        "kicad-cli pcb export svg" => pcb_export_plot::run(args, pcb_export_plot::Kind::Svg),
+        "kicad-cli pcb export pdf" => pcb_export_plot::run(args, pcb_export_plot::Kind::Pdf),
+        "kicad-cli pcb export dxf" => pcb_export_plot::run(args, pcb_export_plot::Kind::Dxf),
+        "kicad-cli pcb export ps" => pcb_export_plot::run(args, pcb_export_plot::Kind::Ps),
+
+        // Schematic plot exports.
+        "kicad-cli sch export pdf" => sch_export_plot::run(args, sch_export_plot::Kind::Pdf),
+        "kicad-cli sch export svg" => sch_export_plot::run(args, sch_export_plot::Kind::Svg),
+        "kicad-cli sch export ps" => sch_export_plot::run(args, sch_export_plot::Kind::Ps),
+        "kicad-cli sch export dxf" => sch_export_plot::run(args, sch_export_plot::Kind::Dxf),
 
         // Container commands invoked without a subcommand: COMMAND::doPerform
         // prints help and returns OK (e.g. `kicad-cli sym`).
@@ -72,10 +90,10 @@ fn route(root: &argparse::Parser, path: &str, args: &ParsedArgs) -> Output {
         | "kicad-cli pcb"
         | "kicad-cli sch"
         | "kicad-cli jobset"
-        | "sym export"
-        | "fp export"
-        | "pcb export"
-        | "sch export" => container_help(root, path),
+        | "kicad-cli sym export"
+        | "kicad-cli fp export"
+        | "kicad-cli pcb export"
+        | "kicad-cli sch export" => container_help(root, path),
 
         // Everything else is reserved for wave-B sibling crates.
         _ => todo_subcommand(args),
@@ -93,7 +111,7 @@ fn container_help(root: &argparse::Parser, path: &str) -> Output {
 
 /// Walk the tree to the parser whose `path` matches.
 fn find_parser<'a>(root: &'a argparse::Parser, path: &str) -> Option<&'a argparse::Parser> {
-    if root.path == path {
+    if root.route_path == path {
         return Some(root);
     }
     for child in root.children.values() {

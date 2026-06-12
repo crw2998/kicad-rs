@@ -40,6 +40,7 @@ pub mod item;
 pub mod pcbexpr;
 pub mod providers;
 pub mod report;
+pub mod run_all;
 pub mod test_provider;
 
 pub use drc_item::{DrcCode, DrcItem as DrcViolationItem, DRCE_TABLE};

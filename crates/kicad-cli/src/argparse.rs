@@ -297,11 +297,28 @@ impl Arg {
     }
 }
 
+/// Recompute a parser's `route_path` (and its whole subtree) from a new prefix.
+fn set_route_path(parser: &mut Parser, new_path: String) {
+    for child in parser.children.values_mut() {
+        let child_path = format!("{} {}", new_path, child.name);
+        set_route_path(child, child_path);
+    }
+    parser.route_path = new_path;
+}
+
 /// A parser for one command (mirrors `argparse::ArgumentParser`).
 pub struct Parser {
     /// Full path used in `Usage:` (e.g. `kicad-cli sym upgrade`). For the
-    /// root parser this is just the program name.
+    /// root parser this is just the program name. NOTE: for nested commands
+    /// this is the *parent's name* + child name (e.g. `export svg`), matching
+    /// the C++ argparse usage rendering — so it is NOT unique across the tree
+    /// (`pcb export svg` and `sch export svg` share `export svg`). Use
+    /// [`Parser::route_path`] for routing.
     pub path: String,
+    /// The full unambiguous chain from the root (e.g. `kicad-cli pcb export
+    /// svg`), used only for handler routing (never rendered). Set by
+    /// `add_subparser`.
+    pub route_path: String,
     /// The single-token program name of this parser (e.g. `upgrade`).
     pub name: String,
     pub description: String,
@@ -317,6 +334,7 @@ impl Parser {
     pub fn new(name: &str) -> Self {
         let mut p = Parser {
             path: name.to_string(),
+            route_path: name.to_string(),
             name: name.to_string(),
             description: String::new(),
             positionals: Vec::new(),
@@ -350,6 +368,11 @@ impl Parser {
     /// `sym upgrade` and `export svg` (not `kicad-cli sym upgrade`).
     pub fn add_subparser(&mut self, mut child: Parser) {
         child.path = format!("{} {}", self.name, child.name);
+        // route_path is the full chain from the root. Since parsers are built
+        // bottom-up, recompute the child's whole route subtree from this
+        // parent's route_path.
+        let child_route = format!("{} {}", self.route_path, child.name);
+        set_route_path(&mut child, child_route);
         self.subcommands
             .insert(child.name.clone(), child.description.clone());
         self.children.insert(child.name.clone(), child);
@@ -506,7 +529,7 @@ impl Parser {
         }
 
         Dispatch::Run {
-            path: self.path.clone(),
+            path: self.route_path.clone(),
             args: parsed,
         }
     }

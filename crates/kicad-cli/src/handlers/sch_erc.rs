@@ -14,7 +14,7 @@
 use std::path::Path;
 
 use kicad_erc::erc_report::build_report;
-use kicad_erc::{run_erc, ErcSettings, Severity};
+use kicad_erc::{load_settings_for_schematic, run_erc, Severity};
 use kicad_sch_conn::{ConnectionGraph, Schematic};
 
 use crate::argparse::ParsedArgs;
@@ -70,7 +70,9 @@ pub fn run(args: &ParsedArgs) -> Output {
     };
     let graph = ConnectionGraph::calculate(&sch);
 
-    let settings = ErcSettings::new();
+    // Load default severities + the project (.kicad_pro) `erc` overrides
+    // (rule_severities + pin_map), mirroring SCHEMATIC::ErcSettings().
+    let (settings, _exclusions) = load_settings_for_schematic(Path::new(input));
     let violations = run_erc(&graph, &settings, false);
 
     let date = iso8601_now();
@@ -87,6 +89,7 @@ pub fn run(args: &ParsedArgs) -> Output {
         source,
         date,
         crate::handlers::version::MAJOR_MINOR_PATCH.to_string(),
+        units,
     );
 
     // Marker count = filtered violations across all sheets.

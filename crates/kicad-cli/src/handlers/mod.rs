@@ -2,6 +2,12 @@
 
 pub mod fp_upgrade;
 pub mod pcb_drc;
+pub mod pcb_export;
+pub mod pcb_export_drill;
+pub mod pcb_export_gerber;
+pub mod pcb_export_pos;
+pub mod pcb_export_plot;
+pub mod sch_export_plot;
 pub mod sch_erc;
 pub mod sch_export_netlist;
 pub mod sch_export_pythonbom;

@@ -15,7 +15,20 @@ commands (`version`, `sym upgrade`, `fp upgrade`).
 | `src/handlers/version.rs` | `command_version.cpp`. |
 | `src/handlers/sym_upgrade.rs` | `command_sym_upgrade.cpp` + `EESCHEMA_JOBS_HANDLER::JobSymUpgrade` (KiCad-sexpr branch). |
 | `src/handlers/fp_upgrade.rs` | `command_fp_upgrade.cpp` + `PCBNEW_JOBS_HANDLER::JobFpUpgrade` (KiCad-sexpr branch). |
+| `src/handlers/pcb_export.rs` | shared `PCBNEW_JOBS_HANDLER` plumbing: `convertLayerArg` (`:523`), `getBoard`, `resolveJobOutputPath`/`EnsurePathExists`, build-version. |
+| `src/handlers/pcb_export_gerber.rs` | `command_pcb_export_gerber{,s}.cpp` + `JobExportGerber{,s}` (→ `kicad-pcb-plot::plot_gerbers_job` / `PcbPlotter::plot`). |
+| `src/handlers/pcb_export_drill.rs` | `command_pcb_export_drill.cpp` + `JobExportDrill` (→ `kicad-fab` Excellon/Gerber writers). |
+| `src/handlers/pcb_export_pos.rs` | `command_pcb_export_pos.cpp` + `JobExportPos` (→ `kicad-fab::PlaceFileExporter`). |
+| `src/handlers/pcb_export_plot.rs` | `command_pcb_export_{svg,pdf,dxf,ps}.cpp` + `JobExport{Svg,Pdf,Dxf,Ps}` (→ `kicad-pcb-plot::PcbPlotter::plot`). |
+| `src/handlers/sch_export_plot.rs` | `command_sch_export_plot.cpp` + `JobExportPlot` (→ `kicad-sch-plot::SchPlotter`). |
+| `src/jobs/executor_impl.rs` | the real `JobExecutor` (`CliJobExecutor`) — dispatches jobset jobs into the export handlers. SEAM(jobs). |
 | `src/string_utils.rs` | `EscapeString(…, CTX_FILENAME)` (`common/string_utils.cpp:264`). |
+
+**Routing note:** `Parser` now carries a `route_path` (full root→leaf chain,
+e.g. `kicad-cli pcb export svg`) used only for handler dispatch, alongside the
+existing `path` (parent-name + child, e.g. `export svg`) which still drives the
+byte-exact `Usage:` rendering. This disambiguates the `pcb`/`sch` `export
+{svg,pdf,dxf,ps}` collision without changing any help/usage text.
 
 The library entry point is `kicad_cli_rs::run(argv_tail) -> Output { stdout,
 stderr, code }`; `main.rs` prints the streams and `exit()`s. This split keeps
@@ -39,10 +52,18 @@ Legend: **done** = implemented & tested; **stub(X)** = parses args, routed to
 | `sch erc` | **wired (kicad-erc)** | Full option translation: units, format, severity mask, `--exit-code-violations`, default `<name>-erc.{rpt,json}`, stdout `Found N violations` / `Saved ERC Report to …`, exit codes (3/4/5). Violation `(type,uuids)` multiset matches the oracle after filtering the engine's documented deferred checks (lib_symbol/footprint/sim/text-var/net-chain/netclass). Project-specific severity overrides not loaded (defaults only); affected-item descriptions / non-mm coordinate units bounded by the `kicad-erc` report port. |
 | `sch export netlist` | **wired (kicad-netlist)** | All six writer formats (`kicadsexpr`, `kicadxml`, `cadstar`, `orcadpcb2`, `pads`, `allegro`) — output **oracle-byte-exact** after the same volatile/whitelist normalizations the `kicad-netlist` oracle documents (date/tool, cwd-relative `Sheetfile`, legacy `~` datasheet sentinel). `spice`/`spicemodel` → documented not-implemented diagnostic + non-zero exit (no file). `--variant` parsed (master-only); single-variant default path only. `Invalid format`/missing-file (`Schematic file does not exist or is not accessible`) parity. |
 | `sch export python-bom` | **wired (kicad-netlist)** | XML BOM via the `kicad-netlist` XML exporter; default `<name>-bom.xml`; stdout `Wrote bill of materials to '…'.`. Oracle-byte-exact for schematics with no `exclude_from_bom`/`exclude_from_board` symbols (the GNL_OPT_BOM-vs-GNL_OPT_KICAD symbol-omission divergence is not modeled — see deviation). |
-| `pcb export {brep,drill,dxf,gencad,gerber,gerbers,glb,ipc2581,ipcd356,odb,pdf,ply,pos,step,stl,svg,vrml,xao}` | **stub(kicad-pcb-plot/kicad-fab)** | registered with input/output args; per-format arg sets + plot/fab wiring still wave-B. `ipc2581`/`odb`/`step`/`glb` are unsupported-in-port: route to the not-implemented stub (`ERR_UNKNOWN`/2) for the closer to whitelist. |
+| `pcb export gerbers` | **wired (kicad-pcb-plot)** | Full multi-layer loop via `plot_gerbers_job` (UIOrder iteration, Protel extensions, per-layer file naming). `--layers`/`--common-layers`→`convertLayerArg`; gerber flag set (`--no-x2`, `--no-netlist`, `--subtract-soldermask`, `--disable-aperture-macros`, `--no-protel-ext`, `--use-drill-file-origin`, `--exclude-refdes/-value`, `--include-border-title`, `--precision` 5/6 with the `should be either 5 or 6` error). Stdout `Plotted to '…'.` per file; `Board file does not exist…`/ERR_INVALID_INPUT_FILE; default output-dir = board dir. **File set + naming oracle-exact**; layer bytes oracle-exact (normalized) — proven by `kicad-pcb-plot`'s gerber oracle (491/489 byte-exact). **Gaps:** the `.gbrjob` job file (GERBER_JOBFILE_WRITER, 784 lines, needs board stackup/net-settings not in the kicad-pcb port) is NOT written; `--board-plot-params` accepted but the board's stored `(pcbplotparams …)` block isn't parsed by kicad-pcb, so it falls back to default opts. |
+| `pcb export gerber` (single file) | **wired (kicad-pcb-plot)** | Single-file `PcbPlotter::plot` over the layer list; same flag/precision translation as gerbers; default output `<board>.<protel-ext>`. |
+| `pcb export drill` | **wired (kicad-fab)** | Excellon + Gerber drill via `ExcellonWriter`/`GerberDrillWriter`. Full flag→option mapping (`--format` excellon/gerber + `Invalid drill format`; `--excellon-units` mm/in; `--excellon-zeros-format`; `--excellon-oval-format` route/alternate; `--excellon-mirror-y`/`--excellon-min-header`/`--excellon-separate-th`; `--drill-origin` absolute/plot→aux-origin; `--gerber-precision` 5/6; `--generate-report`→`<board>-drill.rpt` or `--report-path`, plus the supplied-without-flag warning). Stdout `Created file '…'` per file + `Done.`. **Excellon bytes oracle-exact** (normalized; kicad-fab proved 850 file comparisons). **Gaps:** `--generate-map` (drill map plot) deferred — needs the board-plot drill-map pipeline (documented in kicad-fab); `--generate-tenting` accepted, gerber via-protection deferred. |
+| `pcb export pos` | **wired (kicad-fab)** | ASCII/CSV via `PlaceFileExporter` (single naked file; default `<board>.{pos,csv}`). `--format` ascii/csv/gerber (+`Invalid format`, `"both" not supported for Gerber`); `--units` in/mm; `--side` front/back/both; `--smd-only`/`--exclude-fp-th`/`--exclude-dnp`/`--use-drill-file-origin`/`--bottom-negate-x`. Stdout `Wrote position data to '…'.`. **Bytes oracle-exact** (normalized). **Gap:** `gerber` flavour (`PLACEFILE_GERBER_WRITER`) deferred in kicad-fab → not-implemented diagnostic + `ERR_UNKNOWN`. |
+| `pcb export {svg,pdf,dxf,ps}` | **wired (kicad-pcb-plot)** | `PcbPlotter::plot` per format. Layer args; `--mode-single`/`--mode-multi`; `-m/--mirror`, `--black-and-white`, `--negative`, `--exclude-refdes/-value`, `--include-border-title`, `--subtract-soldermask`, `--scale`, `--drill-shape-opt`, `--fit-page-to-board` (svg), `--exclude-drawing-sheet` (svg), `--output-units`/`--use-drill-origin`/`--use-contours` (dxf). Per-format parity bounded by `kicad-pcb-plot` (svg structural, pdf path-geometry, dxf format-level whitelist, ps no-oracle); CLI test asserts arg translation + a valid `<svg`/`%PDF` file + exit. `--theme` accepted (default theme only). |
+| `pcb export {brep,gencad,glb,ipc2581,ipcd356,odb,ply,step,stl,vrml,xao}` | **stub** | registered (input/output args) → not-implemented stub (`ERR_UNKNOWN`/2). `gencad`/`ipcd356` writers exist in kicad-fab but aren't CLI-wired here (no oracle pressure in the pytest set); the rest are unsupported-in-port. |
 | `pcb render` | **stub** | unsupported-in-port: not-implemented stub (`ERR_UNKNOWN`/2). |
-| `sch export {bom,dxf,hpgl,pdf,ps,svg}` | **stub(kicad-sch-plot)** | registered; plot wiring still wave-B. |
-| `jobset run` | **wired (sibling)** | owned by the jobset sibling. |
+| `sch export {pdf,svg,ps,dxf}` | **wired (kicad-sch-plot)** | `SchPlotter::load`/`plot` per format. `--exclude-drawing-sheet`, `-n/--no-background-color`, `-b/--black-and-white`, `--pages A,B,…`, `-t/--theme` (default theme), `-o` file-or-dir. Plot-byte parity bounded by `kicad-sch-plot` (structural/positioning, DNP off by default for 9.0.2 parity). CLI test asserts arg translation + a non-empty `<svg`/`%PDF` file + exit. |
+| `sch export bom` | **stub** | Full arg set registered (`--fields`/`--labels`/`--group-by`/`--sort-field`/`--sort-asc`/`--filter`/`--exclude-dnp`/field+string+ref delimiters/`--keep-tabs`/`--keep-line-breaks`/`--preset`/`--format-preset`) → not-implemented stub. The `JobExportBom` field/group/sort/filter CSV machinery (BOM_PRESET/FIELDS_EDITOR_GRID_DATA_MODEL) is a substantial standalone port left for the closer. |
+| `sch export hpgl` | **stub** | deprecated/rejected upstream; registered, routed to stub. |
+| `sym export svg` / `fp export svg` | **stub** | registered; plotting a symbol/footprint library to SVG needs a symbol/footprint library cache loader + the per-item single-plot path (not exposed by kicad-sch/kicad-pcb yet). Documented gap; SVG output is structural-parity anyway. |
+| `jobset run` | **wired (kicad-pcb-plot/kicad-fab)** | Real `JobExecutor` (`src/jobs/executor_impl.rs::CliJobExecutor`) replaces `UnwiredExecutor` in the live wiring. Dispatches `pcb_export_gerbers`/`pcb_export_gerber`/`pcb_export_drill`/`pcb_export_pos` from the jobs' JSON settings into the same plot/fab entry points (writing into the per-destination temp dir; folder/archive output handlers pack them). End-to-end test (`tests/jobset_real.rs`): the `issue24474` gerber-archive destination produces gerbers+drill **byte-identical** (normalized) to direct `pcb export gerbers`/`drill`. **Gap:** DRC/ERC, sch plot, and BOM jobs report a clear "not yet wired in the jobset runner" diagnostic and fail the job (no silent success) — wiring them needs the sibling DRC/ERC handlers to accept a job-settings surface (they currently take CLI `ParsedArgs`). |
 
 Master adds `pcb import`/`pcb upgrade`/gerber subcommands and `pcb export hpgl`
 to the tree; these are present in `kicad_cli.cpp` behind feature paths. Wave-A
@@ -105,9 +126,32 @@ Per task policy we emit **master** text and whitelist these deltas:
 
 ## Verification
 
-- `cargo test -p kicad-cli-rs`: **60 passed** across all targets (15 lib +
-  15 golden + 4 jobset_command + 5 jobset_runner + 6 upgrade + 15 wireup).
-- Wave-B oracle tests (`tests/wireup_corpus.rs`, vs `kicad-cli` 9.0.2):
+- `cargo test -p kicad-cli-rs`: **72 passed** across all targets (17 lib +
+  15 golden + 4 jobset_command + 1 jobset_real + 5 jobset_runner +
+  6 pcb_export_corpus + 3 sch_export_plot_corpus + 6 upgrade + 15 wireup).
+  `cargo clippy -p kicad-cli-rs --all-targets -- -D warnings` clean.
+- PCB fab/plot oracle tests (`tests/pcb_export_corpus.rs`, vs `kicad-cli` 9.0.2,
+  on `issue12609` + `issue5093`):
+  - `pcb export gerbers`: produced **file set + naming oracle-exact** (oracle's
+    extra `-job.gbrjob` is the documented gap); Edge.Cuts layer bytes byte-exact
+    (normalized). stderr-empty, `Plotted to '…'.` stdout.
+  - `pcb export gerber` (single): valid Gerber (`%FS…`) produced, stdout parity.
+  - `pcb export drill`: Excellon `.drl` **byte-exact** (normalized: date +
+    `9.0.2` vs `9.0.2+dfsg-1`); `Created file '…'` + `Done.` stdout.
+  - `pcb export pos`: ASCII `.pos` **byte-exact** (normalized date/version);
+    `Wrote position data to '…'.` stdout.
+  - `pcb export {svg,pdf}`: valid `<svg`/`%PDF` produced; layer/mode args.
+  - arg validation: missing board → 3; bad drill/pos format → 1 + exact message;
+    bad gerber precision → 1 + exact message.
+- Jobset E2E (`tests/jobset_real.rs`): the `issue24474` gerber-archive
+  destination, run through the live `CliJobExecutor`, produces gerbers + drill
+  **byte-identical (normalized)** to direct `pcb export gerbers`/`drill`.
+- Schematic plot (`tests/sch_export_plot_corpus.rs`, on `complex_hierarchy` +
+  `NoConnectOnPin`): `sch export svg` per-sheet SVGs and `sch export pdf`
+  single `%PDF` document produced; `--exclude-drawing-sheet`/`--pages` accepted;
+  missing-file → 3 + exact message.
+- Prior wave-B oracle tests (`tests/wireup_corpus.rs`, vs `kicad-cli` 9.0.2,
+  unchanged, still green):
   - `sch export netlist`: all six writer formats byte-exact (normalized) on
     `issue7203`; missing-file / bad-format / spice-not-implemented / default
     output-name.

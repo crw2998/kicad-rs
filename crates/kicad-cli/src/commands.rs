@@ -275,32 +275,145 @@ fn build_pcb_drc() -> Parser {
     p
 }
 
+fn opt_str(names: Vec<&str>, metavar: Option<&str>, help: &str, default: &str) -> Arg {
+    Arg {
+        names: names.into_iter().map(|s| s.to_string()).collect(),
+        metavar: metavar.map(|s| s.to_string()),
+        help: help.into(),
+        nargs: NArgs::ZeroOrOne,
+        default: DefaultRepr::Str(default.into()),
+        repeatable: false,
+    }
+}
+
+fn arg_layers() -> Arg {
+    opt_str(
+        vec!["-l", "--layers"],
+        Some("LAYER_LIST"),
+        "Comma separated list of untranslated layer names to include such as F.Cu,B.Cu",
+        "",
+    )
+}
+
+fn arg_common_layers() -> Arg {
+    opt_str(
+        vec!["--cl", "--common-layers"],
+        Some("COMMON_LAYER_LIST"),
+        "Layers to include on each plot, comma separated list of untranslated layer names to include such as F.Cu,B.Cu",
+        "",
+    )
+}
+
+/// The shared gerber (single+multi) flag set (`command_pcb_export_gerber.cpp`).
+fn add_gerber_args(c: &mut Parser) {
+    c.add_positional(pos_input_file());
+    c.add_optional(opt_output_file());
+    c.add_optional(arg_layers());
+    c.add_optional(arg_common_layers());
+    c.add_optional(opt_define_var());
+    c.add_optional(flag(vec!["--erd", "--exclude-refdes"], "Exclude the reference designator text"));
+    c.add_optional(flag(vec!["--ev", "--exclude-value"], "Exclude the value text"));
+    c.add_optional(flag(vec!["--ibt", "--include-border-title"], "Include the border and title block"));
+    c.add_optional(flag(vec!["--no-x2"], "Do not use the extended X2 format"));
+    c.add_optional(flag(vec!["--no-netlist"], "Do not generate netlist attributes"));
+    c.add_optional(flag(vec!["--subtract-soldermask"], "Subtract soldermask from silkscreen"));
+    c.add_optional(flag(vec!["--disable-aperture-macros"], "Disable aperture macros"));
+    c.add_optional(flag(vec!["--use-drill-file-origin"], "Use drill/place file origin"));
+    c.add_optional(Arg {
+        names: vec!["--precision".into()],
+        metavar: Some("PRECISION".into()),
+        help: "Precision of Gerber coordinates, valid options: 5 or 6".into(),
+        nargs: NArgs::ZeroOrOne,
+        default: DefaultRepr::Str("6".into()),
+        repeatable: false,
+    });
+    c.add_optional(flag(vec!["--no-protel-ext"], "Use KiCad Gerber file extension"));
+}
+
 fn build_pcb_export() -> Parser {
     let mut p = Parser::new("export");
     p.description = "Export utilities (Gerbers, drill, position files, etc)".into();
-    // The 3D-format commands (brep/glb/step/...) and plot commands. Argument
-    // sets are stubbed; only their registration/descriptions matter for the
-    // skeleton. See COVERAGE.md for the wave-B plumbing seams.
+
+    // gerber (single file)
+    let mut gerber = Parser::new("gerber");
+    gerber.description = "Plot given layers to a single Gerber file".into();
+    add_gerber_args(&mut gerber);
+    p.add_subparser(gerber);
+
+    // gerbers (multi-file)
+    let mut gerbers = Parser::new("gerbers");
+    gerbers.description =
+        "Plot multiple Gerbers for a PCB, including the ability to use stored board plot settings".into();
+    add_gerber_args(&mut gerbers);
+    gerbers.add_optional(flag(
+        vec!["--board-plot-params"],
+        "Use the Gerber plot settings already configured in the board file",
+    ));
+    p.add_subparser(gerbers);
+
+    // drill
+    let mut drill = Parser::new("drill");
+    drill.description = "Generate Drill Files".into();
+    drill.add_positional(pos_input_file());
+    drill.add_optional(opt_output_dir());
+    drill.add_optional(opt_str(vec!["--format"], Some("FORMAT"), "Valid options excellon, gerber.", "excellon"));
+    drill.add_optional(opt_str(vec!["--drill-origin"], Some("DRILL_ORIGIN"), "Valid options are: absolute, plot", "absolute"));
+    drill.add_optional(opt_str(vec!["--excellon-zeros-format"], Some("ZEROS_FORMAT"), "Valid options are: decimal, suppressleading, suppresstrailing, keep.", "decimal"));
+    drill.add_optional(opt_str(vec!["--excellon-oval-format"], Some("OVAL_FORMAT"), "Valid options are: route, alternate.", "alternate"));
+    drill.add_optional(opt_str(vec!["-u", "--excellon-units"], Some("UNITS"), "Output units, valid options: in, mm", "mm"));
+    drill.add_optional(flag(vec!["--excellon-mirror-y"], "Mirror Y axis"));
+    drill.add_optional(flag(vec!["--excellon-min-header"], "Minimal header"));
+    drill.add_optional(flag(vec!["--excellon-separate-th"], "Generate independent files for NPTH and PTH holes"));
+    drill.add_optional(flag(vec!["--generate-map"], "Generate map / summary of drill hits"));
+    drill.add_optional(flag(vec!["--generate-report"], "Generate report of drill hits"));
+    drill.add_optional(opt_str(vec!["--report-path"], Some("REPORT_FILE"), "Report output file path", ""));
+    drill.add_optional(flag(vec!["--generate-tenting"], "Generate a file specifically for tenting"));
+    drill.add_optional(opt_str(vec!["--map-format"], Some("MAP_FORMAT"), "Valid options: pdf, gerberx2, ps, dxf, svg", "pdf"));
+    drill.add_optional(opt_str(vec!["--gerber-precision"], None, "Precision of Gerber coordinates (5 or 6)", "6"));
+    p.add_subparser(drill);
+
+    // pos
+    let mut pos = Parser::new("pos");
+    pos.description = "Generate Position File".into();
+    pos.add_positional(pos_input_file());
+    pos.add_optional(opt_output_file());
+    pos.add_optional(opt_str(vec!["--side"], None, "Valid options: front, back, both. Gerber format only supports \"front\" or \"back\".", "both"));
+    pos.add_optional(opt_str(vec!["--format"], Some("FORMAT"), "Valid options: ascii, csv, gerber", "ascii"));
+    pos.add_optional(opt_str(vec!["--units"], Some("UNITS"), "Output units; ascii or csv format only; valid options: in, mm", "in"));
+    pos.add_optional(flag(vec!["--bottom-negate-x"], "Use negative X coordinates for footprints on bottom layer (ascii or csv formats only)"));
+    pos.add_optional(flag(vec!["--use-drill-file-origin"], "Use drill/place file origin (ascii or csv only)"));
+    pos.add_optional(flag(vec!["--smd-only"], "Include only SMD footprints (ascii or csv only)"));
+    pos.add_optional(flag(vec!["--exclude-fp-th"], "Exclude all footprints with through-hole pads (ascii or csv only)"));
+    pos.add_optional(flag(vec!["--exclude-dnp"], "Exclude all footprints with the Do Not Populate flag set"));
+    pos.add_optional(flag(vec!["--gerber-board-edge"], "Include board edge layer (Gerber only)"));
+    pos.add_optional(opt_variants());
+    p.add_subparser(pos);
+
+    // svg / pdf / dxf / ps (plot)
+    for (name, desc) in [
+        ("dxf", "Generate a DXF from a list of layers"),
+        ("pdf", "Generate PDF from a list of layers"),
+        ("ps", "Generate Postscript outputs of a given layer list"),
+        ("svg", "Generate SVG outputs of a given layer list"),
+    ] {
+        let mut c = Parser::new(name);
+        c.description = desc.into();
+        add_plot_args(&mut c, name);
+        p.add_subparser(c);
+    }
+
+    // Unsupported-in-port 3D / fab formats: registered (positional + output)
+    // for help/usage, routed to the not-implemented stub.
     for (name, desc) in [
         ("brep", "Export BREP"),
-        ("drill", "Generate Drill Files"),
-        ("dxf", "Generate a DXF from a list of layers"),
         ("gencad", "Export the PCB in Gencad format"),
-        ("gerber", "Plot given layers to a single Gerber file"),
-        (
-            "gerbers",
-            "Plot multiple Gerbers for a PCB, including the ability to use stored board plot settings",
-        ),
         ("glb", "Export GLB (binary GLTF)"),
         ("ipc2581", "Export the PCB in IPC-2581 format"),
         ("ipcd356", "Generate IPC-D-356 netlist file"),
         ("odb", "Export the PCB in ODB++ format"),
-        ("pdf", "Generate PDF from a list of layers"),
         ("ply", "Export PLY"),
-        ("pos", "Generate Position File"),
         ("step", "Export STEP"),
         ("stl", "Export STL"),
-        ("svg", "Generate SVG outputs of a given layer list"),
         ("vrml", "Export VRML"),
         ("xao", "Export XAO"),
     ] {
@@ -311,6 +424,46 @@ fn build_pcb_export() -> Parser {
         p.add_subparser(c);
     }
     p
+}
+
+/// Common plot-command arg set (svg/pdf/dxf/ps), per
+/// `command_pcb_export_{svg,pdf,dxf,ps}.cpp`.
+fn add_plot_args(c: &mut Parser, name: &str) {
+    c.add_positional(pos_input_file());
+    c.add_optional(opt_output_file());
+    c.add_optional(arg_layers());
+    c.add_optional(arg_common_layers());
+    c.add_optional(opt_define_var());
+    c.add_optional(flag(vec!["-m", "--mirror"], "Mirror the board (useful for trying to show bottom layers)"));
+    c.add_optional(flag(vec!["--erd", "--exclude-refdes"], "Exclude the reference designator text"));
+    c.add_optional(flag(vec!["--ev", "--exclude-value"], "Exclude the value text"));
+    c.add_optional(flag(vec!["--ibt", "--include-border-title"], "Include the border and title block"));
+    c.add_optional(flag(vec!["--subtract-soldermask"], "Subtract soldermask from silkscreen"));
+    c.add_optional(flag(vec!["--negative", "-n"], "Plot as negative (useful for directly etching from the export)"));
+    c.add_optional(flag(vec!["--black-and-white"], "Black and white only"));
+    c.add_optional(opt_str(vec!["-t", "--theme"], Some("THEME_NAME"), "Color theme to use (will default to PCB editor settings)", ""));
+    c.add_optional(Arg {
+        names: vec!["--drill-shape-opt".into()],
+        metavar: Some("SHAPE_OPTION".into()),
+        help: "Set pad/via drill shape option (0 = no shape, 1 = small shape, 2 = actual shape)".into(),
+        nargs: NArgs::ZeroOrOne,
+        default: DefaultRepr::Str("2".into()),
+        repeatable: false,
+    });
+    c.add_optional(opt_str(vec!["--scale"], Some("SCALE"), "Scale value to manipulate the size of the plot", "1.0"));
+    if name == "svg" || name == "dxf" {
+        c.add_optional(flag(vec!["--mode-single"], "Generates a single file with the output arg path acting as the complete directory and filename path. COMMON_LAYER_LIST does not function in this mode. Instead LAYER_LIST controls all layers plotted."));
+        c.add_optional(flag(vec!["--mode-multi"], "Generates one file per layer as a prefixed within a output directory."));
+    }
+    if name == "svg" {
+        c.add_optional(flag(vec!["--fit-page-to-board"], "Fit the page to the board"));
+        c.add_optional(flag(vec!["--exclude-drawing-sheet"], "No drawing sheet"));
+    }
+    if name == "dxf" {
+        c.add_optional(flag(vec!["--uc", "--use-contours"], "Plot graphic items using their contours"));
+        c.add_optional(flag(vec!["--udo", "--use-drill-origin"], "Use drill/place file origin"));
+        c.add_optional(opt_str(vec!["--ou", "--output-units"], Some("UNITS"), "Output units, valid options:in,mm", "in"));
+    }
 }
 
 fn build_pcb() -> Parser {
@@ -413,28 +566,84 @@ cadstar, orcadpcb2, spice, spicemodel, pads, allegro"
     p
 }
 
+fn build_sch_export_bom() -> Parser {
+    // command_sch_export_bom.cpp
+    let mut p = Parser::new("bom");
+    p.description = "Generate a Bill of Materials (BOM)".into();
+    p.add_positional(pos_input_file());
+    p.add_optional(opt_output_file());
+    p.add_optional(opt_str(vec!["--preset"], Some("PRESET"), "Use a named BOM preset setting from the schematic, e.g. \"Grouped By Value\"", ""));
+    p.add_optional(opt_str(vec!["--format-preset"], Some("FMT_PRESET"), "Use a named BOM format preset setting from the schematic, e.g. CSV.", ""));
+    p.add_optional(opt_str(vec!["--fields"], Some("FIELDS"), "An ordered list of fields to export. See documentation for special substitutions.", "Reference,Value,Footprint,QUANTITY,DNP"));
+    p.add_optional(opt_str(vec!["--labels"], Some("LABELS"), "An ordered list of labels to apply the exported fields.", "Refs,Value,Footprint,Qty,DNP"));
+    p.add_optional(opt_str(vec!["--group-by"], Some("GROUP_BY"), "Fields to group references by when field values match.", ""));
+    p.add_optional(opt_str(vec!["--sort-field"], Some("SORT_BY"), "Field name to sort by.", "Reference"));
+    p.add_optional(opt_str(vec!["--sort-asc"], None, "Sort ascending (true) or descending (false).", "true"));
+    p.add_optional(opt_str(vec!["--filter"], None, "Filter string to remove output lines.", ""));
+    p.add_optional(flag(vec!["--exclude-dnp"], "Exclude symbols marked Do-Not-Populate."));
+    p.add_optional(flag(vec!["--include-excluded-from-bom"], "Deprecated.  Has no effect."));
+    p.add_optional(opt_str(vec!["--field-delimiter"], Some("FIELD_DELIM"), "Separator between output fields/columns.", ","));
+    p.add_optional(opt_str(vec!["--string-delimiter"], Some("STR_DELIM"), "Character to surround fields with.", "\""));
+    p.add_optional(opt_str(vec!["--ref-delimiter"], Some("REF_DELIM"), "Character to place between individual references.", ","));
+    p.add_optional(opt_str(vec!["--ref-range-delimiter"], Some("REF_RANGE_DELIM"), "Character to place in ranges of references. Leave blank for no ranges.", "-"));
+    p.add_optional(flag(vec!["--keep-tabs"], "Keep tab characters from input fields. Stripped by default."));
+    p.add_optional(flag(vec!["--keep-line-breaks"], "Keep line break characters from input fields. Stripped by default."));
+    p
+}
+
+/// Shared schematic plot args (`command_sch_export_plot.cpp`), per format.
+fn add_sch_plot_args(c: &mut Parser, name: &str) {
+    c.add_positional(pos_input_file());
+    c.add_optional(opt_output_file());
+    c.add_optional(opt_define_var());
+    c.add_optional(opt_str(vec!["-t", "--theme"], Some("THEME_NAME"), "Color theme to use (will default to schematic settings)", ""));
+    c.add_optional(flag(vec!["-b", "--black-and-white"], "Black and white only"));
+    c.add_optional(flag(vec!["-e", "--exclude-drawing-sheet"], "No drawing sheet"));
+    c.add_optional(opt_str(vec!["--default-font"], None, "Default font name", ""));
+    c.add_optional(flag(vec!["--draw-hop-over"], "Draw hop over arcs at wire crossings"));
+    c.add_optional(opt_str(vec!["--pages"], Some("PAGE_LIST"), "List of page numbers separated by comma to print, blank or unspecified is equivalent to all pages", ""));
+    if name == "pdf" {
+        c.add_optional(flag(vec!["--exclude-pdf-property-popups"], "Do not generate property popups in PDF"));
+        c.add_optional(flag(vec!["--exclude-pdf-hierarchical-links"], "Do not generate hierarchical links in PDF"));
+        c.add_optional(flag(vec!["--exclude-pdf-metadata"], "Do not generate PDF metadata from AUTHOR and SUBJECT variables"));
+    }
+    if name == "svg" || name == "ps" || name == "dxf" {
+        c.add_optional(flag(vec!["-n", "--no-background-color"], "Avoid setting a background color (regardless of theme)"));
+    }
+}
+
 fn build_sch_export() -> Parser {
     let mut p = Parser::new("export");
     p.description = "Export utilities (netlist, pdf, bom, etc)".into();
     p.add_subparser(build_sch_export_netlist());
+    p.add_subparser(build_sch_export_bom());
+
     for (name, desc) in [
-        ("bom", "Generate a Bill of Materials (BOM)"),
         ("dxf", "Export DXF"),
-        ("hpgl", "Export HPGL"),
         ("pdf", "Export PDF"),
         ("ps", "Export PS"),
-        (
-            "python-bom",
-            "Export the legacy BOM XML format used in the schematic editor with Python scripts",
-        ),
         ("svg", "Export SVG"),
     ] {
         let mut c = Parser::new(name);
         c.description = desc.into();
-        c.add_positional(pos_input_file());
-        c.add_optional(opt_output_file());
+        add_sch_plot_args(&mut c, name);
         p.add_subparser(c);
     }
+
+    // hpgl is deprecated/rejected; python-bom is wired elsewhere.
+    let mut hpgl = Parser::new("hpgl");
+    hpgl.description = "Export HPGL".into();
+    hpgl.add_positional(pos_input_file());
+    hpgl.add_optional(opt_output_file());
+    p.add_subparser(hpgl);
+
+    let mut pybom = Parser::new("python-bom");
+    pybom.description =
+        "Export the legacy BOM XML format used in the schematic editor with Python scripts".into();
+    pybom.add_positional(pos_input_file());
+    pybom.add_optional(opt_output_file());
+    p.add_subparser(pybom);
+
     p
 }
 

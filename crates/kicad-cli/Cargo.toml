@@ -16,6 +16,11 @@ path = "src/lib.rs"
 [dependencies]
 kicad-sch = { workspace = true }
 kicad-pcb = { workspace = true }
+kicad-pcb-plot = { workspace = true }
+kicad-fab = { workspace = true }
+kicad-sch-plot = { workspace = true }
+kicad-math = { workspace = true }
+kicad-plot = { workspace = true }
 kicad-settings = { workspace = true }
 kicad-sch-conn = { workspace = true }
 kicad-netlist = { workspace = true }

@@ -339,6 +339,93 @@ impl ErcSettings {
     pub fn set_pin_map_value(&mut self, a: ElectricalPinType, b: ElectricalPinType, v: PinError) {
         self.pin_map[pin_index(a)][pin_index(b)] = v;
     }
+
+    /// Apply a `.kicad_pro` `erc` block onto the settings: the
+    /// `rule_severities` map and `pin_map` matrix (the `PARAM_LAMBDA`
+    /// loaders in `erc_settings.cpp:128/197`). `erc_exclusions` are returned
+    /// separately by [`erc_exclusions`].
+    ///
+    /// The `erc` object is the value at `/erc` in the parsed project document.
+    pub fn apply_project_json(&mut self, erc: &serde_json::Value) {
+        // rule_severities: keyed by settings_key (ERC_ITEM::GetSettingsKey).
+        if let Some(map) = erc.get("rule_severities").and_then(|v| v.as_object()) {
+            for code in crate::erc_item::ITEMS_WITH_SEVERITIES.iter().copied() {
+                let key = crate::erc_item::item_info(code).settings_key;
+                if key.is_empty() {
+                    continue;
+                }
+                if let Some(val) = map.get(key).and_then(|v| v.as_str()) {
+                    if let Some(sev) = severity_from_string(val) {
+                        self.severities.insert(code, sev);
+                    }
+                }
+            }
+        }
+
+        // pin_map: ELECTRICAL_PINTYPES_TOTAL² matrix of PIN_ERROR ints.
+        if let Some(rows) = erc.get("pin_map").and_then(|v| v.as_array()) {
+            if rows.len() == ELECTRICAL_PINTYPES_TOTAL {
+                let mut new_map = self.pin_map;
+                let mut ok = true;
+                for (i, row) in rows.iter().enumerate() {
+                    let Some(inner) = row.as_array() else {
+                        ok = false;
+                        break;
+                    };
+                    if inner.len() != ELECTRICAL_PINTYPES_TOTAL {
+                        ok = false;
+                        break;
+                    }
+                    for (j, cell) in inner.iter().enumerate() {
+                        if let Some(val) = cell.as_i64() {
+                            new_map[i][j] = match val {
+                                0 => PinError::Ok,
+                                1 => PinError::Warning,
+                                2 => PinError::PpError,
+                                3 => PinError::Unconnected,
+                                _ => new_map[i][j],
+                            };
+                        }
+                    }
+                }
+                if ok {
+                    self.pin_map = new_map;
+                }
+            }
+        }
+    }
+}
+
+/// `SeverityFromString` (`widgets/report_severity.cpp`).
+fn severity_from_string(s: &str) -> Option<Severity> {
+    match s {
+        "error" => Some(Severity::Error),
+        "warning" => Some(Severity::Warning),
+        "ignore" => Some(Severity::Ignore),
+        "exclusion" => Some(Severity::Exclusion),
+        "info" => Some(Severity::Info),
+        "action" => Some(Severity::Action),
+        _ => None,
+    }
+}
+
+/// Parse the `erc.erc_exclusions` array from a `.kicad_pro` `erc` block.
+/// Each entry is either a serialized-marker string or a `[string, comment]`
+/// pair. Returns the set of serialized exclusion strings.
+pub fn erc_exclusions(erc: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(arr) = erc.get("erc_exclusions").and_then(|v| v.as_array()) {
+        for entry in arr {
+            if let Some(s) = entry.as_str() {
+                out.push(s.to_string());
+            } else if let Some(a) = entry.as_array() {
+                if let Some(s) = a.first().and_then(|v| v.as_str()) {
+                    out.push(s.to_string());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// All `ERCE_T` codes in enum order (for severity-key iteration / report).
@@ -456,6 +543,55 @@ mod tests {
         // NC row/col are all NPI.
         assert_eq!(PIN_MIN_DRIVE[11][0], NPI);
         assert_eq!(PIN_MIN_DRIVE[0][11], NPI);
+    }
+
+    #[test]
+    fn project_json_overrides_severity_and_pinmap() {
+        let mut s = ErcSettings::new();
+        // pin_not_connected is Error by default.
+        assert_eq!(s.severity(ErceT::PinNotConnected), Severity::Error);
+
+        let erc = serde_json::json!({
+            "rule_severities": {
+                "pin_not_connected": "ignore",
+                "wire_dangling": "error"
+            },
+            "pin_map": {}  // not an array -> ignored
+        });
+        s.apply_project_json(&erc);
+
+        assert_eq!(s.severity(ErceT::PinNotConnected), Severity::Ignore);
+        assert!(!s.is_test_enabled(ErceT::PinNotConnected));
+        assert_eq!(s.severity(ErceT::WireDangling), Severity::Error);
+    }
+
+    #[test]
+    fn project_json_pin_map_override() {
+        let mut s = ErcSettings::new();
+        // Input vs Output is OK (index [0][1]); flip the whole matrix to all
+        // OK and verify a normally-error cell changes.
+        assert_eq!(s.pin_map_value(E::Output, E::Output), PinError::PpError);
+
+        let row = vec![0; ELECTRICAL_PINTYPES_TOTAL];
+        let rows: Vec<Vec<i32>> = (0..ELECTRICAL_PINTYPES_TOTAL).map(|_| row.clone()).collect();
+        let erc = serde_json::json!({ "pin_map": rows });
+        s.apply_project_json(&erc);
+
+        assert_eq!(s.pin_map_value(E::Output, E::Output), PinError::Ok);
+    }
+
+    #[test]
+    fn erc_exclusions_parse() {
+        let erc = serde_json::json!({
+            "erc_exclusions": [
+                "pin_not_connected|123|456|uuid-a",
+                ["wire_dangling|0|0|uuid-b", "a comment"]
+            ]
+        });
+        let ex = super::erc_exclusions(&erc);
+        assert_eq!(ex.len(), 2);
+        assert!(ex[0].contains("pin_not_connected"));
+        assert!(ex[1].contains("wire_dangling"));
     }
 
     #[test]

@@ -1,35 +1,28 @@
 //! `pcb drc` — port of `command_pcb_drc.cpp` +
 //! `PCBNEW_JOBS_HANDLER::JobExportDrc`.
 //!
-//! Wires the `kicad-drc` engine. The CLI option translation (units, format,
-//! severity mask, the master-only `--refill-zones`/`--save-board` flags,
-//! `--all-track-errors`, `--exit-code-violations`), the stdout summary lines,
-//! the default output naming and the exit codes are byte-faithful.
+//! Wires the `kicad-drc` unified driver ([`kicad_drc::run_all::run_all_drc`]).
+//! The CLI option translation (units, format, severity mask, the master-only
+//! `--refill-zones`/`--save-board` flags, `--all-track-errors`,
+//! `--exit-code-violations`), the stdout summary lines, the default output
+//! naming and the exit codes are byte-faithful.
 //!
-//! IMPLEMENTATION SCOPE (documented in COVERAGE.md): `kicad-drc` exposes the
-//! per-check providers with heterogeneous constructors and *no* unified
-//! "run all providers" driver — each provider's oracle test builds bespoke
-//! input vectors. This handler runs the uniformly-constructible
-//! snapshot/state provider group (the copper/physical/hole/edge/mask/sliver/
-//! disallow/creepage clearance family). The remaining providers
-//! (connectivity, zone-connections, dimensional, parity, …) are NOT yet run
-//! here; the violation set and counts therefore cover the clearance family
-//! only. `--schematic-parity` is accepted but the netlist fetch is not wired.
+//! IMPLEMENTATION SCOPE (documented in COVERAGE.md "Run-all driver"): the
+//! driver runs the snapshot/board-constructible providers — the clearance
+//! family (copper/physical/hole/edge/mask/sliver/disallow/creepage),
+//! connectivity (`ISOLATED_COPPER`, `UNCONNECTED_ITEMS`) and, with
+//! `--schematic-parity`, the schematic-parity reference/net subset. The
+//! dimensional / silk / courtyard / connection-width / zone-connection /
+//! footprint-self-check providers need host-built input vectors that
+//! `board_adapter` does not yet assemble (additive future work). The report
+//! sectioning (markers / unconnected / parity), severity gating, error limits,
+//! units-aware coordinates and per-item descriptions are complete.
 
 use std::path::Path;
 
-use kicad_drc::board_adapter::{prepare_drc, ViolationRecord};
 use kicad_drc::drc_rule::Severity as DrcSeverity;
-use kicad_drc::providers::copper_clearance::CopperClearanceProvider;
-use kicad_drc::providers::creepage::CreepageProvider;
-use kicad_drc::providers::disallow::DisallowProvider;
-use kicad_drc::providers::edge_clearance::EdgeClearanceProvider;
-use kicad_drc::providers::hole_to_hole::HoleToHoleProvider;
-use kicad_drc::providers::physical_clearance::PhysicalClearanceProvider;
-use kicad_drc::providers::sliver_checker::SliverCheckerProvider;
-use kicad_drc::providers::solder_mask::SolderMaskProvider;
-use kicad_drc::report::{AffectedItem, DrcReport, ResolvedViolation};
-use kicad_drc::test_provider::{DrcTestContext, DrcTestProvider};
+use kicad_drc::report::DrcReport;
+use kicad_drc::run_all::{run_all_drc, DrcRunOptions, DrcUnits};
 
 use crate::argparse::ParsedArgs;
 use crate::exit_codes;
@@ -41,11 +34,10 @@ pub fn run(args: &ParsedArgs) -> Output {
 
     // --- units validation (command_pcb_drc.cpp) ---
     let units = args.get_or_default("--units", "mm");
-    let units_str = match units {
-        "mm" => "mm",
-        "in" => "in",
-        "mils" => "mils",
-        "" => "mm",
+    let (units_str, drc_units) = match units {
+        "mm" | "" => ("mm", DrcUnits::Mm),
+        "in" => ("in", DrcUnits::Inch),
+        "mils" => ("mils", DrcUnits::Mils),
         _ => return Output::code(exit_codes::ERR_ARGS).err("Invalid units specified\n"),
     };
 
@@ -83,6 +75,7 @@ pub fn run(args: &ParsedArgs) -> Output {
             .collect();
 
     let report_all_track_errors = args.flag("--all-track-errors");
+    let parity = args.flag("--schematic-parity");
 
     // --- load board / project / rules ---
     let bytes = match std::fs::read(input) {
@@ -107,58 +100,22 @@ pub fn run(args: &ParsedArgs) -> Output {
     let dru_path = Path::new(input).with_extension("kicad_dru");
     let dru = std::fs::read_to_string(&dru_path).ok();
 
-    let prepared = match prepare_drc(&board, project.as_ref(), dru.as_deref(), report_all_track_errors)
-    {
-        Ok(p) => p,
+    let options = DrcRunOptions {
+        units: drc_units,
+        report_all_track_errors,
+        check_parity: parity,
+        board_path: Some(Path::new(input)),
+        severity_mask: mask,
+    };
+
+    let result = match run_all_drc(&board, project.as_ref(), dru.as_deref(), &options) {
+        Ok(r) => r,
         Err(_) => return Output::code(exit_codes::ERR_INVALID_INPUT_FILE),
     };
 
-    // Run the uniformly-constructible clearance-family providers.
-    let providers: Vec<Box<dyn DrcTestProvider>> = vec![
-        Box::new(CopperClearanceProvider::new(prepared.snapshot.clone(), prepared.state.clone())),
-        Box::new(PhysicalClearanceProvider::new(prepared.snapshot.clone(), prepared.state.clone())),
-        Box::new(HoleToHoleProvider::new(prepared.snapshot.clone(), prepared.state.clone())),
-        Box::new(EdgeClearanceProvider::new(prepared.snapshot.clone(), prepared.state.clone())),
-        Box::new(SolderMaskProvider::new(prepared.snapshot.clone(), prepared.state.clone())),
-        Box::new(SliverCheckerProvider::new(prepared.snapshot.clone(), prepared.state.clone())),
-        Box::new(DisallowProvider::new(prepared.snapshot.clone(), prepared.state.clone())),
-        Box::new(CreepageProvider::new(prepared.snapshot.clone(), prepared.state.clone())),
-    ];
-    let mut sink = Vec::new();
-    for provider in &providers {
-        let mut ctx = DrcTestContext::new(&prepared.engine, &mut sink);
-        provider.run(&mut ctx);
-    }
-
-    let records: Vec<ViolationRecord> = prepared.state.borrow().violations.clone();
-
-    // Filter by severity mask and build resolved violations (UUIDs only;
-    // affected-item descriptions/positions are bounded by the engine port).
-    let mut violations = Vec::new();
-    for r in &records {
-        if (r.severity as u32) & mask == 0 {
-            continue;
-        }
-        let affected: Vec<AffectedItem> = r
-            .item
-            .ids
-            .iter()
-            .map(|u| AffectedItem {
-                uuid: u.clone(),
-                description: String::new(),
-                pos: (r.position.x as f64 / 1e6, r.position.y as f64 / 1e6),
-            })
-            .collect();
-        violations.push(ResolvedViolation {
-            item: r.item.clone(),
-            severity: r.severity,
-            affected,
-            excluded: false,
-            comment: String::new(),
-        });
-    }
-
-    let violation_count = violations.len();
+    let violation_count = result.violations.len();
+    let unconnected_count = result.unconnected.len();
+    let parity_count = result.parity.len();
 
     let report = DrcReport {
         source: Path::new(input)
@@ -169,10 +126,10 @@ pub fn run(args: &ParsedArgs) -> Output {
         kicad_version: crate::handlers::version::MAJOR_MINOR_PATCH.to_string(),
         coordinate_units: units_str.to_string(),
         reported_severities: reported,
-        violations,
-        unconnected_items: Vec::new(),
-        schematic_parity: Vec::new(),
-        ignored_checks: Vec::new(),
+        violations: result.violations,
+        unconnected_items: result.unconnected,
+        schematic_parity: result.parity,
+        ignored_checks: result.ignored_checks,
     };
 
     let contents = if format == "json" {
@@ -196,13 +153,11 @@ pub fn run(args: &ParsedArgs) -> Output {
         }
     }
 
-    let parity = args.flag("--schematic-parity");
-
     let mut out = Output::code(exit_codes::OK);
     out = out.out(format!("Found {violation_count} violations\n"));
-    out = out.out("Found 0 unconnected items\n".to_string());
+    out = out.out(format!("Found {unconnected_count} unconnected items\n"));
     if parity {
-        out = out.out("Found 0 schematic parity issues\n".to_string());
+        out = out.out(format!("Found {parity_count} schematic parity issues\n"));
     }
 
     if std::fs::write(&out_path, contents).is_err() {
@@ -213,7 +168,8 @@ pub fn run(args: &ParsedArgs) -> Output {
 
     out = out.out(format!("Saved DRC Report to {}\n", out_path.display()));
 
-    if args.flag("--exit-code-violations") && violation_count > 0 {
+    let total = violation_count + unconnected_count + parity_count;
+    if args.flag("--exit-code-violations") && total > 0 {
         return out.code_set(exit_codes::ERR_RC_VIOLATIONS);
     }
 

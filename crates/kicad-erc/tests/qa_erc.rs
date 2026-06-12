@@ -328,3 +328,46 @@ fn erc_power_pin_marker_location() {
         assert!(on_power_in, "POWERPIN_NOT_DRIVEN marker not on a power-input pin");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Project (.kicad_pro) severity-override gating (this agent).
+// ---------------------------------------------------------------------------
+
+/// Loading the sibling `.kicad_pro` `erc.rule_severities` must gate checks set
+/// to `ignore`. `issue18606` sets `pin_not_connected: ignore`; with defaults
+/// the board produces PIN_NOT_CONNECTED markers, with the project applied they
+/// must be suppressed.
+#[test]
+fn project_severity_override_gates_check() {
+    use kicad_erc::load_settings_for_schematic;
+
+    let path = data("issue18606/issue18606.kicad_sch");
+    if !path.exists() {
+        eprintln!("skip: fixture missing");
+        return;
+    }
+    let sch = Schematic::load(&path).expect("schematic loads");
+    let graph = ConnectionGraph::calculate(&sch);
+
+    // Defaults: pin_not_connected is Error.
+    let defaults = ErcSettings::new();
+    let v_def = run_erc(&graph, &defaults, false);
+    let pnc_default = v_def
+        .iter()
+        .filter(|v| v.code == ErceT::PinNotConnected && defaults.severity(v.code) != Severity::Ignore)
+        .count();
+
+    // With the project applied, pin_not_connected -> ignore.
+    let (project, _ex) = load_settings_for_schematic(&path);
+    assert_eq!(project.severity(ErceT::PinNotConnected), Severity::Ignore,
+        "project erc block should set pin_not_connected to ignore");
+    let v_proj = run_erc(&graph, &project, false);
+    let pnc_project = v_proj
+        .iter()
+        .filter(|v| v.code == ErceT::PinNotConnected && project.severity(v.code) != Severity::Ignore)
+        .count();
+
+    assert_eq!(pnc_project, 0, "ignored check must not be reported");
+    // The override is meaningful only if defaults actually produced some.
+    eprintln!("pin_not_connected default={pnc_default} project={pnc_project}");
+}

@@ -421,3 +421,107 @@ parsing, severities, exclusions, `m_DRCMaxClearance` computation).
   this group's codes — **zero unexplained differences**; 2 whitelist entries
   (solder_mask_bridge_test single-no-net-aperture pair, issue18878 master
   bridge-triplet rework), each individually documented in the test.
+
+## Run-all driver (`run_all.rs`) — Phase 4 unified DRC glue
+
+`run_all_drc(board, project_json, dru_text, options) -> DrcRunResult` is the
+host-side glue the C++ `DRC_TOOL` / `PCBNEW_JOBS_HANDLER::JobExportDrc` perform
+around `DRC_ENGINE::RunTests`. It builds **one** shared `BoardSnapshot` +
+compiled engine via `board_adapter::prepare_drc` (project rule minimums,
+netclass/keepout/custom rules, severities, exclusions, geometry provider,
+`m_DRCMaxClearance`/`m_DRCMaxPhysicalClearance`, copper R-tree), runs the
+providers against it, then resolves the error-limited `RunState` violations
+into the three report sections the C++ `DRC_REPORT`/`JobExportDrc` distinguish.
+
+| C++ analogue | Rust |
+|---|---|
+| provider registration + `RunTests` loop | the provider list in `run_all_drc` (order is multiset-irrelevant — each provider owns disjoint codes; per-code error limits are order-independent) |
+| `PCB_MARKER` marker-type switch (`pcb_marker.cpp:73`) | `is_parity_code` + the `UNCONNECTED_ITEMS` split → `violations` / `unconnected` / `parity` sections |
+| `JOB_PCB_DRC::UNITS` → `EDA_UNITS` | `DrcUnits` (mm/in/mils), `units_label` + IU→user `scale` |
+| `m_severity` section mask | `DrcRunOptions::severity_mask` |
+| `RC_ITEM::GetJsonViolation` (main+aux items, own pos + `GetItemDescription`) | `to_resolved`: max-2 affected items, snapshot per-item position + `board_item_description` |
+| `BOARD_ITEM::GetItemDescription` overrides | `board_item_description` (track/arc length, via layer-mask, pad number/net/ref, zone layer-list, footprint, graphic) over the snapshot — `MessageTextFromValue` mm suffix |
+| schematic-parity netlist fetch (`JobExportDrc` KIFACE netlist) | `load_parity_netlist`: sibling `.kicad_sch` → `kicad-sch-conn` `netlist_nets` → `SchNetlist`, run only when `--schematic-parity` |
+
+**Zone refill**: `JobExportDrc` refills zones **only** when `--refill-zones` is
+passed (`store_true`, default false; `command_pcb_drc.cpp:176`). The driver
+mirrors the default (no refill) — it runs against the board's stored fills, so
+the clearance/zone results match `kicad-cli pcb drc` without `--refill-zones`.
+(A `--refill-zones` path would call `kicad-zone-filler` before snapshotting;
+the dep is already present in dev-deps for the zone-connections harness.)
+
+### Provider coverage (run-all wiring)
+
+**Wired** (constructible from the shared snapshot / `&Board` without bespoke
+input vectors): the **clearance family** (`copper_clearance`,
+`physical_clearance`, `hole_to_hole`, `edge_clearance`, `solder_mask`,
+`sliver_checker`, `disallow`, `creepage`), **connectivity**
+(`ISOLATED_COPPER`, `UNCONNECTED_ITEMS`), and **schematic_parity**
+(`MISSING`/`DUPLICATE`/`EXTRA_FOOTPRINT`, `NET_CONFLICT`) under
+`--schematic-parity`.
+
+**Not yet wired (known gaps for the pytest closer)** — these providers are
+individually ported + verified (see the manufacturing/connectivity group
+sections) but need a board→provider-inputs builder on top of
+`board_adapter.rs` that does not yet exist (the integration convergence point
+the manufacturing-group section flags). They are filtered out of the run-all
+oracle on both sides:
+
+* dimensional: `track_width`, `via_diameter`, `track_segment_length`,
+  `track_angle`, `hole_size`, `annular_width`, `text_dims`, `text_mirroring`
+  (need the per-item input vectors the providers consume);
+* `silk_clearance`, `courtyard_clearance` (two-rtree broad phase + courtyard
+  polygonisation host inputs);
+* `connection_width` (pre-fractured per-(net,layer) outlines + confirm hook);
+* `zone_connections` (`STARVED_THERMAL`) — needs the refilled-geometry
+  `ZoneConnectionsInput` the `tests/zone_connections_provider.rs` harness
+  builds via `kicad-zone-filler`;
+* `footprint_checks`, `misc` (`INVALID_OUTLINE`/assertions/tuning),
+  `matched_length`, `diff_pair_coupling`, `library_parity` (host findings /
+  project data not assembled by `board_adapter`).
+
+Adding any of these is **purely additive** — the sectioning, severity gating,
+error limits, units and report wiring already handle every DRCE code.
+
+### Verification (run-all driver)
+
+* `src/run_all.rs` unit tests: `units_label_and_scale`,
+  `parity_code_classification`, and `run_all_smoke` (drives the full driver on
+  `issue2512`: 3 unconnected + clearance/isolated violations, asserts units
+  label `in` and that affected items carry descriptions).
+* `tests/run_all_oracle.rs::oracle_full_multiset` (run with `-- --ignored`):
+  **10** 9.0.2-loadable boards spanning the violation families, comparing the
+  **FULL** multiset across all three report sections against
+  `kicad-cli pcb drc --format json --severity-all --all-track-errors
+  --schematic-parity`. UUID-keyed codes (clearance family + `isolated_copper`
+  + parity) compared as `(type, sorted UUIDs)`; `unconnected_items` (no
+  per-item UUIDs on the Rust ratsnest) compared by per-board count. Codes not
+  yet wired are filtered both sides. **Zero unexplained differences.**
+
+#### Consolidated run-all oracle whitelist
+
+Per-board full-multiset result (`oracle_full_multiset`, owned codes only):
+
+| board | result |
+|---|---|
+| issue9870 | exact (unconnected 3, isolated 2) |
+| connection_width_rules | exact (owned set empty after filtering `connection_width`) |
+| multinetclasses_drc | exact (owned set empty after filtering `track_width 2`) |
+| intersectingzones | exact (clearance/zones_intersect) |
+| reverse_via | exact (hole_clearance) |
+| issue2512 | clearance 4 + isolated 1 exact; **unconnected 0 (oracle) vs 3 (ours)** whitelisted |
+| issue18142 | hole_to_hole 1 exact; **isolated_copper 4 (ours) vs 0 (oracle)** whitelisted (4 UUID entries) |
+| issue7241 | exact (text_on_edge_cuts) |
+| sliver | exact (copper_sliver) |
+| issue5990 | exact |
+
+Both whitelist reasons are the **same root cause**: pre-existing
+`kicad-connectivity` ratsnest / isolated-island computation deltas vs 9.0.2's
+result over the board's stored fills — confirmed by running the standalone
+`ConnectivityProvider` (it emits the identical 3 unconnected on issue2512 and 4
+isolated on issue18142), so they are *not* run-all driver regressions. The
+connectivity provider is verified-exact only on its own whitelisted board set
+(issue9870 et al., per the connectivity-group section); these two boards lie
+outside it. Filtering-out (not whitelisted) on both sides: `track_width`,
+`connection_width`, `silk_*`, `courtyards_*`, `starved_thermal`, etc. — the
+not-yet-wired providers above.

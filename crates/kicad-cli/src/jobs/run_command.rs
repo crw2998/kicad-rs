@@ -151,7 +151,8 @@ fn resolve_jobset_path(file: &str, project_path: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
-/// `doPerform` with the live (unwired) executor.
+/// `doPerform` with the live executor (dispatches to the real export handlers
+/// for the wired job types; see [`crate::jobs::executor_impl`]).
 pub fn run(args: &ParsedArgs) -> Output {
-    run_with_executor(args, UnwiredExecutor)
+    run_with_executor(args, crate::jobs::executor_impl::CliJobExecutor)
 }

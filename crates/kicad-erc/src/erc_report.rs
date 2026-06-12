@@ -194,10 +194,13 @@ impl ErcReport {
                     _ => "",
                 };
                 out.push_str(&format!("[{}]: {}{}\n", info.settings_key, sev, msg));
+                let u = &self.coordinate_units;
                 for a in &v.affected {
                     out.push_str(&format!(
-                        "    @({:.2} mm, {:.2} mm): {}\n",
-                        a.pos.0, a.pos.1, a.description
+                        "    @({} {u}, {} {u}): {}\n",
+                        format_coord(a.pos.0),
+                        format_coord(a.pos.1),
+                        a.description
                     ));
                 }
             }
@@ -224,11 +227,24 @@ impl ErcReport {
     }
 }
 
+/// `EDA_UNIT_UTILS::GetLabel(units)` + the IU→user scale factor for a units
+/// string accepted by `kicad-cli sch erc --units` ("mm"|"in"|"mils").
+/// Internal units are nanometers (`pcbIUScale` = 1e6 IU/mm).
+pub fn units_label_and_scale(units: &str) -> (&'static str, f64) {
+    match units {
+        "in" => ("in", 1.0 / 25_400_000.0),
+        "mils" => ("mils", 1.0 / 25_400.0),
+        // mm (and the empty default).
+        _ => ("mm", 1.0 / 1_000_000.0),
+    }
+}
+
 /// Build an [`ErcReport`] from raw violations, grouping by sheet and filtering
-/// by the reported-severity mask. Positions are converted to mm.
+/// by the reported-severity mask. Positions are converted to the report units.
 ///
 /// `date`, `kicad_version` and `source` are passed in so the report is
-/// reproducible / matches the oracle environment.
+/// reproducible / matches the oracle environment. `units` is one of
+/// "mm"|"in"|"mils" (`EDA_UNIT_UTILS::GetLabel`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_report(
     graph: &kicad_sch_conn::connection_graph::ConnectionGraph,
@@ -238,10 +254,13 @@ pub fn build_report(
     source: String,
     date: String,
     kicad_version: String,
+    units: &str,
 ) -> ErcReport {
     let mask: u32 = reported_severities
         .iter()
         .fold(0u32, |acc, s| acc | (*s as u32));
+
+    let (units_label, scale) = units_label_and_scale(units);
 
     // Group by sheet (report order = sheet-list order).
     let n_sheets = graph.sheets().paths.len();
@@ -253,13 +272,19 @@ pub fn build_report(
             continue;
         }
 
+        // The C++ `GetJsonViolation` emits only the main and aux affected
+        // items (max 2), each at its own `GetPosition()`. The Rust violation
+        // does not resolve per-item geometry yet, so we use the marker
+        // position for the main item (which the C++ places at the main item)
+        // and cap to the first two ids. See COVERAGE.md "report descriptions".
         let affected = v
             .item_uuids
             .iter()
+            .take(2)
             .map(|u| AffectedItem {
                 uuid: u.as_string(),
                 description: String::new(),
-                pos: (v.pos.x as f64 / 1e6, v.pos.y as f64 / 1e6),
+                pos: (v.pos.x as f64 * scale, v.pos.y as f64 * scale),
             })
             .collect();
 
@@ -288,10 +313,23 @@ pub fn build_report(
         source,
         date,
         kicad_version,
-        coordinate_units: "mm".to_string(),
+        coordinate_units: units_label.to_string(),
         reported_severities: reported_severities.to_vec(),
         sheets,
         settings: settings.clone(),
+    }
+}
+
+/// Lower-precision readable coordinate (`MessageTextFromValue`): up to 4
+/// fractional digits with trailing zeros trimmed.
+fn format_coord(v: f64) -> String {
+    let s = format!("{v:.4}");
+    let s = s.trim_end_matches('0');
+    let s = s.trim_end_matches('.');
+    if s.is_empty() || s == "-" {
+        "0".to_string()
+    } else {
+        s.to_string()
     }
 }
 

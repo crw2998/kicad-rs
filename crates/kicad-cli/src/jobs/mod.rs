@@ -12,6 +12,7 @@
 //! - [`runner`] ← `kicad/jobs_runner.{h,cpp}` (`JOBS_RUNNER`).
 //! - [`run_command`] ← `kicad/cli/command_jobset_run.cpp`.
 
+pub mod executor_impl;
 pub mod jobset;
 pub mod output;
 pub mod registry;

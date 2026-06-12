@@ -105,6 +105,45 @@ previously-unused new accessor, `pins_are_stacked`, mirrors `SCH_PIN::IsStacked`
    IU (`50 * 254`). Report positions divide IU by `pcbIUScale.IU_PER_MM` (1e6),
    matching the C++ report writer's use of `pcbIUScale`.
 
+## Project-file (`.kicad_pro`) ERC settings + report units (Phase 4 glue)
+
+`ERC_SETTINGS` is a `NESTED_SETTINGS` loaded from the project file's `erc`
+block (`schematic.cpp:206` `new ERC_SETTINGS( &project, "erc" )`). The Phase-4
+glue ports the two `PARAM_LAMBDA` loaders that affect the violation set:
+
+* `ErcSettings::apply_project_json(&erc)` — `erc.rule_severities` (keyed by
+  `ERC_ITEM::GetSettingsKey`, over `GetItemsWithSeverities`) and `erc.pin_map`
+  (the `ELECTRICAL_PINTYPES_TOTAL²` `PIN_ERROR` matrix). `SeverityFromString`
+  mirrors `widgets/report_severity.cpp`.
+* `erc_exclusions(&erc)` — the `erc.erc_exclusions` array (string or
+  `[string, comment]` entries). Parsed/returned; **exclusion→marker matching
+  is not wired** (the serialized-marker string carries a position/uuid tuple a
+  full marker would reproduce; `--severity-all` includes exclusions anyway, so
+  the violation *set* is unaffected — documented gap).
+* `load_settings_for_schematic(sch_path)` — the host convenience the CLI
+  handler calls: defaults + the sibling `.kicad_pro` `erc` block.
+
+Report units: `erc_report::build_report(.., units)` honours `--units`
+(`mm`|`in`|`mils`, `EDA_UNIT_UTILS::GetLabel` + the IU→user scale); the JSON
+`coordinate_units` and affected-item `pos` and the text report's
+`@(x u, y u)` lines are units-aware. The JSON affected-item list is capped to
+the **main + aux** items (max 2), matching `RC_ITEM::GetJsonViolation`.
+
+**Known gap — affected-item descriptions/positions:** `GetJsonViolation` emits
+each affected item's *own* `GetPosition()` and `SCH_ITEM::GetItemDescription`.
+The Rust `Violation` carries the marker position (which the C++ places at the
+main item, so the main item's pos matches) but not the per-item geometry or
+the per-type description; affected-item `description` is therefore empty and
+aux-item positions fall back to the marker position. This affects only the
+report document's prose, not the violation multiset (the oracle test keys on
+`(settings_key, sheet, marker x, marker y)`).
+
+Verified: `erc_settings` unit tests (`project_json_overrides_severity_and_pinmap`,
+`project_json_pin_map_override`, `erc_exclusions_parse`) and the integration
+test `tests/qa_erc.rs::project_severity_override_gates_check` (on
+`issue18606`: defaults emit 1 `PIN_NOT_CONNECTED`; with the project's
+`pin_not_connected: ignore` applied, 0 — the gating is enforced).
+
 ## Verification
 
 ### Ported qa tests (`tests/qa_erc.rs`, 17 tests, all green)
