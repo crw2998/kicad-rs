@@ -85,3 +85,10 @@ conventions against the C++ 9.0.2 output.
     multi-page.
   - `tests/ps_dxf.rs` — insta golden snapshots of full PS and DXF plots
     (PS date scrubbed), DXF TEXT entity field checks, PS pen-model emission.
+
+## wasm32
+
+Compiles for `wasm32-unknown-unknown`. `format.rs::unix_now()` is cfg-gated:
+native uses `std::time::SystemTime`; on wasm32 (no wall clock —
+`SystemTime::now()` would panic at runtime) it returns the Unix epoch, so plot
+creation-date headers are deterministic. See docs/wasm-io-audit.md.

@@ -10,6 +10,12 @@ serde = "1"
 thiserror = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 
+# uuid v4 needs a source of randomness; on wasm32 (no OS RNG) we route it to the
+# browser's crypto via uuid's `js` feature (pulls getrandom's web backend +
+# wasm-bindgen/js-sys). Native targets use the OS RNG and need nothing extra.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+uuid = { version = "1", features = ["v4", "serde", "js"] }
+
 [dev-dependencies]
 proptest = { workspace = true }
 serde_json = { workspace = true }

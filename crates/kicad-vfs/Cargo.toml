@@ -1,0 +1,36 @@
+[package]
+name = "kicad-vfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# (no native deps: VfsError is a hand-rolled struct, see src/error.rs)
+
+# The OPFS backend (wasm32 only) needs the JS bindings plus serde for its
+# pool manifest. Versions are pinned to match what is already resolved in the
+# workspace Cargo.lock (wasm-bindgen 0.2.123 / js-sys 0.3.100).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2.123"
+js-sys = "0.3.100"
+wasm-bindgen-futures = "0.4.50"
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
+version = "0.3.100"
+features = [
+    "FileSystemDirectoryHandle",
+    "FileSystemFileHandle",
+    "FileSystemHandle",
+    "FileSystemSyncAccessHandle",
+    "FileSystemGetFileOptions",
+    "FileSystemGetDirectoryOptions",
+    "FileSystemReadWriteOptions",
+    "DomException",
+]
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = "3"

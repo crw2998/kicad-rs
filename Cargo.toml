@@ -29,6 +29,8 @@ members = [
     "crates/kicad-sch-plot",
     "crates/kicad-pads",
     "crates/kicad-cli",
+    "crates/kicad-vfs",
+    "crates/kicad-wasm",
 ]
 
 [workspace.package]
@@ -62,6 +64,8 @@ kicad-pcb-plot = { path = "crates/kicad-pcb-plot" }
 kicad-fab = { path = "crates/kicad-fab" }
 kicad-sch-plot = { path = "crates/kicad-sch-plot" }
 kicad-pads = { path = "crates/kicad-pads" }
+kicad-vfs = { path = "crates/kicad-vfs" }
+kicad-wasm = { path = "crates/kicad-wasm" }
 
 # Geometry (integer-native engines chosen for KiCad's i32-nanometer model)
 i_overlay = "7"

@@ -84,3 +84,10 @@ Verified by `src/string_utils.rs::tests::differences_from_natord`:
   (`StrNumCmp("4294967296", "0") == 0`); natord compares arbitrary length.
 - On plain refdes-style strings (`[A-Z]{1,2}[0-9]+`, no leading zeros) the
   two agree (property-tested).
+
+## wasm32
+
+Compiles for `wasm32-unknown-unknown`. `uuid` v4 needs a randomness source on
+wasm; `Cargo.toml` adds a `cfg(target_arch="wasm32")` dependency override
+enabling uuid's `js` feature (getrandom web backend via WebCrypto). No src
+changes. See docs/wasm-io-audit.md.

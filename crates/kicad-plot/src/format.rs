@@ -94,6 +94,7 @@ pub fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     (y, m, d, (rem / 3600) as u32, ((rem % 3600) / 60) as u32, (rem % 60) as u32)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn unix_now() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -101,6 +102,15 @@ fn unix_now() -> i64 {
         Ok(d) => d.as_secs() as i64,
         Err(_) => 0,
     }
+}
+
+/// wasm32-unknown-unknown has no `std` wall clock (`SystemTime::now()` panics),
+/// so plot creation-date headers fall back to the Unix epoch. This keeps output
+/// deterministic; the wasm bindings layer can inject a real clock if a true
+/// timestamp is required (see docs/wasm-io-audit.md).
+#[cfg(target_arch = "wasm32")]
+fn unix_now() -> i64 {
+    0
 }
 
 /// ISO-8601 combined date-time with the given separator (UTC), like

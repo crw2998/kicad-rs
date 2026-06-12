@@ -116,16 +116,34 @@ Remaining wired-but-deferred: spice netlist, pos-gerber flavor, drill maps,
 gbrjob, full DRC provider wiring into run-all (dimensional/silk/courtyard
 groups verified standalone, not yet in the unified driver).
 
-## Next up (Phase 5) — NOT STARTED (handoff to a larger instance)
-- WASM port: wasm32 build enablement, OPFS/IndexedDB VFS in a worker,
-  wasm-bindgen/tsify handle-based API shaped like kiapi, Node differential
-  harness (native vs wasm byte-compare), optional wasm-bindgen-rayon.
-- Agreed subagent plan (6 agents: 1 Fable, 5 Opus): (1) wasm32 build
-  enablement [Opus]; (2) VFS + worker architecture [Fable — shapes
-  everything downstream]; (3) kiapi API surface design [Opus]; then
-  (4) bindings implementation [Opus] → (5) Node differential harness,
-  the phase keystone [Opus]; (6) optional rayon threading [Opus].
-  1-3 parallel, then 4 → 5; 6 anytime after 1.
+## Phase 5 — WASM port: IN PROGRESS (started 2026-06-12, 4-core/3.8 GiB instance)
+Subagent plan (6 agents: 2 Fable, 4 Opus): (1) wasm32 build enablement
+[Opus]; (2) VFS + worker architecture [Fable]; (3) kiapi API surface design
+[Opus]; then (4) bindings implementation [Opus] → (5) Node differential
+harness, the phase keystone [Fable]; (6) optional rayon threading [Opus].
+1-3 parallel, then 4 → 5; 6 anytime after 1.
+
+**Wave 1 (agents 1-3) COMPLETE:**
+
+| agent | result |
+|---|---|
+| 1 wasm32 enablement | All 25 library crates check on `wasm32-unknown-unknown` (kicad-cli stays native-only). Only true blocker: uuid v4 RNG → `js` feature (WebCrypto) on wasm. Runtime-trap gates: kicad-pns `TimeLimit` (no `Instant` on wasm — router budget disabled, wire `performance.now()` later) and kicad-plot `unix_now()` (epoch stub). Gate script `scripts/check-wasm.sh`; IO contract for downstream agents in `docs/wasm-io-audit.md`. |
+| 2 VFS + worker (Fable) | `kicad-vfs`: sync `Vfs` trait + `NativeFs` / `MemFs` / `OpfsFs` backends. OPFS strategy = pre-opened sync-access-handle pool (wa-sqlite style; async confined to mount/top-up; manifest in `pool/m`; temp+rename atomic saves; mount self-heals). IndexedDB tier = snapshot-in / coalesced write-behind over MemFs's dirty log — **no COOP/COEP needed** (only future rayon needs it). Mem+OPFS share one `FsTree` core; contract suite parameterized over NativeFs AND MemFs pins semantics to real std::fs (28 tests + 6 proptests). `web/`: worker RPC protocol + client + IDB storage adapter (TS, strict tsc clean). Architecture doc `docs/wasm-architecture.md`. |
+| 3 kiapi API surface | `kicad-wasm`: compiling skeleton, design in `docs/wasm-api-design.md`. Opaque u32 doc handles in a `Registry` under one `Session` entry class (models carry lifetimes/!Send internals — JS classes rejected); items addressed by KIID strings; structured `ApiError` via tsify (no panics across the boundary); tsify+serde-wasm-bindgen for all DTOs. v1 matrix: board open/parse/save/query + DRC/zone-fill/plot/fab wired as skeletons; sch ops blocked on the sch-conn loader injection. Full dep chain checks on wasm32. |
+
+Wave-1 verification (2026-06-12): `cargo check --workspace` clean;
+`scripts/check-wasm.sh` 25/25 ok; `cargo test -p kicad-vfs -p kicad-wasm`
+38 passed 0 failed; `cargo clippy --workspace --all-targets -- -D warnings`
+clean.
+
+**Wave 2 next:** agent 4 (bindings implementation [Opus]; also owns the
+`kicad-sch-conn` VFS-injectable loader — the one cross-crate follow-up both
+wave-1 agents flagged) and agent 6 (rayon [Opus]) in parallel; then agent 5
+(Node differential harness keystone [Fable]) after 4. Seam notes: agent 4
+should retire kicad-wasm's stopgap `VfsBackend` for `kicad_vfs::VfsHandle`
+(atomic_write/read_dir/error kinds); worker seam function names centralized
+in `web/src/worker.ts`; OPFS runtime verification needs a browser (deferred,
+compile-only here by design).
 
 ## Handoff notes for the next instance (more vCPU/RAM expected)
 - Everything below "Container/ops notes" was tuned for a 2-core/1.9 GiB/7.9 GiB

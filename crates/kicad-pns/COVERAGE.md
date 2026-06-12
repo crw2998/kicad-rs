@@ -576,3 +576,11 @@ warnings`: **clean**. Touched crate is `kicad-pns` only (its `Cargo.toml`
 gained single-line `kicad-pcb`/`kicad-drc`/`kicad-connectivity` deps); the
 root `Cargo.toml` is untouched. `pns_regressions` replay: 6 PASS, 1 EMPTY
 (edge-cuts sync gap), 1 BLOCKED (board not resolvable in this checkout).
+
+## wasm32
+
+Compiles for `wasm32-unknown-unknown`. `time_limit.rs` is cfg-gated: native uses
+`std::time::Instant`; on wasm32 (no monotonic clock — `Instant::now()` would
+panic at runtime) `TimeLimit::expired()` always returns `false`, so the router
+runs each optimization pass to completion rather than time-budgeting it. See
+docs/wasm-io-audit.md.

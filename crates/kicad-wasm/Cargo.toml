@@ -1,0 +1,43 @@
+[package]
+name = "kicad-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# JS boundary. Pinned directly here (not via workspace deps) per the Phase-5
+# agent-3 brief; the orchestrator may hoist these into [workspace.dependencies].
+wasm-bindgen = "0.2"
+serde-wasm-bindgen = "0.6"
+tsify = { version = "0.5", default-features = false, features = ["js"] }
+console_error_panic_hook = "0.1"
+
+# Serialization (workspace-pinned).
+serde = { workspace = true }
+# Needed by the DRC body (agent 4): `run_all_drc` takes `Option<&serde_json::Value>`
+# for the parsed `.kicad_pro`. Declared now so the wire-up doesn't touch Cargo.toml.
+serde_json = { workspace = true }
+
+# Internal model + engine crates (workspace path deps; bodies wired by agent 4).
+kicad-core = { workspace = true }
+kicad-pcb = { workspace = true }
+kicad-sch = { workspace = true }
+kicad-sch-conn = { workspace = true }
+kicad-connectivity = { workspace = true }
+kicad-drc = { workspace = true }
+kicad-erc = { workspace = true }
+kicad-netlist = { workspace = true }
+kicad-zone-filler = { workspace = true }
+kicad-pcb-plot = { workspace = true }
+kicad-sch-plot = { workspace = true }
+kicad-fab = { workspace = true }
+
+# NOTE: we deliberately do NOT depend on `kicad-vfs` directly. The skeleton
+# defines its own minimal `VfsBackend` trait (`src/vfs.rs`); agent 4 adds a
+# thin adapter `impl VfsBackend for kicad_vfs::Vfs` once that crate's trait is
+# final. This keeps `kicad-wasm` decoupled from the in-flight VFS crate and
+# lets it build/test independently. (design A1/§9)
