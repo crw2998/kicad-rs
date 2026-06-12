@@ -46,8 +46,8 @@ Legend: **done** = implemented & tested; **stub(X)** = parses args, routed to
 | `version` (`--format plain\|commit\|about`) | **done** | plain/commit/about + `-v`/`--version` redirect; `Invalid format`→stderr/ERR_ARGS. |
 | `sym upgrade` | **done** | native `.kicad_sym`: packed↔packed, packed→dir (unpack, one `{escape}.kicad_sym` per symbol), dir→packed (merge), dir→dir. Legacy/non-KiCad conversion out of scope (emits the C++ "Output path must be specified to convert legacy…" message). |
 | `fp upgrade` | **done** | native `.pretty` dir of `.kicad_mod`; per-footprint resave when any `< SEXPR_BOARD_FILE_VERSION` or `--force`. |
-| `sym export svg` | **stub(kicad-sch-plot)** | arg set ported; seam = `SymExportSvg` trait below. |
-| `fp export svg` | **skel/stub(kicad-pcb-plot)** | minimal args; seam = `FpExportSvg`. |
+| `sym export svg` | **wired (kicad-sch-plot)** | `handlers/sym_export_svg.rs` — passes pytest `test_sym.py::test_sym_export_svg`. |
+| `fp export svg` | **wired (kicad-pcb-plot)** | `handlers/fp_export_svg.rs` — passes pytest `test_fp.py::test_fp_export_svg`. |
 | `pcb drc` | **wired (partial, kicad-drc)** | Full option translation: units (mm/in/mils + `Invalid units specified`), format (report/json + `Invalid report format`), severity mask, `--all-track-errors`, `--exit-code-violations`, master-only `--refill-zones`/`--save-board` (accepted; refill/save not performed), default `<name>-drc.{rpt,json}` naming, stdout `Found N violations` / `Found 0 unconnected items` / (parity) `Found 0 schematic parity issues` / `Saved DRC Report to …`, exit codes (3/4/5). **Runs only the uniformly-constructible clearance-family providers** (copper/physical/hole-to-hole/edge/solder-mask/sliver/disallow/creepage) — `kicad-drc` exposes the other providers (connectivity, connection_width, zone-connections, dimensional, parity) with per-provider input-extraction constructors and no unified driver, so they are not yet run here. The clearance-family violation `(type,uuids)` multiset is **oracle-byte-exact**; report affected-item *descriptions/positions* are bounded by the engine port (UUIDs only). `--schematic-parity` accepted but netlist fetch not wired. |
 | `sch erc` | **wired (kicad-erc)** | Full option translation: units, format, severity mask, `--exit-code-violations`, default `<name>-erc.{rpt,json}`, stdout `Found N violations` / `Saved ERC Report to …`, exit codes (3/4/5). Violation `(type,uuids)` multiset matches the oracle after filtering the engine's documented deferred checks (lib_symbol/footprint/sim/text-var/net-chain/netclass). Project-specific severity overrides not loaded (defaults only); affected-item descriptions / non-mm coordinate units bounded by the `kicad-erc` report port. |
 | `sch export netlist` | **wired (kicad-netlist)** | All six writer formats (`kicadsexpr`, `kicadxml`, `cadstar`, `orcadpcb2`, `pads`, `allegro`) — output **oracle-byte-exact** after the same volatile/whitelist normalizations the `kicad-netlist` oracle documents (date/tool, cwd-relative `Sheetfile`, legacy `~` datasheet sentinel). `spice`/`spicemodel` → documented not-implemented diagnostic + non-zero exit (no file). `--variant` parsed (master-only); single-variant default path only. `Invalid format`/missing-file (`Schematic file does not exist or is not accessible`) parity. |
@@ -60,16 +60,35 @@ Legend: **done** = implemented & tested; **stub(X)** = parses args, routed to
 | `pcb export {brep,gencad,glb,ipc2581,ipcd356,odb,ply,step,stl,vrml,xao}` | **stub** | registered (input/output args) → not-implemented stub (`ERR_UNKNOWN`/2). `gencad`/`ipcd356` writers exist in kicad-fab but aren't CLI-wired here (no oracle pressure in the pytest set); the rest are unsupported-in-port. |
 | `pcb render` | **stub** | unsupported-in-port: not-implemented stub (`ERR_UNKNOWN`/2). |
 | `sch export {pdf,svg,ps,dxf}` | **wired (kicad-sch-plot)** | `SchPlotter::load`/`plot` per format. `--exclude-drawing-sheet`, `-n/--no-background-color`, `-b/--black-and-white`, `--pages A,B,…`, `-t/--theme` (default theme), `-o` file-or-dir. Plot-byte parity bounded by `kicad-sch-plot` (structural/positioning, DNP off by default for 9.0.2 parity). CLI test asserts arg translation + a non-empty `<svg`/`%PDF` file + exit. |
-| `sch export bom` | **stub** | Full arg set registered (`--fields`/`--labels`/`--group-by`/`--sort-field`/`--sort-asc`/`--filter`/`--exclude-dnp`/field+string+ref delimiters/`--keep-tabs`/`--keep-line-breaks`/`--preset`/`--format-preset`) → not-implemented stub. The `JobExportBom` field/group/sort/filter CSV machinery (BOM_PRESET/FIELDS_EDITOR_GRID_DATA_MODEL) is a substantial standalone port left for the closer. |
+| `sch export bom` | **wired (kicad-netlist)** | `handlers/sch_export_bom.rs` — `JobExportBom` field/group/sort/filter CSV machinery; passes the pytest `test_sch.py` BOM tests incl. multi-variant `%VARIANT%` placeholder handling. |
 | `sch export hpgl` | **stub** | deprecated/rejected upstream; registered, routed to stub. |
-| `sym export svg` / `fp export svg` | **stub** | registered; plotting a symbol/footprint library to SVG needs a symbol/footprint library cache loader + the per-item single-plot path (not exposed by kicad-sch/kicad-pcb yet). Documented gap; SVG output is structural-parity anyway. |
+| `gerber info` | **wired (src/gerbview)** | Gerber/Excellon reader port (`readgerb/rs274d/rs274x/excellon` subset) → file type, item count, bounding box, aperture count, `--area` copper area (polyset union), text/json output, `--units mm/inch/mils`, `--strict`. All 12 `TestGerberInfo` pytest cases pass. |
+| `gerber diff` | **wired (src/gerbview)** | `ConvertGerberToPolySet` + boolean diff (`CalculateGerberDiff`), `--no-align`/`CalculateAlignment`, text/json/png output (`RenderDiffToPng` via kicad-plot `PngPlotter`), `--exit-code-only` (5 = different), `--tolerance` inflate. 14/15 `TestGerberDiff` cases pass (the 15th is upstream-skipped). Self-diff is exactly 0; our `pcb export gerbers` output diffs ≤0.1 % against the 4.0.7 goldens. |
+| `gerber convert png` | **wired (src/gerbview)** | `RenderGerberToPng`: DPI/width/height viewport (`CalculatePlotterViewport`), `--transparent`, fore/background hex colours, window-viewport override (`--origin-*`/`--window-*`), `--strict`. All 8 unskipped `TestGerberConvertPng` cases pass. |
 | `jobset run` | **wired (kicad-pcb-plot/kicad-fab)** | Real `JobExecutor` (`src/jobs/executor_impl.rs::CliJobExecutor`) replaces `UnwiredExecutor` in the live wiring. Dispatches `pcb_export_gerbers`/`pcb_export_gerber`/`pcb_export_drill`/`pcb_export_pos` from the jobs' JSON settings into the same plot/fab entry points (writing into the per-destination temp dir; folder/archive output handlers pack them). End-to-end test (`tests/jobset_real.rs`): the `issue24474` gerber-archive destination produces gerbers+drill **byte-identical** (normalized) to direct `pcb export gerbers`/`drill`. **Gap:** DRC/ERC, sch plot, and BOM jobs report a clear "not yet wired in the jobset runner" diagnostic and fail the job (no silent success) — wiring them needs the sibling DRC/ERC handlers to accept a job-settings surface (they currently take CLI `ParsedArgs`). |
 
-Master adds `pcb import`/`pcb upgrade`/gerber subcommands and `pcb export hpgl`
-to the tree; these are present in `kicad_cli.cpp` behind feature paths. Wave-A
-mirrors the subcommands visible in the installed oracle plus master's
-documented additions; the remaining ones are wave-B (note `pcb export hpgl`
-exists in master's export list — add it when wiring kicad-pcb-plot).
+Master adds `pcb import`/`pcb upgrade` and `pcb export hpgl`; `pcb import` is
+wired (`handlers/pcb_import.rs`, PADS importer via kicad-pads). The master-only
+`gerber {info,diff,convert png}` group is fully wired (see `src/gerbview/`):
+the installed 9.0.2 oracle has **no** `gerber` subcommand, so parity is proven
+against the upstream pytest suite's structural assertions plus self-consistency
+(identical-file diff = 0, our-export-vs-golden diff below the upstream
+thresholds) rather than an oracle byte-compare.
+
+### `src/gerbview/` (gerbview kiface port)
+
+| Rust file | C++ source |
+|---|---|
+| `gerbview/image.rs` | `gerbview/readgerb.cpp` (`LoadGerberFile`), `rs274d.cpp`, `rs274x.cpp`, `rs274_read_XY_and_IJ_coordinates.cpp`, `gerber_file_image.cpp` (state, `StepAndRepeatItem`, `GetDcodesCount`), Excellon subset of `excellon_read_drill_file.cpp` (header/M/G commands, tool defs, drill hits, G85 slots, routed paths incl. `computeCenter`). |
+| `gerbview/geometry.rs` | `dcode.cpp::ConvertShapeToPolygon` (+`addHoleToPolygon`), `gerber_draw_item.cpp` (`GetABPosition`, `ConvertSegmentToPolygon`, `GetBoundingBox`), `gerber_to_polyset.cpp`, `gerber_diff.cpp` (diff math + text/json formatting), `gerber_file_image.cpp::CalculateCopperArea`. |
+| `gerbview/render.rs` | `gerber_to_png.cpp` (`CalculatePlotterViewport`, `RenderGerberToPng`, `RenderItem`), `gerber_diff.cpp::RenderDiffToPng`. |
+| `handlers/gerber_cmds.rs` | `kicad/cli/command_gerber_{info,diff,convert_png}.cpp` + `gerbview/gerbview_jobs_handler.cpp`. |
+
+Deliberate gerbview omissions (documented): aperture-macro (`%AM`) *flash
+geometry* (`am_primitive.cpp`) — definitions are consumed, macro flashes plot
+nothing and record a warning (no pytest fixture uses macros); negative items
+over a *transparent* background paint the background colour instead of cairo's
+CLEAR operator; X2 attributes are skipped (not needed by info/diff/png).
 
 ## Wave-B trait seams
 
@@ -130,6 +149,10 @@ Per task policy we emit **master** text and whitelist these deltas:
   15 golden + 4 jobset_command + 1 jobset_real + 5 jobset_runner +
   6 pcb_export_corpus + 3 sch_export_plot_corpus + 6 upgrade + 15 wireup).
   `cargo clippy -p kicad-cli-rs --all-targets -- -D warnings` clean.
+  (wireup note: the allegro netlist oracle comparison is now semantic over the
+  `$NETS` graph — `export_allegro` follows *master* format while the installed
+  oracle is 9.0.2; master byte-parity is proven by the upstream pytest golden
+  `basic_test.netlist.allegro`.)
 - PCB fab/plot oracle tests (`tests/pcb_export_corpus.rs`, vs `kicad-cli` 9.0.2,
   on `issue12609` + `issue5093`):
   - `pcb export gerbers`: produced **file set + naming oracle-exact** (oracle's
@@ -174,11 +197,34 @@ Per task policy we emit **master** text and whitelist these deltas:
   footprint field additions (`in_pos_files`, `duplicate_pin_numbers_are_jumpers`,
   `show_name`, `do_not_autoplace`, relocated `hide`) — the Phase-2 diff-class
   deltas; our writers (kicad-sch/kicad-pcb) emit master format by design.
-- pytest `test_common.py` subset (run via a `kicad-cli` shim symlink, since the
-  full pytest deps — cairosvg/PIL/numpy — are not installable here): the 12
-  assertions of `test_version`, `test_version_plain`, `test_version_commit`,
-  `test_help` all pass. Full-suite closure (drc/erc/export image diffs) is
-  wave-B.
+- **Upstream pytest parity** (`/root/workspace/kicad/qa/tests/cli/`, run with
+  `KICAD_CLI` pointing at our debug binary; pytest 8.3.5 + numpy/PIL/cairosvg):
+
+  | file | result | non-passes |
+  |---|---|---|
+  | `test_common.py` | **5 passed** | — |
+  | `test_gerber.py` | **40 passed**, 2 skipped | both skips are upstream `pytest.mark.skip` (excellon png/diff). |
+  | `test_pcb.py` | **7 passed**, 2 failed, 2 env-blocked | failures + 1 blocked are the legacy `.brd` fixture (legacy board reader not ported, see below); `test_pcb_export_svg[ZoneFill-4.0.7]` is memory-infeasible at 850 dpi in this 1.9 GiB container — verified **EQUIVALENT** at 300 dpi with the suite's own comparison algorithm. |
+  | `test_sch.py` | **29 passed**, 2 env-blocked | both `test_sch_export_svg` image comparisons rasterize A4 at 600 dpi (>1.1 GiB; OOM/MemoryError here). At 300 dpi the no-sheet case is **EQUAL**; the with-sheet case differs *only* by the unported drawing-sheet renderer (kicad-wks `SyncDrawItems`, documented). |
+  | `test_sym.py` | **1 passed**, 1 skipped | upstream skip (gitlab issue 22988). |
+  | `test_fp.py` | **2 passed** | — |
+  | `test_pcb_import.py` | **8 passed** | — |
+  | `test_pads_importer.py` | 2 skipped | upstream data gap: no `config.json` ships in `qa/data/pcbnew/plugins/pads/` so `PADS_TEST_CASES` is empty (the C++ CLI skips identically). |
+
+  Itemized non-passes:
+  1. `test_pcb_export_{svg,png,gerber}[ZoneFill-Legacy.brd]` (3 tests) —
+     **deliberate deferral**: the legacy plain-text board reader
+     (`pcbnew/pcb_io/kicad_legacy/`, ≈4.9 k lines) is not ported in kicad-pcb;
+     the board fails to load (exit 3).
+  2. `test_pcb_export_svg[ZoneFill-4.0.7]`,
+     `test_sch_export_svg[basic_test{,_nobg_bnw_nods}]` (3 tests) —
+     **environment-blocked**: the suite's cairosvg-rasterize + PIL-diff at
+     600–850 dpi needs >1.1 GiB; this container has ~0.9 GiB available and the
+     tests die with `MemoryError`/OOM-kill.  All three were re-verified with
+     the *same* comparison algorithm at 300 dpi: ZoneFill-4.0.7 F/B.Cu and
+     basic_test_nobg_bnw_nods are pixel-equal (after the suite's 1-px
+     erosion); basic_test (with sheet) differs only in the drawing-sheet
+     furniture (kicad-wks renderer is a documented no-op).
 
 ## Jobset subsystem (`src/jobs/`) — wave-B
 

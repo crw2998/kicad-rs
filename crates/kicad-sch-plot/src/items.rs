@@ -268,6 +268,133 @@ fn plot_shape_geometry(
     }
 }
 
+/// `SCH_TEXTBOX::GetDrawPos()` (`eeschema/sch_textbox.cpp:298`): the text
+/// anchor inside the box, per justification + margins.
+fn textbox_draw_pos(tb: &kicad_sch::sch_textbox::SchTextBox) -> Vector2I {
+    use kicad_font::{GrTextHAlign, GrTextVAlign};
+
+    let s = &tb.shape.shape;
+    let left = s.start.x.min(s.end.x);
+    let right = s.start.x.max(s.end.x);
+    let top = s.start.y.min(s.end.y);
+    let bottom = s.start.y.max(s.end.y);
+
+    let mut pos = Vector2I::new(left + tb.margin_left, bottom - tb.margin_bottom);
+
+    if tb.text.attrs.angle.is_vertical() {
+        match tb.text.attrs.halign {
+            GrTextHAlign::Left => pos.y = bottom - tb.margin_bottom,
+            GrTextHAlign::Center => pos.y = (top + bottom) / 2,
+            GrTextHAlign::Right => pos.y = top + tb.margin_top,
+            GrTextHAlign::Indeterminate => {}
+        }
+        match tb.text.attrs.valign {
+            GrTextVAlign::Top => pos.x = left + tb.margin_left,
+            GrTextVAlign::Center => pos.x = (left + right) / 2,
+            GrTextVAlign::Bottom => pos.x = right - tb.margin_right,
+            GrTextVAlign::Indeterminate => {}
+        }
+    } else {
+        match tb.text.attrs.halign {
+            GrTextHAlign::Left => pos.x = left + tb.margin_left,
+            GrTextHAlign::Center => pos.x = (left + right) / 2,
+            GrTextHAlign::Right => pos.x = right - tb.margin_right,
+            GrTextHAlign::Indeterminate => {}
+        }
+        match tb.text.attrs.valign {
+            GrTextVAlign::Top => pos.y = top + tb.margin_top,
+            GrTextVAlign::Center => pos.y = (top + bottom) / 2,
+            GrTextVAlign::Bottom => pos.y = bottom - tb.margin_bottom,
+            GrTextVAlign::Indeterminate => {}
+        }
+    }
+
+    pos
+}
+
+/// `SCH_TEXTBOX::GetShownText` (`eeschema/sch_textbox.cpp:409`): resolved text
+/// re-wrapped to the box column width with `FONT::LinebreakText`.
+fn textbox_shown_text(tb: &kicad_sch::sch_textbox::SchTextBox) -> String {
+    use kicad_font::Font;
+
+    let mut text = crate::text::get_shown_text(&tb.text.text);
+
+    let s = &tb.shape.shape;
+    let size = s.end - s.start;
+    let col_width = if tb.text.attrs.angle.is_vertical() {
+        size.y.abs() - (tb.margin_top + tb.margin_bottom)
+    } else {
+        size.x.abs() - (tb.margin_left + tb.margin_right)
+    };
+
+    crate::text::stroke_font().linebreak_text(
+        &mut text,
+        col_width,
+        tb.text.attrs.size,
+        tb.text.get_effective_text_pen_width(0),
+        tb.text.attrs.bold,
+        tb.text.attrs.italic,
+    );
+
+    text
+}
+
+/// `SCH_TEXTBOX::Plot` (`eeschema/sch_textbox.cpp:520`): the border/fill via
+/// `SCH_SHAPE::Plot`, then the wrapped text on the foreground pass.
+pub fn plot_textbox(
+    plotter: &mut dyn Plotter,
+    background: bool,
+    tb: &kicad_sch::sch_textbox::SchTextBox,
+    color_mode: bool,
+) {
+    if tb.shape.common.private {
+        return;
+    }
+
+    plot_shape(plotter, background, &tb.shape, color_mode, identity);
+
+    if background {
+        return;
+    }
+
+    let color = if color_mode && !is_unspecified(tb.text.color) {
+        to_plot_color(tb.text.color)
+    } else {
+        default_layer_color(tb.shape.common.layer)
+    };
+
+    let pen = crate::text::eff_pen_width(&tb.text);
+    plotter.set_current_line_width(pen, None);
+
+    let shown = textbox_shown_text(tb);
+    let lines = crate::text::split_lines(&shown);
+    let line_count = lines.len() as i32;
+
+    let draw_pos = textbox_draw_pos(tb);
+    let positions = crate::text::line_positions(
+        draw_pos,
+        tb.text.attrs.angle,
+        tb.text.attrs.valign,
+        tb.text.attrs.size.y,
+        line_count,
+    );
+
+    let attrs = crate::text::attrs_single(
+        tb.text.attrs.size,
+        tb.text.attrs.angle,
+        tb.text.attrs.halign,
+        tb.text.attrs.valign,
+        pen,
+        tb.text.attrs.bold,
+        tb.text.attrs.italic,
+        tb.text.attrs.mirrored,
+    );
+
+    for (i, line) in lines.iter().enumerate() {
+        crate::text::plot_one_text(plotter, positions[i], color, line, &attrs);
+    }
+}
+
 /// `SCH_RULE_AREA::Plot` (`eeschema/sch_rule_area.cpp:118`).  Unlike a generic
 /// `SCH_SHAPE` poly, the rule-area outline is *explicitly closed* (the first
 /// point is re-appended) and uses `LAYER_RULE_AREAS` for its colour.
@@ -475,8 +602,8 @@ pub fn plot_hier_label_shape(
     let half_size = label.text.text.attrs.size.y / 2;
     let spin = label.get_spin_style();
 
-    // For the graphic shape the C++ uses the override colour or the layer
-    // colour (never the net/netclass colour).
+    // "For the graphic shape use the override color or the layer color, but
+    // not the net/netclass color." (`SCH_LABEL_BASE::Plot`, sch_label.cpp).
     let col = if color_mode && !is_unspecified(label.text.text.color) {
         to_plot_color(label.text.text.color)
     } else {
@@ -536,8 +663,18 @@ pub fn plot_label_text(
     plotter: &mut dyn Plotter,
     label: &kicad_sch::sch_label::SchLabelBase,
     color_mode: bool,
+    is_bus: bool,
 ) {
-    plot_label_text_kind(plotter, label, color_mode, LabelKind::Local);
+    plot_label_text_kind(plotter, label, color_mode, LabelKind::Local, is_bus);
+}
+
+/// `SCH_LABEL_BASE::Plot` layer choice (`eeschema/sch_label.cpp:1452`).
+fn label_layer(label: &kicad_sch::sch_label::SchLabelBase, is_bus: bool) -> SchLayerId {
+    if is_bus {
+        SchLayerId::Bus
+    } else {
+        label.text.common.layer
+    }
 }
 
 /// `SCH_LABEL_BASE::Plot` text portion with the kind-specific
@@ -547,6 +684,7 @@ pub fn plot_label_text_kind(
     label: &kicad_sch::sch_label::SchLabelBase,
     color_mode: bool,
     kind: LabelKind,
+    is_bus: bool,
 ) {
     let eda = &label.text.text;
     let shown = crate::text::get_shown_text(&eda.text);
@@ -554,11 +692,11 @@ pub fn plot_label_text_kind(
         return;
     }
 
-    // Colour: layer colour (bus colour omitted — documented gap), override wins.
+    // `layer = connection->IsBus() ? LAYER_BUS : m_layer`; override wins.
     let col = if color_mode && !is_unspecified(eda.color) {
         to_plot_color(eda.color)
     } else {
-        default_layer_color(label.text.common.layer)
+        default_layer_color(label_layer(label, is_bus))
     };
 
     let pen = crate::text::eff_pen_width(eda);
@@ -669,6 +807,7 @@ pub fn plot_sheet_pin_shape(
         other => other,
     };
 
+    // Shape colour: override or layer colour, never the net/bus colour.
     let col = if color_mode && !is_unspecified(label.text.text.color) {
         to_plot_color(label.text.text.color)
     } else {

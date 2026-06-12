@@ -27,6 +27,7 @@ kicad-sch-conn = { workspace = true }
 kicad-netlist = { workspace = true }
 kicad-erc = { workspace = true }
 kicad-drc = { workspace = true }
+kicad-zone-filler = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }

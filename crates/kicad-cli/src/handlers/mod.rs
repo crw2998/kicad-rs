@@ -2,6 +2,7 @@
 
 pub mod fp_export_svg;
 pub mod fp_upgrade;
+pub mod gerber_cmds;
 pub mod pcb_drc;
 pub mod pcb_export;
 pub mod pcb_export_drill;

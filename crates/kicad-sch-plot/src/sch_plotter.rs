@@ -58,18 +58,22 @@ pub enum SchPlotError {
 pub struct SchPlotter {
     schematic: Schematic,
     last_output_file_path: Option<PathBuf>,
+    /// `(sheet KIID path, item uuid)` pairs whose `SCH_CONNECTION` is a bus
+    /// (`SCH_LABEL_BASE::Plot`: `layer = connection->IsBus() ? LAYER_BUS :
+    /// m_layer`).  Computed once per `plot()` from the connection graph.
+    bus_items: std::collections::HashSet<(kicad_core::kiid::KiidPath, kicad_core::kiid::Kiid)>,
 }
 
 impl SchPlotter {
     /// Load a schematic from its root `.kicad_sch` file.
     pub fn load(root: &Path) -> Result<SchPlotter, SchPlotError> {
         let schematic = Schematic::load(root)?;
-        Ok(SchPlotter { schematic, last_output_file_path: None })
+        Ok(SchPlotter { schematic, last_output_file_path: None, bus_items: Default::default() })
     }
 
     /// Construct from an already-loaded [`Schematic`].
     pub fn new(schematic: Schematic) -> SchPlotter {
-        SchPlotter { schematic, last_output_file_path: None }
+        SchPlotter { schematic, last_output_file_path: None, bus_items: Default::default() }
     }
 
     /// `SCH_PLOTTER::GetLastOutputFilePath()`.
@@ -87,6 +91,7 @@ impl SchPlotter {
         format: PlotFormat,
         opts: &SchPlotOpts,
     ) -> Result<Vec<PlotOutput>, SchPlotError> {
+        self.bus_items = compute_bus_items(&self.schematic);
         match format {
             PlotFormat::Svg => self.create_per_sheet(opts, PlotFormat::Svg),
             PlotFormat::Post => self.create_per_sheet(opts, PlotFormat::Post),
@@ -277,7 +282,7 @@ impl SchPlotter {
         plotter.open_file("");
         plotter.start_plot(&page_no);
 
-        self.plot_sheet_contents(plotter, screen_idx, opts, color_mode);
+        self.plot_sheet_contents(plotter, screen_idx, path, opts, color_mode);
 
         plotter.end_plot();
     }
@@ -287,6 +292,7 @@ impl SchPlotter {
         &self,
         plotter: &mut dyn Plotter,
         screen_idx: usize,
+        path: &SheetPath,
         opts: &SchPlotOpts,
         color_mode: bool,
     ) {
@@ -314,7 +320,7 @@ impl SchPlotter {
         }
 
         // Schematic items: background pass, then foreground, then junctions.
-        self.plot_screen(plotter, screen_idx, color_mode, opts.plot_dnp_master);
+        self.plot_screen(plotter, screen_idx, path, color_mode, opts.plot_dnp_master);
     }
 
     /// `SCH_SCREEN::Plot` — ordered passes over the screen items.
@@ -322,10 +328,17 @@ impl SchPlotter {
         &self,
         plotter: &mut dyn Plotter,
         screen_idx: usize,
+        path: &SheetPath,
         color_mode: bool,
         plot_dnp_master: bool,
     ) {
         let screen = &self.schematic.screens[screen_idx];
+        // `SCH_SHEET_PATH::UpdateAllScreenReferences` equivalent: symbols
+        // resolve unit/reference per the current sheet's KIID path.
+        let kiid_path = path.kiid_path();
+        let is_bus = |uuid: &kicad_core::kiid::Kiid| -> bool {
+            self.bus_items.contains(&(kiid_path.clone(), *uuid))
+        };
         // `SCHEMATIC_SETTINGS::GetJunctionSize()` with the default junction
         // size choice (3 → multiplier 6.0) and the default net-class wire
         // width (6 mils): 6 × 6.0 = 36 mils.  Matches
@@ -340,10 +353,15 @@ impl SchPlotter {
                     items::plot_shape(plotter, true, s, color_mode, items::identity);
                 }
                 SchItem::Symbol(sym) => {
-                    crate::symbol::plot_symbol(plotter, true, sym, color_mode, plot_dnp_master);
+                    crate::symbol::plot_symbol_on_sheet(
+                        plotter, true, sym, color_mode, plot_dnp_master, Some(&kiid_path),
+                    );
                 }
                 SchItem::RuleArea(ra) => {
                     items::plot_rule_area(plotter, true, ra, color_mode);
+                }
+                SchItem::TextBox(tb) => {
+                    items::plot_textbox(plotter, true, tb, color_mode);
                 }
                 _ => {}
             }
@@ -356,24 +374,32 @@ impl SchPlotter {
                 SchItem::NoConnect(nc) => items::plot_no_connect(plotter, false, nc),
                 SchItem::BusEntry(be) => items::plot_bus_entry(plotter, false, be, color_mode),
                 SchItem::Shape(s) => items::plot_shape(plotter, false, s, color_mode, items::identity),
-                SchItem::Symbol(sym) => crate::symbol::plot_symbol(plotter, false, sym, color_mode, plot_dnp_master),
+                SchItem::Symbol(sym) => crate::symbol::plot_symbol_on_sheet(
+                    plotter, false, sym, color_mode, plot_dnp_master, Some(&kiid_path),
+                ),
                 SchItem::RuleArea(ra) => items::plot_rule_area(plotter, false, ra, color_mode),
                 SchItem::HierLabel(h) => {
+                    let bus = is_bus(&h.label.text.common.uuid);
                     items::plot_hier_label_shape(plotter, false, h, color_mode);
                     items::plot_label_text_kind(
-                        plotter, &h.label, color_mode, items::LabelKind::Hier,
+                        plotter, &h.label, color_mode, items::LabelKind::Hier, bus,
                     );
                 }
-                SchItem::Label(l) => items::plot_label_text(plotter, &l.label, color_mode),
+                SchItem::Label(l) => items::plot_label_text(
+                    plotter, &l.label, color_mode, is_bus(&l.label.text.common.uuid),
+                ),
                 SchItem::GlobalLabel(g) => items::plot_label_text_kind(
                     plotter, &g.label, color_mode, items::LabelKind::Global,
+                    is_bus(&g.label.text.common.uuid),
                 ),
                 SchItem::Text(t) => items::plot_text_item(plotter, t, color_mode),
+                SchItem::TextBox(tb) => items::plot_textbox(plotter, false, tb, color_mode),
                 SchItem::Sheet(sh) => {
                     for pin in &sh.pins {
+                        let bus = is_bus(&pin.label.text.common.uuid);
                         items::plot_sheet_pin_shape(plotter, false, pin, color_mode);
                         items::plot_label_text_kind(
-                            plotter, &pin.label, color_mode, items::LabelKind::Hier,
+                            plotter, &pin.label, color_mode, items::LabelKind::Hier, bus,
                         );
                     }
                 }
@@ -437,7 +463,7 @@ impl SchPlotter {
                 plotter.start_page(&page_no, "", "", "");
             }
 
-            self.plot_sheet_contents(&mut plotter, *screen_idx, opts, color_mode);
+            self.plot_sheet_contents(&mut plotter, *screen_idx, path, opts, color_mode);
         }
 
         plotter.end_plot();
@@ -449,3 +475,29 @@ impl SchPlotter {
     }
 }
 
+
+/// Build the `(sheet KIID path, item uuid)` set of bus-connected connectable
+/// items by running the `kicad-sch-conn` connection graph
+/// (`CONNECTION_GRAPH::Recalculate`), mirroring the `connection->IsBus()`
+/// layer switch in `SCH_LABEL_BASE::Plot` (`eeschema/sch_label.cpp:1452`).
+fn compute_bus_items(
+    schematic: &Schematic,
+) -> std::collections::HashSet<(kicad_core::kiid::KiidPath, kicad_core::kiid::Kiid)> {
+    use kicad_sch_conn::connection_graph::ConnectionGraph;
+
+    let graph = ConnectionGraph::calculate(schematic);
+    let mut set = std::collections::HashSet::new();
+
+    let paths: Vec<kicad_core::kiid::KiidPath> =
+        graph.sheets().paths.iter().map(|p| p.kiid_path()).collect();
+
+    for (id, data) in graph.arena_items() {
+        for (sheet_key, kiid_path) in paths.iter().enumerate() {
+            if graph.item_connection_is_bus(id, sheet_key) {
+                set.insert((kiid_path.clone(), data.uuid));
+            }
+        }
+    }
+
+    set
+}

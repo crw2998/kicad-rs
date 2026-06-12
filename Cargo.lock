@@ -726,6 +726,7 @@ dependencies = [
  "kicad-sch-conn",
  "kicad-sch-plot",
  "kicad-settings",
+ "kicad-zone-filler",
  "natord",
  "serde",
  "serde_json",

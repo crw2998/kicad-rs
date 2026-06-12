@@ -35,6 +35,22 @@ pub fn plot_symbol(
     color_mode: bool,
     plot_dnp_master: bool,
 ) {
+    plot_symbol_on_sheet(plotter, background, sym, color_mode, plot_dnp_master, None)
+}
+
+/// `plot_symbol` with the current sheet's `KIID_PATH`, mirroring
+/// `SCH_SHEET_PATH::UpdateAllScreenReferences` (`sch_sheet_path.cpp`): the
+/// plotted unit and reference come from the symbol *instance* matching the
+/// sheet path (multi-instance hierarchies select different units/references
+/// per path), falling back to the symbol's own unit/reference field.
+pub fn plot_symbol_on_sheet(
+    plotter: &mut dyn Plotter,
+    background: bool,
+    sym: &SchSymbol,
+    color_mode: bool,
+    plot_dnp_master: bool,
+    sheet_path: Option<&kicad_core::kiid::KiidPath>,
+) {
     let Some(part) = sym.lib_symbol.as_deref() else {
         return;
     };
@@ -49,8 +65,27 @@ pub fn plot_symbol(
     }
     let transform = sym.symbol.transform;
     let offset = sym.pos;
-    let unit = sym.common.unit;
+
+    // `SCH_SYMBOL::GetUnitSelection( aSheet )` / `GetRef( aSheet, true )`.
+    let instance = sheet_path.and_then(|p| sym.instance(p));
+    let unit = instance.map(|i| i.unit).unwrap_or(sym.common.unit);
     let body_style = sym.common.body_style;
+
+    // Reference display text: instance reference (per sheet path) else the
+    // reference field text; multi-unit symbols get the sub-reference letter
+    // (`LIB_SYMBOL::SubReference`, default 'A' + no separator).
+    let base_ref = match instance {
+        Some(i) if !i.reference.is_empty() => i.reference.clone(),
+        _ => sym
+            .field(kicad_sch::FieldT::Reference)
+            .map(|f| f.text.text.clone())
+            .unwrap_or_default(),
+    };
+    let ref_override = if part.unit_count > 1 {
+        Some(format!("{base_ref}{}", LibSymbol::letter_sub_reference(unit, 'A')))
+    } else {
+        Some(base_ref)
+    };
 
     // C++ sets renderSettings->m_Transform = GetTransform() and plots a temp
     // copy via LIB_SYMBOL::Plot in {background, foreground} passes.  We map the
@@ -63,16 +98,16 @@ pub fn plot_symbol(
 
     // Pins are foreground-only.
     if !background {
-        plot_symbol_pins(plotter, sym, part, &transform, offset);
+        plot_symbol_pins(plotter, sym, part, &transform, offset, unit);
     }
 
     // Symbol field text (reference / value / user) — both passes (the field
     // plot is a no-op on the background pass).
-    plot_symbol_fields(plotter, background, sym, &transform);
+    plot_symbol_fields(plotter, background, sym, &transform, ref_override.as_deref());
 
     // DNP cross-out marker (master behaviour) — foreground-only.
     if sym.symbol.dnp && plot_dnp_master && !background {
-        plot_dnp(plotter, sym, part, &transform, offset);
+        plot_dnp(plotter, sym, part, &transform, offset, unit);
     }
 }
 
@@ -84,10 +119,10 @@ fn plot_dnp(
     part: &LibSymbol,
     transform: &Transform,
     offset: Vector2I,
+    unit: i32,
 ) {
     use kicad_core::base_units::SCH_IU_SCALE;
 
-    let unit = sym.common.unit;
     let body_style = sym.common.body_style;
 
     let Some(bbox) = body_bounding_box(part, unit, body_style, transform, offset, false) else {
@@ -234,6 +269,7 @@ fn plot_symbol_fields(
     background: bool,
     sym: &SchSymbol,
     transform: &Transform,
+    reference_override: Option<&str>,
 ) {
     use crate::convert::{color as to_plot_color, is_unspecified};
     use crate::text::plot_symbol_field;
@@ -249,10 +285,24 @@ fn plot_symbol_fields(
             default_layer_color(field.default_layer())
         };
 
+        // `SCH_FIELD::GetShownText` resolves the REFERENCE field through
+        // `SCH_SYMBOL::GetRef( sheet, true )` (instance + sub-unit letter).
+        let is_reference = field.id == kicad_sch::FieldT::Reference;
+        let text;
+        let eda: &kicad_eda::EdaText = match reference_override {
+            Some(reference) if is_reference => {
+                let mut t = field.text.clone();
+                t.text = reference.to_string();
+                text = t;
+                &text
+            }
+            _ => &field.text,
+        };
+
         plot_symbol_field(
             plotter,
             background,
-            &field.text,
+            eda,
             field.text.visible,
             color,
             transform_y1,
@@ -308,8 +358,8 @@ fn plot_symbol_pins(
     part: &LibSymbol,
     transform: &Transform,
     offset: Vector2I,
+    unit: i32,
 ) {
-    let unit = sym.common.unit;
     let body_style = sym.common.body_style;
     let text_inside = part.symbol.pin_name_offset;
     let show_names = part.symbol.show_pin_names;

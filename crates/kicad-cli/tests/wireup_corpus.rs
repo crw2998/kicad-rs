@@ -117,9 +117,22 @@ fn netlist_all_formats_match_oracle() {
         let ot = std::fs::read_to_string(&orac).unwrap();
         let mn = normalize_netlist(&mt);
         let on = normalize_netlist(&ot);
-        // pads/allegro: 9.0.2 emits nets in hash order; compare as a sorted
-        // line set (master sorts, and kicad-netlist follows master).
-        if fmt == "pads" || fmt == "allegro" {
+        if fmt == "allegro" {
+            // NOTE(kicad parity): `export_allegro` follows current *master*
+            // (quoted device lines, `$END`, inline first node); the 9.0.2
+            // oracle emits the older flavour with different packaging
+            // semantics, so compare the `$NETS` graph semantically (see
+            // kicad-netlist/tests/oracle.rs::oracle_allegro). Master-format
+            // byte parity is proven by the upstream pytest golden
+            // `basic_test.netlist.allegro` (test_sch.py).
+            assert_eq!(
+                allegro_net_lines(&mt),
+                allegro_net_lines(&ot),
+                "allegro $NETS graph mismatch"
+            );
+        } else if fmt == "pads" {
+            // pads: 9.0.2 emits nets in hash order; compare as a sorted line
+            // set (master sorts, and kicad-netlist follows master).
             let mut a = mn.clone();
             let mut b = on.clone();
             a.sort();
@@ -468,4 +481,46 @@ fn drc_default_output_and_summary() {
     assert!(o.contains("Found 0 unconnected items\n"));
     assert!(o.contains("Saved DRC Report to "));
     assert!(dir.path().join("brd-drc.rpt").exists());
+}
+
+/// Parse an allegro netlist's `$NETS` section into sorted `net\tnode` lines —
+/// handles both the 9.0.2 (`NAME;,` + continuation lines) and master
+/// (`NAME; node,` inline) flavours. Mirror of
+/// `kicad-netlist/tests/oracle.rs::allegro_net_lines`.
+fn allegro_net_lines(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_nets = false;
+    let mut current = String::new();
+
+    let push_nodes = |net: &str, frag: &str, out: &mut Vec<String>| {
+        for node in frag.split(',') {
+            let node = node.trim();
+            if !node.is_empty() {
+                out.push(format!("{net}\t{node}"));
+            }
+        }
+    };
+
+    for line in s.lines() {
+        let trimmed = line.trim_end();
+        if trimmed == "$NETS" {
+            in_nets = true;
+            continue;
+        }
+        if !in_nets {
+            continue;
+        }
+        if trimmed.starts_with('$') {
+            break;
+        }
+        if let Some(stripped) = trimmed.strip_prefix('\t') {
+            push_nodes(&current, stripped, &mut out);
+        } else if let Some(semi) = trimmed.rfind(';') {
+            current = trimmed[..semi].trim().to_owned();
+            push_nodes(&current.clone(), &trimmed[semi + 1..], &mut out);
+        }
+    }
+
+    out.sort();
+    out
 }

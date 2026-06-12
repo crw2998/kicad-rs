@@ -107,6 +107,155 @@ multiple variables.\nUse in the format of '--define-var key=value' or '-D key=va
 // version
 // ---------------------------------------------------------------------------
 
+fn build_gerber() -> Parser {
+    // command_gerber.h
+    let mut p = Parser::new("gerber");
+    p.description = "View and compare existing Gerber/Excellon files. To export Gerbers from a \
+                     PCB, use 'pcb export gerbers'"
+        .into();
+
+    // command_gerber_convert.h
+    let mut convert = Parser::new("convert");
+    convert.description = "Convert Gerber/Excellon files to other formats".into();
+
+    // command_gerber_convert_png.cpp
+    let mut png = Parser::new("png");
+    png.description = "Convert a Gerber or Excellon file to PNG image".into();
+    png.add_positional(pos_input_file());
+    png.add_optional(opt_output_file());
+    png.add_optional(opt_str(
+        vec!["--dpi"],
+        Some("DPI"),
+        "Resolution in DPI (default: 300)",
+        "300",
+    ));
+    png.add_optional(opt_str(
+        vec!["--width"],
+        Some("PIXELS"),
+        "Output width in pixels (overrides DPI)",
+        "0",
+    ));
+    png.add_optional(opt_str(
+        vec!["--height"],
+        Some("PIXELS"),
+        "Output height in pixels (overrides DPI)",
+        "0",
+    ));
+    png.add_optional(flag(vec!["--no-antialias"], "Disable anti-aliasing"));
+    png.add_optional(flag(vec!["--transparent"], "Use transparent background (default)"));
+    png.add_optional(flag(vec!["--strict"], "Fail on any parse warnings or errors"));
+    png.add_optional(opt_str(
+        vec!["--units"],
+        Some("UNITS"),
+        "Units for viewport parameters, options: mm, inch, mils (default: mm)",
+        "mm",
+    ));
+    png.add_optional(opt_str(vec!["--origin-x"], Some("VALUE"), "Viewport origin X", "0"));
+    png.add_optional(opt_str(vec!["--origin-y"], Some("VALUE"), "Viewport origin Y", "0"));
+    png.add_optional(opt_str(
+        vec!["--window-width"],
+        Some("VALUE"),
+        "Viewport width (enables viewport mode)",
+        "0",
+    ));
+    png.add_optional(opt_str(
+        vec!["--window-height"],
+        Some("VALUE"),
+        "Viewport height (enables viewport mode)",
+        "0",
+    ));
+    png.add_optional(opt_str(
+        vec!["--foreground"],
+        Some("COLOR"),
+        "Foreground color as hex (e.g., '#FFFFFF')",
+        "",
+    ));
+    png.add_optional(opt_str(
+        vec!["--background"],
+        Some("COLOR"),
+        "Background color as hex (e.g., '#000000')",
+        "",
+    ));
+    convert.add_subparser(png);
+    p.add_subparser(convert);
+
+    // command_gerber_info.cpp
+    let mut info = Parser::new("info");
+    info.description = "Display information about a Gerber or Excellon file".into();
+    info.add_positional(pos_input_file());
+    info.add_optional(opt_str(
+        vec!["--format"],
+        Some("FORMAT"),
+        "Output format, options: text, json",
+        "text",
+    ));
+    info.add_optional(opt_str(
+        vec!["--units"],
+        Some("UNITS"),
+        "Output units, options: mm, inch, mils (default: mm)",
+        "mm",
+    ));
+    info.add_optional(flag(vec!["--area"], "Calculate and display copper area"));
+    info.add_optional(flag(vec!["--strict"], "Fail on any parse warnings or errors"));
+    p.add_subparser(info);
+
+    // command_gerber_diff.cpp
+    let mut diff = Parser::new("diff");
+    diff.description = "Compare two Gerber or Excellon files and show differences".into();
+    diff.add_optional(opt_output_file());
+    diff.add_positional(Arg {
+        names: vec!["file1".into()],
+        metavar: Some("FILE1".into()),
+        help: "Reference file (first Gerber/Excellon file)".into(),
+        nargs: NArgs::ExactlyOne,
+        default: DefaultRepr::None,
+        repeatable: false,
+    });
+    diff.add_positional(Arg {
+        names: vec!["file2".into()],
+        metavar: Some("FILE2".into()),
+        help: "Comparison file (second Gerber/Excellon file)".into(),
+        nargs: NArgs::ExactlyOne,
+        default: DefaultRepr::None,
+        repeatable: false,
+    });
+    diff.add_optional(opt_str(
+        vec!["--format"],
+        Some("FORMAT"),
+        "Output format: png, text, or json (default: png)",
+        "png",
+    ));
+    diff.add_optional(opt_str(
+        vec!["--dpi"],
+        Some("DPI"),
+        "Resolution in DPI for PNG output (default: 300)",
+        "300",
+    ));
+    diff.add_optional(flag(vec!["--no-antialias"], "Disable anti-aliasing for PNG output"));
+    diff.add_optional(flag(
+        vec!["--transparent"],
+        "Use transparent background for PNG output",
+    ));
+    diff.add_optional(flag(
+        vec!["--exit-code-only"],
+        "Only set exit code (0=identical, 1=different), no output",
+    ));
+    diff.add_optional(opt_str(
+        vec!["--tolerance"],
+        Some("TOLERANCE"),
+        "Tolerance in nm for floating point comparisons (default: 0)",
+        "0",
+    ));
+    diff.add_optional(flag(vec!["--strict"], "Fail on any parse warnings or errors"));
+    diff.add_optional(flag(
+        vec!["--no-align"],
+        "Skip bounding-box origin alignment; catches absolute-placement regressions",
+    ));
+    p.add_subparser(diff);
+
+    p
+}
+
 fn build_version() -> Parser {
     let mut p = Parser::new("version");
     p.description = "Reports the version info in various formats".into();
@@ -785,6 +934,7 @@ pub fn build_root() -> Parser {
 
     // commandStack order does not matter; subcommands render alphabetically.
     root.add_subparser(build_fp());
+    root.add_subparser(build_gerber());
     root.add_subparser(build_jobset());
     root.add_subparser(build_pcb());
     root.add_subparser(build_sch());

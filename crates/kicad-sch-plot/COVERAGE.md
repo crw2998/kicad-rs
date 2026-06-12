@@ -46,8 +46,8 @@ unsupported (`SchPlotError::Unsupported`).
 | `sch_symbol.cpp::PlotDNP` | **ported (master, behind switch)** | `symbol.rs::plot_dnp` — body-bbox-inflated cross on `LAYER_DNP_MARKER`, computed from `GetBodyBoundingBox`/`GetBodyAndPinsBoundingBox` (geometry-only port: lib-shape extents + pin endpoints under transform).  Gated on `SchPlotOpts::plot_dnp_master` (default **off** = 9.0.2 oracle behaviour, which omits DNP entirely).  Unit-tested. |
 | `sch_pin.cpp::PlotPinType` | **ported** | pin line + all `GRAPHIC_PINSHAPE` decorations + N.C. cross.  Orientation via `PinDrawOrient(transform)`; deco sizing via `m_PinSymbolSize`; hidden pins skipped. |
 | `sch_pin.cpp::PlotPinTexts` | **ported (9.0.2 path)** | `text.rs::plot_pin_texts` — name/number placement (inside vs above-line via `GetPinNameOffset`, `PIN_TEXT_MARGIN` = 4 mils, all 4 orientations).  The master stacked-pin *brace* path (`plotMultiLineWithBraces` for `[...]`-bracketed multiline numbers) is a master-only feature 9.0.2 lacks — not ported (the non-bracket branch, used by the oracle, is exact).  Pin-number text is **oracle-exact**; pin-name placement for vertical pins shares the rotated-field offset gap. |
-| `sch_field.cpp::Plot` | **ported (partial)** | `text.rs::plot_symbol_field` — SCH_SYMBOL parent: forced CENTER/CENTER on `GetBoundingBox().Centre()` (font-measured), orientation swap via `m_Transform.y1`.  **Reference designator text is oracle-exact.**  Known gap: the bbox-centre anchor for fields on **rotated / mirrored** symbols is offset by ≈ one text-width (the `RotatePoint(GetTextAngle())` ∘ symbol-`TRANSFORM` composition in `GetBoundingBox` does not yet reproduce the oracle for those cases).  Intersheet-ref hyperlinks not emitted. |
-| `sch_text.cpp::Plot`, `sch_textbox.cpp::Plot` | **ported / not ported** | `SCH_TEXT` schematic-layer branch ported (`items.rs::plot_text_item` → `text.rs::plot_sch_text`, `(0,-2500)` fudge + `GetLinePositions`); **oracle-exact** for local-label text.  `LAYER_DEVICE` text and `SCH_TEXTBOX` (wrapped) not yet wired. |
+| `sch_field.cpp::Plot` | **ported** | `text.rs::plot_symbol_field` — SCH_SYMBOL parent: forced CENTER/CENTER on `GetBoundingBox().Centre()` (font-measured), orientation swap via `m_Transform.y1`.  The bbox-centre anchor reconstructs the C++ in-memory `m_Pos` (the parser stores symbol-field positions *inverse-transformed*, `SCH_FIELD::SetPosition`) before applying the `RotatePoint(GetTextAngle())` ∘ symbol-`TRANSFORM` composition — **rotated / mirrored symbols are now oracle-exact** (verified against `kicad-cli` 9.0.2 on `qa/data/cli/basic_test` and the jetson demo).  `GetTextBox(nullptr)` thickness uses `GetEffectiveTextPenWidth(0)` (size/8 fallback), not the schematic default pen.  The REFERENCE field resolves through `GetRef(sheet, true)`: instance reference per current sheet path + `SubReference` unit letter for multi-unit symbols.  Intersheet-ref hyperlinks not emitted. |
+| `sch_text.cpp::Plot`, `sch_textbox.cpp::Plot` | **ported** | `SCH_TEXT` schematic-layer branch ported (`items.rs::plot_text_item` → `text.rs::plot_sch_text`, `(0,-2500)` fudge + `GetLinePositions`); **oracle-exact** for local-label text.  `SCH_TEXTBOX` ported (`items.rs::plot_textbox`): border/fill via `SCH_SHAPE::Plot`, text wrapped with `FONT::LinebreakText` to the box column width, anchored per `GetDrawPos()` (justification + margins) — verified against the upstream `basic_test` goldens.  `LAYER_DEVICE` (lib-embedded) text still deferred. |
 | `sch_label.cpp::Plot` (all 4 kinds, directive, intersheet refs) | **ported (text + shapes)** | label **text** for local / global / hier / sheet-pin labels via the kind-specific `GetSchematicTextOffset` (`items.rs`): base (`dist = textOffset + penWidth`), `SCH_HIERLABEL` (`+ GetTextWidth()`), `SCH_GLOBALLABEL` (`GetLabelBoxExpansion` + triangle proxy).  Hier-label / sheet-pin graphic shapes ported.  **Local-label text oracle-exact; hier-label text positioning exact** (only the bus-vs-hier *colour* differs, a connectivity gap).  Global-label body outline + directive-label `F_DOT`/`F_ROUND` shapes + field text still pending. |
 | `sch_sheet_pin.cpp::CreateGraphicShape` | **ported (shape + text)** | sheet-pin graphic outline (INPUT/OUTPUT swap) + sheet-pin text (hier offset). |
 | `sch_table.cpp`, `sch_tablecell.cpp::Plot` | **not ported** | |
@@ -91,29 +91,26 @@ positioning (`#725600`, modulo the bus-colour connectivity gap).
 
 ## Known gaps (summary)
 
-1. **`GetShownText` variable resolution** — `text.rs::get_shown_text` is the
-   identity today (the demo corpus needs no `${...}` substitution headless).
-   Field text that *does* reference a variable shows the raw `${VAR}` and is the
-   only "missing" remainder in the otherwise-exact `#0000C2` reference class.
-2. **Rotated / mirrored symbol field & vertical-pin-name anchor** — glyph
-   *shapes* are correct, but the bbox-centre anchor for `SCH_FIELD` on rotated
-   or mirrored symbols (and pin-name placement for vertical pins) is offset by
-   ≈ one text-width: the `RotatePoint(GetTextAngle())` ∘ symbol-`TRANSFORM`
-   composition in `GetBoundingBox` does not yet reproduce the oracle for those
-   cases (the angle-0 / unmirrored case is exact).  Affects the `#006464`
-   (pin-name + value field) and `#840084` (generic field) classes — *not*
-   oracle-asserted for that reason; positioning for the dominant unrotated case
-   is correct.
+1. **`GetShownText` variable resolution** — `text.rs::get_shown_text` now
+   applies `UnescapeString` (`{slash}`/`{colon}`/… escape tokens, markup-brace
+   preservation; `common/string_utils.cpp:313`), matching
+   `EDA_TEXT::cacheShownText`.  `${...}` *variable* references are still left
+   verbatim (the demo corpus needs no substitution headless) and are the only
+   "missing" remainder in the otherwise-exact `#0000C2` reference class.
+2. **Per-sheet instance resolution** — symbols now resolve their plotted
+   *unit* and *reference* from the instance matching the current sheet's
+   `KIID_PATH` (`plot_symbol_on_sheet`, mirroring
+   `SCH_SHEET_PATH::UpdateAllScreenReferences`), with the multi-unit
+   `SubReference` letter appended.  Multi-instance hierarchies plot the
+   correct unit per sheet (previously always the first instance's unit).
 3. **DNP symbols** — plotted (body + `PlotDNP` cross) **only** with
    `SchPlotOpts::plot_dnp_master = true` (KiCad master behaviour, unit-tested).
    Default off matches the 9.0.2 oracle, which omits DNP entirely.
-4. **Connectivity-dependent colour/width** — bus-connected labels/junctions and
-   wire/bus widths use the *default* net-class / layer colour because the
-   connection graph is not run during plotting.  In particular **bus
-   hierarchical-label text** is rendered in the hier colour (`#725600`); 9.0.2
-   re-colours it to the bus colour (`#000084`).  The SVG oracle accounts for
-   this by accepting `#725600` text in either group (positioning is exact).
-   `kicad-sch-conn::ConnectionGraph::calculate` is available but not yet wired.
+4. **Connectivity-dependent colour/width** — the connection graph *is* now run
+   once per `plot()` (`compute_bus_items`) and **label text** (local / global /
+   hier / sheet-pin) takes the bus colour exactly like the oracle.  Remaining
+   connectivity-coloured items: bus **junction** diameter/colour and net-class
+   wire *widths* still use the defaults (no oracle pressure observed).
 5. **`SCH_TEXTBOX` (wrapped), `SCH_TABLE` cells/borders, lib `LAYER_DEVICE`
    text** — not yet wired (the `text.rs` primitives + `linebreak_text` are
    available).
@@ -176,8 +173,8 @@ output.)
 
 * `<title>` / wall-clock date — volatile, never compared.
 * `#006464` (pin-name + value/footprint field text) and `#840084` (generic
-  field text) — glyph *shapes* are correct, but the field bbox-centre anchor on
-  **rotated / mirrored** symbols is offset (gap #2); not asserted.
+  field text) — anchors are now believed exact (the rotated/mirrored-symbol
+  anchor fix); kept un-asserted pending a dedicated sweep.
 * `stroke:none` fill-only paths — fill tessellation differs between 9.0.2 and
   master; not asserted.
 * DNP symbols — not plotted by default (deviation switch off), matching 9.0.2.

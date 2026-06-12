@@ -253,15 +253,100 @@ pub fn line_positions(
 }
 
 // ===========================================================================
-// GetShownText (minimal): variable resolution is a documented gap.  Handles the
-// `~~` -> `~` unescaping the markup parser expects and otherwise returns the
-// raw text.  `${...}` variable references are left verbatim (the demo corpus
-// resolves them to themselves headless, or the schematic is whitelisted).
+// GetShownText: `EDA_TEXT::cacheShownText` applies `UnescapeString`
+// (`common/string_utils.cpp:313`) to every EDA_TEXT.  Text-variable
+// resolution (`${...}`) remains a documented gap (left verbatim).
 // ===========================================================================
 
-/// Minimal `GetShownText`: today this is the identity for the demo corpus.
+/// `UnescapeString` (`common/string_utils.cpp:313`) — `{slash}`/`{colon}`/…
+/// escape tokens become their literal characters; `${…}`, `~{…}`, `^{…}`,
+/// `_{…}` markup braces are preserved (recursively unescaped inside).
+pub fn unescape_string(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let source_len = chars.len();
+
+    // smallest escape string is three characters, shortcut everything else
+    if source_len <= 2 {
+        return source.to_owned();
+    }
+
+    let mut newbuf = String::with_capacity(source_len);
+    let mut ch: char = '\0';
+    let mut i = 0usize;
+
+    while i < source_len {
+        let prev = ch;
+        ch = chars[i];
+
+        if ch == '{' {
+            let mut token = String::new();
+            let mut depth = 1;
+            let mut terminated = false;
+
+            i += 1;
+            while i < source_len {
+                ch = chars[i];
+
+                if ch == '{' {
+                    depth += 1;
+                } else if ch == '}' {
+                    depth -= 1;
+                }
+
+                if depth <= 0 {
+                    terminated = true;
+                    break;
+                } else {
+                    token.push(ch);
+                }
+
+                i += 1;
+            }
+
+            if !terminated {
+                newbuf.push('{');
+                newbuf.push_str(&unescape_string(&token));
+            } else if prev == '$' || prev == '~' || prev == '^' || prev == '_' {
+                newbuf.push('{');
+                newbuf.push_str(&unescape_string(&token));
+                newbuf.push('}');
+            } else {
+                match token.as_str() {
+                    "dblquote" => newbuf.push('"'),
+                    "quote" => newbuf.push('\''),
+                    "lt" => newbuf.push('<'),
+                    "gt" => newbuf.push('>'),
+                    "backslash" => newbuf.push('\\'),
+                    "slash" => newbuf.push('/'),
+                    "bar" => newbuf.push('|'),
+                    "comma" => newbuf.push(','),
+                    "colon" => newbuf.push(':'),
+                    "space" => newbuf.push(' '),
+                    "dollar" => newbuf.push('$'),
+                    "tab" => newbuf.push('\t'),
+                    "return" => newbuf.push('\n'),
+                    "brace" => newbuf.push('{'),
+                    _ => {
+                        newbuf.push('{');
+                        newbuf.push_str(&unescape_string(&token));
+                        newbuf.push('}');
+                    }
+                }
+            }
+        } else {
+            newbuf.push(ch);
+        }
+
+        i += 1;
+    }
+
+    newbuf
+}
+
+/// `GetShownText`: unescape; `${...}` variable references are left verbatim
+/// (documented gap; the verified corpus does not depend on resolution).
 pub fn get_shown_text(raw: &str) -> String {
-    raw.to_string()
+    unescape_string(raw)
 }
 
 // ===========================================================================
@@ -378,11 +463,21 @@ fn symbol_field_bbox_centre(
     sym_transform: &kicad_sch::transform::Transform,
 ) -> Vector2I {
     let shown = get_shown_text(&field.text);
-    let thickness = field.get_effective_text_pen_width(rs::default_pen_width());
+    // `GetTextBox( nullptr )` → `GetEffectiveTextPenWidth()` with default
+    // pen 0 (falls back to size/8), *not* the schematic default pen width.
+    let thickness = field.get_effective_text_pen_width(0);
+
+    // NOTE(kicad parity): the C++ parser stores symbol-field `m_Pos` in the
+    // symbol's *inverse-transformed* frame (`SCH_FIELD::SetPosition`,
+    // sch_field.cpp) and `GetBoundingBox` re-applies the parent transform.
+    // Our model keeps the file's absolute position, so reconstruct the C++
+    // in-memory `m_Pos` here before running the same math.
+    let mem_pos =
+        sym_transform.inverse_transform().transform_coordinate(field.pos - parent_pos) + parent_pos;
 
     let bbox = get_text_box(
         &shown,
-        field.pos,
+        mem_pos,
         field.attrs.size,
         thickness,
         field.attrs.bold,
@@ -397,7 +492,7 @@ fn symbol_field_bbox_centre(
     // Position relative to the parent, rotate about the text pos by the field
     // angle, then apply the symbol transform.
     let origin = parent_pos;
-    let pos = field.pos - origin;
+    let pos = mem_pos - origin;
     let mut begin = bbox.get_origin() - origin;
     let mut end = bbox.get_end() - origin;
     rotate_point_about(&mut begin, pos, field.attrs.angle);

@@ -13,6 +13,7 @@
 pub mod argparse;
 pub mod commands;
 pub mod exit_codes;
+pub mod gerbview;
 pub mod handlers;
 pub mod jobs;
 pub mod string_utils;
@@ -62,6 +63,11 @@ fn route(root: &argparse::Parser, path: &str, args: &ParsedArgs) -> Output {
         "kicad-cli sym export svg" => handlers::sym_export_svg::run(args),
         "kicad-cli fp export svg" => handlers::fp_export_svg::run(args),
         "kicad-cli jobset run" => jobs::run_command::run(args),
+
+        // Gerber viewer commands (gerbview kiface).
+        "kicad-cli gerber info" => handlers::gerber_cmds::run_info(args),
+        "kicad-cli gerber diff" => handlers::gerber_cmds::run_diff(args),
+        "kicad-cli gerber convert png" => handlers::gerber_cmds::run_convert_png(args),
 
         // Checks / exports wired to the engine crates.
         "kicad-cli pcb drc" => handlers::pcb_drc::run(args),

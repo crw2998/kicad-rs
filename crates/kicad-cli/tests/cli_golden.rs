@@ -17,7 +17,7 @@ fn s(args: &[&str]) -> (String, String, i32) {
 
 // --- root help / usage -----------------------------------------------------
 
-const ROOT_HELP: &str = "Usage: kicad-cli [--version] [--help] {fp,jobset,pcb,sch,sym,version}\n\
+const ROOT_HELP: &str = "Usage: kicad-cli [--version] [--help] {fp,gerber,jobset,pcb,sch,sym,version}\n\
 \n\
 Optional arguments:\n\
 \u{20}\u{20}-v, --version  prints version information and exits \n\
@@ -25,6 +25,7 @@ Optional arguments:\n\
 \n\
 Subcommands:\n\
 \u{20}\u{20}fp            Footprint and Footprint Libraries\n\
+\u{20}\u{20}gerber        View and compare existing Gerber/Excellon files. To export Gerbers from a PCB, use 'pcb export gerbers'\n\
 \u{20}\u{20}jobset        Jobset\n\
 \u{20}\u{20}pcb           PCB\n\
 \u{20}\u{20}sch           Schematics\n\

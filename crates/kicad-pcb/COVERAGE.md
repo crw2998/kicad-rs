@@ -236,3 +236,12 @@ deferrals are not repeated per row below.
 - Board-level `(variants)` are written name-sorted (C++ iterates insertion
   order); `ValueStringCompare` skips `UnescapeString`/`convertSeparators`
   (net_chains appear in 0 corpus files).
+
+## Deliberately omitted: legacy plain-text board format
+
+The pre-sexpr legacy board reader (`pcbnew/pcb_io/kicad_legacy/`,
+`PCB_IO_KICAD_LEGACY`, ≈4.9 k lines — `PCBNEW-BOARD Version N` files such as
+`qa/data/cli/artwork_generation_regressions/ZoneFill-Legacy.brd`) is not
+ported.  Loading a `.brd` legacy board fails with an invalid-input error.
+This is the documented cause of the three `ZoneFill-Legacy.brd` failures in
+the upstream CLI pytest suite (`test_pcb.py`).
