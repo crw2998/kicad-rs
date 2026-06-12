@@ -1,7 +1,7 @@
 # Status report
 
-_Last updated: 2026-06-12 (Phase 4 complete; formerly env-blocked pytest image
-tests re-run at full resolution on the new 4-core/3.8 GiB instance)_
+_Last updated: 2026-06-12 (Phase 5 — WASM port — complete: 392 wasm-vs-native
+comparisons with 0 unexplained diffs; workspace 185 suites green)_
 
 ## Phase 0 — Infrastructure: DONE
 - kicad-cli 9.0.2 installed (oracle), gcc (C oracle programs), Rust stable 1.96.
@@ -116,7 +116,7 @@ Remaining wired-but-deferred: spice netlist, pos-gerber flavor, drill maps,
 gbrjob, full DRC provider wiring into run-all (dimensional/silk/courtyard
 groups verified standalone, not yet in the unified driver).
 
-## Phase 5 — WASM port: IN PROGRESS (started 2026-06-12, 4-core/3.8 GiB instance)
+## Phase 5 — WASM port: DONE (2026-06-12, 4-core/3.8 GiB instance)
 Subagent plan (6 agents: 2 Fable, 4 Opus): (1) wasm32 build enablement
 [Opus]; (2) VFS + worker architecture [Fable]; (3) kiapi API surface design
 [Opus]; then (4) bindings implementation [Opus] → (5) Node differential
@@ -136,14 +136,46 @@ Wave-1 verification (2026-06-12): `cargo check --workspace` clean;
 38 passed 0 failed; `cargo clippy --workspace --all-targets -- -D warnings`
 clean.
 
-**Wave 2 next:** agent 4 (bindings implementation [Opus]; also owns the
-`kicad-sch-conn` VFS-injectable loader — the one cross-crate follow-up both
-wave-1 agents flagged) and agent 6 (rayon [Opus]) in parallel; then agent 5
-(Node differential harness keystone [Fable]) after 4. Seam notes: agent 4
-should retire kicad-wasm's stopgap `VfsBackend` for `kicad_vfs::VfsHandle`
-(atomic_write/read_dir/error kinds); worker seam function names centralized
-in `web/src/worker.ts`; OPFS runtime verification needs a browser (deferred,
-compile-only here by design).
+**Wave 2 (agents 4, 6) COMPLETE:**
+
+| agent | result |
+|---|---|
+| 4 bindings implementation | Every v1 operation implemented (board open/parse/save/query, runDrc, refillZones, plotBoard svg/pdf/dxf/ps/gerber→bytes, exportFab ×5, and the schematic side via the new `kicad-sch-conn` `SheetReader`/`load_with` injection: open/save/hierarchy/6 netlist formats/runErc/plotSchematic). Stopgap VfsBackend retired for `kicad_vfs::VfsHandle`; wasm worker seam (`wasm_seam.rs`) synced with `web/src/worker.ts`. Differential tests: 24/24 — full Session API over 14 boards + 7 hierarchical schematics equals direct crate calls (saves byte-equal; DRC/ERC/netlists/plots/fab identical; documented envelope: legacy-file uuid minting + timestamps). cdylib links for wasm32; wasm-bindgen-cli 0.2.123 generates js+d.ts with the full typed surface. |
+| 6 rayon (optional) | `parallel` feature (default OFF) on kicad-zone-filler: the three engine-free Sync-safe loops (fill-DAG scan, via/pad conditional flashing) via order-preserving par_map. Fill wave stays sequential (`!Sync` Rc/RefCell DRC snapshot caches; Sync-conversion of kicad-drc scoped as future work); kicad-drc untouched ("not worth it" documented). Determinism gate: 7 corpus boards refill byte-identical off-vs-on (`scripts/check-parallel-determinism.sh`); 73 tests green both states. Honest benchmark: ~3% on issue7325, noise on small boards. wasm: `parallel` = sequential fallback on stable wasm32; real threads behind `parallel-wasm-threads` (nightly atomics; COOP/COEP documented §9.1). |
+
+**KEYSTONE (agent 5, Fable) — Node wasm-vs-native differential harness:
+392 comparisons, 0 unexplained diffs.** `scripts/run-wasm-diff.sh` runs the
+real wasm32 cdylib (`[profile.wasm-diff]`, wasm-bindgen `--target nodejs`,
+Node 22) through the actual worker seam (vfs_mount_memory → Session.mounted()
+→ ops → vfs_take_dirty) vs a native reference runner on the same operation
+manifest. 33 corpus cases (26 boards incl. stonehenge, video 5.8 MB,
+vme-wren 69 MB; 7 hierarchical schematics) × (save, nets, items, DRC,
+SVG/gerber/DXF plots, 5 fab outputs, zone refill+save; sch: hierarchy,
+6 netlists, ERC, save, plot): EQUAL 244, NORMALIZED-ts 120, NORMALIZED-uuid
+25+3, DIFF 0. uuid normalization admitted only where a native double-load
+probe proves parser nondeterminism on that input; every load-stable input is
+EQUAL or ts-only. Zone-fill/geometry stack byte-identical x86-64 vs wasm32;
+all 25 DXF plots byte-equal. Full table: harness/wasm-diff/RESULTS.md.
+Real wasm bugs found+fixed by the harness: kicad-sch-conn rooted-path
+handling (std::path::absolute unsupported + `is_absolute("/x")` false on
+wasm32-unknown-unknown → lexical normalize + has_root()); plot_board
+single-mode file_name was "."; Board.file_name unset by open_board.
+Not in harness scope (documented): PDF/PS plot comparison (compressed
+streams/dates need their own normalizers); jetson 85 MB (RAM); one Node
+segfault flake on issue3812 DXF under memory pressure (4/4 re-runs clean).
+
+**Remaining for true in-browser verification (needs a real browser; not
+runnable on this box):** OpfsFs runtime (mount, pool top-up, two-tab Busy,
+crash-heal), `vfs_mount_opfs` seam, IndexedDB write-behind in a live worker,
+optional `performance.now()` injection (plot dates, pns TimeLimit), and
+`parallel-wasm-threads` (nightly atomics build + COOP/COEP).
+
+**PHASE 5 COMPLETE.** Workspace check (2026-06-12, `scripts/phase5-verify.sh`):
+`cargo test` in 4 batches (foundation+formats+vfs / engines / zone-filler+
+pns+wasm at O1 / plot+fab+cli) — 185 suite results, 0 failures.
+`cargo clippy --workspace --all-targets -- -D warnings` clean (25 crates).
+`scripts/check-wasm.sh` 25/25. Keystone: 392 wasm-vs-native comparisons,
+0 unexplained diffs (see above).
 
 ## Handoff notes for the next instance (more vCPU/RAM expected)
 - Everything below "Container/ops notes" was tuned for a 2-core/1.9 GiB/7.9 GiB
