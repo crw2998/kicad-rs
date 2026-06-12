@@ -204,27 +204,27 @@ Per task policy we emit **master** text and whitelist these deltas:
   |---|---|---|
   | `test_common.py` | **5 passed** | — |
   | `test_gerber.py` | **40 passed**, 2 skipped | both skips are upstream `pytest.mark.skip` (excellon png/diff). |
-  | `test_pcb.py` | **9 passed**, 1 failed, 1 env-blocked | The legacy `.brd` board reader is now ported (`kicad-pcb::pcb_io_kicad_legacy`, see that crate's COVERAGE.md). `test_pcb_export_png[ZoneFill-Legacy]` and `test_pcb_export_svg[ZoneFill-Legacy]` **pass**; `test_pcb_export_gerber[ZoneFill-Legacy]` **fails on its B.Cu layer only** (5.4 % vs the 0.5 % area threshold) against a committed golden that neither our reader nor stock 9.0.2 `kicad-cli` reproduces — our B.Cu gerber matches 9.0.2's own `kicad-cli` output to 0.013 % and F.Cu passes at 0.10 % (known gap, see report). `test_pcb_export_svg[ZoneFill-4.0.7]` remains env-blocked: memory-infeasible at 850 dpi in this 1.9 GiB container — verified **EQUIVALENT** at 300 dpi with the suite's own comparison algorithm. |
-  | `test_sch.py` | **29 passed**, 2 env-blocked | both `test_sch_export_svg` image comparisons rasterize A4 at 600 dpi (>1.1 GiB; OOM/MemoryError here). At 300 dpi the no-sheet case is **EQUAL**; the with-sheet case differs *only* by the unported drawing-sheet renderer (kicad-wks `SyncDrawItems`, documented). |
+  | `test_pcb.py` | **10 passed**, 1 failed | The legacy `.brd` board reader is ported (`kicad-pcb::pcb_io_kicad_legacy`, see that crate's COVERAGE.md). `test_pcb_export_png[ZoneFill-Legacy]` and `test_pcb_export_svg[ZoneFill-Legacy]` **pass**; `test_pcb_export_gerber[ZoneFill-Legacy]` **fails on its B.Cu layer only** (5.4 % vs the 0.5 % area threshold) against a committed golden that neither our reader nor stock 9.0.2 `kicad-cli` reproduces — our B.Cu gerber matches 9.0.2's own `kicad-cli` output to 0.013 % and F.Cu passes at 0.10 % (known gap, see report). `test_pcb_export_svg[ZoneFill-4.0.7]` **passes** at the full 850 dpi (re-run 2026-06-12 on a 3.8 GiB instance; previously env-blocked). |
+  | `test_sch.py` | **30 passed**, 1 failed | Both `test_sch_export_svg` image comparisons re-run at the full 600 dpi (2026-06-12, 3.8 GiB instance; previously env-blocked): the no-sheet case (`basic_test_nobg_bnw_nods`) **passes**; the with-sheet case (`basic_test`) fails with a diff confined to drawing-sheet furniture — border, grid labels, title block (diff image inspected) — i.e. the unported drawing-sheet renderer (kicad-wks `SyncDrawItems`, documented). |
   | `test_sym.py` | **1 passed**, 1 skipped | upstream skip (gitlab issue 22988). |
   | `test_fp.py` | **2 passed** | — |
   | `test_pcb_import.py` | **8 passed** | — |
   | `test_pads_importer.py` | 2 skipped | upstream data gap: no `config.json` ships in `qa/data/pcbnew/plugins/pads/` so `PADS_TEST_CASES` is empty (the C++ CLI skips identically). |
 
-  Itemized non-passes:
-  1. `test_pcb_export_{svg,png,gerber}[ZoneFill-Legacy.brd]` (3 tests) —
-     **deliberate deferral**: the legacy plain-text board reader
-     (`pcbnew/pcb_io/kicad_legacy/`, ≈4.9 k lines) is not ported in kicad-pcb;
-     the board fails to load (exit 3).
-  2. `test_pcb_export_svg[ZoneFill-4.0.7]`,
-     `test_sch_export_svg[basic_test{,_nobg_bnw_nods}]` (3 tests) —
-     **environment-blocked**: the suite's cairosvg-rasterize + PIL-diff at
-     600–850 dpi needs >1.1 GiB; this container has ~0.9 GiB available and the
-     tests die with `MemoryError`/OOM-kill.  All three were re-verified with
-     the *same* comparison algorithm at 300 dpi: ZoneFill-4.0.7 F/B.Cu and
-     basic_test_nobg_bnw_nods are pixel-equal (after the suite's 1-px
-     erosion); basic_test (with sheet) differs only in the drawing-sheet
-     furniture (kicad-wks renderer is a documented no-op).
+  Tally (full-suite run 2026-06-12, 4-core/3.8 GiB instance): `106 passed,
+  2 failed, 5 skipped in 101s`. Excluding `test_utils.py` (10 passes — the
+  suite's own comparison-utility self-tests, not CLI-parity tests):
+  **96 of 103 CLI-parity tests pass**. Itemized non-passes:
+  1. `test_pcb_export_gerber[ZoneFill-Legacy]` — fails on B.Cu only against a
+     committed golden unreproducible by any 9.0.2 tooling (our output matches
+     9.0.2 `kicad-cli` to 0.013 %; see the `test_pcb.py` row).
+  2. `test_sch_export_svg[basic_test]` — diff confined to drawing-sheet
+     furniture; the kicad-wks drawing-sheet renderer (`SyncDrawItems`) is a
+     documented no-op. (Formerly env-blocked at 600 dpi; confirmed at full
+     resolution 2026-06-12.)
+  3. 5 upstream skips: excellon png/diff ×2 (`pytest.mark.skip`), sym upgrade
+     (gitlab 22988), pads importer ×2 (no `config.json` in
+     `qa/data/pcbnew/plugins/pads/`; the C++ CLI skips identically).
 
 ## Jobset subsystem (`src/jobs/`) — wave-B
 

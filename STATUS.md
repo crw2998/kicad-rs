@@ -1,6 +1,7 @@
 # Status report
 
-_Last updated: 2026-06-12 (Phase 4 complete)_
+_Last updated: 2026-06-12 (Phase 4 complete; formerly env-blocked pytest image
+tests re-run at full resolution on the new 4-core/3.8 GiB instance)_
 
 ## Phase 0 — Infrastructure: DONE
 - kicad-cli 9.0.2 installed (oracle), gcc (C oracle programs), Rust stable 1.96.
@@ -98,11 +99,18 @@ sync; incremental connectivity/connection-graph recalculation.
 results, 0 failures. `cargo clippy --workspace --all-targets -- -D warnings`
 clean (23 crates).
 
-**KEYSTONE — upstream qa/tests/cli pytest suite vs kicad-cli-rs: 94 passed.**
+**KEYSTONE — upstream qa/tests/cli pytest suite vs kicad-cli-rs: 96 of 103
+CLI-parity tests pass** (full-suite run 2026-06-12 on the 4-core/3.8 GiB
+instance: `106 passed, 2 failed, 5 skipped in 101s`; the extra 10 passes are
+`test_utils.py`, the suite's own comparison-utility self-tests, excluded from
+the parity count). The formerly env-blocked 600-850 dpi image comparisons were
+re-run at full resolution: `test_pcb_export_svg[ZoneFill-4.0.7]` (850 dpi) and
+`test_sch_export_svg[basic_test_nobg_bnw_nods]` (600 dpi) now PASS.
 Non-passes, itemized: 1 failed = upstream's ZoneFill-Legacy B.Cu golden is
 unreproducible by ANY 9.0.2 tooling (we match 9.0.2 kicad-cli to 0.013%);
-4 env-blocked = 600-850dpi image diffs exceed this container's 1.9 GiB
-(verified EQUIVALENT at 300dpi with the suite's own algorithm); 5 = upstream's
+1 failed = `test_sch_export_svg[basic_test]` differs ONLY in drawing-sheet
+furniture (border/grid labels/title block — diff image inspected at 600 dpi),
+the documented kicad-wks `SyncDrawItems` renderer no-op; 5 = upstream's
 own skips. STEP/render/3D permanently out of scope (no OpenCascade path).
 Remaining wired-but-deferred: spice netlist, pos-gerber flavor, drill maps,
 gbrjob, full DRC provider wiring into run-all (dimensional/silk/courtyard
@@ -123,9 +131,10 @@ groups verified standalone, not yet in the unified driver).
 - Everything below "Container/ops notes" was tuned for a 2-core/1.9 GiB/7.9 GiB
   box. On bigger hardware: raise CARGO_BUILD_JOBS, drop --test-threads=1, and
   the whole workspace may test in one pass again (keep CARGO_INCREMENTAL=0 +
-  DEBUG=0 unless disk is plentiful). The 600-850dpi pytest image comparisons
-  (4 env-blocked tests) should be re-run there — they were verified equivalent
-  at 300dpi and are expected to pass with ~2+ GiB headroom.
+  DEBUG=0 unless disk is plentiful). DONE 2026-06-12: the formerly env-blocked
+  600-850dpi pytest image comparisons were re-run on the 4-core/3.8 GiB
+  instance — 2 pass at full resolution; 1 fails only on drawing-sheet
+  furniture (the documented kicad-wks renderer gap). See the keystone block.
 - pytest harness: KICAD_CLI=<path to target/debug/kicad-cli-rs> selects our
   binary for /root/workspace/kicad/qa/tests/cli.
 - Subagent conventions that worked: per-crate ownership (one agent per crate;
