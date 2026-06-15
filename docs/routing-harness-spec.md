@@ -1,4 +1,21 @@
-# `pcbr` — a PCB routing harness for an LLM agent  (v3.2)
+# `pcbr` — a PCB routing harness for an LLM agent  (v3.3)
+
+> **v3.3 — fan-out is NOT a CLI feature.** Earlier versions over-scoped the
+> fan-out as a `partition`/`merge`/`conflicts` *pipeline* built into `pcbr`.
+> Correction: **orchestrating parallel agents is the coding agent's job — it
+> already has the Workflow tool** (`partition → parallel(agents) → merge →
+> reconcile`). The CLI must NOT re-implement that. The CLI's only fan-out
+> responsibilities are (a) **scope** — let one agent route just its slice
+> (`freeze` the spine/other nets as fixed obstacles; bound routing to a region)
+> — and (b) **merge utilities** — combine the parallel results (`merge` the
+> added track-sets by net-NAME since codes renumber; reuse `drc` to find
+> inter-cluster conflicts). A `partition` *query* (suggest a clustering of the
+> ratsnest) is a fine helper, but the loop that spawns cheap subagents and
+> reconciles is a Workflow I author at run time, not a command. Net effect: the
+> whole of Track A's *build* shrinks to a handful of small, Fable-independent
+> utilities; only *running* a large fan-out (a Workflow of cheap `agent()`
+> calls) needs the cheap-model tier.
+
 
 > **v3.2 — routing wrappers built + verified.** `pcbr route` / `rip` / `undo`
 > (+ `--dry-run`, `--waypoints`, `--layer`, snapshots) drive PNS to route real
