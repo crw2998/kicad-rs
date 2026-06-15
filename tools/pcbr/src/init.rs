@@ -1,0 +1,395 @@
+//! `init` — turn a `kicadsexpr` netlist into a routable `.kicad_pcb`.
+//!
+//! Pipeline (spec §init):
+//!   1. Parse the `.net` (or shell `kicad-cli-rs sch export netlist` for a
+//!      `--sch`) → components {ref,value,footprint} + nets {code,name,nodes}.
+//!   2. For each component, load `<fp-dir>/<LIB>.pretty/<NAME>.kicad_mod` via
+//!      `parse_footprint_bytes`, stamp its reference + value, drop it on a grid,
+//!      and add it to the board. UNRESOLVED footprint ids are collected, not
+//!      skipped silently.
+//!   3. Append each net to `board.net_info` and write every node's net code
+//!      onto the matching pad (`footprint.ref == node.ref`,
+//!      `pad.number == node.pin`). Nodes that don't resolve to a pad are
+//!      collected (the quiet-failure class — surfaced loudly).
+//!   4. Draw a default Edge.Cuts rectangle so the board has bounds.
+//!   5. Write the board and report the tallies.
+//!
+//! Net codes: `NetinfoList::append_net` renumbers to keep codes consecutive, so
+//! we use the code it RETURNS (not the netlist's) when stamping pads — the
+//! formatter resolves a pad's net *name* through `net_info` by that code.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use kicad_core::base_units::PCB_IU_SCALE;
+use kicad_eda::eda_shape::ShapeT;
+use kicad_eda::lib_id::LibId;
+use kicad_math::vector2d::Vector2I;
+use kicad_pcb::board::{Board, BoardDrawingItem};
+use kicad_pcb::footprint::Footprint;
+use kicad_pcb::netinfo::NetinfoItem;
+use kicad_pcb::pcb_io_kicad_sexpr_parser::parse_footprint_bytes;
+use kicad_pcb::pcb_shape::PcbShape;
+use kicad_pcb::PcbLayerId;
+
+use serde_json::json;
+
+use crate::load::die;
+use crate::netlist::{load_netlist, Netlist};
+use crate::route::write_board;
+
+const DEFAULT_FP_DIR: &str = "/usr/share/kicad/footprints";
+
+fn mm_to_iu(mm: f64) -> i32 {
+    PCB_IU_SCALE.mm_to_iu(mm)
+}
+
+/// Locate the `kicad-cli-rs` binary (sibling of our exe, then the conventional
+/// debug path, then `PATH`). Mirrors `fab::kicad_cli`.
+fn kicad_cli() -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let cand = dir.join("kicad-cli-rs");
+            if cand.is_file() {
+                return cand.to_string_lossy().into_owned();
+            }
+        }
+    }
+    let debug = Path::new("/root/workspace/kicad-rs/target/debug/kicad-cli-rs");
+    if debug.is_file() {
+        return debug.to_string_lossy().into_owned();
+    }
+    "kicad-cli-rs".to_string()
+}
+
+/// Export a `.net` from a schematic via `kicad-cli-rs`, returning the netlist
+/// path written next to the requested board output.
+fn netlist_from_sch(sch: &str, out_board: &str) -> String {
+    let net_path = format!("{}.net", out_board.trim_end_matches(".kicad_pcb"));
+    export_netlist(sch, &net_path);
+    net_path
+}
+
+/// `netcheck --sch` helper: export a `.net` from `sch`, written to `out` if
+/// given, else a sibling `<sch>.net`. Returns the netlist path.
+pub fn netlist_from_sch_path(sch: &str, out: Option<&str>) -> String {
+    let net_path = out
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("{}.net", sch.trim_end_matches(".kicad_sch")));
+    export_netlist(sch, &net_path);
+    net_path
+}
+
+/// Run `kicad-cli-rs sch export netlist --format kicadsexpr` from `sch` to
+/// `net_path`, dying on failure.
+fn export_netlist(sch: &str, net_path: &str) {
+    let cli = kicad_cli();
+    let output = Command::new(&cli)
+        .args([
+            "sch",
+            "export",
+            "netlist",
+            "--format",
+            "kicadsexpr",
+            "--output",
+            net_path,
+            sch,
+        ])
+        .output()
+        .unwrap_or_else(|e| die(&format!("run {cli}: {e} (is kicad-cli-rs built?)")));
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        let out = String::from_utf8_lossy(&output.stdout);
+        die(&format!(
+            "kicad-cli-rs sch export netlist failed ({}):\n{out}{err}",
+            output.status
+        ));
+    }
+}
+
+/// Resolve a `LIB:NAME` footprint id to its on-disk `.kicad_mod` path under
+/// `fp_dir`, using the standard `<LIB>.pretty/<NAME>.kicad_mod` convention.
+fn fp_path(fp_dir: &str, lib_id: &str) -> Option<PathBuf> {
+    let (lib, name) = lib_id.split_once(':')?;
+    if lib.is_empty() || name.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(fp_dir)
+        .join(format!("{lib}.pretty"))
+        .join(format!("{name}.kicad_mod"));
+    Some(p)
+}
+
+/// Set a footprint's Reference / Value field text (the four mandatory fields are
+/// always present after a parse, so these `find`s succeed for real libs).
+fn set_reference(fp: &mut Footprint, refdes: &str) {
+    if let Some(field) = fp.fields.iter_mut().find(|f| f.is_reference()) {
+        field.text.text.text = refdes.to_string();
+    }
+}
+
+fn set_value(fp: &mut Footprint, value: &str) {
+    if let Some(field) = fp.fields.iter_mut().find(|f| f.is_value()) {
+        field.text.text.text = value.to_string();
+    }
+}
+
+/// Stamp the footprint id on the instance so the saved board carries
+/// `(footprint "LIB:NAME" …)` (it would otherwise inherit the library's own,
+/// which is just `NAME` with no nickname).
+fn set_fpid(fp: &mut Footprint, lib_id: &str) {
+    if let Some((lib, name)) = lib_id.split_once(':') {
+        fp.fpid = LibId::new(lib, name);
+    }
+}
+
+/// Place the whole footprint (origin + every pad + silk + field) so its origin
+/// lands at `(x,y)` IU. The parsed footprint sits at origin, so this is an
+/// absolute placement by a single delta — reusing `place::translate_footprint`,
+/// the rigorously-tested rigid mover, keeps pads/silk coincident.
+fn move_footprint_to(fp: &mut Footprint, x: i32, y: i32) {
+    let delta = Vector2I::new(x - fp.pos.x, y - fp.pos.y);
+    crate::place::translate_footprint(fp, delta);
+}
+
+/// A four-segment Edge.Cuts rectangle from `(0,0)` to `(w,h)` mm. (A `Rectangle`
+/// shape would render too, but four segments are the most portable — every tool
+/// and every reader treats an Edge.Cuts loop of segments as a board outline.)
+fn add_outline(board: &mut Board, w_mm: f64, h_mm: f64) {
+    let (x0, y0) = (0, 0);
+    let (x1, y1) = (mm_to_iu(w_mm), mm_to_iu(h_mm));
+    let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+    for i in 0..4 {
+        let (sx, sy) = corners[i];
+        let (ex, ey) = corners[(i + 1) % 4];
+        let mut shape = PcbShape::new(ShapeT::Segment);
+        shape.item.layer = PcbLayerId::EdgeCuts;
+        shape.shape.start = Vector2I::new(sx, sy);
+        shape.shape.end = Vector2I::new(ex, ey);
+        board.drawings.push(BoardDrawingItem::Shape(shape));
+    }
+}
+
+/// Parse `WxH` (mm), e.g. `"100x80"`.
+fn parse_outline(spec: &str) -> (f64, f64) {
+    let (w, h) = spec
+        .split_once(['x', 'X'])
+        .unwrap_or_else(|| die("--outline wants WxH, e.g. 100x80"));
+    let w = w
+        .trim()
+        .parse::<f64>()
+        .unwrap_or_else(|_| die("bad --outline width"));
+    let h = h
+        .trim()
+        .parse::<f64>()
+        .unwrap_or_else(|_| die("bad --outline height"));
+    if w <= 0.0 || h <= 0.0 {
+        die("--outline W and H must be positive");
+    }
+    (w, h)
+}
+
+/// Build the board from `netlist`, placing footprints from `fp_dir` on a grid
+/// inside a `w_mm × h_mm` outline. Returns the board plus the report tallies.
+struct InitReport {
+    components: usize,
+    resolved: usize,
+    unresolved: Vec<String>,    // "REF (LIB:NAME)" — id not found / missing
+    no_footprint: Vec<String>,  // refs whose comp had no footprint field
+    nets: usize,
+    pads_assigned: usize,
+    nodes_unmatched: Vec<String>, // "REF.PIN (net NAME)" — no pad matched
+}
+
+fn build_board(netlist: &Netlist, fp_dir: &str, w_mm: f64, h_mm: f64) -> (Board, InitReport) {
+    let mut board = Board {
+        generator: "pcbr".to_string(),
+        ..Default::default()
+    };
+
+    let mut unresolved = Vec::new();
+    let mut no_footprint = Vec::new();
+    let mut resolved = 0usize;
+
+    // --- footprints, laid out on a simple grid (sorted by ref for stability) ---
+    // Spacing is generous (12.7 mm) so even un-refined seed placement doesn't
+    // overlap; `autoplace` re-flows afterwards anyway.
+    let cols = ((netlist.components.len() as f64).sqrt().ceil() as usize).max(1);
+    let spacing = mm_to_iu(12.7);
+    let margin = mm_to_iu(10.0);
+
+    let mut comps: Vec<&crate::netlist::Comp> = netlist.components.iter().collect();
+    comps.sort_by(|a, b| a.reference.cmp(&b.reference));
+
+    let mut grid_i = 0usize;
+    for comp in comps {
+        let Some(lib_id) = comp.footprint.as_deref().filter(|s| !s.is_empty()) else {
+            no_footprint.push(comp.reference.clone());
+            continue;
+        };
+        let Some(path) = fp_path(fp_dir, lib_id) else {
+            unresolved.push(format!("{} ({lib_id}) [malformed id]", comp.reference));
+            continue;
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(_) => {
+                unresolved.push(format!(
+                    "{} ({lib_id}) [not found: {}]",
+                    comp.reference,
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        let mut fp = match parse_footprint_bytes(&bytes, &path.to_string_lossy()) {
+            Ok(fp) => fp,
+            Err(e) => {
+                unresolved.push(format!("{} ({lib_id}) [parse error: {e:?}]", comp.reference));
+                continue;
+            }
+        };
+
+        set_reference(&mut fp, &comp.reference);
+        set_value(&mut fp, &comp.value);
+        set_fpid(&mut fp, lib_id);
+
+        let col = (grid_i % cols) as i32;
+        let row = (grid_i / cols) as i32;
+        move_footprint_to(&mut fp, margin + col * spacing, margin + row * spacing);
+        grid_i += 1;
+
+        board.footprints.push(fp);
+        resolved += 1;
+    }
+
+    // --- nets: append to net_info (capture the assigned code), stamp pads ---
+    let mut pads_assigned = 0usize;
+    let mut nodes_unmatched = Vec::new();
+    let mut nets_added = 0usize;
+
+    for net in &netlist.nets {
+        // Skip the empty "no-net" pseudo-net if the exporter emits one with no
+        // nodes; otherwise append (even single-node nets, so net_info is full).
+        if net.name.is_empty() && net.nodes.is_empty() {
+            continue;
+        }
+        let code = board
+            .net_info
+            .append_net(NetinfoItem::new(net.name.clone(), -1));
+        nets_added += 1;
+
+        for node in &net.nodes {
+            match find_pad_mut(&mut board, &node.reference, &node.pin) {
+                Some((fi, pi)) => {
+                    board.footprints[fi].pads[pi].connected.net_code = code;
+                    pads_assigned += 1;
+                }
+                None => {
+                    nodes_unmatched.push(format!(
+                        "{}.{} (net {})",
+                        node.reference,
+                        node.pin,
+                        if net.name.is_empty() { "<unnamed>" } else { &net.name }
+                    ));
+                }
+            }
+        }
+    }
+
+    add_outline(&mut board, w_mm, h_mm);
+
+    let report = InitReport {
+        components: netlist.components.len(),
+        resolved,
+        unresolved,
+        no_footprint,
+        nets: nets_added,
+        pads_assigned,
+        nodes_unmatched,
+    };
+    (board, report)
+}
+
+/// Locate a pad by refdes + pin number → `(footprint index, pad index)` over a
+/// `&mut Board` (the immutable `load::find_pad` can't be reused for stamping).
+fn find_pad_mut(board: &mut Board, refdes: &str, pin: &str) -> Option<(usize, usize)> {
+    let fi = board.footprints.iter().position(|fp| fp.reference() == refdes)?;
+    let pi = board.footprints[fi].pads.iter().position(|pd| pd.number == pin)?;
+    Some((fi, pi))
+}
+
+/// `init --net FILE.net [--fp-dir DIR] [--outline WxH] --out B.kicad_pcb`
+/// (or `--sch FILE.kicad_sch`).
+#[allow(clippy::too_many_arguments)]
+pub fn init(
+    net: Option<&str>,
+    sch: Option<&str>,
+    fp_dir: Option<&str>,
+    outline: Option<&str>,
+    out: &str,
+    as_json: bool,
+) {
+    if !out.ends_with(".kicad_pcb") {
+        die("--out must end in .kicad_pcb");
+    }
+    let fp_dir = fp_dir.unwrap_or(DEFAULT_FP_DIR);
+    let (w_mm, h_mm) = outline.map(parse_outline).unwrap_or((100.0, 80.0));
+
+    // Resolve the netlist source: --net directly, or --sch via kicad-cli-rs.
+    let net_path: String = match (net, sch) {
+        (Some(n), None) => n.to_string(),
+        (None, Some(s)) => netlist_from_sch(s, out),
+        (Some(_), Some(_)) => die("init: give exactly one of --net or --sch"),
+        (None, None) => die("init needs --net FILE.net or --sch FILE.kicad_sch"),
+    };
+
+    let netlist = load_netlist(&net_path);
+    let (board, report) = build_board(&netlist, fp_dir, w_mm, h_mm);
+
+    write_board(&board, out);
+
+    if as_json {
+        let doc = json!({
+            "out": out,
+            "netlist": net_path,
+            "components": report.components,
+            "resolved": report.resolved,
+            "unresolved": report.unresolved,
+            "no_footprint": report.no_footprint,
+            "nets": report.nets,
+            "pads": report.pads_assigned,
+            "nodes_unmatched": report.nodes_unmatched,
+        });
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+    } else {
+        println!(
+            "init: {} component(s), {} resolved, {} net(s), {} pad(s) assigned -> {out}",
+            report.components, report.resolved, report.nets, report.pads_assigned
+        );
+        if !report.unresolved.is_empty() {
+            println!("  UNRESOLVED footprints ({}):", report.unresolved.len());
+            for u in &report.unresolved {
+                println!("    {u}");
+            }
+        }
+        if !report.no_footprint.is_empty() {
+            println!(
+                "  components with no footprint field ({}): {}",
+                report.no_footprint.len(),
+                report.no_footprint.join(", ")
+            );
+        }
+        if !report.nodes_unmatched.is_empty() {
+            println!("  UNMATCHED nodes ({}):", report.nodes_unmatched.len());
+            for n in &report.nodes_unmatched {
+                println!("    {n}");
+            }
+        }
+    }
+
+    // Loud non-zero exit on any silent-error class so callers/CI notice.
+    if !report.unresolved.is_empty() || !report.nodes_unmatched.is_empty() {
+        std::process::exit(1);
+    }
+}

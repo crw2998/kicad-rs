@@ -2,6 +2,9 @@
 //! with routing overlays + a metric surface). Hand-rolled arg dispatch; every
 //! query speaks both a short human line and `--json`.
 //!
+//!   pcbr init     (--net FILE.net | --sch FILE.kicad_sch) [--fp-dir DIR]
+//!                 [--outline WxH] --out B.kicad_pcb
+//!   pcbr netcheck --board B (--net FILE.net | --sch FILE.kicad_sch) [--json]
 //!   pcbr render   --board B --out FILE [--layers ..] [--ratsnest] [--grid]
 //!                 [--refs] [--net N] [--connection R1.1-C2.2] [--area x0,y0,x1,y1]
 //!   pcbr status   --board B [--json]
@@ -27,8 +30,11 @@
 mod connect;
 mod fab;
 mod fill;
+mod init;
 mod load;
 mod metrics;
+mod netcheck;
+mod netlist;
 mod place;
 mod render;
 mod route;
@@ -44,6 +50,21 @@ const USAGE: &str = "\
 pcbr — PCB routing harness (render + metrics + routing)
 
 usage:
+  pcbr init     (--net FILE.net | --sch FILE.kicad_sch) [--fp-dir DIR]
+                [--outline WxH] --out B.kicad_pcb [--json]
+                  Build a routable board from a kicadsexpr netlist: resolve each
+                  component's footprint from <fp-dir>/<LIB>.pretty/<NAME>.kicad_mod
+                  (default /usr/share/kicad/footprints), seed-place on a grid,
+                  assign nets pad-by-pad, and draw a default Edge.Cuts rectangle
+                  (--outline WxH mm, default 100x80). --sch shells to kicad-cli-rs
+                  to produce the .net first. Reports
+                  {components,resolved,unresolved,nets,pads,nodes_unmatched};
+                  exits non-zero on any unresolved footprint or unmatched node.
+  pcbr netcheck --board B (--net FILE.net | --sch FILE.kicad_sch) [--json]
+                  The correctness guard: compare the board's net membership to
+                  the netlist's PAD-FOR-PAD (per net NAME, the set of ref.pin
+                  pads — not just counts). Reports {ok,nets,pads,mismatches};
+                  exits non-zero (ok:false) on any disagreement.
   pcbr render   --board B --out FILE [--layers F.Cu,B.Cu] [--ratsnest] [--grid]
                 [--refs] [--net NAME|CODE] [--connection R1.1-C2.2]
                 [--area x0,y0,x1,y1]
@@ -162,6 +183,8 @@ fn main() {
     };
     let rest = &argv[1..];
     match cmd.as_str() {
+        "init" => cmd_init(rest),
+        "netcheck" => cmd_netcheck(rest),
         "render" => cmd_render(rest),
         "status" => cmd_status(rest),
         "ratsnest" => cmd_ratsnest(rest),
@@ -184,6 +207,31 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+fn cmd_init(rest: &[String]) {
+    let args = Args::parse(rest, &["net", "sch", "fp-dir", "outline", "out"]);
+    init::init(
+        args.get("net"),
+        args.get("sch"),
+        args.get("fp-dir"),
+        args.get("outline"),
+        args.req("out"),
+        args.has("json"),
+    );
+}
+
+fn cmd_netcheck(rest: &[String]) {
+    let args = Args::parse(rest, &["board", "net", "sch", "out"]);
+    let board = args.req("board");
+    // Like `init`, accept a schematic and shell out to produce the .net first.
+    let net_path: String = match (args.get("net"), args.get("sch")) {
+        (Some(n), None) => n.to_string(),
+        (None, Some(s)) => init::netlist_from_sch_path(s, args.get("out")),
+        (Some(_), Some(_)) => die("netcheck: give exactly one of --net or --sch"),
+        (None, None) => die("netcheck needs --net FILE.net or --sch FILE.kicad_sch"),
+    };
+    netcheck::netcheck(board, &net_path, args.has("json"));
 }
 
 /// Resolve `--net NAME|CODE` to a net code: numeric is taken as the code, a

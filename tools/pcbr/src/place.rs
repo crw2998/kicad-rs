@@ -138,7 +138,7 @@ fn transform_footprint(
 /// point — `fp.pos`, pads, graphics, fields — shifts by the same vector, so the
 /// footprint stays internally intact (pads remain coincident with silk and
 /// courtyard).
-fn translate_footprint(fp: &mut Footprint, delta: Vector2I) {
+pub(crate) fn translate_footprint(fp: &mut Footprint, delta: Vector2I) {
     transform_footprint(
         fp,
         |p| *p += delta,
