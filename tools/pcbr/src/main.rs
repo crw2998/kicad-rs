@@ -9,7 +9,8 @@
 //!   pcbr locate   --board B (--ref R.1 | --at x,y)
 //!   pcbr drc      --board B [--json]
 //!   pcbr route    --board B --from R.1 --to C.2 [--layer F.Cu] [--width W]
-//!                 [--waypoints "x,y;x,y"] [--dry-run] [--out FILE] [--json]
+//!                 [--waypoints "x,y;x,y"] [--via-at "x,y"] [--dry-run]
+//!                 [--out FILE] [--json]
 //!   pcbr rip      --board B (--net N | --connection R.1-C.2) [--out FILE] [--json]
 //!   pcbr undo     --board B [--json]
 
@@ -41,11 +42,17 @@ usage:
   pcbr locate   --board B (--ref R.1 | --at x,y)
   pcbr drc      --board B [--json]
   pcbr route    --board B --from R.1 --to C.2 [--layer F.Cu] [--width W_mm]
-                [--waypoints \"x,y;x,y\"] [--dry-run] [--out FILE] [--json]
+                [--waypoints \"x,y;x,y\"] [--via-at \"x,y\"] [--dry-run]
+                [--out FILE] [--json]
                   Route from-pad to to-pad with PNS shove. On a completing
                   route, commits copper + writes the board (snapshots first);
                   reports {completed,length_mm,segments,vias,shoved}. A
                   non-completing route writes nothing and exits non-zero.
+                  When the two pads are on opposite outer copper layers
+                  (F.Cu/B.Cu) the route bridges them with a through via:
+                  routes the source side, drops a via, routes the target side.
+                  --via-at x,y (mm) pins the via; default is a short hop off
+                  the target pad.
   pcbr rip      --board B (--net NAME|CODE | --connection R.1-C.2) [--out FILE]
                 [--json]
                   Remove all tracks on a net. --connection rips the WHOLE net
@@ -286,7 +293,7 @@ fn cmd_drc(rest: &[String]) {
 fn cmd_route(rest: &[String]) {
     let args = Args::parse(
         rest,
-        &["board", "from", "to", "layer", "width", "waypoints", "out"],
+        &["board", "from", "to", "layer", "width", "waypoints", "via-at", "out"],
     );
     let board_path = args.req("board");
     let from = args.req("from");
@@ -301,6 +308,7 @@ fn cmd_route(rest: &[String]) {
         args.get("layer"),
         width,
         args.get("waypoints"),
+        args.get("via-at"),
         args.has("dry-run"),
         args.get("out"),
         args.has("json"),

@@ -1302,6 +1302,7 @@ dependencies = [
  "kicad-math",
  "kicad-pcb",
  "kicad-pns",
+ "kicad-zone-filler",
  "serde_json",
 ]
 

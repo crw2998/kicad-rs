@@ -461,6 +461,20 @@ impl Router {
         self.placer.as_deref_mut()
     }
 
+    /// `SwitchLayer( layer )` — set the active routing layer on the installed
+    /// placer (e.g. to continue routing on the far side of a freshly-placed
+    /// via). Returns false if there is no placer or it rejected the change
+    /// (the `LINE_PLACER` only accepts a layer switch while idle, i.e. before
+    /// `StartRouting`). Mirrors `PNS::ROUTER::SwitchLayer`.
+    pub fn switch_layer(&mut self, layer: i32) -> bool {
+        let Some(mut placer) = self.placer.take() else {
+            return false;
+        };
+        let ok = placer.set_layer(&mut self.world, layer);
+        self.placer = Some(placer);
+        ok
+    }
+
     /// The active dragger, if any.
     pub fn dragger(&mut self) -> Option<&mut (dyn DragAlgo + 'static)> {
         self.dragger.as_deref_mut()

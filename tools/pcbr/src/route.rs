@@ -20,11 +20,17 @@ use kicad_drc::board_adapter::prepare_drc;
 use kicad_math::vector2d::Vector2I;
 use kicad_pcb::board::{Board, TrackItem};
 use kicad_pcb::pcb_io_kicad_sexpr::save_board_to_string;
-use kicad_pns::pns_board_iface::{build_from_board, commit_routing, BoardIface, BoardWorld};
+use kicad_pcb::PcbLayerId;
+use kicad_pns::pns_board_iface::{
+    build_from_board, commit_routing, import_sizes, BoardIface, BoardWorld,
+};
 use kicad_pns::pns_line_placer::LinePlacer;
 use kicad_pns::pns_node::RuleResolver;
 use kicad_pns::pns_routing_settings::PnsMode;
-use kicad_pns::{BoardRouterIface, ItemId, NetHandle, Router, RouterMode};
+use kicad_pns::pns_sizes_settings::SizesSettings;
+use kicad_pns::{make_via, BoardRouterIface, ItemId, NetHandle, Router, RouterMode};
+use kicad_zone_filler::zone_filler::FillOptions;
+use kicad_zone_filler::ZoneFiller;
 
 use serde_json::{json, Value};
 
@@ -57,9 +63,10 @@ impl BoardRouterIface for PlacerIface {
 }
 
 /// Build a shove-mode single-track router over the world, with a line placer.
-/// `track_width` is in IU (set by the caller for `--width`).
-fn make_router(bw: BoardWorld, iface: BoardIface, track_width_iu: i32) -> Router {
-    let resolver = bw.world.rule_resolver().unwrap().clone();
+/// `sizes` carries the track width (set by the caller for `--width`) and the
+/// via geometry (used by PNS `makeVia` when via placement is toggled on for a
+/// cross-layer route).
+fn make_router(bw: BoardWorld, iface: BoardIface, sizes: &SizesSettings) -> Router {
     let mut world = bw.world;
     world.settings.routing_mode = PnsMode::Shove;
     world.settings.follow_mouse = true;
@@ -67,16 +74,25 @@ fn make_router(bw: BoardWorld, iface: BoardIface, track_width_iu: i32) -> Router
     router.set_mode(RouterMode::RouteSingle);
     router.settings().routing_mode = PnsMode::Shove;
     router.settings().follow_mouse = true;
-    router.sizes().track_width = track_width_iu;
+    router.update_sizes(sizes.clone());
+    router
+}
+
+/// Install a fresh `LINE_PLACER` on the router (the placer is consumed by
+/// `stop_routing` at the end of every fixed route, so a multi-segment
+/// cross-layer route re-installs it before each segment), then push the
+/// router's current sizes into it (a freshly-built placer starts on defaults).
+fn install_placer(router: &mut Router, sizes: &SizesSettings) {
+    let resolver = router.world().rule_resolver().unwrap().clone();
     let placer = LinePlacer::new(
         Rc::new(PlacerIface {
             resolver: resolver.clone(),
         }),
-        router.world().rule_resolver().unwrap().clone(),
+        resolver,
         router.settings_ref().clone(),
     );
     router.set_placer(Box::new(placer));
-    router
+    router.update_sizes(sizes.clone());
 }
 
 /// `ref.pin` → (arena ItemId, anchor point) via the pad UUID → `uuid_to_item`
@@ -102,35 +118,6 @@ fn pad_id_anchor(
 /// mm → PCB internal units (nm).
 fn mm_to_iu(mm: f64) -> i32 {
     PCB_IU_SCALE.mm_to_iu(mm)
-}
-
-/// Refuse to route on `layer_name` unless `(refdes,pin)` actually exposes that
-/// copper layer — otherwise the committed copper connects nothing (we do not
-/// insert vias). Through-hole pads pass for any copper layer.
-fn require_pad_on_layer(board: &Board, p: (&str, &str), layer_name: &str) {
-    let (f, pi) = find_pad(board, p.0, p.1)
-        .unwrap_or_else(|| die(&format!("no pad {}.{}", p.0, p.1)));
-    let ls = &board.footprints[f].pads[pi].padstack.layer_set;
-    let on = match layer_name {
-        "F.Cu" => ls.test(kicad_pcb::PcbLayerId::FCu),
-        "B.Cu" => ls.test(kicad_pcb::PcbLayerId::BCu),
-        _ => true,
-    };
-    if !on {
-        let side = if ls.test(kicad_pcb::PcbLayerId::FCu) {
-            "F.Cu"
-        } else if ls.test(kicad_pcb::PcbLayerId::BCu) {
-            "B.Cu"
-        } else {
-            "neither side"
-        };
-        die(&format!(
-            "pad {}.{} is not on {layer_name} (it is on {side}); a single-layer \
-             route cannot connect across layers (no via insertion) — route on \
-             {side} or pick a connection whose pads share a layer",
-            p.0, p.1
-        ));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -272,6 +259,19 @@ struct RouteResult {
     shoved: usize,
 }
 
+impl RouteResult {
+    /// A non-completing route (no copper written).
+    fn failed() -> RouteResult {
+        RouteResult {
+            completed: false,
+            length_mm: 0.0,
+            segments: 0,
+            vias: 0,
+            shoved: 0,
+        }
+    }
+}
+
 /// Run a single route from `from` (refdes,pin) to `to` (refdes,pin), through
 /// optional waypoints (mm), on `layer_name` at `width_iu`. Returns the diff
 /// counts; on success `board` carries the committed copper (caller persists).
@@ -293,7 +293,10 @@ fn run_route(
     let (to_id, to_anchor) = pad_id_anchor(board, &bw, to.0, to.1);
     let uuid_map = bw.uuid_to_item.clone();
 
-    let mut router = make_router(bw, iface, width_iu);
+    let mut sizes = import_sizes(board);
+    sizes.track_width = width_iu;
+    let mut router = make_router(bw, iface, &sizes);
+    install_placer(&mut router, &sizes);
     // Baseline: world items at the root BEFORE routing (the diff anchor for
     // commit_routing and the `shoved` count).
     let baseline: Vec<ItemId> = {
@@ -302,13 +305,7 @@ fn run_route(
     };
 
     if !router.start_routing(from_anchor, Some(from_id), pns_layer) {
-        return RouteResult {
-            completed: false,
-            length_mm: 0.0,
-            segments: 0,
-            vias: 0,
-            shoved: 0,
-        };
+        return RouteResult::failed();
     }
 
     // Waypoints steer the route: move to each, then an intermediate (non-final,
@@ -322,13 +319,7 @@ fn run_route(
     router.r#move(to_anchor, Some(to_id));
     let fixed = router.fix_route(to_anchor, Some(to_id), true, true);
     if !fixed {
-        return RouteResult {
-            completed: false,
-            length_mm: 0.0,
-            segments: 0,
-            vias: 0,
-            shoved: 0,
-        };
+        return RouteResult::failed();
     }
 
     // `shoved` = baseline world items now absent from the root.
@@ -344,9 +335,76 @@ fn run_route(
     let before_uuids: std::collections::HashSet<String> =
         board.tracks.iter().map(track_uuid).collect();
 
-    let added = commit_routing(board, router.world(), &baseline, &uuid_map, ccount);
-    let _ = added;
+    commit_routing(board, router.world(), &baseline, &uuid_map, ccount);
 
+    let (length_mm, segments, vias) = account_additions(board, &before_uuids);
+    RouteResult {
+        completed: true,
+        length_mm,
+        segments,
+        vias,
+        shoved,
+    }
+}
+
+/// `commit_routing` materializes new vias as `PcbVia::default()` — through
+/// type, but with an *undefined* drill and a zero diameter (the PNS via's
+/// size never makes the trip). For a cross-layer route the via has to be a
+/// real, DRC-legal hole, so we stamp the chosen diameter/drill/span onto every
+/// via the commit just added (identified as the board vias not present
+/// `before`). Through vias span F.Cu → B.Cu, which is what we need to connect
+/// the two outer layers.
+fn finalize_added_vias(
+    board: &mut Board,
+    before_uuids: &std::collections::HashSet<String>,
+    diameter: i32,
+    drill: i32,
+) {
+    for t in board.tracks.iter_mut() {
+        let TrackItem::Via(via) = t else { continue };
+        if before_uuids.contains(&via.track.item.uuid.as_string()) {
+            continue;
+        }
+        via.via_type = kicad_pcb::pcb_track::ViaType::Through;
+        via.padstack.drill.start = Some(PcbLayerId::FCu);
+        via.padstack.drill.end = Some(PcbLayerId::BCu);
+        via.padstack.drill.size = Vector2I::new(drill, drill);
+        via.track.width = diameter;
+        // The via diameter for the saved `(size ...)` comes from the padstack
+        // copper-layer shape size, read via `PcbVia::width(layer)`.
+        via.padstack.copper_layer_mut(PcbLayerId::FCu).shape.size = Vector2I::new(diameter, diameter);
+    }
+}
+
+/// Refill every copper zone on the board (`prepare_drc` rule engine + snapshot,
+/// then `ZoneFiller::fill` over all zones). Mirrors `kicad-wasm`'s
+/// `refill_zones`. Used after a cross-layer route so the pours knock out copper
+/// around the freshly-added via + tracks (otherwise the new copper reads as a
+/// zone-clearance violation against the board's stale fills).
+fn refill_zones(board: &mut Board) {
+    let prepared = match prepare_drc(board, None, None, true) {
+        Ok(p) => p,
+        Err(e) => {
+            // Non-fatal: the route copper is already committed; just warn.
+            eprintln!("pcbr: zone refill skipped (prepare_drc failed: {e:?})");
+            return;
+        }
+    };
+    let zone_idx: Vec<usize> = (0..board.zones.len()).collect();
+    if zone_idx.is_empty() {
+        return;
+    }
+    let snapshot = prepared.snapshot.clone();
+    let mut filler = ZoneFiller::new(board, &prepared.engine, snapshot, FillOptions::default());
+    filler.fill(&zone_idx, false);
+}
+
+/// Tally the new copper (segments + length + vias) the route added to the
+/// board, by diffing against the track uuids present `before`.
+fn account_additions(
+    board: &Board,
+    before_uuids: &std::collections::HashSet<String>,
+) -> (f64, usize, usize) {
     let mut length_mm = 0.0;
     let mut segments = 0;
     let mut vias = 0;
@@ -362,7 +420,132 @@ fn run_route(
             }
         }
     }
+    (length_mm, segments, vias)
+}
 
+/// Route a CROSS-LAYER connection (the `from` pad on one outer copper layer,
+/// the `to` pad on the other) by dropping a through via.
+///
+/// PNS's `LINE_PLACER` does not auto-switch the active layer after a via the
+/// way KiCad's GUI tool does (its `set_layer` is gated on the idle state), so
+/// we drive the two layer segments as two consecutive fixed routes joined by a
+/// via we plant into the shared world:
+///
+///   1. route `from` → via point on the source layer (net taken from `from`),
+///   2. add a through via at the via point (same net) into the world root,
+///   3. route via point → `to` on the target layer (net taken from the via).
+///
+/// A single `commit_routing` at the end diffs the whole post-route world
+/// against the pre-route baseline, so both segments and the via land on the
+/// board together. The via point defaults to a short hop off the target pad
+/// (toward the source) to avoid dropping a hole directly in the SMD pad;
+/// `--via-at` overrides it.
+#[allow(clippy::too_many_arguments)]
+fn run_route_cross_layer(
+    board: &mut Board,
+    from: (&str, &str),
+    to: (&str, &str),
+    from_layer: &str,
+    to_layer: &str,
+    width_iu: i32,
+    via_at_mm: Option<(f64, f64)>,
+    waypoints_mm: &[(f64, f64)],
+) -> RouteResult {
+    let prepared = prepare_drc(board, None, None, false)
+        .unwrap_or_else(|e| die(&format!("prepare_drc: {e:?}")));
+    let (bw, iface) = build_from_board(board, prepared);
+    let ccount = bw.copper_layer_count;
+    let from_pns = pns_layer_for(from_layer, ccount);
+    let to_pns = pns_layer_for(to_layer, ccount);
+
+    let (from_id, from_anchor) = pad_id_anchor(board, &bw, from.0, from.1);
+    let (to_id, to_anchor) = pad_id_anchor(board, &bw, to.0, to.1);
+    let uuid_map = bw.uuid_to_item.clone();
+
+    // Via location: explicit `--via-at`, else a short hop off the target pad
+    // toward the source (keeps the hole out of the SMD pad copper).
+    let via_pt = match via_at_mm {
+        Some((x, y)) => Vector2I::new(mm_to_iu(x), mm_to_iu(y)),
+        None => via_near_target(from_anchor, to_anchor),
+    };
+
+    let mut sizes = import_sizes(board);
+    sizes.track_width = width_iu;
+    let via_diameter = sizes.via_diameter;
+    let via_drill = sizes.via_drill;
+
+    let mut router = make_router(bw, iface, &sizes);
+    let baseline: Vec<ItemId> = {
+        let w = router.world();
+        w.index_items(w.root())
+    };
+
+    // --- segment 1: from pad -> via point, on the source layer --------------
+    install_placer(&mut router, &sizes);
+    // `start_routing`'s layer arg is ignored by the placer; set the active
+    // routing layer explicitly (the fresh placer is idle, so this takes).
+    router.switch_layer(from_pns);
+    if !router.start_routing(from_anchor, Some(from_id), from_pns) {
+        return RouteResult::failed();
+    }
+    for &(x, y) in waypoints_mm {
+        let wp = Vector2I::new(mm_to_iu(x), mm_to_iu(y));
+        router.r#move(wp, None);
+        router.fix_route(wp, None, false, false);
+    }
+    router.r#move(via_pt, None);
+    if !router.fix_route(via_pt, None, true, true) {
+        return RouteResult::failed();
+    }
+
+    // --- the bridging through via at the via point (carried on the net) ------
+    let (ff, fp) = find_pad(board, from.0, from.1)
+        .unwrap_or_else(|| die(&format!("no pad {}.{}", from.0, from.1)));
+    let net = board.footprints[ff].pads[fp].connected.net_code;
+    let via_id = {
+        let mut via = make_via(router.interface(), &sizes, via_pt);
+        // PNS net handles encode `board_net_code + 1` (NetHandle(0) is the
+        // orphan/unconnected sentinel). Set the via's handle so it commits back
+        // to the right board net AND so segment 2 — which inherits its net from
+        // this via as its start item — routes on the connection's net.
+        via.base.net = Some(NetHandle((net as u64) + 1));
+        let root = router.world().root();
+        router.world_mut().add_via(root, via)
+    };
+
+    // --- segment 2: via point -> to pad, on the target layer ----------------
+    install_placer(&mut router, &sizes);
+    // Switch the active layer to the target side BEFORE starting (the placer's
+    // layer is otherwise sticky at F.Cu and segment 2 would land on F.Cu,
+    // leaving the B.Cu pad unconnected).
+    router.switch_layer(to_pns);
+    if !router.start_routing(via_pt, Some(via_id), to_pns) {
+        return RouteResult::failed();
+    }
+    router.r#move(to_anchor, Some(to_id));
+    if !router.fix_route(to_anchor, Some(to_id), true, true) {
+        return RouteResult::failed();
+    }
+
+    let shoved = {
+        let w = router.world();
+        let now: std::collections::HashSet<ItemId> =
+            w.index_items(w.root()).into_iter().collect();
+        baseline.iter().filter(|id| !now.contains(id)).count()
+    };
+
+    let before_uuids: std::collections::HashSet<String> =
+        board.tracks.iter().map(track_uuid).collect();
+
+    commit_routing(board, router.world(), &baseline, &uuid_map, ccount);
+    finalize_added_vias(board, &before_uuids, via_diameter, via_drill);
+
+    // The new via + target-layer copper land inside the board's copper pours.
+    // KiCad clears the pours around fresh routing on refill; do the same so the
+    // via/tracks don't read as zone-clearance violations against stale fills.
+    refill_zones(board);
+
+    let (length_mm, segments, vias) = account_additions(board, &before_uuids);
     RouteResult {
         completed: true,
         length_mm,
@@ -370,6 +553,22 @@ fn run_route(
         vias,
         shoved,
     }
+}
+
+/// Default via location for a cross-layer route: a short hop (~1 mm, but no
+/// more than half the span) off the target pad back toward the source, so the
+/// hole sits next to the SMD pad rather than inside it.
+fn via_near_target(from: Vector2I, to: Vector2I) -> Vector2I {
+    let dx = (from.x - to.x) as f64;
+    let dy = (from.y - to.y) as f64;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1.0 {
+        return to;
+    }
+    let hop = mm_to_iu(1.0).min((len * 0.5) as i32) as f64;
+    let ux = dx / len;
+    let uy = dy / len;
+    Vector2I::new(to.x + (ux * hop) as i32, to.y + (uy * hop) as i32)
 }
 
 /// `--waypoints "x,y;x,y"` → [(x,y), ...] in mm.
@@ -394,6 +593,24 @@ fn parse_waypoints(s: &str) -> Vec<(f64, f64)> {
         .collect()
 }
 
+/// Which outer copper layer should we route a given pad on, preferring
+/// `wanted` if the pad exposes it. Returns the F.Cu/B.Cu name, or `None` if the
+/// pad is on neither outer copper layer (e.g. an inner-only pad we can't reach).
+fn pad_outer_layer(board: &Board, p: (&str, &str), wanted: &str) -> Option<&'static str> {
+    let (f, pi) = find_pad(board, p.0, p.1)
+        .unwrap_or_else(|| die(&format!("no pad {}.{}", p.0, p.1)));
+    let ls = &board.footprints[f].pads[pi].padstack.layer_set;
+    let on_f = ls.test(PcbLayerId::FCu);
+    let on_b = ls.test(PcbLayerId::BCu);
+    match (wanted, on_f, on_b) {
+        ("F.Cu", true, _) => Some("F.Cu"),
+        ("B.Cu", _, true) => Some("B.Cu"),
+        (_, true, _) => Some("F.Cu"),
+        (_, _, true) => Some("B.Cu"),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn route(
     board_path: &str,
@@ -402,6 +619,7 @@ pub fn route(
     layer: Option<&str>,
     width_mm: Option<f64>,
     waypoints: Option<&str>,
+    via_at: Option<&str>,
     dry_run: bool,
     out: Option<&str>,
     as_json: bool,
@@ -413,24 +631,47 @@ pub fn route(
     let layer_name = layer.unwrap_or("F.Cu");
     let width_iu = width_mm.map(mm_to_iu).unwrap_or(250_000); // 0.25 mm default
     let wps = waypoints.map(parse_waypoints).unwrap_or_default();
+    let via_at_mm = via_at.map(parse_via_at);
 
     let mut board = load(board_path);
 
-    // Guard against electrically-dead routes: a single-layer route only forms a
-    // connection if BOTH endpoint pads expose the chosen copper layer. PNS will
-    // happily "complete" the geometry to a pad that lives on the other side
-    // (the head reaches the XY), but the committed copper then connects
-    // nothing. We have no via insertion, so refuse rather than write dead
-    // copper. (Discovered on issue16182: R202.1 is F.Cu SMD, SW201.2 is B.Cu
-    // SMD — an F.Cu route between them completes but does not connect.)
-    require_pad_on_layer(&board, from, layer_name);
-    require_pad_on_layer(&board, to, layer_name);
+    // Resolve each pad to the outer copper layer we'll route it on. `--layer`
+    // is the preferred side; a pad that doesn't expose it falls back to the
+    // side it IS on (which is what triggers a cross-layer route + via).
+    let from_layer = pad_outer_layer(&board, from, layer_name).unwrap_or_else(|| {
+        die(&format!(
+            "pad {}.{} is on no outer copper layer (F.Cu/B.Cu); cannot route it",
+            from.0, from.1
+        ))
+    });
+    let to_layer = pad_outer_layer(&board, to, layer_name).unwrap_or_else(|| {
+        die(&format!(
+            "pad {}.{} is on no outer copper layer (F.Cu/B.Cu); cannot route it",
+            to.0, to.1
+        ))
+    });
 
-    let result = run_route(&mut board, from, to, layer_name, width_iu, &wps);
+    let cross_layer = from_layer != to_layer;
+    let result = if cross_layer {
+        // Cross-layer: route both sides and drop a through via to bridge them.
+        run_route_cross_layer(
+            &mut board, from, to, from_layer, to_layer, width_iu, via_at_mm, &wps,
+        )
+    } else {
+        // Same-layer: the original single-layer path, unchanged. (`from_layer`
+        // == `to_layer`; both pads expose it.)
+        run_route(&mut board, from, to, from_layer, width_iu, &wps)
+    };
+
+    let report_layer = if cross_layer {
+        format!("{from_layer}->{to_layer}")
+    } else {
+        from_layer.to_string()
+    };
 
     if !result.completed {
         // Do not write anything; report and exit non-zero.
-        report_route(&result, layer_name, dry_run, as_json);
+        report_route(&result, &report_layer, dry_run, as_json);
         std::process::exit(1);
     }
 
@@ -444,7 +685,23 @@ pub fn route(
         write_board(&board, dest);
     }
 
-    report_route(&result, layer_name, dry_run, as_json);
+    report_route(&result, &report_layer, dry_run, as_json);
+}
+
+/// `--via-at "x,y"` → (x, y) in mm.
+fn parse_via_at(s: &str) -> (f64, f64) {
+    let (x, y) = s
+        .split_once(',')
+        .unwrap_or_else(|| die(&format!("bad --via-at '{s}' (want x,y in mm)")));
+    let x = x
+        .trim()
+        .parse::<f64>()
+        .unwrap_or_else(|_| die(&format!("bad --via-at x in '{s}'")));
+    let y = y
+        .trim()
+        .parse::<f64>()
+        .unwrap_or_else(|_| die(&format!("bad --via-at y in '{s}'")));
+    (x, y)
 }
 
 fn report_route(r: &RouteResult, layer: &str, dry_run: bool, as_json: bool) {
@@ -595,13 +852,12 @@ mod tests {
         );
     }
 
-    /// A cross-layer connection (F.Cu pad -> B.Cu pad) routed on a single layer
-    /// without a via does NOT electrically connect: PNS reaches the target XY
-    /// and `fix_route` reports success, but the copper sits on the wrong layer
-    /// for one endpoint. This documents the known limitation (single-layer
-    /// routing only; no automatic via insertion).
+    /// A single-layer route between an F.Cu pad and a B.Cu-only pad does NOT
+    /// connect them (the copper lands on one layer; the far pad is on the
+    /// other). This is why such a pair needs the via path; it justifies the
+    /// `from_layer != to_layer` dispatch in `route()`.
     #[test]
-    fn cross_layer_route_does_not_connect() {
+    fn single_layer_route_cannot_bridge_layers() {
         let mut board = load(REAL_BOARD);
         let (af, ap) = pad_ix(&board, "R202", "1"); // F.Cu
         let (bf, bp) = pad_ix(&board, "SW201", "2"); // B.Cu
@@ -615,7 +871,59 @@ mod tests {
         assert!(
             !c.connected_items(BoardItemRef::Pad(af, ap), 0)
                 .contains(&BoardItemRef::Pad(bf, bp)),
-            "an F.Cu route cannot connect an F.Cu pad to a B.Cu-only pad (needs a via)"
+            "an F.Cu-only route cannot connect an F.Cu pad to a B.Cu-only pad (needs a via)"
+        );
+    }
+
+    /// The cross-layer route (F.Cu pad -> B.Cu pad) DOES connect the two pads
+    /// once it bridges them with a through via: route the source side on F.Cu,
+    /// drop a via, route the target side on B.Cu. Mirrors the same-layer test —
+    /// asserts connectivity IN MEMORY right after commit (and a real via was
+    /// placed on the connection's net).
+    ///
+    /// Connection: net R202-Pad1, R202.1 (F.Cu SMD) -> SW201.2 (B.Cu SMD).
+    #[test]
+    fn cross_layer_route_connects_via_via() {
+        let mut board = load(REAL_BOARD);
+        let (af, ap) = pad_ix(&board, "R202", "1"); // F.Cu
+        let (bf, bp) = pad_ix(&board, "SW201", "2"); // B.Cu
+        assert!(board.footprints[af].pads[ap].padstack.layer_set.test(kicad_pcb::PcbLayerId::FCu));
+        assert!(board.footprints[bf].pads[bp].padstack.layer_set.test(kicad_pcb::PcbLayerId::BCu));
+
+        let mut c0 = ConnectivityData::build(&board);
+        assert!(
+            !c0.connected_items(BoardItemRef::Pad(af, ap), 0)
+                .contains(&BoardItemRef::Pad(bf, bp)),
+            "pads must start unconnected"
+        );
+
+        let net = board.footprints[af].pads[ap].connected.net_code;
+
+        let r = run_route_cross_layer(
+            &mut board,
+            ("R202", "1"),
+            ("SW201", "2"),
+            "F.Cu",
+            "B.Cu",
+            250_000,
+            None,
+            &[],
+        );
+        assert!(r.completed, "cross-layer route must complete");
+        assert!(r.vias >= 1, "cross-layer route must place a via (got {})", r.vias);
+        assert!(r.segments >= 2, "cross-layer route must add copper on both layers");
+
+        // A real through via on the connection's net landed on the board.
+        let via_on_net = board.tracks.iter().any(|t| matches!(
+            t, TrackItem::Via(v) if v.track.connected.net_code == net
+        ));
+        assert!(via_on_net, "a via carrying net {net} must be present");
+
+        let mut c1 = ConnectivityData::build(&board);
+        assert!(
+            c1.connected_items(BoardItemRef::Pad(af, ap), 0)
+                .contains(&BoardItemRef::Pad(bf, bp)),
+            "after the cross-layer (via) route, the F.Cu and B.Cu pads must be connected"
         );
     }
 
