@@ -917,16 +917,56 @@ impl RuleResolver for StubResolver {
     }
 }
 
-/// `CommitRouting` — append the router's added geometry to the board's track
-/// list. Returns the count of board items appended. (Removals are tracked by
-/// the world; the harness validates against the world, so they are not
-/// re-applied to the board here — see module note.)
-pub fn commit_routing(board: &mut Board, world: &World, node: NodeId, ccount: i32) -> usize {
+/// The board uuid of a track-list item, for matching removals.
+fn track_item_uuid(t: &TrackItem) -> String {
+    match t {
+        TrackItem::Track(x) => x.item.uuid.as_string(),
+        TrackItem::Arc(x) => x.track.item.uuid.as_string(),
+        TrackItem::Via(x) => x.track.item.uuid.as_string(),
+    }
+}
+
+/// `CommitRouting` — reconcile a completed route into the board.
+///
+/// The router merges the placer's geometry into the world ROOT on a successful
+/// `fix_route` (so `get_updated_items(root)` is empty by design). We therefore
+/// diff the post-route root against the pre-route `synced` baseline:
+/// items now present that weren't synced are the **additions** (new copper);
+/// synced items now absent were **shoved/replaced** and their board
+/// counterparts (matched by uuid via `uuid_to_item`) are **removed** — without
+/// which a shoved track is duplicated and the persisted board diverges from the
+/// world the router validated. Returns the count of board items added.
+pub fn commit_routing(
+    board: &mut Board,
+    world: &World,
+    synced: &[ItemId],
+    uuid_to_item: &HashMap<String, ItemId>,
+    ccount: i32,
+) -> usize {
     use kicad_pcb::pcb_track::ViaType as PVT;
-    let (_removed, added) = world.get_updated_items(node);
+    let root = world.root();
+    let baseline: std::collections::HashSet<ItemId> = synced.iter().copied().collect();
+    let now: Vec<ItemId> = world.index_items(root);
+    let now_set: std::collections::HashSet<ItemId> = now.iter().copied().collect();
+
+    // --- removals: synced board items the router shoved/replaced -------------
+    let item_to_uuid: HashMap<ItemId, &String> =
+        uuid_to_item.iter().map(|(u, i)| (*i, u)).collect();
+    let drop_uuids: std::collections::HashSet<String> = baseline
+        .iter()
+        .filter(|id| !now_set.contains(id))
+        .filter_map(|id| item_to_uuid.get(id).map(|u| (*u).clone()))
+        .collect();
+    if !drop_uuids.is_empty() {
+        board
+            .tracks
+            .retain(|t| !drop_uuids.contains(&track_item_uuid(t)));
+    }
+
+    // --- additions: copper now in the root that wasn't in the baseline -------
     let mut count = 0;
-    for id in &added {
-        let view = world.arena().view(*id);
+    for id in now.iter().filter(|id| !baseline.contains(id)).copied() {
+        let view = world.arena().view(id);
         match view {
             ItemView::Segment(s) => {
                 let seg = s.seg();
