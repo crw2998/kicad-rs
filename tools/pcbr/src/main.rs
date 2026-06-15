@@ -13,6 +13,11 @@
 //!                 [--out FILE] [--json]
 //!   pcbr rip      --board B (--net N | --connection R.1-C.2) [--out FILE] [--json]
 //!   pcbr undo     --board B [--json]
+//!   pcbr fill     --board B [--out FILE] [--json]
+//!   pcbr zone     --board B --net N --layer F.Cu|B.Cu (--full-board|--area ..)
+//!   pcbr gerbers  --board B --out DIR [--drill] [--json]
+//!   pcbr render-gerber --dir DIR --out FILE.png [--json]
+//!   pcbr score    --board B [--json]
 
 // The helper surface (connect::connected, load::xy_mm, load::pad_ref,
 // PadEnd.f/.p, etc.) intentionally exceeds current use; later harness phases
@@ -20,10 +25,14 @@
 #![allow(dead_code)]
 
 mod connect;
+mod fab;
+mod fill;
 mod load;
 mod metrics;
 mod render;
 mod route;
+mod score;
+mod zone;
 
 use std::process::Command;
 
@@ -58,7 +67,26 @@ usage:
                   Remove all tracks on a net. --connection rips the WHOLE net
                   the connection's pads belong to (simplest correct behaviour).
   pcbr undo     --board B [--json]
-                  Restore the board from its latest .history snapshot.";
+                  Restore the board from its latest .history snapshot.
+  pcbr fill     --board B [--out FILE] [--json]
+                  Refill ALL copper zones (the zone-filler). Routing lays
+                  copper only; run this afterwards so the pours knock copper
+                  out around new tracks/vias. Snapshots before an in-place
+                  write; --out redirects.
+  pcbr zone     --board B --net NAME|CODE --layer F.Cu|B.Cu
+                (--full-board | --area x0,y0,x1,y1) [--out FILE] [--json]
+                  Add a rectangular copper pour on the net+layer (board
+                  Edge.Cuts bbox for --full-board, else the --area rect). The
+                  pour starts unfilled; run `fill` to pour copper. Snapshots.
+  pcbr gerbers  --board B --out DIR [--drill] [--json]
+                  Plot gerbers (and, with --drill, drill files) into DIR via
+                  kicad-cli-rs, then list the files produced.
+  pcbr render-gerber --dir DIR --out FILE.png [--json]
+                  Rasterise the plotted copper + outline gerbers in DIR and
+                  stack them into one PNG (a visual check of the gerbers).
+  pcbr score    --board B [--json]
+                  A rollup for comparing candidates: completion %, unconnected,
+                  DRC errors, track length, vias, and a composite quality.";
 
 /// A tiny flag bag: `--key value` and bare `--flag` toggles.
 struct Args {
@@ -123,6 +151,11 @@ fn main() {
         "route" => cmd_route(rest),
         "rip" => cmd_rip(rest),
         "undo" => cmd_undo(rest),
+        "fill" => cmd_fill(rest),
+        "zone" => cmd_zone(rest),
+        "gerbers" => cmd_gerbers(rest),
+        "render-gerber" => cmd_render_gerber(rest),
+        "score" => cmd_score(rest),
         "-h" | "--help" | "help" => println!("{USAGE}"),
         other => {
             eprintln!("pcbr: unknown command '{other}'\n\n{USAGE}");
@@ -369,4 +402,43 @@ fn cmd_rip(rest: &[String]) {
 fn cmd_undo(rest: &[String]) {
     let args = Args::parse(rest, &["board"]);
     route::undo(args.req("board"), args.has("json"));
+}
+
+fn cmd_fill(rest: &[String]) {
+    let args = Args::parse(rest, &["board", "out"]);
+    fill::fill(args.req("board"), args.get("out"), args.has("json"));
+}
+
+fn cmd_zone(rest: &[String]) {
+    let args = Args::parse(rest, &["board", "net", "layer", "area", "out"]);
+    let area = args.get("area").map(parse_area);
+    zone::zone(
+        args.req("board"),
+        args.req("net"),
+        args.req("layer"),
+        args.has("full-board"),
+        area,
+        args.get("out"),
+        args.has("json"),
+    );
+}
+
+fn cmd_gerbers(rest: &[String]) {
+    let args = Args::parse(rest, &["board", "out"]);
+    fab::gerbers(
+        args.req("board"),
+        args.req("out"),
+        args.has("drill"),
+        args.has("json"),
+    );
+}
+
+fn cmd_render_gerber(rest: &[String]) {
+    let args = Args::parse(rest, &["dir", "out"]);
+    fab::render_gerber(args.req("dir"), args.req("out"), args.has("json"));
+}
+
+fn cmd_score(rest: &[String]) {
+    let args = Args::parse(rest, &["board"]);
+    score::score(args.req("board"), args.has("json"));
 }

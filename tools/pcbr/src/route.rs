@@ -29,8 +29,6 @@ use kicad_pns::pns_node::RuleResolver;
 use kicad_pns::pns_routing_settings::PnsMode;
 use kicad_pns::pns_sizes_settings::SizesSettings;
 use kicad_pns::{make_via, BoardRouterIface, ItemId, NetHandle, Router, RouterMode};
-use kicad_zone_filler::zone_filler::FillOptions;
-use kicad_zone_filler::ZoneFiller;
 
 use serde_json::{json, Value};
 
@@ -186,7 +184,7 @@ fn history_dir(board_path: &str) -> PathBuf {
 /// Snapshot the current board file into `<board>.history/NNNN-<cmd>.kicad_pcb`
 /// (zero-padded, incrementing). Done BEFORE any mutating write so `undo` can
 /// restore. No-op-safe if the board file does not yet exist on disk.
-fn snapshot(board_path: &str, cmd: &str) {
+pub(crate) fn snapshot(board_path: &str, cmd: &str) {
     let dir = history_dir(board_path);
     std::fs::create_dir_all(&dir)
         .unwrap_or_else(|e| die(&format!("create {}: {e}", dir.display())));
@@ -239,7 +237,7 @@ fn parse_snapshot_index(fname: &str) -> Option<u32> {
 }
 
 /// Write the board to `path` (the `save_board_to_string` text form).
-fn write_board(board: &Board, path: &str) {
+pub(crate) fn write_board(board: &Board, path: &str) {
     let text = save_board_to_string(board);
     std::fs::write(path, text).unwrap_or_else(|e| die(&format!("write {path}: {e}")));
 }
@@ -374,29 +372,6 @@ fn finalize_added_vias(
         // copper-layer shape size, read via `PcbVia::width(layer)`.
         via.padstack.copper_layer_mut(PcbLayerId::FCu).shape.size = Vector2I::new(diameter, diameter);
     }
-}
-
-/// Refill every copper zone on the board (`prepare_drc` rule engine + snapshot,
-/// then `ZoneFiller::fill` over all zones). Mirrors `kicad-wasm`'s
-/// `refill_zones`. Used after a cross-layer route so the pours knock out copper
-/// around the freshly-added via + tracks (otherwise the new copper reads as a
-/// zone-clearance violation against the board's stale fills).
-fn refill_zones(board: &mut Board) {
-    let prepared = match prepare_drc(board, None, None, true) {
-        Ok(p) => p,
-        Err(e) => {
-            // Non-fatal: the route copper is already committed; just warn.
-            eprintln!("pcbr: zone refill skipped (prepare_drc failed: {e:?})");
-            return;
-        }
-    };
-    let zone_idx: Vec<usize> = (0..board.zones.len()).collect();
-    if zone_idx.is_empty() {
-        return;
-    }
-    let snapshot = prepared.snapshot.clone();
-    let mut filler = ZoneFiller::new(board, &prepared.engine, snapshot, FillOptions::default());
-    filler.fill(&zone_idx, false);
 }
 
 /// Tally the new copper (segments + length + vias) the route added to the
@@ -540,10 +515,12 @@ fn run_route_cross_layer(
     commit_routing(board, router.world(), &baseline, &uuid_map, ccount);
     finalize_added_vias(board, &before_uuids, via_diameter, via_drill);
 
-    // The new via + target-layer copper land inside the board's copper pours.
-    // KiCad clears the pours around fresh routing on refill; do the same so the
-    // via/tracks don't read as zone-clearance violations against stale fills.
-    refill_zones(board);
+    // NOTE: `route` lays copper ONLY — it does NOT mutate zones. The new via +
+    // target-layer copper land inside the board's (now stale) copper pours, so
+    // they read as zone-clearance violations until the pours are refilled. The
+    // explicit `fill` command is the refill step (`fill::refill_zones`); this
+    // keeps the same-layer and cross-layer paths consistent (neither touches
+    // zones). Run `pcbr fill` after a cross-layer route to clear the pours.
 
     let (length_mm, segments, vias) = account_additions(board, &before_uuids);
     RouteResult {
