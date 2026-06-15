@@ -1,0 +1,17 @@
+[package]
+name = "pcbr"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Routing harness for an LLM agent (Phase 1: render-with-overlays + metric
+# surface). See scratch/routing-harness-spec.md.
+
+[dependencies]
+kicad-core = { workspace = true }
+kicad-math = { workspace = true }
+kicad-eda = { workspace = true }
+kicad-pcb = { workspace = true }
+kicad-connectivity = { workspace = true }
+kicad-drc = { workspace = true }
+serde_json = { workspace = true }

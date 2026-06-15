@@ -32,6 +32,7 @@ members = [
     "crates/kicad-vfs",
     "crates/kicad-wasm",
     "tools/trailcam-gen",
+    "tools/pcbr",
 ]
 
 [workspace.package]

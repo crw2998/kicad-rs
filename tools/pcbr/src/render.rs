@@ -1,0 +1,347 @@
+//! `render` — a board view tuned for routing *judgment* (not fabrication):
+//! pads, tracks, vias, outline in per-layer colour, plus the overlays an agent
+//! routes from — a labelled mm grid, the ratsnest, net/connection highlight,
+//! and a crop window. Emitted as SVG (mm user-units, Y-down like the board) and
+//! rasterised to PNG via `cairosvg` when the output ends in `.png`.
+
+use std::fmt::Write as _;
+
+use kicad_pcb::board::{Board, BoardDrawingItem, TrackItem};
+use kicad_pcb::padstack::{PadShape, ALL_LAYERS};
+use kicad_pcb::PcbLayerId;
+use kicad_eda::eda_shape::ShapeT;
+
+use crate::connect::ratsnest;
+use crate::load::{iu_mm, pad_pos};
+
+#[derive(Default)]
+pub struct RenderOpts {
+    /// Copper layers to draw (by name, e.g. "F.Cu"); empty = F.Cu + B.Cu.
+    pub layers: Vec<String>,
+    pub ratsnest: bool,
+    pub grid: bool,
+    pub refs: bool,
+    pub net: Option<i32>,
+    pub connection: Option<((usize, usize), (usize, usize))>,
+    /// Crop window (x0,y0,x1,y1) in mm.
+    pub area: Option<(f64, f64, f64, f64)>,
+}
+
+fn layer_color(layer: PcbLayerId) -> &'static str {
+    match layer {
+        PcbLayerId::FCu => "#c0392b",
+        PcbLayerId::BCu => "#2c6fb3",
+        _ => "#27ae60",
+    }
+}
+
+fn layer_from_name(name: &str) -> Option<PcbLayerId> {
+    match name {
+        "F.Cu" => Some(PcbLayerId::FCu),
+        "B.Cu" => Some(PcbLayerId::BCu),
+        _ => None,
+    }
+}
+
+struct Bbox {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+}
+impl Bbox {
+    fn new() -> Self {
+        Bbox { x0: f64::INFINITY, y0: f64::INFINITY, x1: f64::NEG_INFINITY, y1: f64::NEG_INFINITY }
+    }
+    fn add(&mut self, x: f64, y: f64) {
+        self.x0 = self.x0.min(x);
+        self.y0 = self.y0.min(y);
+        self.x1 = self.x1.max(x);
+        self.y1 = self.y1.max(y);
+    }
+    fn valid(&self) -> bool {
+        self.x1 >= self.x0 && self.y1 >= self.y0
+    }
+}
+
+fn pad_size_mm(board: &Board, f: usize, p: usize) -> (PadShape, f64, f64) {
+    let props = board.footprints[f].pads[p].padstack.copper_layer(ALL_LAYERS);
+    (props.shape.shape, iu_mm(props.shape.size.x), iu_mm(props.shape.size.y))
+}
+
+fn board_bbox(board: &Board) -> Bbox {
+    let mut b = Bbox::new();
+    for (f, fp) in board.footprints.iter().enumerate() {
+        for (p, _) in fp.pads.iter().enumerate() {
+            let pos = pad_pos(board, f, p);
+            let (_, w, h) = pad_size_mm(board, f, p);
+            let (x, y) = (iu_mm(pos.x), iu_mm(pos.y));
+            b.add(x - w, y - h);
+            b.add(x + w, y + h);
+        }
+    }
+    for t in &board.tracks {
+        if let TrackItem::Track(tr) = t {
+            b.add(iu_mm(tr.start.x), iu_mm(tr.start.y));
+            b.add(iu_mm(tr.end.x), iu_mm(tr.end.y));
+        }
+    }
+    if !b.valid() {
+        b.add(0.0, 0.0);
+        b.add(10.0, 10.0);
+    }
+    b
+}
+
+pub fn render_svg(board: &Board, opts: &RenderOpts) -> String {
+    let want_layer = |l: PcbLayerId| {
+        if opts.layers.is_empty() {
+            matches!(l, PcbLayerId::FCu | PcbLayerId::BCu)
+        } else {
+            opts.layers.iter().any(|n| layer_from_name(n) == Some(l))
+        }
+    };
+
+    // viewBox: crop window, or the board bbox + a margin.
+    let (vx, vy, vw, vh) = match opts.area {
+        Some((x0, y0, x1, y1)) => (x0, y0, (x1 - x0).abs().max(1.0), (y1 - y0).abs().max(1.0)),
+        None => {
+            let b = board_bbox(board);
+            let m = 2.0;
+            (b.x0 - m, b.y0 - m, (b.x1 - b.x0) + 2.0 * m, (b.y1 - b.y0) + 2.0 * m)
+        }
+    };
+
+    // Size in px so a rasteriser produces a legible image: ~targeted longest
+    // side, clamped to a sane px/mm range.
+    let pxmm = (2600.0 / vw.max(vh)).clamp(8.0, 60.0);
+    let (pw, ph) = (vw * pxmm, vh * pxmm);
+
+    let mut s = String::new();
+    let _ = write!(
+        s,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{pw:.0}" height="{ph:.0}" viewBox="{vx:.3} {vy:.3} {vw:.3} {vh:.3}" font-family="monospace">"##
+    );
+    let _ = write!(
+        s,
+        r##"<rect x="{vx:.3}" y="{vy:.3}" width="{vw:.3}" height="{vh:.3}" fill="#fbfbf8"/>"##
+    );
+
+    if opts.grid {
+        draw_grid(&mut s, vx, vy, vw, vh);
+    }
+
+    // --- board outline (Edge.Cuts) ---
+    for d in &board.drawings {
+        if let BoardDrawingItem::Shape(sh) = d {
+            if sh.item.layer == PcbLayerId::EdgeCuts {
+                draw_outline(&mut s, sh);
+            }
+        }
+    }
+
+    let hl_net = opts.net;
+    let hl_conn = opts.connection;
+
+    // --- tracks ---
+    for t in &board.tracks {
+        match t {
+            TrackItem::Track(tr) => {
+                if !want_layer(tr.item.layer) {
+                    continue;
+                }
+                let hot = hl_net == Some(tr.connected.net_code);
+                let col = if hot { "#e67e22" } else { layer_color(tr.item.layer) };
+                let w = iu_mm(tr.width).max(0.05);
+                let _ = write!(
+                    s,
+                    r##"<line x1="{:.3}" y1="{:.3}" x2="{:.3}" y2="{:.3}" stroke="{col}" stroke-width="{w:.3}" stroke-linecap="round" opacity="0.85"/>"##,
+                    iu_mm(tr.start.x), iu_mm(tr.start.y), iu_mm(tr.end.x), iu_mm(tr.end.y)
+                );
+            }
+            TrackItem::Via(v) => {
+                let r = iu_mm(v.track.width).max(0.2) / 2.0;
+                let (x, y) = (iu_mm(v.track.start.x), iu_mm(v.track.start.y));
+                let _ = write!(
+                    s,
+                    r##"<circle cx="{x:.3}" cy="{y:.3}" r="{r:.3}" fill="#7f8c8d" stroke="#333" stroke-width="0.04"/>"##
+                );
+            }
+            _ => {}
+        }
+    }
+
+    // --- pads ---
+    for (f, fp) in board.footprints.iter().enumerate() {
+        for (p, pad) in fp.pads.iter().enumerate() {
+            let layers = pad.padstack.layer_set.cu_stack();
+            let front = layers.first().copied().unwrap_or(PcbLayerId::FCu);
+            if !pad.padstack.layer_set.cu_stack().iter().any(|l| want_layer(*l)) {
+                continue;
+            }
+            let pos = pad_pos(board, f, p);
+            let (x, y) = (iu_mm(pos.x), iu_mm(pos.y));
+            let (shape, w, h) = pad_size_mm(board, f, p);
+            let hot = hl_net == Some(pad.connected.net_code)
+                || hl_conn
+                    .map(|(a, b)| (f, p) == a || (f, p) == b)
+                    .unwrap_or(false);
+            let col = if hot { "#e67e22" } else { layer_color(front) };
+            match shape {
+                PadShape::Circle => {
+                    let _ = write!(
+                        s,
+                        r##"<circle cx="{x:.3}" cy="{y:.3}" r="{:.3}" fill="{col}" opacity="0.9"/>"##,
+                        (w / 2.0).max(0.1)
+                    );
+                }
+                _ => {
+                    let _ = write!(
+                        s,
+                        r##"<rect x="{:.3}" y="{:.3}" width="{:.3}" height="{:.3}" rx="0.1" fill="{col}" opacity="0.9"/>"##,
+                        x - w / 2.0, y - h / 2.0, w.max(0.1), h.max(0.1)
+                    );
+                }
+            }
+            if opts.refs && p == 0 {
+                let _ = write!(
+                    s,
+                    r##"<text x="{:.3}" y="{:.3}" font-size="0.9" fill="#222" text-anchor="middle">{}</text>"##,
+                    x, y - h / 2.0 - 0.3, esc(fp.reference())
+                );
+            }
+        }
+    }
+
+    // --- ratsnest overlay ---
+    if opts.ratsnest {
+        for e in ratsnest(board) {
+            let hot = hl_net == Some(e.net);
+            let col = if hot { "#d35400" } else { "#9aa0a6" };
+            let w = if hot { 0.12 } else { 0.07 };
+            let _ = write!(
+                s,
+                r##"<line x1="{:.3}" y1="{:.3}" x2="{:.3}" y2="{:.3}" stroke="{col}" stroke-width="{w}" stroke-dasharray="0.5,0.4"/>"##,
+                e.a.x_mm, e.a.y_mm, e.b.x_mm, e.b.y_mm
+            );
+        }
+    }
+
+    s.push_str("</svg>");
+    s
+}
+
+fn draw_grid(s: &mut String, vx: f64, vy: f64, vw: f64, vh: f64) {
+    // Pick a round grid-line step giving ~8-20 lines across the wider axis.
+    let span = vw.max(vh);
+    let step = [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0]
+        .into_iter()
+        .find(|&st| span / st <= 20.0)
+        .unwrap_or(100.0);
+
+    // Font size in mm (matches the existing formula).
+    let fs = (step * 0.18_f64).clamp(0.8, 3.0);
+
+    // Estimate the width of one label in mm.
+    // A typical coordinate label is 3-4 chars; at this font-size a digit is
+    // ~0.6*fs mm wide.  We want label spacing >= label_width * margin so that
+    // adjacent labels never touch. Using 4 chars * 0.6*fs * 1.8 safety margin.
+    let min_label_spacing = 4.0 * 0.6 * fs * 1.8;
+
+    // label_step must be a multiple of `step` so labels land on round values.
+    let label_step = {
+        let mult = (min_label_spacing / step).ceil() as u32;
+        let mult = mult.max(1);
+        // Round up to a "nice" multiplier: 1,2,5,10,20,50,…
+        let nice: u32 = [1, 2, 5, 10, 20, 50, 100]
+            .into_iter()
+            .find(|&n| n >= mult)
+            .unwrap_or(100);
+        step * (nice as f64)
+    };
+
+    let start_x = (vx / step).floor() * step;
+    let start_y = (vy / step).floor() * step;
+
+    // X-axis: draw a grid LINE at every `step`, but a LABEL only at multiples
+    // of `label_step` (snapped from 0, so labels land on round numbers).
+    let mut x = start_x;
+    while x <= vx + vw + step * 0.5 {
+        let _ = write!(
+            s,
+            r##"<line x1="{x:.3}" y1="{vy:.3}" x2="{x:.3}" y2="{:.3}" stroke="#e6e6e0" stroke-width="0.04"/>"##,
+            vy + vh
+        );
+        // Emit a label only when x is (approximately) a multiple of label_step.
+        let rem = (x / label_step).round() * label_step;
+        if (rem - x).abs() < step * 0.01 {
+            let _ = write!(
+                s,
+                r##"<text x="{:.3}" y="{:.3}" font-size="{fs:.2}" fill="#b0b0a8">{:.0}</text>"##,
+                x + 0.2, vy + 1.2, x
+            );
+        }
+        x += step;
+    }
+
+    // Y-axis: same split — dense lines, thinned labels.
+    let mut y = start_y;
+    while y <= vy + vh + step * 0.5 {
+        let _ = write!(
+            s,
+            r##"<line x1="{vx:.3}" y1="{y:.3}" x2="{:.3}" y2="{y:.3}" stroke="#e6e6e0" stroke-width="0.04"/>"##,
+            vx + vw
+        );
+        let rem = (y / label_step).round() * label_step;
+        if (rem - y).abs() < step * 0.01 {
+            let _ = write!(
+                s,
+                r##"<text x="{:.3}" y="{:.3}" font-size="{fs:.2}" fill="#b0b0a8">{:.0}</text>"##,
+                vx + 0.2, y - 0.2, y
+            );
+        }
+        y += step;
+    }
+}
+
+fn draw_outline(s: &mut String, sh: &kicad_pcb::pcb_shape::PcbShape) {
+    let st = sh.shape.start;
+    let en = sh.shape.end;
+    match sh.shape.shape {
+        ShapeT::Segment => {
+            let _ = write!(
+                s,
+                r##"<line x1="{:.3}" y1="{:.3}" x2="{:.3}" y2="{:.3}" stroke="#444" stroke-width="0.15"/>"##,
+                iu_mm(st.x), iu_mm(st.y), iu_mm(en.x), iu_mm(en.y)
+            );
+        }
+        ShapeT::Circle => {
+            let c = sh.shape.get_center();
+            let _ = write!(
+                s,
+                r##"<circle cx="{:.3}" cy="{:.3}" r="{:.3}" fill="none" stroke="#444" stroke-width="0.15"/>"##,
+                iu_mm(c.x), iu_mm(c.y), iu_mm(sh.shape.get_radius())
+            );
+        }
+        ShapeT::Rectangle => {
+            let _ = write!(
+                s,
+                r##"<rect x="{:.3}" y="{:.3}" width="{:.3}" height="{:.3}" fill="none" stroke="#444" stroke-width="0.15"/>"##,
+                iu_mm(st.x.min(en.x)), iu_mm(st.y.min(en.y)),
+                iu_mm((en.x - st.x).abs()), iu_mm((en.y - st.y).abs())
+            );
+        }
+        _ => {
+            // arc / poly / bezier — approximate by the chord for the MVP
+            let _ = write!(
+                s,
+                r##"<line x1="{:.3}" y1="{:.3}" x2="{:.3}" y2="{:.3}" stroke="#444" stroke-width="0.15"/>"##,
+                iu_mm(st.x), iu_mm(st.y), iu_mm(en.x), iu_mm(en.y)
+            );
+        }
+    }
+}
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}

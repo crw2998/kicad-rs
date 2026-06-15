@@ -1,0 +1,264 @@
+//! `pcbr` — a PCB routing harness for an LLM agent (Phase 1: a board renderer
+//! with routing overlays + a metric surface). Hand-rolled arg dispatch; every
+//! query speaks both a short human line and `--json`.
+//!
+//!   pcbr render   --board B --out FILE [--layers ..] [--ratsnest] [--grid]
+//!                 [--refs] [--net N] [--connection R1.1-C2.2] [--area x0,y0,x1,y1]
+//!   pcbr status   --board B [--json]
+//!   pcbr ratsnest --board B [--net N] [--json]
+//!   pcbr locate   --board B (--ref R.1 | --at x,y)
+//!   pcbr drc      --board B [--json]
+
+// The helper surface (connect::connected, load::xy_mm, load::pad_ref,
+// PadEnd.f/.p, etc.) intentionally exceeds current use; later harness phases
+// (route, inspect, …) will consume it.
+#![allow(dead_code)]
+
+mod connect;
+mod load;
+mod metrics;
+mod render;
+
+use std::process::Command;
+
+use load::{die, find_pad, load, split_ref_pin};
+use render::{render_svg, RenderOpts};
+
+const USAGE: &str = "\
+pcbr — PCB routing harness (render + metrics)
+
+usage:
+  pcbr render   --board B --out FILE [--layers F.Cu,B.Cu] [--ratsnest] [--grid]
+                [--refs] [--net NAME|CODE] [--connection R1.1-C2.2]
+                [--area x0,y0,x1,y1]
+  pcbr status   --board B [--json]
+  pcbr ratsnest --board B [--net NAME|CODE] [--json]
+  pcbr locate   --board B (--ref R.1 | --at x,y)
+  pcbr drc      --board B [--json]";
+
+/// A tiny flag bag: `--key value` and bare `--flag` toggles.
+struct Args {
+    map: std::collections::HashMap<String, String>,
+    flags: std::collections::HashSet<String>,
+}
+
+impl Args {
+    /// Parse the argv tail. Known value-taking keys consume the next token;
+    /// everything else `--x` is a boolean flag.
+    fn parse(argv: &[String], value_keys: &[&str]) -> Args {
+        let mut map = std::collections::HashMap::new();
+        let mut flags = std::collections::HashSet::new();
+        let mut i = 0;
+        while i < argv.len() {
+            let a = &argv[i];
+            if let Some(key) = a.strip_prefix("--") {
+                if value_keys.contains(&key) {
+                    let v = argv
+                        .get(i + 1)
+                        .unwrap_or_else(|| die(&format!("--{key} needs a value")));
+                    map.insert(key.to_string(), v.clone());
+                    i += 2;
+                } else {
+                    flags.insert(key.to_string());
+                    i += 1;
+                }
+            } else {
+                die(&format!("unexpected argument: {a}"));
+            }
+        }
+        Args { map, flags }
+    }
+
+    fn get(&self, key: &str) -> Option<&str> {
+        self.map.get(key).map(|s| s.as_str())
+    }
+
+    fn req(&self, key: &str) -> &str {
+        self.get(key)
+            .unwrap_or_else(|| die(&format!("missing required --{key}")))
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.flags.contains(key)
+    }
+}
+
+fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let Some(cmd) = argv.first() else {
+        eprintln!("{USAGE}");
+        std::process::exit(2);
+    };
+    let rest = &argv[1..];
+    match cmd.as_str() {
+        "render" => cmd_render(rest),
+        "status" => cmd_status(rest),
+        "ratsnest" => cmd_ratsnest(rest),
+        "locate" => cmd_locate(rest),
+        "drc" => cmd_drc(rest),
+        "-h" | "--help" | "help" => println!("{USAGE}"),
+        other => {
+            eprintln!("pcbr: unknown command '{other}'\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Resolve `--net NAME|CODE` to a net code: numeric is taken as the code, a
+/// name is looked up in `board.net_info`.
+fn resolve_net(board: &kicad_pcb::board::Board, spec: &str) -> i32 {
+    if let Ok(code) = spec.parse::<i32>() {
+        return code;
+    }
+    board
+        .net_info
+        .iter()
+        .find(|n| n.net_name == spec)
+        .map(|n| n.net_code)
+        .unwrap_or_else(|| die(&format!("no net named '{spec}'")))
+}
+
+/// Parse `x0,y0,x1,y1` (mm).
+fn parse_area(s: &str) -> (f64, f64, f64, f64) {
+    let parts: Vec<f64> = s
+        .split(',')
+        .map(|p| {
+            p.trim()
+                .parse::<f64>()
+                .unwrap_or_else(|_| die(&format!("bad --area number: {p}")))
+        })
+        .collect();
+    if parts.len() != 4 {
+        die("--area needs x0,y0,x1,y1");
+    }
+    (parts[0], parts[1], parts[2], parts[3])
+}
+
+fn cmd_render(rest: &[String]) {
+    let args = Args::parse(
+        rest,
+        &["board", "out", "layers", "net", "connection", "area"],
+    );
+    let board = load(args.req("board"));
+    let out = args.req("out");
+
+    let mut opts = RenderOpts {
+        ratsnest: args.has("ratsnest"),
+        grid: args.has("grid"),
+        refs: args.has("refs"),
+        ..Default::default()
+    };
+    if let Some(l) = args.get("layers") {
+        opts.layers = l.split(',').map(|s| s.trim().to_string()).collect();
+    }
+    if let Some(n) = args.get("net") {
+        opts.net = Some(resolve_net(&board, n));
+    }
+    if let Some(c) = args.get("connection") {
+        opts.connection = Some(resolve_connection(&board, c));
+    }
+    if let Some(a) = args.get("area") {
+        opts.area = Some(parse_area(a));
+    }
+
+    let svg = render_svg(&board, &opts);
+    write_render(&svg, out);
+}
+
+/// `--connection R1.1-C2.2` → `((f,p),(f,p))` via `load::find_pad`.
+fn resolve_connection(
+    board: &kicad_pcb::board::Board,
+    spec: &str,
+) -> ((usize, usize), (usize, usize)) {
+    let (a, b) = spec
+        .split_once('-')
+        .unwrap_or_else(|| die("--connection wants R1.1-C2.2"));
+    let pad = |rp: &str| {
+        let (refdes, pin) =
+            split_ref_pin(rp).unwrap_or_else(|| die(&format!("bad ref.pin: {rp}")));
+        find_pad(board, refdes, pin).unwrap_or_else(|| die(&format!("no pad {rp}")))
+    };
+    (pad(a), pad(b))
+}
+
+/// Write the rendered SVG: directly for `.svg`, or via `cairosvg` for `.png`
+/// (writing a sibling `.svg` first — the SVG carries width/height so the
+/// rasteriser sizes the image).
+fn write_render(svg: &str, out: &str) {
+    if out.ends_with(".svg") {
+        std::fs::write(out, svg).unwrap_or_else(|e| die(&format!("write {out}: {e}")));
+        println!("wrote {out}");
+        return;
+    }
+    if out.ends_with(".png") {
+        let svg_path = format!("{}.svg", out.trim_end_matches(".png"));
+        std::fs::write(&svg_path, svg)
+            .unwrap_or_else(|e| die(&format!("write {svg_path}: {e}")));
+        rasterise(&svg_path, out);
+        println!("wrote {out} (via {svg_path})");
+        return;
+    }
+    die("--out must end in .svg or .png");
+}
+
+/// Rasterise `svg`→`png` with cairosvg. The spec calls `cairosvg` directly;
+/// in this environment it ships only as a Python module, so we try the
+/// executable and fall back to `python3 -m cairosvg`.
+fn rasterise(svg: &str, png: &str) {
+    let direct = Command::new("cairosvg").arg(svg).arg("-o").arg(png).status();
+    match direct {
+        Ok(s) if s.success() => return,
+        _ => {}
+    }
+    let fallback = Command::new("python3")
+        .arg("-m")
+        .arg("cairosvg")
+        .arg(svg)
+        .arg("-o")
+        .arg(png)
+        .status();
+    match fallback {
+        Ok(s) if s.success() => {}
+        Ok(s) => die(&format!("cairosvg exited with {s}")),
+        Err(e) => die(&format!("cairosvg not runnable: {e}")),
+    }
+}
+
+fn cmd_status(rest: &[String]) {
+    let args = Args::parse(rest, &["board"]);
+    let board = load(args.req("board"));
+    metrics::status(&board, args.has("json"));
+}
+
+fn cmd_ratsnest(rest: &[String]) {
+    let args = Args::parse(rest, &["board", "net"]);
+    let board = load(args.req("board"));
+    let net = args.get("net").map(|n| resolve_net(&board, n));
+    metrics::ratsnest_json(&board, net, args.has("json"));
+}
+
+fn cmd_locate(rest: &[String]) {
+    let args = Args::parse(rest, &["board", "ref", "at"]);
+    let board = load(args.req("board"));
+    let as_json = args.has("json");
+    if let Some(rp) = args.get("ref") {
+        let (refdes, pin) =
+            split_ref_pin(rp).unwrap_or_else(|| die(&format!("bad --ref ref.pin: {rp}")));
+        metrics::locate_ref(&board, refdes, pin, as_json);
+    } else if let Some(at) = args.get("at") {
+        let (x, y) = at
+            .split_once(',')
+            .unwrap_or_else(|| die("--at wants x,y"));
+        let x = x.trim().parse::<f64>().unwrap_or_else(|_| die("bad --at x"));
+        let y = y.trim().parse::<f64>().unwrap_or_else(|_| die("bad --at y"));
+        metrics::locate_at(&board, x, y, as_json);
+    } else {
+        die("locate needs --ref R.1 or --at x,y");
+    }
+}
+
+fn cmd_drc(rest: &[String]) {
+    let args = Args::parse(rest, &["board"]);
+    let board = load(args.req("board"));
+    metrics::drc(&board, args.has("json"));
+}
