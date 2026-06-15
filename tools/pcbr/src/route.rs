@@ -114,7 +114,7 @@ fn pad_id_anchor(
 }
 
 /// mm → PCB internal units (nm).
-fn mm_to_iu(mm: f64) -> i32 {
+pub(crate) fn mm_to_iu(mm: f64) -> i32 {
     PCB_IU_SCALE.mm_to_iu(mm)
 }
 
@@ -246,15 +246,17 @@ pub(crate) fn write_board(board: &Board, path: &str) {
 // route
 // ---------------------------------------------------------------------------
 
-/// Outcome of a routing attempt, JSON-serialized for the agent.
-struct RouteResult {
-    completed: bool,
-    length_mm: f64,
-    segments: usize,
-    vias: usize,
+/// Outcome of a routing attempt, JSON-serialized for the agent. Fields are
+/// `pub(crate)` so sibling modules (e.g. `autoroute`) can read the per-route
+/// counts off the `route_one` result.
+pub(crate) struct RouteResult {
+    pub(crate) completed: bool,
+    pub(crate) length_mm: f64,
+    pub(crate) segments: usize,
+    pub(crate) vias: usize,
     /// Count of synced (baseline) world items the router shoved aside, i.e.
     /// baseline items no longer present at the post-route world root.
-    shoved: usize,
+    pub(crate) shoved: usize,
 }
 
 impl RouteResult {
@@ -588,6 +590,57 @@ fn pad_outer_layer(board: &Board, p: (&str, &str), wanted: &str) -> Option<&'sta
     }
 }
 
+/// Route ONE connection on an in-memory board (no I/O). Resolves each pad's
+/// outer layer (preferring `layer_name`), dispatches same-layer vs cross-layer
+/// (via), and returns the result plus a human report-layer string
+/// ("F.Cu" or "F.Cu->B.Cu"). On success `board` carries the committed copper.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn route_one(
+    board: &mut Board,
+    from: (&str, &str),
+    to: (&str, &str),
+    layer_name: &str,
+    width_iu: i32,
+    waypoints_mm: &[(f64, f64)],
+    via_at_mm: Option<(f64, f64)>,
+) -> (RouteResult, String) {
+    // Resolve each pad to the outer copper layer we'll route it on. `layer_name`
+    // is the preferred side; a pad that doesn't expose it falls back to the
+    // side it IS on (which is what triggers a cross-layer route + via).
+    let from_layer = pad_outer_layer(board, from, layer_name).unwrap_or_else(|| {
+        die(&format!(
+            "pad {}.{} is on no outer copper layer (F.Cu/B.Cu); cannot route it",
+            from.0, from.1
+        ))
+    });
+    let to_layer = pad_outer_layer(board, to, layer_name).unwrap_or_else(|| {
+        die(&format!(
+            "pad {}.{} is on no outer copper layer (F.Cu/B.Cu); cannot route it",
+            to.0, to.1
+        ))
+    });
+
+    let cross_layer = from_layer != to_layer;
+    let result = if cross_layer {
+        // Cross-layer: route both sides and drop a through via to bridge them.
+        run_route_cross_layer(
+            board, from, to, from_layer, to_layer, width_iu, via_at_mm, waypoints_mm,
+        )
+    } else {
+        // Same-layer: the original single-layer path, unchanged. (`from_layer`
+        // == `to_layer`; both pads expose it.)
+        run_route(board, from, to, from_layer, width_iu, waypoints_mm)
+    };
+
+    let report_layer = if cross_layer {
+        format!("{from_layer}->{to_layer}")
+    } else {
+        from_layer.to_string()
+    };
+
+    (result, report_layer)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn route(
     board_path: &str,
@@ -612,39 +665,8 @@ pub fn route(
 
     let mut board = load(board_path);
 
-    // Resolve each pad to the outer copper layer we'll route it on. `--layer`
-    // is the preferred side; a pad that doesn't expose it falls back to the
-    // side it IS on (which is what triggers a cross-layer route + via).
-    let from_layer = pad_outer_layer(&board, from, layer_name).unwrap_or_else(|| {
-        die(&format!(
-            "pad {}.{} is on no outer copper layer (F.Cu/B.Cu); cannot route it",
-            from.0, from.1
-        ))
-    });
-    let to_layer = pad_outer_layer(&board, to, layer_name).unwrap_or_else(|| {
-        die(&format!(
-            "pad {}.{} is on no outer copper layer (F.Cu/B.Cu); cannot route it",
-            to.0, to.1
-        ))
-    });
-
-    let cross_layer = from_layer != to_layer;
-    let result = if cross_layer {
-        // Cross-layer: route both sides and drop a through via to bridge them.
-        run_route_cross_layer(
-            &mut board, from, to, from_layer, to_layer, width_iu, via_at_mm, &wps,
-        )
-    } else {
-        // Same-layer: the original single-layer path, unchanged. (`from_layer`
-        // == `to_layer`; both pads expose it.)
-        run_route(&mut board, from, to, from_layer, width_iu, &wps)
-    };
-
-    let report_layer = if cross_layer {
-        format!("{from_layer}->{to_layer}")
-    } else {
-        from_layer.to_string()
-    };
+    let (result, report_layer) =
+        route_one(&mut board, from, to, layer_name, width_iu, &wps, via_at_mm);
 
     if !result.completed {
         // Do not write anything; report and exit non-zero.

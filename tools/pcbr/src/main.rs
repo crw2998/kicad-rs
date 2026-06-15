@@ -27,6 +27,7 @@
 // (route, inspect, …) will consume it.
 #![allow(dead_code)]
 
+mod autoroute;
 mod connect;
 mod fab;
 mod fill;
@@ -84,6 +85,21 @@ usage:
                   routes the source side, drops a via, routes the target side.
                   --via-at x,y (mm) pins the via; default is a short hop off
                   the target pad.
+  pcbr autoroute --board B [--max-len MM] [--nets N1,N2] [--layer F.Cu]
+                [--width W_mm] [--out FILE] [--json]
+                  Greedily route the board's still-needed connections with no
+                  agent in the loop: take the ratsnest, keep the ones passing
+                  --nets (comma-separated net NAMES) and --max-len (mm), route
+                  the SHORTEST first (each committed track seeds an obstacle for
+                  the rest), and skip any that PNS won't close (a miss writes no
+                  copper). Reports {attempted,completed,failed,length_mm_total,
+                  vias_total,results}. Snapshots before an in-place write.
+  pcbr route-net --board B --net NAME [--order mst] [--width W_mm] [--out FILE]
+                [--json]
+                  Greedily route just one net (the same loop pre-filtered to
+                  --net, shortest-first). --order mst (route the ratsnest's MST
+                  edges) is the default and only order. Same report shape as
+                  autoroute. Snapshots before an in-place write.
   pcbr rip      --board B (--net NAME|CODE | --connection R.1-C.2) [--out FILE]
                 [--json]
                   Remove all tracks on a net. --connection rips the WHOLE net
@@ -191,6 +207,8 @@ fn main() {
         "locate" => cmd_locate(rest),
         "drc" => cmd_drc(rest),
         "route" => cmd_route(rest),
+        "autoroute" => cmd_autoroute(rest),
+        "route-net" => cmd_route_net(rest),
         "rip" => cmd_rip(rest),
         "undo" => cmd_undo(rest),
         "fill" => cmd_fill(rest),
@@ -413,6 +431,40 @@ fn cmd_route(rest: &[String]) {
         args.get("waypoints"),
         args.get("via-at"),
         args.has("dry-run"),
+        args.get("out"),
+        args.has("json"),
+    );
+}
+
+fn cmd_autoroute(rest: &[String]) {
+    let args = Args::parse(rest, &["board", "max-len", "nets", "layer", "width", "out"]);
+    let max_len = args
+        .get("max-len")
+        .map(|m| m.parse::<f64>().unwrap_or_else(|_| die("bad --max-len number")));
+    let width = args
+        .get("width")
+        .map(|w| w.parse::<f64>().unwrap_or_else(|_| die("bad --width number")));
+    autoroute::autoroute(
+        args.req("board"),
+        max_len,
+        args.get("nets"),
+        args.get("layer"),
+        width,
+        args.get("out"),
+        args.has("json"),
+    );
+}
+
+fn cmd_route_net(rest: &[String]) {
+    let args = Args::parse(rest, &["board", "net", "order", "width", "out"]);
+    let width = args
+        .get("width")
+        .map(|w| w.parse::<f64>().unwrap_or_else(|_| die("bad --width number")));
+    autoroute::route_net(
+        args.req("board"),
+        args.req("net"),
+        args.get("order").unwrap_or("mst"),
+        width,
         args.get("out"),
         args.has("json"),
     );
