@@ -201,8 +201,10 @@ pub fn locate_at(board: &Board, x: f64, y: f64, as_json: bool) {
     }
 }
 
-/// Shared DRC invocation — returns the resolved (marker) violations.
-fn run_drc(board: &Board) -> Vec<kicad_drc::ResolvedViolation> {
+/// Shared DRC invocation — returns the resolved (marker) violations. `conflicts`
+/// reuses this so an inter-net copper collision is judged by the exact same DRC
+/// the `drc`/`status` commands report.
+pub(crate) fn run_drc(board: &Board) -> Vec<kicad_drc::ResolvedViolation> {
     use kicad_drc::drc_rule::Severity;
     use kicad_drc::run_all::{run_all_drc, DrcRunOptions, DrcUnits};
     let mask = Severity::Error as u32 | Severity::Warning as u32 | Severity::Exclusion as u32;

@@ -123,11 +123,21 @@ pub(crate) fn mm_to_iu(mm: f64) -> i32 {
 // Track helpers (for length/segment/via accounting and net-based ripping).
 // ---------------------------------------------------------------------------
 
-fn track_net(t: &TrackItem) -> i32 {
+pub(crate) fn track_net(t: &TrackItem) -> i32 {
     match t {
         TrackItem::Track(x) => x.connected.net_code,
         TrackItem::Arc(x) => x.track.connected.net_code,
         TrackItem::Via(x) => x.track.connected.net_code,
+    }
+}
+
+/// Set a track item's net code (the setter mirroring `track_net`). `merge` uses
+/// it to re-key a cloned add-track onto the base board's code for its net NAME.
+pub(crate) fn set_track_net(t: &mut TrackItem, code: i32) {
+    match t {
+        TrackItem::Track(x) => x.connected.net_code = code,
+        TrackItem::Arc(x) => x.track.connected.net_code = code,
+        TrackItem::Via(x) => x.track.connected.net_code = code,
     }
 }
 

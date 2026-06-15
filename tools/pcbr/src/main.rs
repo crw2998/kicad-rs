@@ -21,6 +21,10 @@
 //!   pcbr gerbers  --board B --out DIR [--drill] [--json]
 //!   pcbr render-gerber --dir DIR --out FILE.png [--json]
 //!   pcbr score    --board B [--json]
+//!   pcbr partition --board B [--grid NxM] [--by-cluster] [--spine-nets ..]
+//!                 [--out plan.json] [--json]
+//!   pcbr merge    --base B --add A [--nets ..] [--out FILE] [--json]
+//!   pcbr conflicts --board B [--json]
 
 // The helper surface (connect::connected, load::xy_mm, load::pad_ref,
 // PadEnd.f/.p, etc.) intentionally exceeds current use; later harness phases
@@ -28,14 +32,17 @@
 #![allow(dead_code)]
 
 mod autoroute;
+mod conflicts;
 mod connect;
 mod fab;
 mod fill;
 mod init;
 mod load;
+mod merge;
 mod metrics;
 mod netcheck;
 mod netlist;
+mod partition;
 mod place;
 mod render;
 mod route;
@@ -148,7 +155,33 @@ usage:
                   Placement quality: footprint bbox overlaps (a courtyard
                   stand-in), off-board parts, total ratsnest length (a
                   routability proxy), and ratsnest crossings (a congestion
-                  proxy).";
+                  proxy).
+  pcbr partition --board B [--grid NxM] [--by-cluster] [--spine-nets G,V]
+                [--out plan.json] [--json]
+                  Suggest a spatial clustering of the ratsnest for parallel
+                  routing (read-only). Tiles the board bbox into NxM and assigns
+                  each connection to the tile its MIDPOINT falls in; a connection
+                  whose endpoints straddle two tiles is inter_cluster (deferred).
+                  --by-cluster (the default if no --grid) auto-picks NxM from the
+                  connection count + bbox aspect. --spine-nets excludes high
+                  fanout nets from clustering; the top nets by pad count are
+                  always reported as suggested_spine. Emits {spine,
+                  suggested_spine, clusters:[{id,region,connections}],
+                  inter_cluster}; --out writes it, --json prints it.
+  pcbr merge    --base B --add A [--nets N1,N2] [--out FILE] [--json]
+                  Fold a routed cluster copy (--add) into --base, keyed by net
+                  NAME (codes are renumbered on save, so name is the only stable
+                  key). For each net: removes the base's existing copper on it,
+                  then copies the add's tracks over, remapping each to the base's
+                  code for that name. Default merges every net the add routed;
+                  --nets restricts it. A net absent from base is skipped. Reports
+                  {applied,removed,skipped,nets,new_conflicts}. Snapshots before
+                  an in-place write.
+  pcbr conflicts --board B [--json]
+                  Count inter-net copper collisions via DRC (clearance /
+                  shorting / solder-mask bridge between DIFFERENT nets) — the
+                  fan-out merge gate. Reports {count, items:[{type,severity,
+                  message}]}; ignores silk/edge/courtyard/unconnected noise.";
 
 /// A tiny flag bag: `--key value` and bare `--flag` toggles.
 struct Args {
@@ -225,6 +258,9 @@ fn main() {
         "place" => cmd_place(rest),
         "autoplace" => cmd_autoplace(rest),
         "place-check" => cmd_place_check(rest),
+        "partition" => cmd_partition(rest),
+        "merge" => cmd_merge(rest),
+        "conflicts" => cmd_conflicts(rest),
         "-h" | "--help" | "help" => println!("{USAGE}"),
         other => {
             eprintln!("pcbr: unknown command '{other}'\n\n{USAGE}");
@@ -611,4 +647,32 @@ fn cmd_autoplace(rest: &[String]) {
 fn cmd_place_check(rest: &[String]) {
     let args = Args::parse(rest, &["board"]);
     place::place_check(args.req("board"), args.has("json"));
+}
+
+fn cmd_partition(rest: &[String]) {
+    let args = Args::parse(rest, &["board", "grid", "spine-nets", "out"]);
+    partition::partition(
+        args.req("board"),
+        args.get("grid"),
+        args.has("by-cluster"),
+        args.get("spine-nets"),
+        args.get("out"),
+        args.has("json"),
+    );
+}
+
+fn cmd_merge(rest: &[String]) {
+    let args = Args::parse(rest, &["base", "add", "nets", "out"]);
+    merge::merge(
+        args.req("base"),
+        args.req("add"),
+        args.get("nets"),
+        args.get("out"),
+        args.has("json"),
+    );
+}
+
+fn cmd_conflicts(rest: &[String]) {
+    let args = Args::parse(rest, &["board"]);
+    conflicts::conflicts(args.req("board"), args.has("json"));
 }

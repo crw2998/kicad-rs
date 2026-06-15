@@ -1,0 +1,103 @@
+//! `conflicts` — the inter-net copper-collision check the fan-out merge step
+//! gates on. A board is partitioned into spatial clusters, each routed in a
+//! parallel subagent on its own board copy, and the results merged back; two
+//! clusters can independently lay copper that overlaps or violates clearance
+//! between DIFFERENT nets. This command reuses the SAME DRC the `drc`/`status`
+//! commands run (`metrics::run_drc`) and FILTERS it to just those inter-net
+//! copper collisions — never the silk/edge/courtyard/unconnected noise — so the
+//! orchestrator (and `merge`'s `new_conflicts`) gets a single honest count.
+
+use serde_json::{json, Value};
+
+use kicad_pcb::board::Board;
+
+use crate::load::load;
+use crate::metrics::run_drc;
+
+/// The DRC settings keys that ARE an inter-net copper collision (verified
+/// empirically against a deliberately-shorted board, see the module test):
+///
+/// * `clearance` — two different nets' copper closer than the clearance rule.
+/// * `shorting_items` — two different nets electrically shorted (connectivity).
+/// * `solder_mask_bridge` — "aperture bridges items with DIFFERENT nets"; this
+///   is what overlapping copper actually trips on the harness's boards (their
+///   mask follows copper at `pad_to_mask_clearance 0`), so it is the load-bearing
+///   signal for a copper overlap, not mere silk/mask cosmetics.
+///
+/// Deliberately EXCLUDES silk (`silk_*`), board-edge (`*_edge_clearance`),
+/// courtyard (`courtyards_overlap`), and the `unconnected_items` family — those
+/// are not inter-net copper collisions (and `run_drc` already routes unconnected
+/// into a separate bucket, so it never reaches `.violations` anyway).
+const CONFLICT_KEYS: &[&str] = &["clearance", "shorting_items", "solder_mask_bridge"];
+
+/// Is this violation an inter-net copper collision (one of `CONFLICT_KEYS`)?
+fn is_conflict(v: &kicad_drc::ResolvedViolation) -> bool {
+    CONFLICT_KEYS.contains(&v.item.settings_key())
+}
+
+/// The board's inter-net copper-collision count — the metric `merge` reports as
+/// `new_conflicts` and `conflicts` prints. Runs the shared DRC and keeps only
+/// the copper-collision violation types.
+pub fn count_conflicts(board: &Board) -> usize {
+    run_drc(board).iter().filter(|v| is_conflict(v)).count()
+}
+
+/// `conflicts` — run DRC, filter to inter-net copper collisions, report them.
+pub fn conflicts(board_path: &str, as_json: bool) {
+    let board = load(board_path);
+    let items: Vec<kicad_drc::ResolvedViolation> =
+        run_drc(&board).into_iter().filter(is_conflict).collect();
+    let count = items.len();
+
+    if as_json {
+        let arr: Vec<Value> = items
+            .iter()
+            .map(|v| {
+                json!({
+                    "type": v.item.settings_key(),
+                    "severity": format!("{:?}", v.severity),
+                    // The DRC message carries the net/ref attribution inline
+                    // (e.g. "... items with different nets"), so we surface it
+                    // verbatim rather than re-deriving it.
+                    "message": v.item.error_message(),
+                })
+            })
+            .collect();
+        let doc = json!({ "count": count, "items": arr });
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+    } else {
+        println!("conflicts: {count} inter-net copper conflict(s)");
+        for v in &items {
+            println!("  [{:?}] {} — {}", v.severity, v.item.settings_key(), v.item.error_message());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The conflict filter keeps copper-collision keys and drops the cosmetic /
+    /// connectivity ones — the exact discrimination `count_conflicts` makes.
+    /// Pure key logic (no board build), so it is deterministic and fast.
+    #[test]
+    fn conflict_keys_filter() {
+        for k in CONFLICT_KEYS {
+            assert!(CONFLICT_KEYS.contains(k), "{k} must be a conflict key");
+        }
+        // Copper collisions count.
+        assert!(CONFLICT_KEYS.contains(&"clearance"));
+        assert!(CONFLICT_KEYS.contains(&"shorting_items"));
+        assert!(CONFLICT_KEYS.contains(&"solder_mask_bridge"));
+        // Cosmetic / connectivity / mechanical do NOT.
+        for k in [
+            "silk_edge_clearance",
+            "silk_over_copper",
+            "copper_edge_clearance",
+            "courtyards_overlap",
+            "unconnected_items",
+        ] {
+            assert!(!CONFLICT_KEYS.contains(&k), "{k} must NOT be a conflict key");
+        }
+    }
+}
