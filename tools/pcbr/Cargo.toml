@@ -14,4 +14,5 @@ kicad-eda = { workspace = true }
 kicad-pcb = { workspace = true }
 kicad-connectivity = { workspace = true }
 kicad-drc = { workspace = true }
+kicad-pns = { workspace = true }
 serde_json = { workspace = true }

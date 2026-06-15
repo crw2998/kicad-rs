@@ -8,6 +8,10 @@
 //!   pcbr ratsnest --board B [--net N] [--json]
 //!   pcbr locate   --board B (--ref R.1 | --at x,y)
 //!   pcbr drc      --board B [--json]
+//!   pcbr route    --board B --from R.1 --to C.2 [--layer F.Cu] [--width W]
+//!                 [--waypoints "x,y;x,y"] [--dry-run] [--out FILE] [--json]
+//!   pcbr rip      --board B (--net N | --connection R.1-C.2) [--out FILE] [--json]
+//!   pcbr undo     --board B [--json]
 
 // The helper surface (connect::connected, load::xy_mm, load::pad_ref,
 // PadEnd.f/.p, etc.) intentionally exceeds current use; later harness phases
@@ -18,6 +22,7 @@ mod connect;
 mod load;
 mod metrics;
 mod render;
+mod route;
 
 use std::process::Command;
 
@@ -25,7 +30,7 @@ use load::{die, find_pad, load, split_ref_pin};
 use render::{render_svg, RenderOpts};
 
 const USAGE: &str = "\
-pcbr — PCB routing harness (render + metrics)
+pcbr — PCB routing harness (render + metrics + routing)
 
 usage:
   pcbr render   --board B --out FILE [--layers F.Cu,B.Cu] [--ratsnest] [--grid]
@@ -34,7 +39,19 @@ usage:
   pcbr status   --board B [--json]
   pcbr ratsnest --board B [--net NAME|CODE] [--json]
   pcbr locate   --board B (--ref R.1 | --at x,y)
-  pcbr drc      --board B [--json]";
+  pcbr drc      --board B [--json]
+  pcbr route    --board B --from R.1 --to C.2 [--layer F.Cu] [--width W_mm]
+                [--waypoints \"x,y;x,y\"] [--dry-run] [--out FILE] [--json]
+                  Route from-pad to to-pad with PNS shove. On a completing
+                  route, commits copper + writes the board (snapshots first);
+                  reports {completed,length_mm,segments,vias,shoved}. A
+                  non-completing route writes nothing and exits non-zero.
+  pcbr rip      --board B (--net NAME|CODE | --connection R.1-C.2) [--out FILE]
+                [--json]
+                  Remove all tracks on a net. --connection rips the WHOLE net
+                  the connection's pads belong to (simplest correct behaviour).
+  pcbr undo     --board B [--json]
+                  Restore the board from its latest .history snapshot.";
 
 /// A tiny flag bag: `--key value` and bare `--flag` toggles.
 struct Args {
@@ -96,6 +113,9 @@ fn main() {
         "ratsnest" => cmd_ratsnest(rest),
         "locate" => cmd_locate(rest),
         "drc" => cmd_drc(rest),
+        "route" => cmd_route(rest),
+        "rip" => cmd_rip(rest),
+        "undo" => cmd_undo(rest),
         "-h" | "--help" | "help" => println!("{USAGE}"),
         other => {
             eprintln!("pcbr: unknown command '{other}'\n\n{USAGE}");
@@ -261,4 +281,84 @@ fn cmd_drc(rest: &[String]) {
     let args = Args::parse(rest, &["board"]);
     let board = load(args.req("board"));
     metrics::drc(&board, args.has("json"));
+}
+
+fn cmd_route(rest: &[String]) {
+    let args = Args::parse(
+        rest,
+        &["board", "from", "to", "layer", "width", "waypoints", "out"],
+    );
+    let board_path = args.req("board");
+    let from = args.req("from");
+    let to = args.req("to");
+    let width = args
+        .get("width")
+        .map(|w| w.parse::<f64>().unwrap_or_else(|_| die("bad --width number")));
+    route::route(
+        board_path,
+        from,
+        to,
+        args.get("layer"),
+        width,
+        args.get("waypoints"),
+        args.has("dry-run"),
+        args.get("out"),
+        args.has("json"),
+    );
+}
+
+/// The net code a connection's pads belong to (errors if the two pads disagree
+/// or carry no net). `--connection` rips the whole net, so we take the net of
+/// the `from` pad and confirm the `to` pad matches.
+fn connection_net(board: &kicad_pcb::board::Board, spec: &str) -> (i32, String) {
+    let ((af, ap), (bf, bp)) = resolve_connection(board, spec);
+    let na = board.footprints[af].pads[ap].connected.net_code;
+    let nb = board.footprints[bf].pads[bp].connected.net_code;
+    if na <= 0 {
+        die(&format!("connection {spec}: first pad has no net"));
+    }
+    if na != nb {
+        die(&format!(
+            "connection {spec}: pads are on different nets ({na} vs {nb}); \
+             use --net to be explicit"
+        ));
+    }
+    let name = board
+        .net_info
+        .iter()
+        .find(|n| n.net_code == na)
+        .map(|n| n.net_name.clone())
+        .unwrap_or_default();
+    (na, name)
+}
+
+fn cmd_rip(rest: &[String]) {
+    let args = Args::parse(rest, &["board", "net", "connection", "out"]);
+    let board = load(args.req("board"));
+    let (net_code, net_label) = match (args.get("net"), args.get("connection")) {
+        (Some(n), None) => {
+            let code = resolve_net(&board, n);
+            let name = board
+                .net_info
+                .iter()
+                .find(|x| x.net_code == code)
+                .map(|x| x.net_name.clone())
+                .unwrap_or_else(|| n.to_string());
+            (code, name)
+        }
+        (None, Some(c)) => connection_net(&board, c),
+        _ => die("rip needs exactly one of --net or --connection"),
+    };
+    route::rip(
+        args.req("board"),
+        net_code,
+        &net_label,
+        args.get("out"),
+        args.has("json"),
+    );
+}
+
+fn cmd_undo(rest: &[String]) {
+    let args = Args::parse(rest, &["board"]);
+    route::undo(args.req("board"), args.has("json"));
 }

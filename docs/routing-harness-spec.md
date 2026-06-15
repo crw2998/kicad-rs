@@ -1,5 +1,26 @@
-# `pcbr` — a PCB routing harness for an LLM agent  (v3.1)
+# `pcbr` — a PCB routing harness for an LLM agent  (v3.2)
 
+> **v3.2 — routing wrappers built + verified.** `pcbr route` / `rip` / `undo`
+> (+ `--dry-run`, `--waypoints`, `--layer`, snapshots) drive PNS to route real
+> connections on a real board (qa `issue16182`): three same-layer routes took it
+> 13→12→11→9 unconnected, each confirmed by an *independent* connectivity rebuild
+> after write+reload, with working dry-run / rip / undo. Three findings:
+> - **Cross-layer routes silently make DEAD COPPER — now GUARDED.** PNS reports
+>   "completed" once the head reaches the target XY, but an F.Cu route to a
+>   B.Cu-only pad has no via → electrically dead → connectivity (correctly) still
+>   shows it unconnected. `route` now REFUSES when a pad lacks the chosen copper
+>   layer (fail loud, not silent dead copper). **Implication: via insertion /
+>   auto-layer-selection is the single most important next routing feature** —
+>   without it the harness can only close same-layer nets, i.e. not most real
+>   ≥2-layer boards.
+> - **`save_board_to_string` drops the `(net …)` table** (a kicad-pcb serializer
+>   limitation): net *codes* renumber on every save, so per-net-code tracking
+>   across a save is unreliable; connectivity-by-NAME is unaffected (and is what
+>   the metric surface uses). Worth a kicad-pcb fix.
+> - **`--width` is cosmetic**: committed track width is the resolver/`sizes`
+>   default (~0.155 mm), not the `--width` value (PNS captures width before
+>   `sizes()` applies). Minor.
+>
 > **v3.1 — Phase 0 is DONE and PROVEN** (committed `4b76c2a`; `crates/kicad-pns/
 > tests/test_route_commit_roundtrip.rs`). The core loop holds: route pad→pad →
 > commit → reload from disk → an *independent* connectivity rebuild confirms the
@@ -425,9 +446,12 @@ schematic-side netlist (`kicad-sch-conn`).
 
 ## Open risks (honest)
 
-- **Pad-landing reliability** — if PNS routinely ends *near* but not *on* target
-  pads under congestion, the harness needs an explicit "snap last segment to pad
-  anchor" step. Phase 0 tells us.
+- **Pad-landing reliability / layers** — RESOLVED for same-layer (Phase 0 + the
+  route phase: landing is reliable, connections persist). The real gap is
+  **cross-layer**: PNS reports success once the head reaches the target XY
+  regardless of layer, so an F.Cu route to a B.Cu pad makes electrically-dead
+  copper. `route` now guards this (refuses); **closing cross-layer nets needs via
+  insertion + layer selection — the next routing addition.**
 - **2-layer routability** of an ESP32-class board — may force 4 layers; the
   scope claim holds only for boards automation can largely close.
 - **`--suggest` quality is load-bearing** — too weak and every connection is a
