@@ -1,0 +1,14 @@
+[package]
+name = "trailcam-gen"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Experiment: drive the kicad-sch model + writer DIRECTLY to author a schematic
+# from scratch (no GUI). See tools/trailcam-gen/README.md.
+
+[dependencies]
+kicad-core = { workspace = true }
+kicad-math = { workspace = true }
+kicad-eda = { workspace = true }
+kicad-sch = { workspace = true }
