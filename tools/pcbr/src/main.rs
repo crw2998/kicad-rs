@@ -29,6 +29,7 @@ mod fab;
 mod fill;
 mod load;
 mod metrics;
+mod place;
 mod render;
 mod route;
 mod score;
@@ -86,7 +87,25 @@ usage:
                   stack them into one PNG (a visual check of the gerbers).
   pcbr score    --board B [--json]
                   A rollup for comparing candidates: completion %, unconnected,
-                  DRC errors, track length, vias, and a composite quality.";
+                  DRC errors, track length, vias, and a composite quality.
+  pcbr place    --board B (--ref R --at X,Y [--rot DEG] [--side top|bottom]
+                [--lock] | --from FILE.json) [--out FILE] [--json]
+                  Move footprint R so its ORIGIN lands at (X,Y) mm (optional
+                  absolute --rot). Translates every child (pads + silk + fields)
+                  so the footprint stays intact; --rot rotates them about the
+                  origin. --from applies a JSON batch
+                  [{\"ref\":\"U1\",\"x\":..,\"y\":..,\"rot\":..}]. Snapshots first.
+  pcbr autoplace --board B --strategy grid [--seed N] [--out place.json]
+                [--json]
+                  A naive SEED placement: unstack parts onto a grid (sorted by
+                  refdes, row-major, ~spacing from the largest bbox + margin,
+                  inside the board outline if present). Writes the placement JSON
+                  (the --from format) and applies it to the board. Not a finish.
+  pcbr place-check --board B [--json]
+                  Placement quality: footprint bbox overlaps (a courtyard
+                  stand-in), off-board parts, total ratsnest length (a
+                  routability proxy), and ratsnest crossings (a congestion
+                  proxy).";
 
 /// A tiny flag bag: `--key value` and bare `--flag` toggles.
 struct Args {
@@ -156,6 +175,9 @@ fn main() {
         "gerbers" => cmd_gerbers(rest),
         "render-gerber" => cmd_render_gerber(rest),
         "score" => cmd_score(rest),
+        "place" => cmd_place(rest),
+        "autoplace" => cmd_autoplace(rest),
+        "place-check" => cmd_place_check(rest),
         "-h" | "--help" | "help" => println!("{USAGE}"),
         other => {
             eprintln!("pcbr: unknown command '{other}'\n\n{USAGE}");
@@ -441,4 +463,44 @@ fn cmd_render_gerber(rest: &[String]) {
 fn cmd_score(rest: &[String]) {
     let args = Args::parse(rest, &["board"]);
     score::score(args.req("board"), args.has("json"));
+}
+
+fn cmd_place(rest: &[String]) {
+    let args = Args::parse(
+        rest,
+        &["board", "ref", "at", "rot", "from", "side", "out"],
+    );
+    let rot = args
+        .get("rot")
+        .map(|r| r.parse::<f64>().unwrap_or_else(|_| die("bad --rot number")));
+    place::place(
+        args.req("board"),
+        args.get("ref"),
+        args.get("at"),
+        rot,
+        args.get("from"),
+        args.get("side"),
+        args.has("lock"),
+        args.get("out"),
+        args.has("json"),
+    );
+}
+
+fn cmd_autoplace(rest: &[String]) {
+    let args = Args::parse(rest, &["board", "strategy", "seed", "out"]);
+    let seed = args
+        .get("seed")
+        .map(|s| s.parse::<u64>().unwrap_or_else(|_| die("bad --seed number")));
+    place::autoplace(
+        args.req("board"),
+        args.get("strategy").unwrap_or("grid"),
+        seed,
+        args.get("out"),
+        args.has("json"),
+    );
+}
+
+fn cmd_place_check(rest: &[String]) {
+    let args = Args::parse(rest, &["board"]);
+    place::place_check(args.req("board"), args.has("json"));
 }
