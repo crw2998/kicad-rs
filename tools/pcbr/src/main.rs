@@ -40,6 +40,7 @@ mod place;
 mod render;
 mod route;
 mod score;
+mod suggest;
 mod zone;
 
 use std::process::Command;
@@ -74,8 +75,8 @@ usage:
   pcbr locate   --board B (--ref R.1 | --at x,y)
   pcbr drc      --board B [--json]
   pcbr route    --board B --from R.1 --to C.2 [--layer F.Cu] [--width W_mm]
-                [--waypoints \"x,y;x,y\"] [--via-at \"x,y\"] [--dry-run]
-                [--out FILE] [--json]
+                [--waypoints \"x,y;x,y\"] [--via-at \"x,y\"] [--suggest]
+                [--dry-run] [--out FILE] [--json]
                   Route from-pad to to-pad with PNS shove. On a completing
                   route, commits copper + writes the board (snapshots first);
                   reports {completed,length_mm,segments,vias,shoved}. A
@@ -84,7 +85,12 @@ usage:
                   (F.Cu/B.Cu) the route bridges them with a through via:
                   routes the source side, drops a via, routes the target side.
                   --via-at x,y (mm) pins the via; default is a short hop off
-                  the target pad.
+                  the target pad. --suggest runs a cheap grid A* first to
+                  propose waypoints that steer the route around obstacles (a
+                  HINT — empty if a direct shot is clear); reports
+                  suggested_waypoints. With --out FILE.png|svg it also writes
+                  an overlay image of the proposed corridor. Explicit
+                  --waypoints win, but suggest still prints its proposal.
   pcbr autoroute --board B [--max-len MM] [--nets N1,N2] [--layer F.Cu]
                 [--width W_mm] [--out FILE] [--json]
                   Greedily route the board's still-needed connections with no
@@ -331,8 +337,9 @@ fn resolve_connection(
 
 /// Write the rendered SVG: directly for `.svg`, or via `cairosvg` for `.png`
 /// (writing a sibling `.svg` first — the SVG carries width/height so the
-/// rasteriser sizes the image).
-fn write_render(svg: &str, out: &str) {
+/// rasteriser sizes the image). `pub(crate)` so the routing commands can reuse
+/// the same SVG→PNG path for the `--suggest` overlay.
+pub(crate) fn write_render(svg: &str, out: &str) {
     if out.ends_with(".svg") {
         std::fs::write(out, svg).unwrap_or_else(|e| die(&format!("write {out}: {e}")));
         println!("wrote {out}");
@@ -433,6 +440,7 @@ fn cmd_route(rest: &[String]) {
         args.has("dry-run"),
         args.get("out"),
         args.has("json"),
+        args.has("suggest"),
     );
 }
 

@@ -33,6 +33,7 @@ use kicad_pns::{make_via, BoardRouterIface, ItemId, NetHandle, Router, RouterMod
 use serde_json::{json, Value};
 
 use crate::load::{die, find_pad, iu_mm, load, split_ref_pin};
+use crate::suggest;
 
 // ---------------------------------------------------------------------------
 // PNS driving boilerplate (ported verbatim from the Phase 0 keystone test).
@@ -653,6 +654,7 @@ pub fn route(
     dry_run: bool,
     out: Option<&str>,
     as_json: bool,
+    suggest: bool,
 ) {
     let from = split_ref_pin(from_spec)
         .unwrap_or_else(|| die(&format!("bad --from ref.pin: {from_spec}")));
@@ -660,31 +662,89 @@ pub fn route(
         split_ref_pin(to_spec).unwrap_or_else(|| die(&format!("bad --to ref.pin: {to_spec}")));
     let layer_name = layer.unwrap_or("F.Cu");
     let width_iu = width_mm.map(mm_to_iu).unwrap_or(250_000); // 0.25 mm default
-    let wps = waypoints.map(parse_waypoints).unwrap_or_default();
+    let explicit_wps = waypoints.map(parse_waypoints).unwrap_or_default();
     let via_at_mm = via_at.map(parse_via_at);
 
     let mut board = load(board_path);
+
+    // `--suggest`: run the cheap grid A* to propose waypoints. We always compute
+    // (and report) the suggestion when asked, but explicit `--waypoints` win for
+    // the actual route — the suggestion is then printed only for comparison. The
+    // obstacle map needs the connection's net (the from-pad's), so foreign
+    // copper blocks while our own net does not.
+    let suggested: Vec<(f64, f64)> = if suggest {
+        // The hint is single-layer; steer on the from-pad's outer layer.
+        let from_layer = pad_outer_layer(&board, from, layer_name).unwrap_or(layer_name);
+        let net_code = from_pad_net(&board, from);
+        suggest::suggest_waypoints(&board, from, to, from_layer, net_code)
+    } else {
+        Vec::new()
+    };
+
+    // The route uses explicit waypoints if given, else the suggested ones.
+    let wps: Vec<(f64, f64)> = if !explicit_wps.is_empty() {
+        explicit_wps.clone()
+    } else {
+        suggested.clone()
+    };
 
     let (result, report_layer) =
         route_one(&mut board, from, to, layer_name, width_iu, &wps, via_at_mm);
 
     if !result.completed {
         // Do not write anything; report and exit non-zero.
-        report_route(&result, &report_layer, dry_run, as_json);
+        report_route(&result, &report_layer, dry_run, as_json, suggest, &suggested);
         std::process::exit(1);
     }
 
+    // When `--suggest` is on and `--out` names an IMAGE (.png/.svg), `--out` is
+    // the overlay-image destination, NOT a board file. The routed board then
+    // persists in-place (snapshot board_path). Otherwise `--out` is the usual
+    // board destination.
+    let img_out = suggest
+        && out
+            .map(|p| p.ends_with(".png") || p.ends_with(".svg"))
+            .unwrap_or(false);
+
     if !dry_run {
-        // Persist. In-place writes snapshot first; `--out` writes a fresh file
-        // (no snapshot of a possibly-nonexistent target).
-        let dest = out.unwrap_or(board_path);
-        if out.is_none() {
+        // Persist. In-place writes (or an image `--out`) snapshot first; a board
+        // `--out` writes a fresh file (no snapshot of a possibly-absent target).
+        let dest = if img_out { board_path } else { out.unwrap_or(board_path) };
+        if out.is_none() || img_out {
             snapshot(board_path, "route");
         }
         write_board(&board, dest);
     }
 
-    report_route(&result, &report_layer, dry_run, as_json);
+    // `--suggest --out FILE.png|svg`: render the board with the proposed
+    // corridor overlaid to the image, so the suggestion is eyeballable.
+    if img_out {
+        render_suggestion(&board, &suggested, out.unwrap());
+    }
+
+    report_route(&result, &report_layer, dry_run, as_json, suggest, &suggested);
+}
+
+/// The from-pad's board net code (the connection's net), for the suggest
+/// obstacle map. Resolved via `find_pad` on the loaded board.
+fn from_pad_net(board: &Board, from: (&str, &str)) -> i32 {
+    let (f, p) = find_pad(board, from.0, from.1)
+        .unwrap_or_else(|| die(&format!("no pad {}.{}", from.0, from.1)));
+    board.footprints[f].pads[p].connected.net_code
+}
+
+/// Render the board with the suggested waypoint corridor overlaid to `path`
+/// (.png via cairosvg, or .svg). Reuses the shared `crate::write_render` SVG→PNG
+/// path. Best-effort: the overlay is a visual aid, so a render hiccup must not
+/// fail the (already-committed) route.
+fn render_suggestion(board: &Board, waypoints: &[(f64, f64)], path: &str) {
+    let opts = crate::render::RenderOpts {
+        ratsnest: true,
+        waypoints: waypoints.to_vec(),
+        ..Default::default()
+    };
+    let svg = crate::render::render_svg(board, &opts);
+    crate::write_render(&svg, path);
 }
 
 /// `--via-at "x,y"` → (x, y) in mm.
@@ -703,9 +763,16 @@ fn parse_via_at(s: &str) -> (f64, f64) {
     (x, y)
 }
 
-fn report_route(r: &RouteResult, layer: &str, dry_run: bool, as_json: bool) {
+fn report_route(
+    r: &RouteResult,
+    layer: &str,
+    dry_run: bool,
+    as_json: bool,
+    suggest: bool,
+    suggested: &[(f64, f64)],
+) {
     if as_json {
-        let doc = json!({
+        let mut doc = json!({
             "completed": r.completed,
             "length_mm": r.length_mm,
             "segments": r.segments,
@@ -714,18 +781,50 @@ fn report_route(r: &RouteResult, layer: &str, dry_run: bool, as_json: bool) {
             "layer": layer,
             "dry_run": dry_run,
         });
+        if suggest {
+            // The proposed corridor (empty ⇒ a direct route was suggested).
+            doc["suggested_waypoints"] = Value::Array(
+                suggested
+                    .iter()
+                    .map(|&(x, y)| json!([x, y]))
+                    .collect(),
+            );
+        }
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
-    } else if r.completed {
-        println!(
-            "route: completed{} — {:.3} mm, {} seg, {} via, {} shoved (layer {layer})",
-            if dry_run { " [dry-run]" } else { "" },
-            r.length_mm,
-            r.segments,
-            r.vias,
-            r.shoved,
-        );
     } else {
-        println!("route: did NOT complete (no copper written)");
+        if suggest {
+            report_suggestion(suggested);
+        }
+        if r.completed {
+            println!(
+                "route: completed{} — {:.3} mm, {} seg, {} via, {} shoved (layer {layer})",
+                if dry_run { " [dry-run]" } else { "" },
+                r.length_mm,
+                r.segments,
+                r.vias,
+                r.shoved,
+            );
+        } else {
+            println!("route: did NOT complete (no copper written)");
+        }
+    }
+}
+
+/// Print the suggested-waypoint line for the human report: the corridor, or a
+/// note that a direct route needs no detour.
+fn report_suggestion(suggested: &[(f64, f64)]) {
+    if suggested.is_empty() {
+        println!("suggest: no detour needed (direct)");
+    } else {
+        let pts: Vec<String> = suggested
+            .iter()
+            .map(|(x, y)| format!("({x:.3},{y:.3})"))
+            .collect();
+        println!(
+            "suggest: {} waypoints: {}",
+            suggested.len(),
+            pts.join("; ")
+        );
     }
 }
 

@@ -25,6 +25,10 @@ pub struct RenderOpts {
     pub connection: Option<((usize, usize), (usize, usize))>,
     /// Crop window (x0,y0,x1,y1) in mm.
     pub area: Option<(f64, f64, f64, f64)>,
+    /// Suggested routing waypoints (mm) to overlay as a dashed corridor with
+    /// circle markers (empty = none). Drawn on top of copper so the proposed
+    /// path is eyeballable. See `suggest`.
+    pub waypoints: Vec<(f64, f64)>,
 }
 
 fn layer_color(layer: PcbLayerId) -> &'static str {
@@ -227,8 +231,44 @@ pub fn render_svg(board: &Board, opts: &RenderOpts) -> String {
         }
     }
 
+    // --- suggested-waypoint overlay (the `--suggest` corridor) ---
+    if !opts.waypoints.is_empty() {
+        draw_waypoints(&mut s, &opts.waypoints);
+    }
+
     s.push_str("</svg>");
     s
+}
+
+/// Draw the suggested routing corridor: a magenta dashed polyline through the
+/// waypoints with a small circle marker at each, clearly visible over copper.
+/// The endpoints (pads) are not included here — only the proposed turning
+/// points — so it reads as the hint it is.
+fn draw_waypoints(s: &mut String, wps: &[(f64, f64)]) {
+    // The connecting polyline (dashed, magenta).
+    let pts: String = wps
+        .iter()
+        .map(|(x, y)| format!("{x:.3},{y:.3}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let _ = write!(
+        s,
+        r##"<polyline points="{pts}" fill="none" stroke="#c026d3" stroke-width="0.12" stroke-dasharray="0.6,0.3" opacity="0.9"/>"##
+    );
+    // A marker at each waypoint.
+    for (i, (x, y)) in wps.iter().enumerate() {
+        let _ = write!(
+            s,
+            r##"<circle cx="{x:.3}" cy="{y:.3}" r="0.35" fill="none" stroke="#c026d3" stroke-width="0.1"/>"##
+        );
+        let _ = write!(
+            s,
+            r##"<text x="{:.3}" y="{:.3}" font-size="0.7" fill="#c026d3">w{}</text>"##,
+            x + 0.45,
+            y - 0.45,
+            i + 1
+        );
+    }
 }
 
 fn draw_grid(s: &mut String, vx: f64, vy: f64, vw: f64, vh: f64) {
