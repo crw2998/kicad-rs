@@ -53,6 +53,19 @@ impl Record {
     }
 }
 
+/// Is a ratsnest edge fully inside the region rect — BOTH endpoints in the
+/// (normalized) `x0,y0,x1,y1` mm box? The fan-out region filter keeps only
+/// these, so a cluster agent routes nothing that leaves its tile. Inclusive on
+/// the edges; the rect corners are accepted in any order. `pub(crate)` so
+/// `status --region` scopes its completion metric by the exact same predicate.
+pub(crate) fn edge_in_region(e: &RatEdge, region: (f64, f64, f64, f64)) -> bool {
+    let (x0, y0, x1, y1) = region;
+    let (xlo, xhi) = (x0.min(x1), x0.max(x1));
+    let (ylo, yhi) = (y0.min(y1), y0.max(y1));
+    let inside = |x: f64, y: f64| x >= xlo && x <= xhi && y >= ylo && y <= yhi;
+    inside(e.a.x_mm, e.a.y_mm) && inside(e.b.x_mm, e.b.y_mm)
+}
+
 /// The shared greedy loop: walk a pre-filtered/sorted `edges` list and ask PNS
 /// to close each connection on the in-memory `board` (no I/O — the caller owns
 /// load/snapshot/write). A miss leaves the board untouched (`route_one` commits
@@ -81,8 +94,11 @@ fn run_edges(board: &mut Board, edges: &[RatEdge], layer_name: &str, width_iu: i
 }
 
 /// Greedily route as many of the board's still-needed connections as PNS will
-/// close. Loads once, takes the ratsnest, applies the `nets`/`max_len` filters,
-/// sorts shortest-first (greedy), snapshots, runs the loop, and writes once.
+/// close. Loads once, takes the ratsnest, applies the `nets`/`max_len`/`region`
+/// filters, sorts shortest-first (greedy), snapshots, runs the loop, and writes
+/// once. `region` (x0,y0,x1,y1 mm) is the fan-out scope: when set, only
+/// connections with BOTH endpoints inside the tile are routed, so a cluster
+/// agent stays in its lane.
 #[allow(clippy::too_many_arguments)]
 pub fn autoroute(
     board_path: &str,
@@ -90,6 +106,7 @@ pub fn autoroute(
     nets: Option<&str>,
     layer: Option<&str>,
     width_mm: Option<f64>,
+    region: Option<(f64, f64, f64, f64)>,
     out: Option<&str>,
     as_json: bool,
 ) {
@@ -102,8 +119,9 @@ pub fn autoroute(
     let mut board = load(board_path);
 
     // The still-needed connections (per-net MST). Keep only those passing the
-    // filters, then route short ones first so the easy copper lands first and
-    // seeds obstacles for the harder connections.
+    // filters (net, length, and the region tile — both endpoints in-rect), then
+    // route short ones first so the easy copper lands first and seeds obstacles
+    // for the harder connections.
     let mut edges: Vec<RatEdge> = ratsnest(&board)
         .into_iter()
         .filter(|e| {
@@ -113,6 +131,7 @@ pub fn autoroute(
                 .unwrap_or(true)
         })
         .filter(|e| max_len.map(|m| e.len_mm <= m).unwrap_or(true))
+        .filter(|e| region.map(|r| edge_in_region(e, r)).unwrap_or(true))
         .collect();
     edges.sort_by(|a, b| a.len_mm.total_cmp(&b.len_mm));
 
@@ -128,11 +147,13 @@ pub fn autoroute(
 /// Route a single net by NAME — the same greedy loop pre-filtered to that net.
 /// `order` is accepted for forward compatibility; `mst` (route the ratsnest's
 /// MST edges, which is what we already have) is the default and only order.
+#[allow(clippy::too_many_arguments)]
 pub fn route_net(
     board_path: &str,
     net_name: &str,
     order: &str,
     width_mm: Option<f64>,
+    region: Option<(f64, f64, f64, f64)>,
     out: Option<&str>,
     as_json: bool,
 ) {
@@ -144,10 +165,12 @@ pub fn route_net(
     let mut board = load(board_path);
 
     // Just this net's connections, shortest-first (the same greedy ordering the
-    // whole-board pass uses).
+    // whole-board pass uses); `region`, when set, keeps only the ones whose
+    // endpoints both fall inside the tile.
     let mut edges: Vec<RatEdge> = ratsnest(&board)
         .into_iter()
         .filter(|e| e.net_name == net_name)
+        .filter(|e| region.map(|r| edge_in_region(e, r)).unwrap_or(true))
         .collect();
     edges.sort_by(|a, b| a.len_mm.total_cmp(&b.len_mm));
 
@@ -290,6 +313,43 @@ mod tests {
             after > before,
             "greedy loop must increase connected pad-pairs ({before} -> {after})"
         );
+    }
+
+    /// A synthetic ratsnest edge between two mm points (only the endpoint
+    /// coordinates matter to `edge_in_region`).
+    fn edge_at(ax: f64, ay: f64, bx: f64, by: f64) -> RatEdge {
+        let end = |x: f64, y: f64| crate::connect::PadEnd {
+            refdes: "X".into(),
+            pin: "1".into(),
+            f: 0,
+            p: 0,
+            x_mm: x,
+            y_mm: y,
+        };
+        RatEdge {
+            net: 1,
+            net_name: "N".into(),
+            a: end(ax, ay),
+            b: end(bx, by),
+            len_mm: 0.0,
+        }
+    }
+
+    /// The region filter keeps an edge only when BOTH endpoints lie in the rect,
+    /// is inclusive on the boundary, and accepts the rect corners in any order.
+    #[test]
+    fn region_filter_requires_both_endpoints() {
+        let r = (10.0, 0.0, 20.0, 8.0);
+        // Both inside -> kept.
+        assert!(edge_in_region(&edge_at(12.0, 2.0, 18.0, 6.0), r));
+        // One endpoint outside (x < 10) -> dropped.
+        assert!(!edge_in_region(&edge_at(9.0, 2.0, 18.0, 6.0), r));
+        // The other endpoint outside (y > 8) -> dropped.
+        assert!(!edge_in_region(&edge_at(12.0, 2.0, 18.0, 9.0), r));
+        // Boundary is inclusive.
+        assert!(edge_in_region(&edge_at(10.0, 0.0, 20.0, 8.0), r));
+        // Corner order does not matter (rect given flipped).
+        assert!(edge_in_region(&edge_at(12.0, 2.0, 18.0, 6.0), (20.0, 8.0, 10.0, 0.0)));
     }
 
     /// The report rollup tallies attempted/completed/failed and sums length +

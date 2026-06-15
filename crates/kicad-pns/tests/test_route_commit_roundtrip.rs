@@ -255,3 +255,85 @@ fn shove_commit_roundtrip_is_clean() {
     let j2 = pad_ref(&reloaded, "J2", "1");
     assert!(pads_connected(&reloaded, j1, j2), "pads connected after shove route");
 }
+
+/// The fixed UUID of the obstacle the freeze A/B test plants and tracks.
+const FREEZE_OBSTACLE_UUID: &str = "22222222-0000-0000-0000-000000000099";
+
+/// Route N1 across an N2 obstacle, with the obstacle optionally LOCKED, and
+/// return the obstacle track's geometry as it survives in the committed board
+/// (its `(start, end)` IU endpoints), or `None` if `commit_routing` removed it
+/// (i.e. it was shoved — its baseline world item vanished from the root).
+///
+/// This is the engine half of the `freeze` feature: a locked board track is
+/// marked `MK_LOCKED` by `sync_track`, and the shove core
+/// (`on_colliding_segment`) returns `SH_TRY_WALK` for a locked obstacle line —
+/// so the router walks around it and the obstacle is never replaced/removed.
+fn route_with_obstacle(locked: bool) -> Option<(Vector2I, Vector2I)> {
+    let mut board = load("phase0_two_pads.kicad_pcb");
+
+    // Same straight N2 obstacle across the N1 path as the shove test above.
+    let start = Vector2I::new(mm(120.0), mm(97.0));
+    let end = Vector2I::new(mm(120.0), mm(103.0));
+    let mut obstacle = PcbTrack { start, end, width: mm(0.25), ..Default::default() };
+    obstacle.item.layer = kicad_pcb::PcbLayerId::FCu;
+    obstacle.item.uuid = kicad_core::kiid::Kiid::from_string(FREEZE_OBSTACLE_UUID);
+    obstacle.item.is_locked = locked; // the freeze flag under test
+    obstacle.connected.net_code = 2;
+    board.tracks.push(TrackItem::Track(obstacle));
+
+    let prepared = prepare_drc(&board, None, None, false).expect("prepare drc");
+    let (bw, iface) = build_from_board(&board, prepared);
+    let ccount = bw.copper_layer_count;
+    let (a_id, a_pos) = pad(&board, &bw, "J1", "1");
+    let (b_id, b_pos) = pad(&board, &bw, "J2", "1");
+    let uuid_map = bw.uuid_to_item.clone();
+
+    let mut router = make_router(bw, iface);
+    let baseline = root_items(&router);
+
+    assert!(router.start_routing(a_pos, Some(a_id), 0), "start_routing on pad J1.1");
+    router.r#move(b_pos, Some(b_id));
+    // The route must complete in BOTH arms (frozen: PNS walks around the
+    // obstacle; unfrozen: it shoves it). A failure would make the test vacuous.
+    let fixed = router.fix_route(b_pos, Some(b_id), true, true);
+    assert!(fixed, "fix_route must complete (locked={locked})");
+
+    commit_routing(&mut board, router.world(), &baseline, &uuid_map, ccount);
+
+    board.tracks.iter().find_map(|t| match t {
+        TrackItem::Track(x) if x.item.uuid.as_string() == FREEZE_OBSTACLE_UUID => {
+            Some((x.start, x.end))
+        }
+        _ => None,
+    })
+}
+
+/// FREEZE — the A/B that the whole feature rests on: with the obstacle NOT
+/// frozen, routing N1 SHOVES it (its original copy is removed/replaced); with
+/// the SAME obstacle FROZEN (locked) first, routing N1 leaves it UNCHANGED.
+///
+/// This is exactly what `pcbr freeze` does at the board level — set the track's
+/// `is_locked` flag — and it proves the flag actually prevents the shove that
+/// would corrupt a fan-out merge.
+#[test]
+fn freeze_prevents_shove() {
+    let start = Vector2I::new(mm(120.0), mm(97.0));
+    let end = Vector2I::new(mm(120.0), mm(103.0));
+
+    // A) Unfrozen: the obstacle is shoved — its original geometry is gone
+    //    (commit_routing dropped the baseline item the router replaced).
+    let unfrozen = route_with_obstacle(false);
+    assert!(
+        unfrozen.is_none() || unfrozen != Some((start, end)),
+        "unfrozen obstacle must be SHOVED (removed or moved), got {unfrozen:?}"
+    );
+
+    // B) Frozen: the obstacle is locked, so PNS walks around it and its copy
+    //    survives at the exact original endpoints — not moved.
+    let frozen = route_with_obstacle(true);
+    assert_eq!(
+        frozen,
+        Some((start, end)),
+        "frozen (locked) obstacle must be UNCHANGED (PNS walks around it)"
+    );
+}

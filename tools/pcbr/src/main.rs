@@ -7,10 +7,10 @@
 //!   pcbr netcheck --board B (--net FILE.net | --sch FILE.kicad_sch) [--json]
 //!   pcbr render   --board B --out FILE [--layers ..] [--ratsnest] [--grid]
 //!                 [--refs] [--net N] [--connection R1.1-C2.2] [--area x0,y0,x1,y1]
-//!   pcbr status   --board B [--json]
+//!   pcbr status   --board B [--region x0,y0,x1,y1] [--json]
 //!   pcbr ratsnest --board B [--net N] [--json]
 //!   pcbr locate   --board B (--ref R.1 | --at x,y)
-//!   pcbr drc      --board B [--json]
+//!   pcbr drc      --board B [--region x0,y0,x1,y1] [--json]
 //!   pcbr route    --board B --from R.1 --to C.2 [--layer F.Cu] [--width W]
 //!                 [--waypoints "x,y;x,y"] [--via-at "x,y"] [--dry-run]
 //!                 [--out FILE] [--json]
@@ -24,6 +24,7 @@
 //!   pcbr partition --board B [--grid NxM] [--by-cluster] [--spine-nets ..]
 //!                 [--out plan.json] [--json]
 //!   pcbr merge    --base B --add A [--nets ..] [--out FILE] [--json]
+//!   pcbr freeze   --board B (--nets ..|--region x0,y0,x1,y1) [--out FILE] [--json]
 //!   pcbr conflicts --board B [--json]
 
 // The helper surface (connect::connected, load::xy_mm, load::pad_ref,
@@ -36,6 +37,7 @@ mod conflicts;
 mod connect;
 mod fab;
 mod fill;
+mod freeze;
 mod init;
 mod load;
 mod merge;
@@ -77,10 +79,19 @@ usage:
   pcbr render   --board B --out FILE [--layers F.Cu,B.Cu] [--ratsnest] [--grid]
                 [--refs] [--net NAME|CODE] [--connection R1.1-C2.2]
                 [--area x0,y0,x1,y1]
-  pcbr status   --board B [--json]
+  pcbr status   --board B [--region x0,y0,x1,y1] [--json]
+                  Completion + per-net breakdown. --region (mm) scopes the
+                  completion metric to a fan-out tile: only ratsnest edges with
+                  BOTH endpoints in-rect count as unconnected, and only in-rect
+                  pads feed the connection denominator + by_net (the cheap
+                  \"is my tile done?\" self-check). Track length / vias / DRC
+                  totals stay board-wide.
   pcbr ratsnest --board B [--net NAME|CODE] [--json]
   pcbr locate   --board B (--ref R.1 | --at x,y)
-  pcbr drc      --board B [--json]
+  pcbr drc      --board B [--region x0,y0,x1,y1] [--json]
+                  Run DRC and report the violations (top ~50). --region (mm)
+                  reports only violations whose marker position falls inside the
+                  tile (position-filtered via each violation's affected items).
   pcbr route    --board B --from R.1 --to C.2 [--layer F.Cu] [--width W_mm]
                 [--waypoints \"x,y;x,y\"] [--via-at \"x,y\"] [--suggest]
                 [--dry-run] [--out FILE] [--json]
@@ -99,20 +110,24 @@ usage:
                   an overlay image of the proposed corridor. Explicit
                   --waypoints win, but suggest still prints its proposal.
   pcbr autoroute --board B [--max-len MM] [--nets N1,N2] [--layer F.Cu]
-                [--width W_mm] [--out FILE] [--json]
+                [--width W_mm] [--region x0,y0,x1,y1] [--out FILE] [--json]
                   Greedily route the board's still-needed connections with no
                   agent in the loop: take the ratsnest, keep the ones passing
                   --nets (comma-separated net NAMES) and --max-len (mm), route
                   the SHORTEST first (each committed track seeds an obstacle for
                   the rest), and skip any that PNS won't close (a miss writes no
-                  copper). Reports {attempted,completed,failed,length_mm_total,
-                  vias_total,results}. Snapshots before an in-place write.
-  pcbr route-net --board B --net NAME [--order mst] [--width W_mm] [--out FILE]
-                [--json]
+                  copper). --region (mm) restricts the pass to one fan-out tile:
+                  only connections with BOTH endpoints in-rect are routed, so a
+                  cluster agent stays in its lane. Reports {attempted,completed,
+                  failed,length_mm_total,vias_total,results}. Snapshots before an
+                  in-place write.
+  pcbr route-net --board B --net NAME [--order mst] [--width W_mm]
+                [--region x0,y0,x1,y1] [--out FILE] [--json]
                   Greedily route just one net (the same loop pre-filtered to
                   --net, shortest-first). --order mst (route the ratsnest's MST
-                  edges) is the default and only order. Same report shape as
-                  autoroute. Snapshots before an in-place write.
+                  edges) is the default and only order. --region (mm) further
+                  restricts it to connections wholly inside the tile. Same report
+                  shape as autoroute. Snapshots before an in-place write.
   pcbr rip      --board B (--net NAME|CODE | --connection R.1-C.2) [--out FILE]
                 [--json]
                   Remove all tracks on a net. --connection rips the WHOLE net
@@ -177,6 +192,17 @@ usage:
                   --nets restricts it. A net absent from base is skipped. Reports
                   {applied,removed,skipped,nets,new_conflicts}. Snapshots before
                   an in-place write.
+  pcbr freeze   --board B (--nets N1,N2 | --region x0,y0,x1,y1) [--out FILE]
+                [--json]
+                  Mark tracks immovable (set their (locked yes) flag) so the PNS
+                  router routes AROUND them instead of shoving them — the fan-out
+                  lane-keeper for the shared spine. --nets (net NAMES) locks every
+                  track on those nets; --region (mm) locks every track lying
+                  wholly inside the rect. The PNS world build honours the flag
+                  (locked tracks are marked MK_LOCKED; the shove core walks around
+                  a locked obstacle), so freezing genuinely prevents a shove.
+                  Reports {frozen, nets:[..] | region}. Snapshots before an
+                  in-place write.
   pcbr conflicts --board B [--json]
                   Count inter-net copper collisions via DRC (clearance /
                   shorting / solder-mask bridge between DIFFERENT nets) — the
@@ -260,6 +286,7 @@ fn main() {
         "place-check" => cmd_place_check(rest),
         "partition" => cmd_partition(rest),
         "merge" => cmd_merge(rest),
+        "freeze" => cmd_freeze(rest),
         "conflicts" => cmd_conflicts(rest),
         "-h" | "--help" | "help" => println!("{USAGE}"),
         other => {
@@ -308,18 +335,18 @@ fn resolve_net(board: &kicad_pcb::board::Board, spec: &str) -> i32 {
         .unwrap_or_else(|| die(&format!("no net named '{spec}'")))
 }
 
-/// Parse `x0,y0,x1,y1` (mm).
+/// Parse `x0,y0,x1,y1` (mm) — the rect used by both `--area` and `--region`.
 fn parse_area(s: &str) -> (f64, f64, f64, f64) {
     let parts: Vec<f64> = s
         .split(',')
         .map(|p| {
             p.trim()
                 .parse::<f64>()
-                .unwrap_or_else(|_| die(&format!("bad --area number: {p}")))
+                .unwrap_or_else(|_| die(&format!("bad rect number: {p} (want x0,y0,x1,y1)")))
         })
         .collect();
     if parts.len() != 4 {
-        die("--area needs x0,y0,x1,y1");
+        die("rect needs x0,y0,x1,y1");
     }
     (parts[0], parts[1], parts[2], parts[3])
 }
@@ -416,9 +443,10 @@ fn rasterise(svg: &str, png: &str) {
 }
 
 fn cmd_status(rest: &[String]) {
-    let args = Args::parse(rest, &["board"]);
+    let args = Args::parse(rest, &["board", "region"]);
     let board = load(args.req("board"));
-    metrics::status(&board, args.has("json"));
+    let region = args.get("region").map(parse_area);
+    metrics::status(&board, region, args.has("json"));
 }
 
 fn cmd_ratsnest(rest: &[String]) {
@@ -449,9 +477,10 @@ fn cmd_locate(rest: &[String]) {
 }
 
 fn cmd_drc(rest: &[String]) {
-    let args = Args::parse(rest, &["board"]);
+    let args = Args::parse(rest, &["board", "region"]);
     let board = load(args.req("board"));
-    metrics::drc(&board, args.has("json"));
+    let region = args.get("region").map(parse_area);
+    metrics::drc(&board, region, args.has("json"));
 }
 
 fn cmd_route(rest: &[String]) {
@@ -481,34 +510,38 @@ fn cmd_route(rest: &[String]) {
 }
 
 fn cmd_autoroute(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "max-len", "nets", "layer", "width", "out"]);
+    let args = Args::parse(rest, &["board", "max-len", "nets", "layer", "width", "region", "out"]);
     let max_len = args
         .get("max-len")
         .map(|m| m.parse::<f64>().unwrap_or_else(|_| die("bad --max-len number")));
     let width = args
         .get("width")
         .map(|w| w.parse::<f64>().unwrap_or_else(|_| die("bad --width number")));
+    let region = args.get("region").map(parse_area);
     autoroute::autoroute(
         args.req("board"),
         max_len,
         args.get("nets"),
         args.get("layer"),
         width,
+        region,
         args.get("out"),
         args.has("json"),
     );
 }
 
 fn cmd_route_net(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "net", "order", "width", "out"]);
+    let args = Args::parse(rest, &["board", "net", "order", "width", "region", "out"]);
     let width = args
         .get("width")
         .map(|w| w.parse::<f64>().unwrap_or_else(|_| die("bad --width number")));
+    let region = args.get("region").map(parse_area);
     autoroute::route_net(
         args.req("board"),
         args.req("net"),
         args.get("order").unwrap_or("mst"),
         width,
+        region,
         args.get("out"),
         args.has("json"),
     );
@@ -667,6 +700,18 @@ fn cmd_merge(rest: &[String]) {
         args.req("base"),
         args.req("add"),
         args.get("nets"),
+        args.get("out"),
+        args.has("json"),
+    );
+}
+
+fn cmd_freeze(rest: &[String]) {
+    let args = Args::parse(rest, &["board", "nets", "region", "out"]);
+    let region = args.get("region").map(parse_area);
+    freeze::freeze(
+        args.req("board"),
+        args.get("nets"),
+        region,
         args.get("out"),
         args.has("json"),
     );

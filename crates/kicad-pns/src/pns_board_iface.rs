@@ -304,6 +304,13 @@ fn sync_via(
         pcb_via_type(via),
     );
     v.set_unconnected_layer_mode(pcb_unconnected_mode(via));
+    // Mirror syncTrack/syncArc (and upstream `syncVia`'s
+    // `via->Mark( IsLocked() ? MK_LOCKED : 0 )`): a locked board via must not be
+    // shoved. `SHOVE::pushOrShoveVia` bails (`MK_LOCKED` -> TryWalk) on it, so
+    // `freeze`-ing a net also pins its vias, not just its segments.
+    if via.track.item.is_locked {
+        v.base.marker |= MK_LOCKED;
+    }
 
     match via.padstack.mode {
         PadstackMode::Normal => {

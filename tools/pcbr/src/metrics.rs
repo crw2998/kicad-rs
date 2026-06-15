@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 
 use kicad_pcb::board::{Board, TrackItem};
 
+use crate::autoroute::edge_in_region;
 use crate::connect::{ratsnest, RatEdge};
 use crate::load::{die, find_pad, iu_mm, pad_pos};
 
@@ -45,13 +46,28 @@ fn net_name(board: &Board, net: i32) -> String {
         .unwrap_or_default()
 }
 
-/// Pad counts per real net (net_code > 0), sorted by net code.
-fn pad_counts(board: &Board) -> Vec<(i32, usize)> {
+/// Is a pad's mm position inside the (normalized) region rect? Used to scope
+/// `status --region` to the cluster agent's tile.
+fn pad_in_region(board: &Board, f: usize, p: usize, region: (f64, f64, f64, f64)) -> bool {
+    let (x0, y0, x1, y1) = region;
+    let (xlo, xhi) = (x0.min(x1), x0.max(x1));
+    let (ylo, yhi) = (y0.min(y1), y0.max(y1));
+    let pos = pad_pos(board, f, p);
+    let (x, y) = (iu_mm(pos.x), iu_mm(pos.y));
+    x >= xlo && x <= xhi && y >= ylo && y <= yhi
+}
+
+/// Pad counts per real net (net_code > 0), sorted by net code. With `region`
+/// set, only pads whose position falls inside the rect are counted (so the
+/// region's connection denominator, Σ max(0, pads-1), is tile-local).
+fn pad_counts(board: &Board, region: Option<(f64, f64, f64, f64)>) -> Vec<(i32, usize)> {
     use std::collections::BTreeMap;
     let mut counts: BTreeMap<i32, usize> = BTreeMap::new();
-    for fp in &board.footprints {
-        for pad in &fp.pads {
-            if pad.connected.net_code > 0 {
+    for (f, fp) in board.footprints.iter().enumerate() {
+        for (p, pad) in fp.pads.iter().enumerate() {
+            if pad.connected.net_code > 0
+                && region.map(|r| pad_in_region(board, f, p, r)).unwrap_or(true)
+            {
                 *counts.entry(pad.connected.net_code).or_default() += 1;
             }
         }
@@ -59,9 +75,18 @@ fn pad_counts(board: &Board) -> Vec<(i32, usize)> {
     counts.into_iter().collect()
 }
 
-/// `status` — board-wide completion + per-net breakdown.
-pub fn status(board: &Board, as_json: bool) {
-    let rats = ratsnest(board);
+/// `status` — completion + per-net breakdown. With `region` (x0,y0,x1,y1 mm)
+/// set, the metric is scoped to the cluster agent's tile: only ratsnest edges
+/// with BOTH endpoints in-rect count as unconnected, and only in-rect pads
+/// feed the connection denominator + `by_net`. This is the cheap "is my tile
+/// done?" self-check; with no region it is the full-board status.
+pub fn status(board: &Board, region: Option<(f64, f64, f64, f64)>, as_json: bool) {
+    // The still-needed connections, region-scoped to those fully inside the
+    // tile (both endpoints in-rect) when a region is given.
+    let rats: Vec<RatEdge> = ratsnest(board)
+        .into_iter()
+        .filter(|e| region.map(|r| edge_in_region(e, r)).unwrap_or(true))
+        .collect();
     let unconnected = rats.len();
 
     // Ratsnest edges per net (for the per-net "unconnected" column).
@@ -71,13 +96,15 @@ pub fn status(board: &Board, as_json: bool) {
         *rats_per_net.entry(e.net).or_default() += 1;
     }
 
-    let counts = pad_counts(board);
+    let counts = pad_counts(board, region);
     // Connections needed = Σ max(0, pads_on_net - 1).
     let connections: usize = counts
         .iter()
         .map(|&(_, n)| n.saturating_sub(1))
         .sum();
     let routed = connections.saturating_sub(unconnected);
+    // Copper/DRC totals stay board-wide (a track's geometry is not cleanly
+    // "in-rect"); only the connection/unconnected completion metric is scoped.
     let len = track_len_mm(board);
     let vias = via_count(board);
     let drc_errors = drc_error_count(board);
@@ -95,7 +122,7 @@ pub fn status(board: &Board, as_json: bool) {
         .collect();
 
     if as_json {
-        let doc = json!({
+        let mut doc = json!({
             "connections": connections,
             "routed": routed,
             "unconnected": unconnected,
@@ -104,10 +131,16 @@ pub fn status(board: &Board, as_json: bool) {
             "drc_errors": drc_errors,
             "by_net": by_net,
         });
+        // Surface the tile when scoped so the agent sees its self-check is local
+        // (and that the copper/DRC totals above remain board-wide).
+        if let Some((x0, y0, x1, y1)) = region {
+            doc["region"] = json!([x0, y0, x1, y1]);
+        }
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
+        let scope = if region.is_some() { " (region)" } else { "" };
         println!(
-            "status: {routed}/{connections} routed, {unconnected} unconnected, \
+            "status{scope}: {routed}/{connections} routed, {unconnected} unconnected, \
              {len:.2} mm track, {vias} vias, {drc_errors} DRC errors",
             len = len
         );
@@ -228,9 +261,33 @@ fn drc_error_count(board: &Board) -> usize {
         .count()
 }
 
-/// `drc` — run DRC and report the violations (top ~50).
-pub fn drc(board: &Board, as_json: bool) {
-    let violations = run_drc(board);
+/// Does a resolved violation touch the region rect — does ANY of its affected
+/// items sit inside the (normalized) `x0,y0,x1,y1` mm box? `ResolvedViolation`
+/// carries `affected: Vec<AffectedItem{ pos: (f64,f64) }>` (mm marker
+/// positions), so `drc --region` is genuinely position-filterable: a violation
+/// with no affected item in-tile is another cluster's problem.
+fn violation_in_region(
+    v: &kicad_drc::ResolvedViolation,
+    region: (f64, f64, f64, f64),
+) -> bool {
+    let (x0, y0, x1, y1) = region;
+    let (xlo, xhi) = (x0.min(x1), x0.max(x1));
+    let (ylo, yhi) = (y0.min(y1), y0.max(y1));
+    v.affected.iter().any(|a| {
+        let (x, y) = a.pos;
+        x >= xlo && x <= xhi && y >= ylo && y <= yhi
+    })
+}
+
+/// `drc` — run DRC and report the violations (top ~50). With `region`
+/// (x0,y0,x1,y1 mm) set, only violations whose marker position falls inside the
+/// tile are reported — the cluster agent's local DRC self-check.
+pub fn drc(board: &Board, region: Option<(f64, f64, f64, f64)>, as_json: bool) {
+    let all = run_drc(board);
+    let violations: Vec<&kicad_drc::ResolvedViolation> = all
+        .iter()
+        .filter(|v| region.map(|r| violation_in_region(v, r)).unwrap_or(true))
+        .collect();
     let count = violations.len();
     let shown = violations.iter().take(50);
 
@@ -248,10 +305,14 @@ pub fn drc(board: &Board, as_json: bool) {
                 })
             })
             .collect();
-        let doc = json!({ "count": count, "violations": arr });
+        let mut doc = json!({ "count": count, "violations": arr });
+        if let Some((x0, y0, x1, y1)) = region {
+            doc["region"] = json!([x0, y0, x1, y1]);
+        }
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
-        println!("drc: {count} violation(s)");
+        let scope = if region.is_some() { " (region)" } else { "" };
+        println!("drc{scope}: {count} violation(s)");
         for v in shown {
             let msg = if v.comment.is_empty() {
                 v.item.error_message()
