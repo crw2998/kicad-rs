@@ -201,11 +201,54 @@ struct InitReport {
     nodes_unmatched: Vec<String>, // "REF.PIN (net NAME)" — no pad matched
 }
 
-fn build_board(netlist: &Netlist, fp_dir: &str, w_mm: f64, h_mm: f64) -> (Board, InitReport) {
+/// Seed the board's default routing dimension from a fab profile so a fresh
+/// board routes fab-legal by default. Sets `custom_track_width` to the profile's
+/// minimum track width and `custom_via_size` to a via that simultaneously
+/// satisfies the via-diameter, drill, and annular-ring minimums — the via
+/// diameter is widened to `max(via_min, hole_min + 2*annular_min)` so the
+/// annular ring is never starved (the illustrative JLCPCB via_min alone is too
+/// small to host a hole_min drill at annular_min). Both are also pushed onto the
+/// width/via lists so the saved board records them.
+fn seed_fab_dimensions(board: &mut Board, profile: &crate::fab_profiles::FabProfile) {
+    use kicad_pcb::board_design_settings::ViaDimension;
+
+    let track = profile.track_min_width;
+    let drill = profile.hole_min;
+    let diameter = profile.via_min.max(profile.hole_min + 2 * profile.annular_min);
+    let via = ViaDimension { diameter, drill };
+
+    let bds = &mut board.design_settings;
+    bds.custom_track_width = track;
+    bds.custom_via_size = via;
+    if !bds.track_width_list.contains(&track) {
+        bds.track_width_list.push(track);
+    }
+    if !bds.vias_dimensions_list.contains(&via) {
+        bds.vias_dimensions_list.push(via);
+    }
+}
+
+fn build_board(
+    netlist: &Netlist,
+    fp_dir: &str,
+    w_mm: f64,
+    h_mm: f64,
+    fab: Option<&str>,
+) -> (Board, InitReport) {
     let mut board = Board {
         generator: "pcbr".to_string(),
         ..Default::default()
     };
+
+    // `--fab PROFILE`: stamp the fab minimums onto the new board's design
+    // settings AND seed a fab-legal default routing dimension, so a board comes
+    // out of `init` already passing `drc --fab PROFILE`. The profile only writes
+    // the ported `BoardDesignSettings` (it is not a parallel constraint system).
+    if let Some(name) = fab {
+        let profile = crate::fab_profiles::FabProfile::from_name(name);
+        profile.apply_to(&mut board.design_settings);
+        seed_fab_dimensions(&mut board, &profile);
+    }
 
     let mut unresolved = Vec::new();
     let mut no_footprint = Vec::new();
@@ -327,6 +370,7 @@ pub fn init(
     sch: Option<&str>,
     fp_dir: Option<&str>,
     outline: Option<&str>,
+    fab: Option<&str>,
     out: &str,
     as_json: bool,
 ) {
@@ -345,7 +389,7 @@ pub fn init(
     };
 
     let netlist = load_netlist(&net_path);
-    let (board, report) = build_board(&netlist, fp_dir, w_mm, h_mm);
+    let (board, report) = build_board(&netlist, fp_dir, w_mm, h_mm, fab);
 
     write_board(&board, out);
 
@@ -353,6 +397,7 @@ pub fn init(
         let doc = json!({
             "out": out,
             "netlist": net_path,
+            "fab": fab,
             "components": report.components,
             "resolved": report.resolved,
             "unresolved": report.unresolved,
@@ -363,8 +408,9 @@ pub fn init(
         });
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
+        let fab_note = fab.map(|f| format!(" [fab: {f}]")).unwrap_or_default();
         println!(
-            "init: {} component(s), {} resolved, {} net(s), {} pad(s) assigned -> {out}",
+            "init{fab_note}: {} component(s), {} resolved, {} net(s), {} pad(s) assigned -> {out}",
             report.components, report.resolved, report.nets, report.pads_assigned
         );
         if !report.unresolved.is_empty() {
@@ -391,5 +437,47 @@ pub fn init(
     // Loud non-zero exit on any silent-error class so callers/CI notice.
     if !report.unresolved.is_empty() || !report.nodes_unmatched.is_empty() {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fab_profiles::FabProfile;
+
+    /// `--fab jlcpcb` stamps the profile minimums onto the board and seeds a
+    /// fab-legal default track width + via (the via diameter widened so the
+    /// annular ring is not starved by the drill).
+    #[test]
+    fn fab_seeds_design_settings_and_dimensions() {
+        let mut board = Board::default();
+        let profile = FabProfile::jlcpcb();
+        profile.apply_to(&mut board.design_settings);
+        seed_fab_dimensions(&mut board, &profile);
+
+        let bds = &board.design_settings;
+        // Mins stamped.
+        assert_eq!(bds.min_clearance, 127_000);
+        assert_eq!(bds.track_min_width, 127_000);
+        assert_eq!(bds.vias_min_size, 450_000);
+        assert_eq!(bds.min_through_drill, 200_000);
+        assert_eq!(bds.vias_min_annular_width, 130_000);
+
+        // Default track width is fab-legal (>= track_min_width).
+        assert_eq!(bds.custom_track_width, 127_000);
+        assert!(bds.custom_track_width >= bds.track_min_width);
+        assert!(bds.track_width_list.contains(&127_000));
+
+        // Default via is fab-legal on all three axes simultaneously.
+        let via = bds.custom_via_size;
+        assert!(via.diameter >= bds.vias_min_size, "via diameter >= min");
+        assert_eq!(via.drill, bds.min_through_drill, "drill == hole_min");
+        let annular = (via.diameter - via.drill) / 2;
+        assert!(
+            annular >= bds.vias_min_annular_width,
+            "annular {annular} must be >= {}",
+            bds.vias_min_annular_width
+        );
+        assert!(bds.vias_dimensions_list.contains(&via));
     }
 }

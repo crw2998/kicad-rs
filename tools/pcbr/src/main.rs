@@ -36,6 +36,7 @@ mod autoroute;
 mod conflicts;
 mod connect;
 mod fab;
+mod fab_profiles;
 mod fill;
 mod freeze;
 mod init;
@@ -62,15 +63,19 @@ pcbr — PCB routing harness (render + metrics + routing)
 
 usage:
   pcbr init     (--net FILE.net | --sch FILE.kicad_sch) [--fp-dir DIR]
-                [--outline WxH] --out B.kicad_pcb [--json]
+                [--outline WxH] [--fab PROFILE] --out B.kicad_pcb [--json]
                   Build a routable board from a kicadsexpr netlist: resolve each
                   component's footprint from <fp-dir>/<LIB>.pretty/<NAME>.kicad_mod
                   (default /usr/share/kicad/footprints), seed-place on a grid,
                   assign nets pad-by-pad, and draw a default Edge.Cuts rectangle
                   (--outline WxH mm, default 100x80). --sch shells to kicad-cli-rs
-                  to produce the .net first. Reports
-                  {components,resolved,unresolved,nets,pads,nodes_unmatched};
-                  exits non-zero on any unresolved footprint or unmatched node.
+                  to produce the .net first. --fab PROFILE (jlcpcb|standard)
+                  stamps that fab's min clearance/track/annular/drill/via onto the
+                  board's design settings and seeds a fab-legal default track
+                  width + via size, so the board starts passing `drc --fab`.
+                  Reports {components,resolved,unresolved,nets,pads,
+                  nodes_unmatched}; exits non-zero on any unresolved footprint or
+                  unmatched node.
   pcbr netcheck --board B (--net FILE.net | --sch FILE.kicad_sch) [--json]
                   The correctness guard: compare the board's net membership to
                   the netlist's PAD-FOR-PAD (per net NAME, the set of ref.pin
@@ -79,19 +84,23 @@ usage:
   pcbr render   --board B --out FILE [--layers F.Cu,B.Cu] [--ratsnest] [--grid]
                 [--refs] [--net NAME|CODE] [--connection R1.1-C2.2]
                 [--area x0,y0,x1,y1]
-  pcbr status   --board B [--region x0,y0,x1,y1] [--json]
+  pcbr status   --board B [--region x0,y0,x1,y1] [--fab PROFILE] [--json]
                   Completion + per-net breakdown. --region (mm) scopes the
                   completion metric to a fan-out tile: only ratsnest edges with
                   BOTH endpoints in-rect count as unconnected, and only in-rect
                   pads feed the connection denominator + by_net (the cheap
                   \"is my tile done?\" self-check). Track length / vias / DRC
-                  totals stay board-wide.
+                  totals stay board-wide. --fab PROFILE counts DRC errors against
+                  that fabrication profile's minimums (see `drc --fab`).
   pcbr ratsnest --board B [--net NAME|CODE] [--json]
   pcbr locate   --board B (--ref R.1 | --at x,y)
-  pcbr drc      --board B [--region x0,y0,x1,y1] [--json]
+  pcbr drc      --board B [--region x0,y0,x1,y1] [--fab PROFILE] [--json]
                   Run DRC and report the violations (top ~50). --region (mm)
                   reports only violations whose marker position falls inside the
                   tile (position-filtered via each violation's affected items).
+                  --fab PROFILE (jlcpcb|standard) gates DRC against that fab's
+                  min clearance/track/annular/drill/via instead of the board's
+                  own — run on a clone, so the board file is never modified.
   pcbr route    --board B --from R.1 --to C.2 [--layer F.Cu] [--width W_mm]
                 [--waypoints \"x,y;x,y\"] [--via-at \"x,y\"] [--suggest]
                 [--dry-run] [--out FILE] [--json]
@@ -150,9 +159,10 @@ usage:
   pcbr render-gerber --dir DIR --out FILE.png [--json]
                   Rasterise the plotted copper + outline gerbers in DIR and
                   stack them into one PNG (a visual check of the gerbers).
-  pcbr score    --board B [--json]
+  pcbr score    --board B [--fab PROFILE] [--json]
                   A rollup for comparing candidates: completion %, unconnected,
-                  DRC errors, track length, vias, and a composite quality.
+                  DRC errors, track length, vias, and a composite quality. --fab
+                  PROFILE scores DRC errors against that fabrication profile.
   pcbr place    --board B (--ref R --at X,Y [--rot DEG] [--side top|bottom]
                 [--lock] | --from FILE.json) [--out FILE] [--json]
                   Move footprint R so its ORIGIN lands at (X,Y) mm (optional
@@ -297,12 +307,13 @@ fn main() {
 }
 
 fn cmd_init(rest: &[String]) {
-    let args = Args::parse(rest, &["net", "sch", "fp-dir", "outline", "out"]);
+    let args = Args::parse(rest, &["net", "sch", "fp-dir", "outline", "fab", "out"]);
     init::init(
         args.get("net"),
         args.get("sch"),
         args.get("fp-dir"),
         args.get("outline"),
+        args.get("fab"),
         args.req("out"),
         args.has("json"),
     );
@@ -443,10 +454,10 @@ fn rasterise(svg: &str, png: &str) {
 }
 
 fn cmd_status(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "region"]);
+    let args = Args::parse(rest, &["board", "region", "fab"]);
     let board = load(args.req("board"));
     let region = args.get("region").map(parse_area);
-    metrics::status(&board, region, args.has("json"));
+    metrics::status(&board, region, args.get("fab"), args.has("json"));
 }
 
 fn cmd_ratsnest(rest: &[String]) {
@@ -477,10 +488,10 @@ fn cmd_locate(rest: &[String]) {
 }
 
 fn cmd_drc(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "region"]);
+    let args = Args::parse(rest, &["board", "region", "fab"]);
     let board = load(args.req("board"));
     let region = args.get("region").map(parse_area);
-    metrics::drc(&board, region, args.has("json"));
+    metrics::drc(&board, region, args.get("fab"), args.has("json"));
 }
 
 fn cmd_route(rest: &[String]) {
@@ -638,8 +649,8 @@ fn cmd_render_gerber(rest: &[String]) {
 }
 
 fn cmd_score(rest: &[String]) {
-    let args = Args::parse(rest, &["board"]);
-    score::score(args.req("board"), args.has("json"));
+    let args = Args::parse(rest, &["board", "fab"]);
+    score::score(args.req("board"), args.get("fab"), args.has("json"));
 }
 
 fn cmd_place(rest: &[String]) {

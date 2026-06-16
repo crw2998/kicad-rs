@@ -367,3 +367,109 @@ fn physical_clearance_inactive_without_rules() {
     let prepared = prepare_drc(&board, None, None, true).expect("prepare");
     assert_eq!(prepared.snapshot.drc_max_physical_clearance, 0);
 }
+
+// ---------------------------------------------------------------------------
+// Board minimum clearance (m_MinClearance) enforcement.
+//
+// KiCad enforces a copper-pair clearance floor of `m_MinClearance` via the
+// `EvalRules` CLEARANCE post-pass, but the copper-clearance provider only runs
+// when `m_DRCMaxClearance > 0`. `BOARD::GetMaxClearanceValue` seeds that from
+// `std::max( m_MinClearance, m_HoleClearance )` (board_design_settings.cpp:
+// GetBiggestClearanceValue), so a board whose ONLY clearance floor is
+// `m_MinClearance` still runs the test. The port previously omitted that seed,
+// so when no netclass/rule carried the floor (e.g. a project whose Default
+// class clearance is 0) the provider short-circuited and the board minimum was
+// silently unenforced. These tests pin the fixed behavior.
+// ---------------------------------------------------------------------------
+
+/// Count Clearance-code violations on `board` (with optional project JSON),
+/// running only the copper-clearance provider.
+fn count_clearance_violations(
+    board: &kicad_pcb::board::Board,
+    project: Option<&serde_json::Value>,
+) -> usize {
+    let prepared = prepare_drc(board, project, None, true).expect("prepare");
+    let provider =
+        CopperClearanceProvider::new(prepared.snapshot.clone(), prepared.state.clone());
+    let mut sink = Vec::new();
+    {
+        let mut ctx = DrcTestContext::new(&prepared.engine, &mut sink);
+        provider.run(&mut ctx);
+    }
+    let records = prepared.state.borrow().violations.clone();
+    count_code(&records, DrcCode::Clearance)
+}
+
+/// A minimal `net_settings` document with a single Default netclass whose
+/// `clearance` is 0 — i.e. NO netclass carries a clearance floor. Without the
+/// `GetBiggestClearanceValue` seed, `m_DRCMaxClearance` would be 0 here and the
+/// board minimum clearance would never be tested.
+fn project_default_clearance_zero() -> serde_json::Value {
+    serde_json::json!({
+        "net_settings": {
+            "classes": [
+                { "name": "Default", "clearance": 0.0 }
+            ],
+            "meta": { "version": 5 },
+            "netclass_assignments": null,
+            "netclass_patterns": []
+        }
+    })
+}
+
+/// `close_nets.kicad_pcb`: two SMD pads on different nets with a 0.1 mm
+/// edge-to-edge gap. Clean against board defaults (min_clearance 0) but a
+/// 0.2 mm board minimum must flag the pair.
+fn load_close_nets() -> kicad_pcb::board::Board {
+    let path = "/root/workspace/kicad-rs/tools/pcbr/tests/fixtures/close_nets.kicad_pcb";
+    let bytes = std::fs::read(path).expect("close_nets fixture");
+    kicad_pcb::pcb_io_kicad_sexpr_parser::parse_board_bytes(&bytes, path).expect("parse close_nets")
+}
+
+#[test]
+fn min_clearance_enforced_for_close_copper() {
+    let mm = |v: f64| kicad_core::base_units::PCB_IU_SCALE.mm_to_iu(v);
+    let project = project_default_clearance_zero();
+
+    // Zero the hole-clearance too, so the *only* possible clearance floor is
+    // `min_clearance`. (The default hole clearance is 0.25 mm, which alone keeps
+    // m_DRCMaxClearance positive; zeroing it isolates the m_MinClearance seed —
+    // without it, m_DRCMaxClearance would be 0 and the copper-clearance provider
+    // would short-circuit, leaving the board minimum silently unenforced.)
+    let base = {
+        let mut b = load_close_nets();
+        b.design_settings.hole_clearance = 0;
+        b
+    };
+
+    // Default board minimum (0): the 0.1 mm gap is legal -> no violation, even
+    // with a project whose Default class clearance is 0.
+    let mut board = base.clone();
+    board.design_settings.min_clearance = 0;
+    assert_eq!(
+        count_clearance_violations(&board, Some(&project)),
+        0,
+        "min_clearance=0 must not flag the 0.1 mm gap (default behavior unchanged)"
+    );
+
+    // Raise the board minimum to 0.2 mm: the 0.1 mm gap now violates. This is
+    // the path that regressed — the project's Default class carries clearance 0
+    // and hole-clearance is 0, so ONLY the m_MinClearance seed makes the
+    // copper-clearance provider run (and the EvalRules floor then fires).
+    let mut board = base;
+    board.design_settings.min_clearance = mm(0.2);
+    assert_eq!(
+        count_clearance_violations(&board, Some(&project)),
+        1,
+        "min_clearance=0.2mm must flag the 0.1 mm two-net gap"
+    );
+}
+
+#[test]
+fn min_clearance_default_is_noop() {
+    // With no project JSON (pcbr's path) and the default min_clearance of 0,
+    // the close-nets fixture is clean: the seed is a strict no-op for defaults.
+    let board = load_close_nets();
+    assert_eq!(board.design_settings.min_clearance, 0);
+    assert_eq!(count_clearance_violations(&board, None), 0);
+}

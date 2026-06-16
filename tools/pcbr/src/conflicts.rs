@@ -39,14 +39,16 @@ fn is_conflict(v: &kicad_drc::ResolvedViolation) -> bool {
 /// `new_conflicts` and `conflicts` prints. Runs the shared DRC and keeps only
 /// the copper-collision violation types.
 pub fn count_conflicts(board: &Board) -> usize {
-    run_drc(board).iter().filter(|v| is_conflict(v)).count()
+    // Inter-net copper collisions are board-geometry facts, independent of any
+    // fab profile, so this always runs against the board's own settings.
+    run_drc(board, None).iter().filter(|v| is_conflict(v)).count()
 }
 
 /// `conflicts` — run DRC, filter to inter-net copper collisions, report them.
 pub fn conflicts(board_path: &str, as_json: bool) {
     let board = load(board_path);
     let items: Vec<kicad_drc::ResolvedViolation> =
-        run_drc(&board).into_iter().filter(is_conflict).collect();
+        run_drc(&board, None).into_iter().filter(is_conflict).collect();
     let count = items.len();
 
     if as_json {

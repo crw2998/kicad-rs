@@ -80,7 +80,7 @@ fn pad_counts(board: &Board, region: Option<(f64, f64, f64, f64)>) -> Vec<(i32, 
 /// with BOTH endpoints in-rect count as unconnected, and only in-rect pads
 /// feed the connection denominator + `by_net`. This is the cheap "is my tile
 /// done?" self-check; with no region it is the full-board status.
-pub fn status(board: &Board, region: Option<(f64, f64, f64, f64)>, as_json: bool) {
+pub fn status(board: &Board, region: Option<(f64, f64, f64, f64)>, fab: Option<&str>, as_json: bool) {
     // The still-needed connections, region-scoped to those fully inside the
     // tile (both endpoints in-rect) when a region is given.
     let rats: Vec<RatEdge> = ratsnest(board)
@@ -107,7 +107,7 @@ pub fn status(board: &Board, region: Option<(f64, f64, f64, f64)>, as_json: bool
     // "in-rect"); only the connection/unconnected completion metric is scoped.
     let len = track_len_mm(board);
     let vias = via_count(board);
-    let drc_errors = drc_error_count(board);
+    let drc_errors = drc_error_count(board, fab);
 
     let by_net: Vec<Value> = counts
         .iter()
@@ -237,7 +237,13 @@ pub fn locate_at(board: &Board, x: f64, y: f64, as_json: bool) {
 /// Shared DRC invocation — returns the resolved (marker) violations. `conflicts`
 /// reuses this so an inter-net copper collision is judged by the exact same DRC
 /// the `drc`/`status` commands report.
-pub(crate) fn run_drc(board: &Board) -> Vec<kicad_drc::ResolvedViolation> {
+///
+/// `fab` (the `--fab` value, e.g. `"jlcpcb"`) gates DRC against a fabrication
+/// profile: a CLONE of the board is made, its `design_settings` minimums are
+/// overwritten from the `FabProfile`, and DRC runs on the clone — the caller's
+/// board is never mutated. With `fab` = `None` this is exactly the board-default
+/// DRC.
+pub(crate) fn run_drc(board: &Board, fab: Option<&str>) -> Vec<kicad_drc::ResolvedViolation> {
     use kicad_drc::drc_rule::Severity;
     use kicad_drc::run_all::{run_all_drc, DrcRunOptions, DrcUnits};
     let mask = Severity::Error as u32 | Severity::Warning as u32 | Severity::Exclusion as u32;
@@ -248,14 +254,25 @@ pub(crate) fn run_drc(board: &Board) -> Vec<kicad_drc::ResolvedViolation> {
         board_path: None,
         severity_mask: mask,
     };
-    let result = run_all_drc(board, None, None, &options).expect("drc");
+    // Apply a fab profile to a clone so the on-disk board keeps its own mins.
+    let storage;
+    let target: &Board = match fab {
+        Some(name) => {
+            let mut b = board.clone();
+            crate::fab_profiles::FabProfile::from_name(name).apply_to(&mut b.design_settings);
+            storage = b;
+            &storage
+        }
+        None => board,
+    };
+    let result = run_all_drc(target, None, None, &options).expect("drc");
     result.violations
 }
 
 /// Number of `Error`-severity violations (for the status summary).
-fn drc_error_count(board: &Board) -> usize {
+fn drc_error_count(board: &Board, fab: Option<&str>) -> usize {
     use kicad_drc::drc_rule::Severity;
-    run_drc(board)
+    run_drc(board, fab)
         .iter()
         .filter(|v| v.severity == Severity::Error)
         .count()
@@ -281,9 +298,11 @@ fn violation_in_region(
 
 /// `drc` — run DRC and report the violations (top ~50). With `region`
 /// (x0,y0,x1,y1 mm) set, only violations whose marker position falls inside the
-/// tile are reported — the cluster agent's local DRC self-check.
-pub fn drc(board: &Board, region: Option<(f64, f64, f64, f64)>, as_json: bool) {
-    let all = run_drc(board);
+/// tile are reported — the cluster agent's local DRC self-check. With `fab`
+/// (`--fab jlcpcb`) the board's mins are overridden by the fabrication profile
+/// (on a clone) before DRC, so the report reflects the fab gate.
+pub fn drc(board: &Board, region: Option<(f64, f64, f64, f64)>, fab: Option<&str>, as_json: bool) {
+    let all = run_drc(board, fab);
     let violations: Vec<&kicad_drc::ResolvedViolation> = all
         .iter()
         .filter(|v| region.map(|r| violation_in_region(v, r)).unwrap_or(true))
@@ -309,10 +328,14 @@ pub fn drc(board: &Board, region: Option<(f64, f64, f64, f64)>, as_json: bool) {
         if let Some((x0, y0, x1, y1)) = region {
             doc["region"] = json!([x0, y0, x1, y1]);
         }
+        if let Some(name) = fab {
+            doc["fab"] = json!(name);
+        }
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
         let scope = if region.is_some() { " (region)" } else { "" };
-        println!("drc{scope}: {count} violation(s)");
+        let gate = fab.map(|f| format!(" [fab: {f}]")).unwrap_or_default();
+        println!("drc{scope}{gate}: {count} violation(s)");
         for v in shown {
             let msg = if v.comment.is_empty() {
                 v.item.error_message()
@@ -321,5 +344,62 @@ pub fn drc(board: &Board, region: Option<(f64, f64, f64, f64)>, as_json: bool) {
             };
             println!("  [{:?}] {} — {}", v.severity, v.item.settings_key(), msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `close_nets.kicad_pcb`: two pads on different nets with a 0.1 mm gap —
+    /// legal at the board default (clearance 0) but a JLCPCB-class clearance
+    /// (0.127 mm) flags it. Exercises the full `run_drc(board, fab)` path.
+    fn close_nets() -> Board {
+        let path =
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/close_nets.kicad_pcb");
+        let bytes = std::fs::read(path).expect("close_nets fixture");
+        kicad_pcb::pcb_io_kicad_sexpr_parser::parse_board_bytes(&bytes, path)
+            .expect("parse close_nets")
+    }
+
+    fn clearance_count(v: &[kicad_drc::ResolvedViolation]) -> usize {
+        v.iter().filter(|x| x.item.settings_key() == "clearance").count()
+    }
+
+    #[test]
+    fn fab_gate_tightens_clearance() {
+        let board = close_nets();
+
+        // Board defaults: the 0.1 mm gap is legal.
+        assert_eq!(
+            clearance_count(&run_drc(&board, None)),
+            0,
+            "board-default DRC must pass the 0.1 mm two-net gap"
+        );
+
+        // --fab jlcpcb (clearance 0.127 mm): the gap now violates.
+        assert_eq!(
+            clearance_count(&run_drc(&board, Some("jlcpcb"))),
+            1,
+            "--fab jlcpcb must flag the 0.1 mm two-net gap"
+        );
+
+        // --fab standard equals the board defaults -> still clean.
+        assert_eq!(
+            clearance_count(&run_drc(&board, Some("standard"))),
+            0,
+            "--fab standard must match board defaults (no extra violations)"
+        );
+    }
+
+    #[test]
+    fn fab_gate_does_not_mutate_caller_board() {
+        let board = close_nets();
+        let before = board.design_settings.min_clearance;
+        let _ = run_drc(&board, Some("jlcpcb"));
+        assert_eq!(
+            board.design_settings.min_clearance, before,
+            "run_drc(--fab) must not mutate the caller's board (it clones)"
+        );
     }
 }

@@ -69,27 +69,18 @@ fn connections_needed(board: &Board) -> usize {
     counts.values().map(|&n| n.saturating_sub(1)).sum()
 }
 
-/// Error-severity DRC violation count (same engine as the `drc` command).
-fn drc_error_count(board: &Board) -> usize {
+/// Error-severity DRC violation count (the exact DRC the `drc`/`status`
+/// commands run, including the `--fab` profile gate via `metrics::run_drc`).
+fn drc_error_count(board: &Board, fab: Option<&str>) -> usize {
     use kicad_drc::drc_rule::Severity;
-    use kicad_drc::run_all::{run_all_drc, DrcRunOptions, DrcUnits};
-    let options = DrcRunOptions {
-        units: DrcUnits::Mm,
-        report_all_track_errors: true,
-        check_parity: false,
-        board_path: None,
-        severity_mask: Severity::Error as u32 | Severity::Warning as u32 | Severity::Exclusion as u32,
-    };
-    let result = run_all_drc(board, None, None, &options).expect("drc");
-    result
-        .violations
+    crate::metrics::run_drc(board, fab)
         .iter()
         .filter(|v| v.severity == Severity::Error)
         .count()
 }
 
-/// `score --board B [--json]`.
-pub fn score(board_path: &str, as_json: bool) {
+/// `score --board B [--fab PROFILE] [--json]`.
+pub fn score(board_path: &str, fab: Option<&str>, as_json: bool) {
     let board = load(board_path);
 
     let connections = connections_needed(&board);
@@ -100,7 +91,7 @@ pub fn score(board_path: &str, as_json: bool) {
     } else {
         routed as f64 / connections as f64 * 100.0
     };
-    let drc_errors = drc_error_count(&board);
+    let drc_errors = drc_error_count(&board, fab);
     let track_len = track_len_mm(&board);
     let vias = via_count(&board);
 

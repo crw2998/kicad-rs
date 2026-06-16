@@ -2591,8 +2591,21 @@ pub fn prepare_drc(
     engine.compile_rules()?;
 
     // m_DRCMaxClearance (`BOARD::GetMaxClearanceValue` + cache generator).
-    let mut largest = worst_constraint_min(&engine, crate::drc_rule::DrcConstraintType::Clearance, false)
-        .unwrap_or(0)
+    //
+    // KiCad parity: `GetMaxClearanceValue` starts from
+    // `GetBiggestClearanceValue`, whose seed is the *bare*
+    // `std::max( m_MinClearance, m_HoleClearance )` (board_design_settings.cpp:
+    // GetBiggestClearanceValue) BEFORE it folds in the worst-constraint maxima.
+    // The port previously omitted that seed, so a board whose only clearance
+    // floor is `m_MinClearance` (no netclass / rule carrying it) computed
+    // drc_max_clearance == 0, the copper-clearance provider short-circuited
+    // ("No Clearance constraints found. Tests not run."), and the board minimum
+    // clearance was never enforced. Seeding it here mirrors KiCad and lets the
+    // existing EvalRules floor (`min_clearance`) actually fire.
+    let mut largest = bds
+        .min_clearance
+        .max(bds.hole_clearance)
+        .max(worst_constraint_min(&engine, crate::drc_rule::DrcConstraintType::Clearance, false).unwrap_or(0))
         .max(
             worst_constraint_min(
                 &engine,
