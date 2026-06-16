@@ -80,7 +80,14 @@ fn pad_counts(board: &Board, region: Option<(f64, f64, f64, f64)>) -> Vec<(i32, 
 /// with BOTH endpoints in-rect count as unconnected, and only in-rect pads
 /// feed the connection denominator + `by_net`. This is the cheap "is my tile
 /// done?" self-check; with no region it is the full-board status.
-pub fn status(board: &Board, region: Option<(f64, f64, f64, f64)>, fab: Option<&str>, as_json: bool) {
+#[allow(clippy::too_many_arguments)]
+pub fn status(
+    board: &Board,
+    region: Option<(f64, f64, f64, f64)>,
+    fab: Option<&str>,
+    project: Option<&Value>,
+    as_json: bool,
+) {
     // The still-needed connections, region-scoped to those fully inside the
     // tile (both endpoints in-rect) when a region is given.
     let rats: Vec<RatEdge> = ratsnest(board)
@@ -107,7 +114,7 @@ pub fn status(board: &Board, region: Option<(f64, f64, f64, f64)>, fab: Option<&
     // "in-rect"); only the connection/unconnected completion metric is scoped.
     let len = track_len_mm(board);
     let vias = via_count(board);
-    let drc_errors = drc_error_count(board, fab);
+    let drc_errors = drc_error_count(board, fab, project);
 
     let by_net: Vec<Value> = counts
         .iter()
@@ -243,7 +250,27 @@ pub fn locate_at(board: &Board, x: f64, y: f64, as_json: bool) {
 /// overwritten from the `FabProfile`, and DRC runs on the clone — the caller's
 /// board is never mutated. With `fab` = `None` this is exactly the board-default
 /// DRC.
+///
+/// The `board`-path overload [`run_drc`] additionally loads the board's sibling
+/// `.kicad_pro` and passes it through so per-net-class clearance rules
+/// (`NET_SETTINGS`) bind. This bare-board entry keeps `None` project (used by
+/// `conflicts`, an inter-net collision check that needs no class context).
 pub(crate) fn run_drc(board: &Board, fab: Option<&str>) -> Vec<kicad_drc::ResolvedViolation> {
+    run_drc_with_project(board, fab, None)
+}
+
+/// `run_drc` plus an explicit project JSON (the parsed `.kicad_pro`). The
+/// project carries the net classes the DRC engine resolves per-net clearance
+/// from — so a track legal under the board default class can violate under a
+/// tighter per-net class. The `fab` profile (B1) and the project compose: fab
+/// overrides the board's design-settings minimums on the clone first; the
+/// project's `net_settings` then supplies the per-class rules (a minimal
+/// `.kicad_pro` carries only `net_settings`, so it never clobbers the fab mins).
+pub(crate) fn run_drc_with_project(
+    board: &Board,
+    fab: Option<&str>,
+    project: Option<&Value>,
+) -> Vec<kicad_drc::ResolvedViolation> {
     use kicad_drc::drc_rule::Severity;
     use kicad_drc::run_all::{run_all_drc, DrcRunOptions, DrcUnits};
     let mask = Severity::Error as u32 | Severity::Warning as u32 | Severity::Exclusion as u32;
@@ -265,14 +292,14 @@ pub(crate) fn run_drc(board: &Board, fab: Option<&str>) -> Vec<kicad_drc::Resolv
         }
         None => board,
     };
-    let result = run_all_drc(target, None, None, &options).expect("drc");
+    let result = run_all_drc(target, project, None, &options).expect("drc");
     result.violations
 }
 
 /// Number of `Error`-severity violations (for the status summary).
-fn drc_error_count(board: &Board, fab: Option<&str>) -> usize {
+fn drc_error_count(board: &Board, fab: Option<&str>, project: Option<&Value>) -> usize {
     use kicad_drc::drc_rule::Severity;
-    run_drc(board, fab)
+    run_drc_with_project(board, fab, project)
         .iter()
         .filter(|v| v.severity == Severity::Error)
         .count()
@@ -301,8 +328,15 @@ fn violation_in_region(
 /// tile are reported — the cluster agent's local DRC self-check. With `fab`
 /// (`--fab jlcpcb`) the board's mins are overridden by the fabrication profile
 /// (on a clone) before DRC, so the report reflects the fab gate.
-pub fn drc(board: &Board, region: Option<(f64, f64, f64, f64)>, fab: Option<&str>, as_json: bool) {
-    let all = run_drc(board, fab);
+#[allow(clippy::too_many_arguments)]
+pub fn drc(
+    board: &Board,
+    region: Option<(f64, f64, f64, f64)>,
+    fab: Option<&str>,
+    project: Option<&Value>,
+    as_json: bool,
+) {
+    let all = run_drc_with_project(board, fab, project);
     let violations: Vec<&kicad_drc::ResolvedViolation> = all
         .iter()
         .filter(|v| region.map(|r| violation_in_region(v, r)).unwrap_or(true))
@@ -400,6 +434,88 @@ mod tests {
         assert_eq!(
             board.design_settings.min_clearance, before,
             "run_drc(--fab) must not mutate the caller's board (it clones)"
+        );
+    }
+
+    /// A project JSON carrying a Power class (clearance 0.3 mm) assigned to N1
+    /// and N2. Built via the same `kicad-settings::NetSettings` serializer that
+    /// `netclass::netclass` writes to `.kicad_pro`, so this exercises the exact
+    /// project format pcbr produces.
+    fn power_project_json() -> Value {
+        use kicad_settings::json_settings::{JsonSettings, SettingsLoc};
+        use kicad_settings::net_settings::{NetClass, NetSettings};
+        let mut parent = JsonSettings::new("proj", SettingsLoc::Project, 3);
+        parent.load_from_string(r#"{"meta":{"version":3}}"#).unwrap();
+        let mut ns = NetSettings::new("net_settings");
+        ns.load_from_parent(&parent);
+        let mut power = NetClass::new("Power");
+        power.priority = 0;
+        power.track_width = Some(0.4);
+        power.clearance = Some(0.3);
+        ns.netclasses.update(|m| {
+            m.insert("Power".to_string(), power);
+        });
+        ns.netclass_label_assignments.update(|m| {
+            m.entry("N1".to_string()).or_default().insert("Power".to_string());
+            m.entry("N2".to_string()).or_default().insert("Power".to_string());
+        });
+        ns.save_to_parent(&mut parent, true);
+        let text = parent.save_to_string(true).unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// B2: a copper pair (N1/N2, 0.1 mm gap) that is LEGAL under the board
+    /// default class VIOLATES once both nets are in a Power class with a 0.3 mm
+    /// clearance — the project JSON binds in DRC via `run_all_drc(.., Some(..))`.
+    #[test]
+    fn netclass_clearance_binds_in_drc() {
+        let board = close_nets();
+        let project = power_project_json();
+
+        // No project: the 0.1 mm gap is legal (board default clearance 0).
+        assert_eq!(
+            clearance_count(&run_drc_with_project(&board, None, None)),
+            0,
+            "board-default DRC must pass the 0.1 mm two-net gap"
+        );
+
+        // Power class (0.3 mm clearance) on N1+N2: the gap now violates.
+        assert_eq!(
+            clearance_count(&run_drc_with_project(&board, None, Some(&project))),
+            1,
+            "the Power-class 0.3 mm clearance must flag the 0.1 mm gap"
+        );
+    }
+
+    /// B2 control: a net NOT in the tighter class stays clean. We assign only N1
+    /// (not N2) to Power, so the pair-clearance between N1 and N2 is governed by
+    /// the WORSE of the two nets' classes — which is still Power (0.3 mm), so it
+    /// flags. To get a true negative control we use a project where the Power
+    /// class exists but neither close net is assigned to it: the pair stays on
+    /// the project's Default class (clearance 0.2 mm > 0.1 mm gap → still flags).
+    /// So the meaningful "control" is the board-DEFAULT path (no project), which
+    /// the test above already asserts stays clean. Here we additionally confirm
+    /// the default class in a written project (0.2 mm) is itself enforced — i.e.
+    /// the project path is not silently no-op'ing clearances.
+    #[test]
+    fn default_class_in_project_is_enforced() {
+        use kicad_settings::json_settings::{JsonSettings, SettingsLoc};
+        use kicad_settings::net_settings::NetSettings;
+        let board = close_nets();
+        // A project with ONLY the default class (0.2 mm) and no assignments.
+        let mut parent = JsonSettings::new("proj", SettingsLoc::Project, 3);
+        parent.load_from_string(r#"{"meta":{"version":3}}"#).unwrap();
+        let mut ns = NetSettings::new("net_settings");
+        ns.load_from_parent(&parent);
+        ns.save_to_parent(&mut parent, true);
+        let project: Value =
+            serde_json::from_str(&parent.save_to_string(true).unwrap()).unwrap();
+
+        // The default class clearance (0.2 mm) > the 0.1 mm gap → one violation.
+        assert_eq!(
+            clearance_count(&run_drc_with_project(&board, None, Some(&project))),
+            1,
+            "the project Default class (0.2 mm) must enforce its clearance"
         );
     }
 }

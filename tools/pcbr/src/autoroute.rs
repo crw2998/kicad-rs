@@ -72,13 +72,22 @@ pub(crate) fn edge_in_region(e: &RatEdge, region: (f64, f64, f64, f64)) -> bool 
 /// nothing) and is recorded `completed:false`; a hit leaves the new copper on
 /// `board`, which the next iteration's world build picks up as an obstacle.
 /// `edges` is a plain parameter so a future caller can pass any subset (e.g. a
-/// region-filtered list) without changing this loop.
-fn run_edges(board: &mut Board, edges: &[RatEdge], layer_name: &str, width_iu: i32) -> Vec<Record> {
+/// region-filtered list) without changing this loop. `width_iu` is the explicit
+/// `--width` (IU) or `None` ("use each routed net's class width, else the
+/// default"); `project` is the parsed sibling `.kicad_pro` so per-class
+/// clearances (shove) and widths bind per net.
+fn run_edges(
+    board: &mut Board,
+    edges: &[RatEdge],
+    layer_name: &str,
+    width_iu: Option<i32>,
+    project: Option<&Value>,
+) -> Vec<Record> {
     let mut records = Vec::with_capacity(edges.len());
     for e in edges {
         let from = (e.a.refdes.as_str(), e.a.pin.as_str());
         let to = (e.b.refdes.as_str(), e.b.pin.as_str());
-        let (result, layer) = route_one(board, from, to, layer_name, width_iu, &[], None);
+        let (result, layer) = route_one(board, from, to, layer_name, width_iu, &[], None, project);
         records.push(Record {
             connection: format!("{}.{}-{}.{}", e.a.refdes, e.a.pin, e.b.refdes, e.b.pin),
             net: e.net,
@@ -111,12 +120,17 @@ pub fn autoroute(
     as_json: bool,
 ) {
     let layer_name = layer.unwrap_or("F.Cu");
-    let width_iu = width_mm.map(mm_to_iu).unwrap_or(250_000); // 0.25 mm default (= route's)
+    // Explicit `--width` wins; `None` lets each routed net's class width (or the
+    // default) apply per connection.
+    let width_iu = width_mm.map(mm_to_iu);
     // `nets` is a comma-separated set of net NAMES to restrict the pass to.
     let net_filter: Option<Vec<String>> =
         nets.map(|s| s.split(',').map(|n| n.trim().to_string()).collect());
 
     let mut board = load(board_path);
+    // Net classes are project-scoped: load the sibling `.kicad_pro` once so
+    // every connection's class clearance (shove) + width bind.
+    let project = crate::netclass::load_sibling_project(board_path);
 
     // The still-needed connections (per-net MST). Keep only those passing the
     // filters (net, length, and the region tile — both endpoints in-rect), then
@@ -136,7 +150,7 @@ pub fn autoroute(
     edges.sort_by(|a, b| a.len_mm.total_cmp(&b.len_mm));
 
     snapshot_if_inplace(board_path, out, "autoroute");
-    let records = run_edges(&mut board, &edges, layer_name, width_iu);
+    let records = run_edges(&mut board, &edges, layer_name, width_iu, project.as_ref());
 
     let dest = out.unwrap_or(board_path);
     write_board(&board, dest);
@@ -160,9 +174,14 @@ pub fn route_net(
     if order != "mst" {
         die(&format!("--order {order} not supported (only 'mst', the default)"));
     }
-    let width_iu = width_mm.map(mm_to_iu).unwrap_or(250_000); // 0.25 mm default (= route's)
+    // Explicit `--width` wins; `None` lets the net's class width (or the
+    // default) apply.
+    let width_iu = width_mm.map(mm_to_iu);
 
     let mut board = load(board_path);
+    // Net classes are project-scoped: load the sibling `.kicad_pro` so this
+    // net's class clearance (shove) + width bind.
+    let project = crate::netclass::load_sibling_project(board_path);
 
     // Just this net's connections, shortest-first (the same greedy ordering the
     // whole-board pass uses); `region`, when set, keeps only the ones whose
@@ -175,7 +194,7 @@ pub fn route_net(
     edges.sort_by(|a, b| a.len_mm.total_cmp(&b.len_mm));
 
     snapshot_if_inplace(board_path, out, "route-net");
-    let records = run_edges(&mut board, &edges, "F.Cu", width_iu);
+    let records = run_edges(&mut board, &edges, "F.Cu", width_iu, project.as_ref());
 
     let dest = out.unwrap_or(board_path);
     write_board(&board, dest);
@@ -292,7 +311,7 @@ mod tests {
         }
 
         // Drive the greedy core directly on the in-memory board.
-        let records = run_edges(&mut board, &edges, "F.Cu", 250_000);
+        let records = run_edges(&mut board, &edges, "F.Cu", Some(250_000), None);
         assert_eq!(records.len(), edges.len(), "one record per attempted edge");
         assert!(
             records.iter().any(|r| r.completed),

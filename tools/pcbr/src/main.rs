@@ -44,6 +44,7 @@ mod load;
 mod merge;
 mod metrics;
 mod netcheck;
+mod netclass;
 mod netlist;
 mod partition;
 mod place;
@@ -217,7 +218,22 @@ usage:
                   Count inter-net copper collisions via DRC (clearance /
                   shorting / solder-mask bridge between DIFFERENT nets) — the
                   fan-out merge gate. Reports {count, items:[{type,severity,
-                  message}]}; ignores silk/edge/courtyard/unconnected noise.";
+                  message}]}; ignores silk/edge/courtyard/unconnected noise.
+  pcbr netclass --board B --class NAME [--width W_mm] [--clearance C_mm]
+                [--via-size V_mm] [--via-drill D_mm] [--nets A,B,C] [--json]
+                  Create or edit a net class and assign nets, in the board's
+                  SIBLING .kicad_pro project file (net classes are project-
+                  scoped in KiCad — NET_SETTINGS lives in the .kicad_pro, never
+                  the .kicad_pcb). --class NAME upserts the class (the name
+                  Default edits the default class); --width/--clearance/
+                  --via-size/--via-drill (mm) set its fields, leaving unset
+                  fields untouched on an existing class. --nets A,B,C records an
+                  explicit net-name -> class assignment (the KiCad label form).
+                  If no .kicad_pro exists one is created. Once assigned, the
+                  class binds BOTH in DRC (drc/status/score read the project) and
+                  in the router (route/autoroute/route-net resolve the class
+                  clearance to shove and the class width to lay). Reports
+                  {classes:[..], assignments:{..}}.";
 
 /// A tiny flag bag: `--key value` and bare `--flag` toggles.
 struct Args {
@@ -298,6 +314,7 @@ fn main() {
         "merge" => cmd_merge(rest),
         "freeze" => cmd_freeze(rest),
         "conflicts" => cmd_conflicts(rest),
+        "netclass" => cmd_netclass(rest),
         "-h" | "--help" | "help" => println!("{USAGE}"),
         other => {
             eprintln!("pcbr: unknown command '{other}'\n\n{USAGE}");
@@ -455,9 +472,13 @@ fn rasterise(svg: &str, png: &str) {
 
 fn cmd_status(rest: &[String]) {
     let args = Args::parse(rest, &["board", "region", "fab"]);
-    let board = load(args.req("board"));
+    let board_path = args.req("board");
+    let board = load(board_path);
     let region = args.get("region").map(parse_area);
-    metrics::status(&board, region, args.get("fab"), args.has("json"));
+    // Net classes live in the sibling `.kicad_pro` (project-scoped); load it so
+    // the rolled-up DRC error count honors per-class clearances.
+    let project = netclass::load_sibling_project(board_path);
+    metrics::status(&board, region, args.get("fab"), project.as_ref(), args.has("json"));
 }
 
 fn cmd_ratsnest(rest: &[String]) {
@@ -489,9 +510,14 @@ fn cmd_locate(rest: &[String]) {
 
 fn cmd_drc(rest: &[String]) {
     let args = Args::parse(rest, &["board", "region", "fab"]);
-    let board = load(args.req("board"));
+    let board_path = args.req("board");
+    let board = load(board_path);
     let region = args.get("region").map(parse_area);
-    metrics::drc(&board, region, args.get("fab"), args.has("json"));
+    // Per-net-class clearances bind from the sibling `.kicad_pro` (project-
+    // scoped). With no sibling project this is the board-default DRC (today's
+    // behavior).
+    let project = netclass::load_sibling_project(board_path);
+    metrics::drc(&board, region, args.get("fab"), project.as_ref(), args.has("json"));
 }
 
 fn cmd_route(rest: &[String]) {
@@ -731,4 +757,25 @@ fn cmd_freeze(rest: &[String]) {
 fn cmd_conflicts(rest: &[String]) {
     let args = Args::parse(rest, &["board"]);
     conflicts::conflicts(args.req("board"), args.has("json"));
+}
+
+fn cmd_netclass(rest: &[String]) {
+    let args = Args::parse(
+        rest,
+        &["board", "class", "width", "clearance", "via-size", "via-drill", "nets"],
+    );
+    let mm = |key: &str| {
+        args.get(key)
+            .map(|v| v.parse::<f64>().unwrap_or_else(|_| die(&format!("bad --{key} number"))))
+    };
+    netclass::netclass(
+        args.req("board"),
+        args.req("class"),
+        mm("width"),
+        mm("clearance"),
+        mm("via-size"),
+        mm("via-drill"),
+        args.get("nets"),
+        args.has("json"),
+    );
 }

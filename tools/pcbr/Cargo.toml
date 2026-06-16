@@ -13,6 +13,7 @@ kicad-math = { workspace = true }
 kicad-eda = { workspace = true }
 kicad-pcb = { workspace = true }
 kicad-connectivity = { workspace = true }
+kicad-settings = { workspace = true }
 kicad-drc = { workspace = true }
 kicad-zone-filler = { workspace = true }
 kicad-pns = { workspace = true }

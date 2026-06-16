@@ -892,7 +892,25 @@ pub fn build_from_board(board: &Board, prepared: PreparedDrc) -> (BoardWorld, Bo
 
     let stub: Rc<dyn RuleResolver> = Rc::new(StubResolver);
     let probe = BoardWorld::sync(board, stub);
-    let records = probe.records.clone();
+
+    // Net-class attribution backfill (B2). The per-item `DrcItem`s built by
+    // `sync_*`/`drc_for_*` carry EMPTY `netclass_names`, but the prepared DRC
+    // snapshot resolves each board item's effective net class (project
+    // `.kicad_pro` → `NetSettings` → `resolve_netclasses`) into
+    // `AdapterItem::drc.netclass_names`, keyed by board UUID. Copy those names
+    // onto the matching record so the router's clearance resolver evaluates the
+    // per-class rules the same way the DRC engine does. This is PURE
+    // ATTRIBUTION — it changes only which clearance the resolver reports for an
+    // item, never any geometry — so with no project JSON (the default) every
+    // item stays "Default" and the parity-locked replays are unaffected.
+    let mut records: HashMap<u64, BoardItemRecord> = (*probe.records).clone();
+    let snapshot = &prepared.snapshot;
+    for record in records.values_mut() {
+        if let Some(&idx) = snapshot.item_by_uuid.get(&record.uuid) {
+            record.drc.netclass_names = snapshot.items[idx].drc.netclass_names.clone();
+        }
+    }
+    let records = Rc::new(records);
 
     let resolver: Rc<dyn RuleResolver> = Rc::new(BoardRuleResolver::new(
         prepared,

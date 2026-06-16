@@ -70,10 +70,11 @@ fn connections_needed(board: &Board) -> usize {
 }
 
 /// Error-severity DRC violation count (the exact DRC the `drc`/`status`
-/// commands run, including the `--fab` profile gate via `metrics::run_drc`).
-fn drc_error_count(board: &Board, fab: Option<&str>) -> usize {
+/// commands run, including the `--fab` profile gate and the board's sibling
+/// `.kicad_pro` net classes via `metrics::run_drc_with_project`).
+fn drc_error_count(board: &Board, fab: Option<&str>, project: Option<&serde_json::Value>) -> usize {
     use kicad_drc::drc_rule::Severity;
-    crate::metrics::run_drc(board, fab)
+    crate::metrics::run_drc_with_project(board, fab, project)
         .iter()
         .filter(|v| v.severity == Severity::Error)
         .count()
@@ -82,6 +83,9 @@ fn drc_error_count(board: &Board, fab: Option<&str>) -> usize {
 /// `score --board B [--fab PROFILE] [--json]`.
 pub fn score(board_path: &str, fab: Option<&str>, as_json: bool) {
     let board = load(board_path);
+    // Net classes are project-scoped: score against the same per-class rules
+    // `drc`/`status` honor, from the board's sibling `.kicad_pro`.
+    let project = crate::netclass::load_sibling_project(board_path);
 
     let connections = connections_needed(&board);
     let unconnected = ratsnest(&board).len();
@@ -91,7 +95,7 @@ pub fn score(board_path: &str, fab: Option<&str>, as_json: bool) {
     } else {
         routed as f64 / connections as f64 * 100.0
     };
-    let drc_errors = drc_error_count(&board, fab);
+    let drc_errors = drc_error_count(&board, fab, project.as_ref());
     let track_len = track_len_mm(&board);
     let vias = via_count(&board);
 

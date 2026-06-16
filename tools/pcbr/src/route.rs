@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use kicad_core::base_units::PCB_IU_SCALE;
-use kicad_drc::board_adapter::prepare_drc;
+use kicad_drc::board_adapter::{prepare_drc, resolve_netclasses};
 use kicad_math::vector2d::Vector2I;
 use kicad_pcb::board::{Board, TrackItem};
 use kicad_pcb::pcb_io_kicad_sexpr::save_board_to_string;
@@ -119,6 +119,11 @@ pub(crate) fn mm_to_iu(mm: f64) -> i32 {
     PCB_IU_SCALE.mm_to_iu(mm)
 }
 
+/// The default routed track width (0.25 mm) used when neither an explicit
+/// `--width` nor a net-class `track_width` applies. Mirrors the historic
+/// `route`/`autoroute`/`route-net` default.
+pub(crate) const DEFAULT_WIDTH_IU: i32 = 250_000;
+
 // ---------------------------------------------------------------------------
 // Track helpers (for length/segment/via accounting and net-based ripping).
 // ---------------------------------------------------------------------------
@@ -180,6 +185,99 @@ fn pns_layer_for(name: &str, copper_layer_count: i32) -> i32 {
         other => die(&format!(
             "--layer {other} not supported (use F.Cu or B.Cu)"
         )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Net classes (project-scoped). The router must honor a routed net's class both
+// for CLEARANCE (the DRC-backed resolver shoves to keep it — bound by threading
+// the project JSON into `prepare_drc`, whose snapshot the PNS records backfill
+// reads) and for WIDTH (the committed copper width comes from `SizesSettings`,
+// not the resolver — so we resolve the class `track_width` here and stamp it).
+// ---------------------------------------------------------------------------
+
+/// `prepare_drc` over the board with the board's sibling-project net classes
+/// (and any project design-rule overrides) applied. `project` is the parsed
+/// `.kicad_pro` (or `None`, the board-default behavior). The PNS clearance
+/// resolver reads its per-class rules from this prepared snapshot via the
+/// `build_from_board` netclass backfill, so class clearances genuinely bind in
+/// the router.
+fn prepare_drc_with_project(
+    board: &Board,
+    project: Option<&Value>,
+) -> kicad_drc::board_adapter::PreparedDrc {
+    prepare_drc(board, project, None, false)
+        .unwrap_or_else(|e| die(&format!("prepare_drc: {e:?}")))
+}
+
+/// The class width/via geometry (IU) effective for a board net code, resolved
+/// from the project's `NET_SETTINGS` exactly as the DRC/clearance path does
+/// (`resolve_netclasses`), so the laid WIDTH and the enforced CLEARANCE come
+/// from the same class. Returns all-`None` when there is no project or the net
+/// resolves to a class without an explicit value (the caller then keeps its CLI
+/// default / the board `SizesSettings`).
+#[derive(Default, Clone, Copy)]
+pub(crate) struct ClassSizes {
+    pub(crate) track_width: Option<i32>,
+    pub(crate) via_diameter: Option<i32>,
+    pub(crate) via_drill: Option<i32>,
+}
+
+fn class_sizes_for_net(board: &Board, project: Option<&Value>, net_code: i32) -> ClassSizes {
+    let Some(doc) = project else {
+        return ClassSizes::default();
+    };
+    let net_name = board
+        .net_info
+        .iter()
+        .find(|n| n.net_code == net_code)
+        .map(|n| n.net_name.clone())
+        .unwrap_or_default();
+    if net_name.is_empty() {
+        return ClassSizes::default();
+    }
+
+    // Build NetSettings from the project doc (same path as kicad-drc::prepare_drc).
+    let mut net_settings = kicad_settings::net_settings::NetSettings::new("net_settings");
+    let mut parent = kicad_settings::json_settings::JsonSettings::new(
+        "project",
+        kicad_settings::SettingsLoc::Project,
+        3,
+    );
+    parent.internals_mut().set_doc(doc.clone());
+    net_settings.load_from_parent(&parent);
+
+    let net_names: Vec<String> = board.net_info.iter().map(|n| n.net_name.clone()).collect();
+    let resolved = resolve_netclasses(&net_settings, &net_names);
+
+    let effective = resolved
+        .by_net
+        .get(&net_name)
+        .cloned()
+        .unwrap_or_else(|| "Default".to_string());
+    match resolved.infos.iter().find(|i| i.name == effective) {
+        Some(info) => ClassSizes {
+            track_width: info.track_width,
+            via_diameter: info.via_diameter,
+            via_drill: info.via_drill,
+        },
+        None => ClassSizes::default(),
+    }
+}
+
+/// Apply a net's class sizes onto `sizes`: the class `track_width` overrides the
+/// width (so committed copper is the class width), and the class via geometry
+/// overrides the via diameter/drill when present. Any field the class does not
+/// set is left untouched (keeps the CLI/board value).
+fn apply_class_sizes(sizes: &mut SizesSettings, cs: &ClassSizes) {
+    if let Some(w) = cs.track_width {
+        sizes.track_width = w;
+    }
+    if let Some(d) = cs.via_diameter {
+        sizes.via_diameter = d;
+    }
+    if let Some(dr) = cs.via_drill {
+        sizes.via_drill = dr;
     }
 }
 
@@ -284,18 +382,26 @@ impl RouteResult {
 }
 
 /// Run a single route from `from` (refdes,pin) to `to` (refdes,pin), through
-/// optional waypoints (mm), on `layer_name` at `width_iu`. Returns the diff
-/// counts; on success `board` carries the committed copper (caller persists).
+/// optional waypoints (mm), on `layer_name`. Returns the diff counts; on
+/// success `board` carries the committed copper (caller persists).
+///
+/// `width_iu` is the explicit `--width` (IU) when the caller passed one; `None`
+/// means "use the routed net's class width if it has one, else the board/CLI
+/// default". `project` is the parsed sibling `.kicad_pro` (net classes); it is
+/// threaded into `prepare_drc` so the router's clearance resolver shoves to keep
+/// the routed net's CLASS clearance (the netclass backfill in `build_from_board`
+/// reads the prepared snapshot), and it supplies the class WIDTH stamped onto
+/// `SizesSettings` below.
 fn run_route(
     board: &mut Board,
     from: (&str, &str),
     to: (&str, &str),
     layer_name: &str,
-    width_iu: i32,
+    width_iu: Option<i32>,
     waypoints_mm: &[(f64, f64)],
+    project: Option<&Value>,
 ) -> RouteResult {
-    let prepared = prepare_drc(board, None, None, false)
-        .unwrap_or_else(|e| die(&format!("prepare_drc: {e:?}")));
+    let prepared = prepare_drc_with_project(board, project);
     let (bw, iface) = build_from_board(board, prepared);
     let ccount = bw.copper_layer_count;
     let pns_layer = pns_layer_for(layer_name, ccount);
@@ -304,8 +410,17 @@ fn run_route(
     let (to_id, to_anchor) = pad_id_anchor(board, &bw, to.0, to.1);
     let uuid_map = bw.uuid_to_item.clone();
 
+    // The routed net's class sizes (width + via geometry). Explicit `--width`
+    // always wins; otherwise the class width (if any) is the default.
+    let net_code = from_pad_net(board, from);
+    let class = class_sizes_for_net(board, project, net_code);
     let mut sizes = import_sizes(board);
-    sizes.track_width = width_iu;
+    apply_class_sizes(&mut sizes, &class);
+    if let Some(w) = width_iu {
+        sizes.track_width = w;
+    } else if class.track_width.is_none() {
+        sizes.track_width = DEFAULT_WIDTH_IU;
+    }
     let mut router = make_router(bw, iface, &sizes);
     install_placer(&mut router, &sizes);
     // Baseline: world items at the root BEFORE routing (the diff anchor for
@@ -435,12 +550,12 @@ fn run_route_cross_layer(
     to: (&str, &str),
     from_layer: &str,
     to_layer: &str,
-    width_iu: i32,
+    width_iu: Option<i32>,
     via_at_mm: Option<(f64, f64)>,
     waypoints_mm: &[(f64, f64)],
+    project: Option<&Value>,
 ) -> RouteResult {
-    let prepared = prepare_drc(board, None, None, false)
-        .unwrap_or_else(|e| die(&format!("prepare_drc: {e:?}")));
+    let prepared = prepare_drc_with_project(board, project);
     let (bw, iface) = build_from_board(board, prepared);
     let ccount = bw.copper_layer_count;
     let from_pns = pns_layer_for(from_layer, ccount);
@@ -457,8 +572,18 @@ fn run_route_cross_layer(
         None => via_near_target(from_anchor, to_anchor),
     };
 
+    // The routed net's class sizes: class width + via geometry (explicit
+    // `--width` wins for width; the class via diameter/drill apply to the
+    // bridging through via).
+    let net_code = from_pad_net(board, from);
+    let class = class_sizes_for_net(board, project, net_code);
     let mut sizes = import_sizes(board);
-    sizes.track_width = width_iu;
+    apply_class_sizes(&mut sizes, &class);
+    if let Some(w) = width_iu {
+        sizes.track_width = w;
+    } else if class.track_width.is_none() {
+        sizes.track_width = DEFAULT_WIDTH_IU;
+    }
     let via_diameter = sizes.via_diameter;
     let via_drill = sizes.via_drill;
 
@@ -605,15 +730,20 @@ fn pad_outer_layer(board: &Board, p: (&str, &str), wanted: &str) -> Option<&'sta
 /// outer layer (preferring `layer_name`), dispatches same-layer vs cross-layer
 /// (via), and returns the result plus a human report-layer string
 /// ("F.Cu" or "F.Cu->B.Cu"). On success `board` carries the committed copper.
+///
+/// `width_iu` is the explicit `--width` (IU) or `None` ("use class / default");
+/// `project` is the parsed sibling `.kicad_pro` so the routed net's CLASS
+/// clearance binds (shove) and its class width is laid.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn route_one(
     board: &mut Board,
     from: (&str, &str),
     to: (&str, &str),
     layer_name: &str,
-    width_iu: i32,
+    width_iu: Option<i32>,
     waypoints_mm: &[(f64, f64)],
     via_at_mm: Option<(f64, f64)>,
+    project: Option<&Value>,
 ) -> (RouteResult, String) {
     // Resolve each pad to the outer copper layer we'll route it on. `layer_name`
     // is the preferred side; a pad that doesn't expose it falls back to the
@@ -635,12 +765,12 @@ pub(crate) fn route_one(
     let result = if cross_layer {
         // Cross-layer: route both sides and drop a through via to bridge them.
         run_route_cross_layer(
-            board, from, to, from_layer, to_layer, width_iu, via_at_mm, waypoints_mm,
+            board, from, to, from_layer, to_layer, width_iu, via_at_mm, waypoints_mm, project,
         )
     } else {
         // Same-layer: the original single-layer path, unchanged. (`from_layer`
         // == `to_layer`; both pads expose it.)
-        run_route(board, from, to, from_layer, width_iu, waypoints_mm)
+        run_route(board, from, to, from_layer, width_iu, waypoints_mm, project)
     };
 
     let report_layer = if cross_layer {
@@ -671,11 +801,16 @@ pub fn route(
     let to =
         split_ref_pin(to_spec).unwrap_or_else(|| die(&format!("bad --to ref.pin: {to_spec}")));
     let layer_name = layer.unwrap_or("F.Cu");
-    let width_iu = width_mm.map(mm_to_iu).unwrap_or(250_000); // 0.25 mm default
+    // An explicit `--width` wins; `None` lets the routed net's class width (or
+    // the 0.25 mm default) apply inside `route_one`.
+    let width_iu = width_mm.map(mm_to_iu);
     let explicit_wps = waypoints.map(parse_waypoints).unwrap_or_default();
     let via_at_mm = via_at.map(parse_via_at);
 
     let mut board = load(board_path);
+    // Net classes are project-scoped — load the sibling `.kicad_pro` so the
+    // routed net's class clearance (shove) and width bind.
+    let project = crate::netclass::load_sibling_project(board_path);
 
     // `--suggest`: run the cheap grid A* to propose waypoints. We always compute
     // (and report) the suggestion when asked, but explicit `--waypoints` win for
@@ -698,8 +833,16 @@ pub fn route(
         suggested.clone()
     };
 
-    let (result, report_layer) =
-        route_one(&mut board, from, to, layer_name, width_iu, &wps, via_at_mm);
+    let (result, report_layer) = route_one(
+        &mut board,
+        from,
+        to,
+        layer_name,
+        width_iu,
+        &wps,
+        via_at_mm,
+        project.as_ref(),
+    );
 
     if !result.completed {
         // Do not write anything; report and exit non-zero.
@@ -925,6 +1068,158 @@ mod tests {
         (f, pi)
     }
 
+    // ---- B2: net-class width + clearance binding in the router ----
+
+    fn power_route_board() -> Board {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/power_route.kicad_pcb");
+        let bytes = std::fs::read(path).expect("power_route fixture");
+        kicad_pcb::pcb_io_kicad_sexpr_parser::parse_board_bytes(&bytes, path)
+            .expect("parse power_route")
+    }
+
+    /// A project JSON with a Power class (width 0.4 mm, clearance 0.3 mm)
+    /// assigned to net PWR, built via the same `NetSettings` serializer the
+    /// `netclass` command writes. SIG is left on the default class.
+    fn power_project() -> Value {
+        use kicad_settings::json_settings::{JsonSettings, SettingsLoc};
+        use kicad_settings::net_settings::{NetClass, NetSettings};
+        let mut parent = JsonSettings::new("proj", SettingsLoc::Project, 3);
+        parent.load_from_string(r#"{"meta":{"version":3}}"#).unwrap();
+        let mut ns = NetSettings::new("net_settings");
+        ns.load_from_parent(&parent);
+        let mut power = NetClass::new("Power");
+        power.priority = 0;
+        power.track_width = Some(0.4);
+        power.clearance = Some(0.3);
+        ns.netclasses.update(|m| {
+            m.insert("Power".to_string(), power);
+        });
+        ns.netclass_label_assignments.update(|m| {
+            m.entry("PWR".to_string()).or_default().insert("Power".to_string());
+        });
+        ns.save_to_parent(&mut parent, true);
+        serde_json::from_str(&parent.save_to_string(true).unwrap()).unwrap()
+    }
+
+    /// The widths (IU) of every routed `Track` on a given net code.
+    fn track_widths_on_net(board: &Board, net: i32) -> Vec<i32> {
+        board
+            .tracks
+            .iter()
+            .filter_map(|t| match t {
+                TrackItem::Track(x) if x.connected.net_code == net => Some(x.width),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// B2 width binding: routing the PWR net with its Power class (track_width
+    /// 0.4 mm) and NO explicit `--width` lays 0.4 mm copper — the class width is
+    /// committed, not the 0.25 mm CLI default. A default-class control (SIG)
+    /// routed on the SAME board (same project) lays the project's Default-class
+    /// width (0.2 mm), proving the binding is per-net.
+    #[test]
+    fn netclass_width_binds_in_router() {
+        let mut board = power_route_board();
+        let project = power_project();
+
+        // PWR net code is 1, SIG is 2 (per the fixture net table).
+        let pwr = board.net_info.iter().find(|n| n.net_name == "PWR").unwrap().net_code;
+        let sig = board.net_info.iter().find(|n| n.net_name == "SIG").unwrap().net_code;
+
+        // Route PWR with no explicit width → class width (0.4 mm) applies.
+        let r = run_route(&mut board, ("P1", "1"), ("P2", "1"), "F.Cu", None, &[], Some(&project));
+        assert!(r.completed, "PWR route must complete");
+        let pwr_widths = track_widths_on_net(&board, pwr);
+        assert!(!pwr_widths.is_empty(), "PWR must have committed copper");
+        assert!(
+            pwr_widths.iter().all(|&w| w == 400_000),
+            "PWR copper must be the Power class width 0.4 mm (got {pwr_widths:?})"
+        );
+
+        // Control: route SIG (default class) on the same board → 0.2 mm (the
+        // project's Default class width), distinctly NOT the Power width.
+        let r2 = run_route(&mut board, ("S1", "1"), ("S2", "1"), "F.Cu", None, &[], Some(&project));
+        assert!(r2.completed, "SIG route must complete");
+        let sig_widths = track_widths_on_net(&board, sig);
+        assert!(!sig_widths.is_empty(), "SIG must have committed copper");
+        assert!(
+            sig_widths.iter().all(|&w| w == 200_000),
+            "SIG (default class) copper must be 0.2 mm, not the Power width (got {sig_widths:?})"
+        );
+    }
+
+    /// B2 width binding, no-project regression: with NO project JSON the routed
+    /// width falls back to the 0.25 mm CLI default (today's behavior) — the
+    /// class path must not change the default-route width.
+    #[test]
+    fn no_project_route_uses_cli_default_width() {
+        let mut board = power_route_board();
+        let pwr = board.net_info.iter().find(|n| n.net_name == "PWR").unwrap().net_code;
+        let r = run_route(&mut board, ("P1", "1"), ("P2", "1"), "F.Cu", None, &[], None);
+        assert!(r.completed);
+        let widths = track_widths_on_net(&board, pwr);
+        assert!(
+            widths.iter().all(|&w| w == DEFAULT_WIDTH_IU),
+            "with no project, routed width must be the 0.25 mm default (got {widths:?})"
+        );
+    }
+
+    /// B2 clearance binding (shove): with the Power class clearance (0.3 mm) and
+    /// width (0.4 mm) active, routing the PWR net past a SIG obstacle track that
+    /// crosses the straight path forces the router to SHOVE the obstacle aside
+    /// and lay copper that still honors 0.3 mm. The observable contract is that
+    /// the committed result — the wide 0.4 mm PWR copper plus the shoved SIG
+    /// track — is DRC-clean of clearance under the same project: a router that
+    /// ignored the class clearance would leave the 0.4 mm copper inside 0.3 mm
+    /// of the SIG track and land a clearance violation.
+    #[test]
+    fn netclass_clearance_binds_in_router() {
+        let mut board = power_route_board();
+        let project = power_project();
+
+        // A SIG obstacle track crossing the PWR straight path (the PWR pads are
+        // at y = 100; this segment runs vertically through (110, 98)→(110, 102)).
+        // In shove mode the router must push it clear to fit the 0.4 mm PWR
+        // copper with 0.3 mm clearance.
+        use kicad_pcb::pcb_track::PcbTrack;
+        let sig = board.net_info.iter().find(|n| n.net_name == "SIG").unwrap().net_code;
+        let mut obstacle = PcbTrack::default();
+        obstacle.start = Vector2I::new(mm_to_iu(110.0), mm_to_iu(98.0));
+        obstacle.end = Vector2I::new(mm_to_iu(110.0), mm_to_iu(102.0));
+        obstacle.width = mm_to_iu(0.2);
+        obstacle.item.layer = PcbLayerId::FCu;
+        obstacle.connected.net_code = sig;
+        board.tracks.push(TrackItem::Track(obstacle));
+
+        let r = run_route(&mut board, ("P1", "1"), ("P2", "1"), "F.Cu", None, &[], Some(&project));
+        assert!(r.completed, "PWR route must complete");
+        assert!(
+            r.shoved >= 1,
+            "the crossing SIG obstacle must be shoved aside (shoved={})",
+            r.shoved
+        );
+
+        // The PWR copper that landed is the class width (0.4 mm).
+        let pwr = board.net_info.iter().find(|n| n.net_name == "PWR").unwrap().net_code;
+        assert!(
+            track_widths_on_net(&board, pwr).iter().all(|&w| w == 400_000),
+            "shoved Power route must still be 0.4 mm"
+        );
+
+        // The committed board (wide PWR copper + shoved SIG track) is free of
+        // clearance violations under the Power project — the router honored the
+        // 0.3 mm class clearance.
+        let clearance = crate::metrics::run_drc_with_project(&board, None, Some(&project))
+            .iter()
+            .filter(|v| v.item.settings_key() == "clearance")
+            .count();
+        assert_eq!(
+            clearance, 0,
+            "router must honor the Power class 0.3 mm clearance (committed copper has {clearance} clearance violation(s))"
+        );
+    }
+
     /// Routing a SAME-LAYER (both pads on F.Cu) connection must connect the two
     /// pads IN MEMORY, immediately after `commit_routing` (before any disk
     /// save). This proves the PNS-drive + commit path forms real copper; it
@@ -948,7 +1243,7 @@ mod tests {
             "pads must start unconnected"
         );
 
-        let r = run_route(&mut board, ("C401", "2"), ("R405", "2"), "F.Cu", 250_000, &[]);
+        let r = run_route(&mut board, ("C401", "2"), ("R405", "2"), "F.Cu", Some(250_000), &[], None);
         assert!(r.completed, "route must complete");
         assert!(r.segments >= 1, "route must add copper");
 
@@ -972,7 +1267,7 @@ mod tests {
         assert!(board.footprints[af].pads[ap].padstack.layer_set.test(kicad_pcb::PcbLayerId::FCu));
         assert!(board.footprints[bf].pads[bp].padstack.layer_set.test(kicad_pcb::PcbLayerId::BCu));
 
-        let r = run_route(&mut board, ("R202", "1"), ("SW201", "2"), "F.Cu", 250_000, &[]);
+        let r = run_route(&mut board, ("R202", "1"), ("SW201", "2"), "F.Cu", Some(250_000), &[], None);
         assert!(r.completed, "PNS still 'completes' the geometry");
 
         let mut c = ConnectivityData::build(&board);
@@ -1013,9 +1308,10 @@ mod tests {
             ("SW201", "2"),
             "F.Cu",
             "B.Cu",
-            250_000,
+            Some(250_000),
             None,
             &[],
+            None,
         );
         assert!(r.completed, "cross-layer route must complete");
         assert!(r.vias >= 1, "cross-layer route must place a via (got {})", r.vias);
