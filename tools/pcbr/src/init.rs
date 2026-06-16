@@ -170,6 +170,22 @@ fn add_outline(board: &mut Board, w_mm: f64, h_mm: f64) {
     }
 }
 
+/// Parse `--layers N` (default 2). KiCad copper stacks are even and at least 2.
+fn parse_layers(spec: Option<&str>) -> i32 {
+    let Some(s) = spec else { return 2 };
+    let n = s
+        .trim()
+        .parse::<i32>()
+        .unwrap_or_else(|_| die("--layers wants an integer (2, 4, 6, …)"));
+    if n < 2 {
+        die("--layers must be at least 2");
+    }
+    if n % 2 != 0 {
+        die("--layers must be even (KiCad copper stacks are even: 2, 4, 6, …)");
+    }
+    n
+}
+
 /// Parse `WxH` (mm), e.g. `"100x80"`.
 fn parse_outline(spec: &str) -> (f64, f64) {
     let (w, h) = spec
@@ -234,11 +250,21 @@ fn build_board(
     w_mm: f64,
     h_mm: f64,
     fab: Option<&str>,
+    layers: i32,
 ) -> (Board, InitReport) {
     let mut board = Board {
         generator: "pcbr".to_string(),
         ..Default::default()
     };
+
+    // `--layers N` (default 2): a fresh `Board` is already a 2-copper-layer
+    // board (no `(stackup)` section). Only when N != 2 do we set the copper
+    // layer count (enabling the inner copper layers In1.Cu/… on the way up) and
+    // emit the matching default stackup — leaving the 2-layer path byte-for-byte
+    // unchanged.
+    if layers != 2 {
+        crate::relayer::apply_layer_count(&mut board, layers);
+    }
 
     // `--fab PROFILE`: stamp the fab minimums onto the new board's design
     // settings AND seed a fab-legal default routing dimension, so a board comes
@@ -362,8 +388,8 @@ fn find_pad_mut(board: &mut Board, refdes: &str, pin: &str) -> Option<(usize, us
     Some((fi, pi))
 }
 
-/// `init --net FILE.net [--fp-dir DIR] [--outline WxH] --out B.kicad_pcb`
-/// (or `--sch FILE.kicad_sch`).
+/// `init --net FILE.net [--fp-dir DIR] [--outline WxH] [--layers N]
+/// --out B.kicad_pcb` (or `--sch FILE.kicad_sch`).
 #[allow(clippy::too_many_arguments)]
 pub fn init(
     net: Option<&str>,
@@ -371,6 +397,7 @@ pub fn init(
     fp_dir: Option<&str>,
     outline: Option<&str>,
     fab: Option<&str>,
+    layers: Option<&str>,
     out: &str,
     as_json: bool,
 ) {
@@ -379,6 +406,7 @@ pub fn init(
     }
     let fp_dir = fp_dir.unwrap_or(DEFAULT_FP_DIR);
     let (w_mm, h_mm) = outline.map(parse_outline).unwrap_or((100.0, 80.0));
+    let layers = parse_layers(layers);
 
     // Resolve the netlist source: --net directly, or --sch via kicad-cli-rs.
     let net_path: String = match (net, sch) {
@@ -389,7 +417,8 @@ pub fn init(
     };
 
     let netlist = load_netlist(&net_path);
-    let (board, report) = build_board(&netlist, fp_dir, w_mm, h_mm, fab);
+    let (board, report) = build_board(&netlist, fp_dir, w_mm, h_mm, fab, layers);
+    let copper_layers = board.copper_layer_count();
 
     write_board(&board, out);
 
@@ -398,6 +427,7 @@ pub fn init(
             "out": out,
             "netlist": net_path,
             "fab": fab,
+            "layers": copper_layers,
             "components": report.components,
             "resolved": report.resolved,
             "unresolved": report.unresolved,
@@ -410,7 +440,7 @@ pub fn init(
     } else {
         let fab_note = fab.map(|f| format!(" [fab: {f}]")).unwrap_or_default();
         println!(
-            "init{fab_note}: {} component(s), {} resolved, {} net(s), {} pad(s) assigned -> {out}",
+            "init{fab_note}: {} component(s), {} resolved, {} net(s), {} pad(s) assigned, {copper_layers} copper layer(s) -> {out}",
             report.components, report.resolved, report.nets, report.pads_assigned
         );
         if !report.unresolved.is_empty() {

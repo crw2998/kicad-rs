@@ -48,6 +48,7 @@ mod netclass;
 mod netlist;
 mod partition;
 mod place;
+mod relayer;
 mod render;
 mod route;
 mod score;
@@ -64,7 +65,8 @@ pcbr — PCB routing harness (render + metrics + routing)
 
 usage:
   pcbr init     (--net FILE.net | --sch FILE.kicad_sch) [--fp-dir DIR]
-                [--outline WxH] [--fab PROFILE] --out B.kicad_pcb [--json]
+                [--outline WxH] [--fab PROFILE] [--layers N] --out B.kicad_pcb
+                [--json]
                   Build a routable board from a kicadsexpr netlist: resolve each
                   component's footprint from <fp-dir>/<LIB>.pretty/<NAME>.kicad_mod
                   (default /usr/share/kicad/footprints), seed-place on a grid,
@@ -74,9 +76,22 @@ usage:
                   stamps that fab's min clearance/track/annular/drill/via onto the
                   board's design settings and seeds a fab-legal default track
                   width + via size, so the board starts passing `drc --fab`.
-                  Reports {components,resolved,unresolved,nets,pads,
-                  nodes_unmatched}; exits non-zero on any unresolved footprint or
-                  unmatched node.
+                  --layers N (default 2, even) sets the copper layer count: N=4
+                  enables In1.Cu/In2.Cu and emits a 4-layer stackup so the board
+                  is routable on inner layers. Reports {layers,components,
+                  resolved,unresolved,nets,pads,nodes_unmatched}; exits non-zero
+                  on any unresolved footprint or unmatched node.
+  pcbr relayer  --board B --layers N [--out FILE] [--json]
+                  Escalate (or guardedly reduce) a board's copper layer count to
+                  N (even). Increasing (e.g. 2 -> 4) enables the inner copper
+                  layers and rebuilds the stackup while leaving ALL existing
+                  copper untouched (tracks/zones reference layers by id), so a
+                  routed 2-layer board escalates to 4 without disturbing its
+                  copper. A DECREASE is refused if any copper lives on a layer
+                  that would be removed (reports the offending layers, exits
+                  non-zero). Reports {ok,from,to}. Snapshots before an in-place
+                  write. (Manual 2->4 escalation valve: relayer 4, then re-route
+                  the residual on In1.Cu, then fill + drc.)
   pcbr netcheck --board B (--net FILE.net | --sch FILE.kicad_sch) [--json]
                   The correctness guard: compare the board's net membership to
                   the netlist's PAD-FOR-PAD (per net NAME, the set of ref.pin
@@ -291,6 +306,7 @@ fn main() {
     let rest = &argv[1..];
     match cmd.as_str() {
         "init" => cmd_init(rest),
+        "relayer" => cmd_relayer(rest),
         "netcheck" => cmd_netcheck(rest),
         "render" => cmd_render(rest),
         "status" => cmd_status(rest),
@@ -324,16 +340,26 @@ fn main() {
 }
 
 fn cmd_init(rest: &[String]) {
-    let args = Args::parse(rest, &["net", "sch", "fp-dir", "outline", "fab", "out"]);
+    let args = Args::parse(rest, &["net", "sch", "fp-dir", "outline", "fab", "layers", "out"]);
     init::init(
         args.get("net"),
         args.get("sch"),
         args.get("fp-dir"),
         args.get("outline"),
         args.get("fab"),
+        args.get("layers"),
         args.req("out"),
         args.has("json"),
     );
+}
+
+fn cmd_relayer(rest: &[String]) {
+    let args = Args::parse(rest, &["board", "layers", "out"]);
+    let layers = args
+        .req("layers")
+        .parse::<i32>()
+        .unwrap_or_else(|_| die("--layers wants an integer (2, 4, 6, …)"));
+    relayer::relayer(args.req("board"), layers, args.get("out"), args.has("json"));
 }
 
 fn cmd_netcheck(rest: &[String]) {

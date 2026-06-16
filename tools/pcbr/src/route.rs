@@ -22,7 +22,8 @@ use kicad_pcb::board::{Board, TrackItem};
 use kicad_pcb::pcb_io_kicad_sexpr::save_board_to_string;
 use kicad_pcb::PcbLayerId;
 use kicad_pns::pns_board_iface::{
-    build_from_board, commit_routing, import_sizes, BoardIface, BoardWorld,
+    board_layer_from_pns_layer, build_from_board, commit_routing, import_sizes,
+    pns_layer_from_board_layer, BoardIface, BoardWorld,
 };
 use kicad_pns::pns_line_placer::LinePlacer;
 use kicad_pns::pns_node::RuleResolver;
@@ -39,19 +40,26 @@ use crate::suggest;
 // PNS driving boilerplate (ported verbatim from the Phase 0 keystone test).
 // ---------------------------------------------------------------------------
 
-/// The board-side router interface PNS calls back into. F.Cu↔0 here is an
-/// identity map (board copper layers are already PNS layer indices for the
-/// boards we route); `net_code` unwraps the handle.
+/// The board-side router interface PNS calls back into. The layer map is the
+/// REAL ported `pns_layer_from_board_layer(l, copper_layer_count)` /
+/// `board_layer_from_pns_layer` (B3) so it is correct for any layer count, not
+/// just 2 by accident. The PNS engine only ever invokes these on this iface from
+/// `make_via` — mapping board F.Cu(0)→PNS top and B.Cu(2)→PNS bottom for a
+/// Through via's span — so threading the board's `copper_layer_count` here makes
+/// a 4-layer Through via span the full 0..ccount-1 stack. For a 2-layer board
+/// this yields the identical via span [0,1] the engine's own `BoardIface`
+/// produces, so 2-layer routing is unchanged. `net_code` unwraps the handle.
 struct PlacerIface {
     resolver: Rc<dyn RuleResolver>,
+    copper_layer_count: i32,
 }
 
 impl BoardRouterIface for PlacerIface {
     fn pns_layer_from_board_layer(&self, l: i32) -> i32 {
-        l
+        pns_layer_from_board_layer(l, self.copper_layer_count)
     }
     fn board_layer_from_pns_layer(&self, l: i32) -> i32 {
-        l
+        board_layer_from_pns_layer(l, self.copper_layer_count)
     }
     fn net_code(&self, net: NetHandle) -> i32 {
         net.0 as i32
@@ -81,11 +89,14 @@ fn make_router(bw: BoardWorld, iface: BoardIface, sizes: &SizesSettings) -> Rout
 /// `stop_routing` at the end of every fixed route, so a multi-segment
 /// cross-layer route re-installs it before each segment), then push the
 /// router's current sizes into it (a freshly-built placer starts on defaults).
-fn install_placer(router: &mut Router, sizes: &SizesSettings) {
+/// `ccount` is the board's copper layer count, threaded into the placer's
+/// `PlacerIface` so its (via-span) layer map matches the board.
+fn install_placer(router: &mut Router, sizes: &SizesSettings, ccount: i32) {
     let resolver = router.world().rule_resolver().unwrap().clone();
     let placer = LinePlacer::new(
         Rc::new(PlacerIface {
             resolver: resolver.clone(),
+            copper_layer_count: ccount,
         }),
         resolver,
         router.settings_ref().clone(),
@@ -175,17 +186,22 @@ fn track_len_mm(t: &TrackItem) -> f64 {
 // Layer mapping.
 // ---------------------------------------------------------------------------
 
-/// Map a board copper-layer name to its PNS layer index. F.Cu→0, B.Cu→last.
-/// We only need F.Cu/B.Cu for the single-layer routes here; anything else is
-/// rejected so we never silently route on the wrong layer.
+/// Map a board copper-layer NAME (F.Cu, B.Cu, In1.Cu, …) to its PNS layer index
+/// via the real ported `pns_layer_from_board_layer`. F.Cu→0, B.Cu→ccount-1,
+/// In{n}.Cu→n. Rejects a non-copper name or a copper layer not enabled on a
+/// board with this `copper_layer_count` (e.g. In1.Cu on a 2-layer board), so we
+/// never silently route on a layer the board does not have.
 fn pns_layer_for(name: &str, copper_layer_count: i32) -> i32 {
-    match name {
-        "F.Cu" => 0,
-        "B.Cu" => (copper_layer_count - 1).max(0),
-        other => die(&format!(
-            "--layer {other} not supported (use F.Cu or B.Cu)"
-        )),
+    let layer = kicad_pcb::lset::Lset::name_to_layer(name)
+        .filter(|l| l.is_copper())
+        .unwrap_or_else(|| die(&format!("--layer {name} is not a copper layer")));
+    let pns = pns_layer_from_board_layer(layer as i32, copper_layer_count);
+    if pns < 0 || pns >= copper_layer_count {
+        die(&format!(
+            "--layer {name} is not enabled on this {copper_layer_count}-layer board"
+        ));
     }
+    pns
 }
 
 // ---------------------------------------------------------------------------
@@ -422,7 +438,7 @@ fn run_route(
         sizes.track_width = DEFAULT_WIDTH_IU;
     }
     let mut router = make_router(bw, iface, &sizes);
-    install_placer(&mut router, &sizes);
+    install_placer(&mut router, &sizes, ccount);
     // Baseline: world items at the root BEFORE routing (the diff anchor for
     // commit_routing and the `shoved` count).
     let baseline: Vec<ItemId> = {
@@ -430,6 +446,13 @@ fn run_route(
         w.index_items(w.root())
     };
 
+    // `start_routing`'s layer arg is ignored by the placer (the stage takes its
+    // layer from the placer's `current_layer`, which a fresh placer sets to 0 =
+    // F.Cu). Set the active routing layer explicitly so an inner-layer route
+    // (`--layer In1.Cu`) actually lands on In1.Cu. For F.Cu this is pns_layer=0,
+    // i.e. a no-op against the placer default — so 2-layer F.Cu routing is
+    // unchanged (B3). (The cross-layer path already does this per segment.)
+    router.switch_layer(pns_layer);
     if !router.start_routing(from_anchor, Some(from_id), pns_layer) {
         return RouteResult::failed();
     }
@@ -478,8 +501,12 @@ fn run_route(
 /// size never makes the trip). For a cross-layer route the via has to be a
 /// real, DRC-legal hole, so we stamp the chosen diameter/drill/span onto every
 /// via the commit just added (identified as the board vias not present
-/// `before`). Through vias span F.Cu → B.Cu, which is what we need to connect
-/// the two outer layers.
+/// `before`). Through vias span F.Cu → B.Cu, which connects ANY two copper
+/// layers (a through via crosses the whole stack), so this F.Cu→B.Cu span is
+/// correct for a 4-layer board as well as a 2-layer one — inner-layer routing
+/// (In1.Cu/In2.Cu) is reachable via through vias with no change here. (B3 MVP:
+/// blind/buried vias would only be needed to AVOID spanning the full stack; not
+/// required to route inner layers, so they are a documented follow-up.)
 fn finalize_added_vias(
     board: &mut Board,
     before_uuids: &std::collections::HashSet<String>,
@@ -594,7 +621,7 @@ fn run_route_cross_layer(
     };
 
     // --- segment 1: from pad -> via point, on the source layer --------------
-    install_placer(&mut router, &sizes);
+    install_placer(&mut router, &sizes, ccount);
     // `start_routing`'s layer arg is ignored by the placer; set the active
     // routing layer explicitly (the fresh placer is idle, so this takes).
     router.switch_layer(from_pns);
@@ -627,7 +654,7 @@ fn run_route_cross_layer(
     };
 
     // --- segment 2: via point -> to pad, on the target layer ----------------
-    install_placer(&mut router, &sizes);
+    install_placer(&mut router, &sizes, ccount);
     // Switch the active layer to the target side BEFORE starting (the placer's
     // layer is otherwise sticky at F.Cu and segment 2 would land on F.Cu,
     // leaving the B.Cu pad unconnected).
@@ -708,22 +735,42 @@ fn parse_waypoints(s: &str) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// Which outer copper layer should we route a given pad on, preferring
-/// `wanted` if the pad exposes it. Returns the F.Cu/B.Cu name, or `None` if the
-/// pad is on neither outer copper layer (e.g. an inner-only pad we can't reach).
-fn pad_outer_layer(board: &Board, p: (&str, &str), wanted: &str) -> Option<&'static str> {
+/// Which copper layer should we route a given pad on, preferring `wanted` if
+/// the pad exposes it (and that layer is enabled on the board). Searches ALL
+/// enabled copper layers — F.Cu, B.Cu and any inner In{n}.Cu — so an inner-only
+/// pad on a 4-layer board is reachable. Returns the layer NAME, or `None` if the
+/// pad is on no enabled copper layer at all.
+///
+/// Preference order: `wanted` if exposed; else F.Cu, then B.Cu, then the first
+/// enabled inner copper layer the pad is on. On a 2-layer board only F.Cu/B.Cu
+/// can be enabled, so this reduces to the historic F.Cu/B.Cu behaviour exactly.
+fn pad_outer_layer(board: &Board, p: (&str, &str), wanted: &str) -> Option<String> {
     let (f, pi) = find_pad(board, p.0, p.1)
         .unwrap_or_else(|| die(&format!("no pad {}.{}", p.0, p.1)));
     let ls = &board.footprints[f].pads[pi].padstack.layer_set;
-    let on_f = ls.test(PcbLayerId::FCu);
-    let on_b = ls.test(PcbLayerId::BCu);
-    match (wanted, on_f, on_b) {
-        ("F.Cu", true, _) => Some("F.Cu"),
-        ("B.Cu", _, true) => Some("B.Cu"),
-        (_, true, _) => Some("F.Cu"),
-        (_, _, true) => Some("B.Cu"),
-        _ => None,
+    // The board's enabled copper stack, front-to-back (F.Cu, In1.Cu, …, B.Cu).
+    let enabled = board.enabled_layers();
+    let on = |layer: PcbLayerId| enabled.test(layer) && ls.test(layer);
+
+    // 1) the requested layer, if the pad exposes it and it's enabled.
+    if let Some(w) = kicad_pcb::lset::Lset::name_to_layer(wanted).filter(|l| l.is_copper()) {
+        if on(w) {
+            return Some(kicad_pcb::lset::Lset::name(w));
+        }
     }
+    // 2) prefer the outer layers (F.Cu then B.Cu) — the 2-layer behaviour.
+    if on(PcbLayerId::FCu) {
+        return Some("F.Cu".to_string());
+    }
+    if on(PcbLayerId::BCu) {
+        return Some("B.Cu".to_string());
+    }
+    // 3) any enabled inner copper layer the pad is on (4-layer inner-only pads).
+    enabled
+        .cu_stack()
+        .into_iter()
+        .find(|&l| on(l))
+        .map(kicad_pcb::lset::Lset::name)
 }
 
 /// Route ONE connection on an in-memory board (no I/O). Resolves each pad's
@@ -750,13 +797,13 @@ pub(crate) fn route_one(
     // side it IS on (which is what triggers a cross-layer route + via).
     let from_layer = pad_outer_layer(board, from, layer_name).unwrap_or_else(|| {
         die(&format!(
-            "pad {}.{} is on no outer copper layer (F.Cu/B.Cu); cannot route it",
+            "pad {}.{} is on no enabled copper layer; cannot route it",
             from.0, from.1
         ))
     });
     let to_layer = pad_outer_layer(board, to, layer_name).unwrap_or_else(|| {
         die(&format!(
-            "pad {}.{} is on no outer copper layer (F.Cu/B.Cu); cannot route it",
+            "pad {}.{} is on no enabled copper layer; cannot route it",
             to.0, to.1
         ))
     });
@@ -765,12 +812,12 @@ pub(crate) fn route_one(
     let result = if cross_layer {
         // Cross-layer: route both sides and drop a through via to bridge them.
         run_route_cross_layer(
-            board, from, to, from_layer, to_layer, width_iu, via_at_mm, waypoints_mm, project,
+            board, from, to, &from_layer, &to_layer, width_iu, via_at_mm, waypoints_mm, project,
         )
     } else {
         // Same-layer: the original single-layer path, unchanged. (`from_layer`
         // == `to_layer`; both pads expose it.)
-        run_route(board, from, to, from_layer, width_iu, waypoints_mm, project)
+        run_route(board, from, to, &from_layer, width_iu, waypoints_mm, project)
     };
 
     let report_layer = if cross_layer {
@@ -818,10 +865,11 @@ pub fn route(
     // obstacle map needs the connection's net (the from-pad's), so foreign
     // copper blocks while our own net does not.
     let suggested: Vec<(f64, f64)> = if suggest {
-        // The hint is single-layer; steer on the from-pad's outer layer.
-        let from_layer = pad_outer_layer(&board, from, layer_name).unwrap_or(layer_name);
+        // The hint is single-layer; steer on the from-pad's routing layer.
+        let from_layer =
+            pad_outer_layer(&board, from, layer_name).unwrap_or_else(|| layer_name.to_string());
         let net_code = from_pad_net(&board, from);
-        suggest::suggest_waypoints(&board, from, to, from_layer, net_code)
+        suggest::suggest_waypoints(&board, from, to, &from_layer, net_code)
     } else {
         Vec::new()
     };
@@ -1342,5 +1390,80 @@ mod tests {
         assert_eq!(parse_snapshot_index("0007-route.kicad_pcb"), Some(7));
         assert_eq!(parse_snapshot_index("0012-rip.kicad_pcb"), Some(12));
         assert_eq!(parse_snapshot_index("notes.txt"), None);
+    }
+
+    // ---- B3: N-layer support (inner-layer routing) ----
+
+    /// `pns_layer_for` maps copper-layer NAMES to PNS indices generally. On a
+    /// 4-layer board F.Cu→0, In1.Cu→1, In2.Cu→2, B.Cu→3 (the dense PNS stack).
+    /// On a 2-layer board only F.Cu/B.Cu resolve (F.Cu→0, B.Cu→1); an inner
+    /// layer that isn't enabled there is rejected — so the historic F.Cu/B.Cu
+    /// behaviour is unchanged while inner layers become addressable at N=4.
+    #[test]
+    fn pns_layer_for_resolves_inner_layers_on_4layer() {
+        assert_eq!(pns_layer_for("F.Cu", 4), 0);
+        assert_eq!(pns_layer_for("In1.Cu", 4), 1);
+        assert_eq!(pns_layer_for("In2.Cu", 4), 2);
+        assert_eq!(pns_layer_for("B.Cu", 4), 3);
+        // 2-layer: outer layers only, exactly as before.
+        assert_eq!(pns_layer_for("F.Cu", 2), 0);
+        assert_eq!(pns_layer_for("B.Cu", 2), 1);
+    }
+
+    /// A 4-layer board (escalated from the 2-layer fixture) routes a connection
+    /// on the INNER layer In1.Cu: the committed copper lands on In1.Cu (layer id
+    /// 4), and the result is DRC-clean of clearance. This exercises the B3 path
+    /// end to end — the generalized `pns_layer_for` (In1.Cu→PNS 1), the
+    /// `switch_layer` that makes `run_route` honour a non-F.Cu layer, the real
+    /// PlacerIface layer map, and `commit_routing`'s `board_layer_from_pns_layer(
+    /// 1, 4)=In1.Cu`. (We assert on the committed COPPER LAYER + DRC, not on
+    /// pad-to-track connectivity: the fixture pads are surface SMD, so connecting
+    /// an inner-layer track to them would itself need a via — out of scope for
+    /// the "route lands on In1.Cu, clean" claim.)
+    #[test]
+    fn route_on_inner_layer_4layer_commits_and_drc_clean() {
+        let mut board = power_route_board();
+        // Escalate to 4 copper layers (In1.Cu/In2.Cu enabled) + rebuild stackup.
+        crate::relayer::apply_layer_count(&mut board, 4);
+        assert_eq!(board.copper_layer_count(), 4);
+
+        // Expose the two PWR pads (net 1) on In1.Cu so the inner-layer route has
+        // copper anchors on In1.Cu to start/end on (the fixture pads are F.Cu
+        // SMD; a real inner route would use through-hole or via-fed pads).
+        let (af, ap) = pad_ix(&board, "P1", "1");
+        let (bf, bp) = pad_ix(&board, "P2", "1");
+        board.footprints[af].pads[ap].padstack.layer_set.set(PcbLayerId::In1Cu);
+        board.footprints[bf].pads[bp].padstack.layer_set.set(PcbLayerId::In1Cu);
+
+        // Route the connection on In1.Cu (no project, explicit width).
+        let r = run_route(
+            &mut board, ("P1", "1"), ("P2", "1"), "In1.Cu", Some(250_000), &[], None,
+        );
+        assert!(r.completed, "inner-layer route must complete");
+        assert!(r.segments >= 1, "inner-layer route must add copper");
+
+        // Every committed track on net 1 is on In1.Cu (layer id 4) — the route
+        // really landed on the inner layer, not F.Cu/B.Cu.
+        let pwr = board.net_info.iter().find(|n| n.net_name == "PWR").unwrap().net_code;
+        let inner_tracks: Vec<&TrackItem> = board
+            .tracks
+            .iter()
+            .filter(|t| track_net(t) == pwr && matches!(t, TrackItem::Track(_)))
+            .collect();
+        assert!(!inner_tracks.is_empty(), "PWR must have committed copper");
+        assert!(
+            inner_tracks.iter().all(|t| matches!(
+                t, TrackItem::Track(x) if x.item.layer == PcbLayerId::In1Cu
+            )),
+            "all committed PWR copper must be on In1.Cu (id {})",
+            PcbLayerId::In1Cu as i32
+        );
+
+        // DRC-clean of clearance on the 4-layer board.
+        let clearance = crate::metrics::run_drc_with_project(&board, None, None)
+            .iter()
+            .filter(|v| v.item.settings_key() == "clearance")
+            .count();
+        assert_eq!(clearance, 0, "inner-layer route must be clearance-clean");
     }
 }
