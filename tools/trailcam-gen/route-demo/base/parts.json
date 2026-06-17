@@ -1,0 +1,224 @@
+[
+ {
+  "ref": "C1",
+  "fp": "CP_Radial_D6.3mm_P2.50mm",
+  "w_mm": 4.1,
+  "h_mm": 1.6
+ },
+ {
+  "ref": "C10",
+  "fp": "C_0805_2012Metric",
+  "w_mm": 2.9,
+  "h_mm": 1.45
+ },
+ {
+  "ref": "C2",
+  "fp": "C_0603_1608Metric",
+  "w_mm": 2.45,
+  "h_mm": 0.95
+ },
+ {
+  "ref": "C20",
+  "fp": "C_0402_1005Metric",
+  "w_mm": 1.52,
+  "h_mm": 0.62
+ },
+ {
+  "ref": "C21",
+  "fp": "C_0805_2012Metric",
+  "w_mm": 2.9,
+  "h_mm": 1.45
+ },
+ {
+  "ref": "C22",
+  "fp": "C_0402_1005Metric",
+  "w_mm": 1.52,
+  "h_mm": 0.62
+ },
+ {
+  "ref": "C23",
+  "fp": "C_0805_2012Metric",
+  "w_mm": 2.9,
+  "h_mm": 1.45
+ },
+ {
+  "ref": "C3",
+  "fp": "C_0402_1005Metric",
+  "w_mm": 1.52,
+  "h_mm": 0.62
+ },
+ {
+  "ref": "C4",
+  "fp": "C_0805_2012Metric",
+  "w_mm": 2.9,
+  "h_mm": 1.45
+ },
+ {
+  "ref": "C5",
+  "fp": "C_0805_2012Metric",
+  "w_mm": 2.9,
+  "h_mm": 1.45
+ },
+ {
+  "ref": "C6",
+  "fp": "C_0805_2012Metric",
+  "w_mm": 2.9,
+  "h_mm": 1.45
+ },
+ {
+  "ref": "C7",
+  "fp": "C_0402_1005Metric",
+  "w_mm": 1.52,
+  "h_mm": 0.62
+ },
+ {
+  "ref": "C8",
+  "fp": "C_0402_1005Metric",
+  "w_mm": 1.52,
+  "h_mm": 0.62
+ },
+ {
+  "ref": "C9",
+  "fp": "C_0402_1005Metric",
+  "w_mm": 1.52,
+  "h_mm": 0.62
+ },
+ {
+  "ref": "D1",
+  "fp": "D_SMA",
+  "w_mm": 6.5,
+  "h_mm": 1.8
+ },
+ {
+  "ref": "J1",
+  "fp": "PinHeader_1x02_P2.54mm_Vertical",
+  "w_mm": 1.7,
+  "h_mm": 4.24
+ },
+ {
+  "ref": "J2",
+  "fp": "microSD_HC_Hirose_DM3AT-SF-PEJM5",
+  "w_mm": 14.65,
+  "h_mm": 16.65
+ },
+ {
+  "ref": "L1",
+  "fp": "L_Bourns_SRN6045TA",
+  "w_mm": 6.5,
+  "h_mm": 5.1
+ },
+ {
+  "ref": "LED1",
+  "fp": "LED_0603_1608Metric",
+  "w_mm": 2.45,
+  "h_mm": 0.95
+ },
+ {
+  "ref": "R1",
+  "fp": "R_0402_1005Metric",
+  "w_mm": 1.56,
+  "h_mm": 0.64
+ },
+ {
+  "ref": "R10",
+  "fp": "R_0402_1005Metric",
+  "w_mm": 1.56,
+  "h_mm": 0.64
+ },
+ {
+  "ref": "R11",
+  "fp": "R_0402_1005Metric",
+  "w_mm": 1.56,
+  "h_mm": 0.64
+ },
+ {
+  "ref": "R2",
+  "fp": "R_0402_1005Metric",
+  "w_mm": 1.56,
+  "h_mm": 0.64
+ },
+ {
+  "ref": "R20",
+  "fp": "R_0402_1005Metric",
+  "w_mm": 1.56,
+  "h_mm": 0.64
+ },
+ {
+  "ref": "R21",
+  "fp": "R_0402_1005Metric",
+  "w_mm": 1.56,
+  "h_mm": 0.64
+ },
+ {
+  "ref": "R22",
+  "fp": "R_0402_1005Metric",
+  "w_mm": 1.56,
+  "h_mm": 0.64
+ },
+ {
+  "ref": "R23",
+  "fp": "R_0402_1005Metric",
+  "w_mm": 1.56,
+  "h_mm": 0.64
+ },
+ {
+  "ref": "R24",
+  "fp": "R_0402_1005Metric",
+  "w_mm": 1.56,
+  "h_mm": 0.64
+ },
+ {
+  "ref": "R3",
+  "fp": "R_0402_1005Metric",
+  "w_mm": 1.56,
+  "h_mm": 0.64
+ },
+ {
+  "ref": "R4",
+  "fp": "R_0402_1005Metric",
+  "w_mm": 1.56,
+  "h_mm": 0.64
+ },
+ {
+  "ref": "R5",
+  "fp": "R_0402_1005Metric",
+  "w_mm": 1.56,
+  "h_mm": 0.64
+ },
+ {
+  "ref": "SW1",
+  "fp": "SW_SPST_EVQP7A",
+  "w_mm": 5.0,
+  "h_mm": 2.49
+ },
+ {
+  "ref": "SW2",
+  "fp": "SW_SPST_EVQP7A",
+  "w_mm": 5.0,
+  "h_mm": 2.49
+ },
+ {
+  "ref": "U1",
+  "fp": "SOT-23-6",
+  "w_mm": 3.6,
+  "h_mm": 2.5
+ },
+ {
+  "ref": "U2",
+  "fp": "SOT-223-3_TabPin2",
+  "w_mm": 8.3,
+  "h_mm": 6.1
+ },
+ {
+  "ref": "U3",
+  "fp": "RF_Module:ESP32-WROOM-32",
+  "w_mm": 19.0,
+  "h_mm": 18.66
+ },
+ {
+  "ref": "U4",
+  "fp": "PinHeader_1x18_P2.54mm_Vertical",
+  "w_mm": 1.7,
+  "h_mm": 44.88
+ }
+]
