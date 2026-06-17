@@ -32,8 +32,8 @@ pub fn build(b: &mut Builder) {
             Pin::new("4", "VDD", -12.7, -10.16, Dir::L, Et::PowerIn),
             Pin::new("6", "VSS", -12.7, 10.16, Dir::L, Et::PowerIn),
             // Shell / shield tabs (mechanical, tied to GND).
-            Pin::new("SH1", "SHIELD", -5.08, 14.0, Dir::D, Et::PowerIn),
-            Pin::new("SH2", "SHIELD", 5.08, 14.0, Dir::D, Et::PowerIn),
+            Pin::new("9", "SHIELD", -5.08, 14.0, Dir::D, Et::PowerIn),
+            Pin::new("10", "SHIELD", 5.08, 14.0, Dir::D, Et::PowerIn),
         ],
         vec![rect(-10.16, -12.7, 10.16, 12.7)],
     );
@@ -43,7 +43,7 @@ pub fn build(b: &mut Builder) {
         "uSD_Socket",
         "J1",
         "microSD",
-        "Connector_Card:microSD_HC_Hanron_HR864-91B0011P",
+        "microSD_HC_Hirose_DM3AT-SF-PEJM5",
         300.0,
         165.0,
     );
@@ -51,8 +51,8 @@ pub fn build(b: &mut Builder) {
     // ---- power: VDD on +3V3, VSS + shields on GND --------------------------
     b.power("+3V3", j.pin("4"));
     b.power("GND", j.pin("6"));
-    b.power("GND", j.pin("SH1"));
-    b.power("GND", j.pin("SH2"));
+    b.power("GND", j.pin("9"));
+    b.power("GND", j.pin("10"));
 
     // ---- SD bus signal nets (exact NET CONTRACT strings) -------------------
     b.net("SD_CLK", &[j.pin("5")]);

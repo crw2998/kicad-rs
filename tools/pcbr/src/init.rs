@@ -107,17 +107,43 @@ fn export_netlist(sch: &str, net_path: &str) {
     }
 }
 
-/// Resolve a `LIB:NAME` footprint id to its on-disk `.kicad_mod` path under
-/// `fp_dir`, using the standard `<LIB>.pretty/<NAME>.kicad_mod` convention.
+/// Resolve a footprint id to its on-disk `.kicad_mod` path under `fp_dir`.
+///
+/// Prefers the standard `<LIB>.pretty/<NAME>.kicad_mod` convention when the id
+/// carries a `LIB:` prefix and that file exists. Falls back to scanning every
+/// `*.pretty` library under `fp_dir` for `<NAME>.kicad_mod` — hand-authored
+/// netlists routinely carry a bare footprint name (no library) or a stale
+/// library nickname, and the name alone is unique enough in practice. Returns
+/// only a path that exists (the library scan is deterministic: libraries are
+/// sorted, so a name appearing in more than one library resolves stably).
 fn fp_path(fp_dir: &str, lib_id: &str) -> Option<PathBuf> {
-    let (lib, name) = lib_id.split_once(':')?;
-    if lib.is_empty() || name.is_empty() {
-        return None;
+    // The bare footprint name is the part after ':' (if any).
+    let name = lib_id.rsplit(':').next().filter(|s| !s.is_empty())?;
+
+    // 1. Exact LIB:NAME match, when a (non-empty) library nickname is given.
+    if let Some((lib, n)) = lib_id.split_once(':') {
+        if !lib.is_empty() && !n.is_empty() {
+            let p = PathBuf::from(fp_dir)
+                .join(format!("{lib}.pretty"))
+                .join(format!("{n}.kicad_mod"));
+            if p.exists() {
+                return Some(p);
+            }
+        }
     }
-    let p = PathBuf::from(fp_dir)
-        .join(format!("{lib}.pretty"))
-        .join(format!("{name}.kicad_mod"));
-    Some(p)
+
+    // 2. Fallback: the first `*.pretty` library under `fp_dir` carrying `<NAME>`.
+    let file = format!("{name}.kicad_mod");
+    let mut libs: Vec<PathBuf> = std::fs::read_dir(fp_dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().map(|x| x == "pretty").unwrap_or(false))
+        .collect();
+    libs.sort();
+    libs.into_iter()
+        .map(|lib| lib.join(&file))
+        .find(|cand| cand.exists())
 }
 
 /// Set a footprint's Reference / Value field text (the four mandatory fields are

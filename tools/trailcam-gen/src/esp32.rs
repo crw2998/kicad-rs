@@ -120,33 +120,33 @@ pub fn build(b: &mut Builder) {
     }
 
     // ---- EN (pin 3) reset strap: 10k pull-up + 100nF to GND + reset button ----
-    let r_en = b.place("R", "R1", "10k", "R_0402", 158.0, 38.0);
+    let r_en = b.place("R", "R1", "10k", "R_0402_1005Metric", 158.0, 38.0);
     b.net("ESP_EN", &[u.pin("3"), r_en.pin("2")]);
     b.power("+3V3", r_en.pin("1"));
 
-    let c_en = b.place("C", "C1", "100nF", "C_0402", 170.0, 46.0);
+    let c_en = b.place("C", "C1", "100nF", "C_0402_1005Metric", 170.0, 46.0);
     b.net("ESP_EN", &[c_en.pin("1")]);
     b.power("GND", c_en.pin("2"));
 
-    let sw_en = b.place("SW_PUSH", "SW1", "RESET", "SW_SPST", 158.0, 56.0);
+    let sw_en = b.place("SW_PUSH", "SW1", "RESET", "SW_SPST_EVQP7A", 158.0, 56.0);
     b.net("ESP_EN", &[sw_en.pin("1")]);
     b.power("GND", sw_en.pin("2"));
 
     // ---- IO0 (pin 25) boot strap: 10k pull-up + boot button; also CAM_XCLK ----
-    let r_io0 = b.place("R", "R2", "10k", "R_0402", 212.0, 38.0);
+    let r_io0 = b.place("R", "R2", "10k", "R_0402_1005Metric", 212.0, 38.0);
     b.net("CAM_XCLK", &[u.pin("25"), r_io0.pin("1")]);
     b.power("+3V3", r_io0.pin("2"));
 
-    let sw_io0 = b.place("SW_PUSH", "SW2", "BOOT", "SW_SPST", 212.0, 54.0);
+    let sw_io0 = b.place("SW_PUSH", "SW2", "BOOT", "SW_SPST_EVQP7A", 212.0, 54.0);
     b.net("CAM_XCLK", &[sw_io0.pin("1")]);
     b.power("GND", sw_io0.pin("2"));
 
     // ---- decoupling: 100nF on the 3V3 pin + 10µF bulk across +3V3/GND ----
-    let c_dec = b.place("C", "C2", "100nF", "C_0402", 160.0, 112.0);
+    let c_dec = b.place("C", "C2", "100nF", "C_0402_1005Metric", 160.0, 112.0);
     b.power("+3V3", c_dec.pin("1"));
     b.power("GND", c_dec.pin("2"));
 
-    let c_bulk = b.place("C", "C3", "10uF", "C_0805", 176.0, 124.0);
+    let c_bulk = b.place("C", "C3", "10uF", "C_0805_2012Metric", 176.0, 124.0);
     b.power("+3V3", c_bulk.pin("1"));
     b.power("GND", c_bulk.pin("2"));
 

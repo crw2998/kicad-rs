@@ -56,7 +56,7 @@ pub fn build(b: &mut Builder) {
         "OV2640",
         "U4",
         "OV2640",
-        "Connector_Camera:DCMI_8bit_2.54mm",
+        "PinHeader_1x18_P2.54mm_Vertical",
         290.0,
         65.0,
     );

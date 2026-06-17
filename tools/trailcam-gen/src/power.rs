@@ -71,7 +71,7 @@ pub fn build(b: &mut Builder) {
     // ====================================================================
     // 1) 12 V input + bulk decoupling
     // ====================================================================
-    let j1 = b.place("Conn_01x02", "J1", "12V_IN", "Connector:Conn_01x02", 30.0, 45.0);
+    let j1 = b.place("Conn_01x02", "J1", "12V_IN", "PinHeader_1x02_P2.54mm_Vertical", 30.0, 45.0);
     b.power("+12V", j1.pin("1"));
     b.power("GND", j1.pin("2"));
 
@@ -102,7 +102,7 @@ pub fn build(b: &mut Builder) {
     b.net("SW_5V", &[c3.pin("2")]);
 
     // Power inductor SW -> +5V (22 µH).
-    let l1 = b.place("L", "L1", "22uH", "L_Bourns-SRN6045", 96.0, 45.0);
+    let l1 = b.place("L", "L1", "22uH", "L_Bourns_SRN6045TA", 96.0, 45.0);
     b.net("SW_5V", &[l1.pin("1")]);
     b.power("+5V", l1.pin("2"));
     // The +5V rail is fed through the inductor (a passive node), so add a
