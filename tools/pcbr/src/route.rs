@@ -371,30 +371,141 @@ pub(crate) fn write_board(board: &Board, path: &str) {
 // route
 // ---------------------------------------------------------------------------
 
+/// The TRUTHFUL outcome of a routing attempt. `route`/`autoroute` are driven by
+/// LLM routing agents, so a bare `completed:true` after `commit_routing` (which
+/// PNS returns even when it laid 0 mm or never actually joined the pads) misled
+/// them badly. This enum is the honest signal: only `Connected` is a real
+/// success (copper laid AND the two pads end up in the same connectivity
+/// cluster); every other variant carries WHY it is not, so the agent can act.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RouteStatus {
+    /// Copper was added AND the two pads are in the same connectivity cluster
+    /// post-commit. The only real success.
+    Connected,
+    /// PNS `fix_route` returned false: no route found at all.
+    NoPath,
+    /// `fix_route` returned true but `account_additions` added 0 segments/vias —
+    /// PNS "reached the target geometry" but laid nothing (a boxed-in pad).
+    NoCopper,
+    /// Copper was added but the pads are still in DIFFERENT clusters (e.g. a
+    /// cross-layer route with no via, or a shove that broke an existing link).
+    CommittedNotConnected,
+}
+
+impl RouteStatus {
+    /// The stable lowercase token surfaced in JSON / human reports.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            RouteStatus::Connected => "connected",
+            RouteStatus::NoPath => "no_path",
+            RouteStatus::NoCopper => "no_copper",
+            RouteStatus::CommittedNotConnected => "committed_not_connected",
+        }
+    }
+}
+
 /// Outcome of a routing attempt, JSON-serialized for the agent. Fields are
 /// `pub(crate)` so sibling modules (e.g. `autoroute`) can read the per-route
-/// counts off the `route_one` result.
+/// counts + status off the `route_one` result.
 pub(crate) struct RouteResult {
+    /// The honest status. `completed` (below) is derived from this.
+    pub(crate) status: RouteStatus,
+    /// Real success: `status == Connected`. Kept under the historic name because
+    /// downstream code + tests read it; it now means "the pads are actually
+    /// joined", NOT "PNS returned from fix_route".
     pub(crate) completed: bool,
+    /// Whether any copper (segment or via) was committed by this attempt.
+    pub(crate) copper_added: bool,
+    /// Whether the two pads are in the same connectivity cluster post-commit
+    /// (== `status == Connected`).
+    pub(crate) connected: bool,
     pub(crate) length_mm: f64,
     pub(crate) segments: usize,
     pub(crate) vias: usize,
     /// Count of synced (baseline) world items the router shoved aside, i.e.
     /// baseline items no longer present at the post-route world root.
     pub(crate) shoved: usize,
+    /// A short, ACTIONABLE explanation matched to `status` (what the agent
+    /// should try next). Empty only for a fresh `Connected`-via-`new` result
+    /// before `with_reason` runs, which never escapes this module.
+    pub(crate) reason: String,
 }
 
 impl RouteResult {
-    /// A non-completing route (no copper written).
-    fn failed() -> RouteResult {
+    /// Build a result from the honest status + counts, filling `completed`,
+    /// `connected`, `copper_added` and the actionable `reason` consistently so
+    /// no caller can set a misleading combination.
+    fn new(
+        status: RouteStatus,
+        length_mm: f64,
+        segments: usize,
+        vias: usize,
+        shoved: usize,
+    ) -> RouteResult {
+        let copper_added = segments > 0 || vias > 0;
         RouteResult {
-            completed: false,
-            length_mm: 0.0,
-            segments: 0,
-            vias: 0,
-            shoved: 0,
+            status,
+            completed: status == RouteStatus::Connected,
+            copper_added,
+            connected: status == RouteStatus::Connected,
+            length_mm,
+            segments,
+            vias,
+            shoved,
+            reason: reason_for(status, length_mm),
         }
     }
+
+    /// A `no_path` route: PNS found no route, so nothing was committed.
+    fn failed() -> RouteResult {
+        RouteResult::new(RouteStatus::NoPath, 0.0, 0, 0, 0)
+    }
+}
+
+/// The actionable explanation for a status — what the agent should try next.
+/// Kept terse (one line) since it is surfaced verbatim in the human report and
+/// the JSON `reason` field.
+fn reason_for(status: RouteStatus, length_mm: f64) -> String {
+    match status {
+        RouteStatus::Connected => format!("routed {length_mm:.3} mm and the pads are connected"),
+        RouteStatus::NoPath => "PNS found no route (target unreachable / too congested) — \
+             try --suggest, rip a neighbouring net, or a different layer."
+            .to_string(),
+        RouteStatus::NoCopper => "PNS reached the target but laid 0 mm — the source/target pad is \
+             boxed in by existing copper. Route from the less-congested pad, rip an adjacent net, \
+             or open a corridor."
+            .to_string(),
+        RouteStatus::CommittedNotConnected => format!(
+            "laid {length_mm:.3} mm but the pads are still electrically separate — likely a \
+             missing via (pads on different copper layers) or a shove that broke an existing trace."
+        ),
+    }
+}
+
+/// Classify a committed route from what it actually achieved: copper-added (from
+/// the additions tally) crossed with whether the two pads now share a
+/// connectivity cluster. Called once per route after `commit_routing`, on the
+/// final board, with connectivity built ONCE.
+fn classify_committed(copper_added: bool, pads_connected: bool) -> RouteStatus {
+    match (copper_added, pads_connected) {
+        (_, true) => RouteStatus::Connected,
+        (false, false) => RouteStatus::NoCopper,
+        (true, false) => RouteStatus::CommittedNotConnected,
+    }
+}
+
+/// Are the two pad refs in the same connectivity cluster on `board` right now?
+/// Builds `ConnectivityData` ONCE (cheap for a single route) and asks whether
+/// `to` is reachable from `from`. This is the SAME API the route tests use.
+fn pads_connected(
+    board: &Board,
+    from: (usize, usize),
+    to: (usize, usize),
+) -> bool {
+    use kicad_connectivity::{BoardItemRef, ConnectivityData};
+    let mut data = ConnectivityData::build(board);
+    data.connected_items(BoardItemRef::Pad(from.0, from.1), 0)
+        .contains(&BoardItemRef::Pad(to.0, to.1))
 }
 
 /// Run a single route from `from` (refdes,pin) to `to` (refdes,pin), through
@@ -487,13 +598,16 @@ fn run_route(
     commit_routing(board, router.world(), &baseline, &uuid_map, ccount);
 
     let (length_mm, segments, vias) = account_additions(board, &before_uuids);
-    RouteResult {
-        completed: true,
-        length_mm,
-        segments,
-        vias,
-        shoved,
-    }
+    // The HONEST outcome: PNS returned from fix_route, but did it actually lay
+    // copper, and are the two pads now in the same cluster? Resolve the pad
+    // indices on the (committed) board and build connectivity ONCE.
+    let copper_added = segments > 0 || vias > 0;
+    let from_ix = find_pad(board, from.0, from.1)
+        .unwrap_or_else(|| die(&format!("no pad {}.{}", from.0, from.1)));
+    let to_ix = find_pad(board, to.0, to.1)
+        .unwrap_or_else(|| die(&format!("no pad {}.{}", to.0, to.1)));
+    let status = classify_committed(copper_added, pads_connected(board, from_ix, to_ix));
+    RouteResult::new(status, length_mm, segments, vias, shoved)
 }
 
 /// `commit_routing` materializes new vias as `PcbVia::default()` — through
@@ -688,13 +802,158 @@ fn run_route_cross_layer(
     // zones). Run `pcbr fill` after a cross-layer route to clear the pours.
 
     let (length_mm, segments, vias) = account_additions(board, &before_uuids);
-    RouteResult {
-        completed: true,
-        length_mm,
-        segments,
-        vias,
-        shoved,
+    // Honest outcome (same as the same-layer path): copper-added crossed with
+    // whether the pads now share a cluster. A cross-layer route that laid both
+    // segments but no working via reads as `committed_not_connected`.
+    let copper_added = segments > 0 || vias > 0;
+    let from_ix = find_pad(board, from.0, from.1)
+        .unwrap_or_else(|| die(&format!("no pad {}.{}", from.0, from.1)));
+    let to_ix = find_pad(board, to.0, to.1)
+        .unwrap_or_else(|| die(&format!("no pad {}.{}", to.0, to.1)));
+    let status = classify_committed(copper_added, pads_connected(board, from_ix, to_ix));
+    RouteResult::new(status, length_mm, segments, vias, shoved)
+}
+
+/// Route a connection whose BOTH pads sit on the same OUTER copper layer
+/// (typically two F.Cu SMD pads) by DIPPING onto an inner layer: drop a through
+/// via off each pad, route the bulk of the connection on the requested inner
+/// layer (In1.Cu/In2.Cu), and come back up. This is what lets a congested board
+/// use the layers it paid for — the PNS line placer will not move an SMD→SMD net
+/// onto an inner layer by itself, so we stage it as THREE fixed routes joined by
+/// TWO through vias, exactly like `run_route_cross_layer` but with an inner
+/// middle leg:
+///
+///   1. `from` pad → via1 (a short hop off `from`) on the outer layer,
+///   2. via1 → via2 on the INNER layer (the long leg; `--waypoints` apply here),
+///   3. via2 → `to` pad on the outer layer.
+///
+/// Both vias are through vias spanning the whole stack, so connectivity chains
+/// outer-pad → via → inner-trace → via → outer-pad. A single `commit_routing`
+/// lands all three legs + both vias together; run `pcbr fill` to refill pours.
+#[allow(clippy::too_many_arguments)]
+fn run_route_via_inner(
+    board: &mut Board,
+    from: (&str, &str),
+    to: (&str, &str),
+    outer_layer: &str,
+    inner_layer: &str,
+    width_iu: Option<i32>,
+    waypoints_mm: &[(f64, f64)],
+    project: Option<&Value>,
+) -> RouteResult {
+    let prepared = prepare_drc_with_project(board, project);
+    let (bw, iface) = build_from_board(board, prepared);
+    let ccount = bw.copper_layer_count;
+    let outer_pns = pns_layer_for(outer_layer, ccount);
+    let inner_pns = pns_layer_for(inner_layer, ccount);
+
+    let (from_id, from_anchor) = pad_id_anchor(board, &bw, from.0, from.1);
+    let (to_id, to_anchor) = pad_id_anchor(board, &bw, to.0, to.1);
+    let uuid_map = bw.uuid_to_item.clone();
+
+    // A via just off each pad (toward the other), so the holes sit beside the SMD
+    // pads, not in them; the inner leg runs between the two vias.
+    // `via_near_target(a, b)` hops off `a` toward `b`.
+    let via1_pt = via_near_target(from_anchor, to_anchor); // beside `from`, toward `to`
+    let via2_pt = via_near_target(to_anchor, from_anchor); // beside `to`,   toward `from`
+
+    // The routed net's class sizes (width + via geometry); explicit `--width` wins.
+    let net_code = from_pad_net(board, from);
+    let class = class_sizes_for_net(board, project, net_code);
+    let mut sizes = import_sizes(board);
+    apply_class_sizes(&mut sizes, &class);
+    if let Some(w) = width_iu {
+        sizes.track_width = w;
+    } else if class.track_width.is_none() {
+        sizes.track_width = DEFAULT_WIDTH_IU;
     }
+    let via_diameter = sizes.via_diameter;
+    let via_drill = sizes.via_drill;
+
+    let mut router = make_router(bw, iface, &sizes);
+    let baseline: Vec<ItemId> = {
+        let w = router.world();
+        w.index_items(w.root())
+    };
+
+    let (ff, fp) = find_pad(board, from.0, from.1)
+        .unwrap_or_else(|| die(&format!("no pad {}.{}", from.0, from.1)));
+    let net = board.footprints[ff].pads[fp].connected.net_code;
+    // PNS net handles encode `board_net_code + 1` (NetHandle(0) is the orphan
+    // sentinel); set it on each planted via so the via commits to the right net
+    // AND so the leg starting from it inherits the connection's net.
+    let net_handle = NetHandle((net as u64) + 1);
+
+    // --- leg 1: from pad -> via1, on the outer layer ------------------------
+    install_placer(&mut router, &sizes, ccount);
+    router.switch_layer(outer_pns);
+    if !router.start_routing(from_anchor, Some(from_id), outer_pns) {
+        return RouteResult::failed();
+    }
+    router.r#move(via1_pt, None);
+    if !router.fix_route(via1_pt, None, true, true) {
+        return RouteResult::failed();
+    }
+    let via1_id = {
+        let mut via = make_via(router.interface(), &sizes, via1_pt);
+        via.base.net = Some(net_handle);
+        let root = router.world().root();
+        router.world_mut().add_via(root, via)
+    };
+
+    // --- leg 2: via1 -> via2, on the INNER layer (the decongesting leg) ------
+    install_placer(&mut router, &sizes, ccount);
+    router.switch_layer(inner_pns);
+    if !router.start_routing(via1_pt, Some(via1_id), inner_pns) {
+        return RouteResult::failed();
+    }
+    for &(x, y) in waypoints_mm {
+        let wp = Vector2I::new(mm_to_iu(x), mm_to_iu(y));
+        router.r#move(wp, None);
+        router.fix_route(wp, None, false, false);
+    }
+    router.r#move(via2_pt, None);
+    if !router.fix_route(via2_pt, None, true, true) {
+        return RouteResult::failed();
+    }
+    let via2_id = {
+        let mut via = make_via(router.interface(), &sizes, via2_pt);
+        via.base.net = Some(net_handle);
+        let root = router.world().root();
+        router.world_mut().add_via(root, via)
+    };
+
+    // --- leg 3: via2 -> to pad, on the outer layer --------------------------
+    install_placer(&mut router, &sizes, ccount);
+    router.switch_layer(outer_pns);
+    if !router.start_routing(via2_pt, Some(via2_id), outer_pns) {
+        return RouteResult::failed();
+    }
+    router.r#move(to_anchor, Some(to_id));
+    if !router.fix_route(to_anchor, Some(to_id), true, true) {
+        return RouteResult::failed();
+    }
+
+    let shoved = {
+        let w = router.world();
+        let now: std::collections::HashSet<ItemId> =
+            w.index_items(w.root()).into_iter().collect();
+        baseline.iter().filter(|id| !now.contains(id)).count()
+    };
+
+    let before_uuids: std::collections::HashSet<String> =
+        board.tracks.iter().map(track_uuid).collect();
+    commit_routing(board, router.world(), &baseline, &uuid_map, ccount);
+    finalize_added_vias(board, &before_uuids, via_diameter, via_drill);
+
+    let (length_mm, segments, vias) = account_additions(board, &before_uuids);
+    let copper_added = segments > 0 || vias > 0;
+    let from_ix = find_pad(board, from.0, from.1)
+        .unwrap_or_else(|| die(&format!("no pad {}.{}", from.0, from.1)));
+    let to_ix = find_pad(board, to.0, to.1)
+        .unwrap_or_else(|| die(&format!("no pad {}.{}", to.0, to.1)));
+    let status = classify_committed(copper_added, pads_connected(board, from_ix, to_ix));
+    RouteResult::new(status, length_mm, segments, vias, shoved)
 }
 
 /// Default via location for a cross-layer route: a short hop (~1 mm, but no
@@ -809,7 +1068,22 @@ pub(crate) fn route_one(
     });
 
     let cross_layer = from_layer != to_layer;
-    let result = if cross_layer {
+    // Inner-dip: both pads sit on the SAME outer layer, but the agent asked to
+    // route on an INNER layer (which neither SMD pad exposes, so `pad_outer_layer`
+    // fell back to the outer side). Dip onto the inner layer with two through
+    // vias instead of mazing on the congested outer layer — the PNS placer won't
+    // move an SMD→SMD net onto an inner layer on its own.
+    let wants_inner = kicad_pcb::lset::Lset::name_to_layer(layer_name)
+        .map(|l| l.is_copper() && l != PcbLayerId::FCu && l != PcbLayerId::BCu)
+        .unwrap_or(false);
+    let inner_dip = !cross_layer && wants_inner && from_layer != layer_name;
+
+    let result = if inner_dip {
+        // Same outer pads, inner middle leg: F.Cu → via → In{n}.Cu → via → F.Cu.
+        run_route_via_inner(
+            board, from, to, &from_layer, layer_name, width_iu, waypoints_mm, project,
+        )
+    } else if cross_layer {
         // Cross-layer: route both sides and drop a through via to bridge them.
         run_route_cross_layer(
             board, from, to, &from_layer, &to_layer, width_iu, via_at_mm, waypoints_mm, project,
@@ -820,7 +1094,9 @@ pub(crate) fn route_one(
         run_route(board, from, to, &from_layer, width_iu, waypoints_mm, project)
     };
 
-    let report_layer = if cross_layer {
+    let report_layer = if inner_dip {
+        format!("{from_layer}->{layer_name}->{from_layer}")
+    } else if cross_layer {
         format!("{from_layer}->{to_layer}")
     } else {
         from_layer.to_string()
@@ -974,7 +1250,14 @@ fn report_route(
 ) {
     if as_json {
         let mut doc = json!({
+            // `status` is the headline truth; `completed`/`connected`/
+            // `copper_added` + `reason` make it actionable. `completed` is kept
+            // for back-compat (== status connected).
+            "status": r.status.as_str(),
             "completed": r.completed,
+            "connected": r.connected,
+            "copper_added": r.copper_added,
+            "reason": r.reason,
             "length_mm": r.length_mm,
             "segments": r.segments,
             "vias": r.vias,
@@ -996,9 +1279,9 @@ fn report_route(
         if suggest {
             report_suggestion(suggested);
         }
-        if r.completed {
+        if r.connected {
             println!(
-                "route: completed{} — {:.3} mm, {} seg, {} via, {} shoved (layer {layer})",
+                "route: CONNECTED{} — {:.3} mm, {} seg, {} via, {} shoved (layer {layer})",
                 if dry_run { " [dry-run]" } else { "" },
                 r.length_mm,
                 r.segments,
@@ -1006,7 +1289,17 @@ fn report_route(
                 r.shoved,
             );
         } else {
-            println!("route: did NOT complete (no copper written)");
+            // Honest failure: state the status + the actionable reason, plus the
+            // copper actually laid (so an agent sees a `committed_not_connected`
+            // route DID lay metal but did not join the pads).
+            println!(
+                "route: {} — {} ({:.3} mm, {} seg, {} via laid, not persisted; layer {layer})",
+                r.status.as_str().to_uppercase(),
+                r.reason,
+                r.length_mm,
+                r.segments,
+                r.vias,
+            );
         }
     }
 }
@@ -1316,7 +1609,16 @@ mod tests {
         assert!(board.footprints[bf].pads[bp].padstack.layer_set.test(kicad_pcb::PcbLayerId::BCu));
 
         let r = run_route(&mut board, ("R202", "1"), ("SW201", "2"), "F.Cu", Some(250_000), &[], None);
-        assert!(r.completed, "PNS still 'completes' the geometry");
+        // HONEST feedback (the enriched RouteResult): PNS "reached the target
+        // geometry" and laid F.Cu copper, but an F.Cu pad and a B.Cu-only pad are
+        // NOT joined without a via — so this is committed_not_connected, NOT a
+        // success. This is exactly the dead-copper false-positive the fix catches
+        // (the old behaviour asserted r.completed here — "PNS still completes the
+        // geometry" — which is precisely the lie we removed).
+        assert!(!r.completed, "an unbridged cross-layer route must NOT report success");
+        assert!(!r.connected);
+        assert!(r.copper_added, "F.Cu copper WAS laid, just not connected through");
+        assert_eq!(r.status, RouteStatus::CommittedNotConnected);
 
         let mut c = ConnectivityData::build(&board);
         assert!(
@@ -1439,8 +1741,16 @@ mod tests {
         let r = run_route(
             &mut board, ("P1", "1"), ("P2", "1"), "In1.Cu", Some(250_000), &[], None,
         );
-        assert!(r.completed, "inner-layer route must complete");
+        // HONEST result (the enriched RouteResult): the route laid In1.Cu copper,
+        // but the fixture pads are surface SMD exposed on In1.Cu only by a
+        // layer_set hack — connectivity tracks the pad's real (F.Cu) copper, so
+        // with no via feeding them it (correctly) does NOT join them. The honest
+        // status is `committed_not_connected`, NOT a real connection. (A genuine
+        // SMD->inner route needs via drops — see `run_route_via_inner`.) This test
+        // asserts the copper LANDED on In1.Cu + is DRC-clean, which is its claim.
+        assert!(r.copper_added, "inner-layer route must add copper");
         assert!(r.segments >= 1, "inner-layer route must add copper");
+        assert!(!r.connected, "an SMD pad needs a via to connect to an inner-layer track");
 
         // Every committed track on net 1 is on In1.Cu (layer id 4) — the route
         // really landed on the inner layer, not F.Cu/B.Cu.
@@ -1465,5 +1775,59 @@ mod tests {
             .filter(|v| v.item.settings_key() == "clearance")
             .count();
         assert_eq!(clearance, 0, "inner-layer route must be clearance-clean");
+    }
+
+    /// #4 inner-dip: two F.Cu SMD pads (NO layer_set hack — the real situation)
+    /// routed with `--layer In1.Cu` actually get JOINED, by dipping onto In1.Cu
+    /// through two through vias (F.Cu → via → In1.Cu → via → F.Cu). The PNS placer
+    /// will not move an SMD→SMD net to an inner layer on its own; `route_one`
+    /// dispatches to `run_route_via_inner` when the agent requests an inner layer.
+    /// Asserts the pads END UP CONNECTED (the honest RouteResult), with 2 vias and
+    /// the decongesting middle leg on In1.Cu — the capability the trail-camera run
+    /// found missing.
+    #[test]
+    fn inner_dip_connects_two_smd_pads_via_inner_layer() {
+        let mut board = power_route_board();
+        crate::relayer::apply_layer_count(&mut board, 4);
+
+        let (af, ap) = pad_ix(&board, "P1", "1");
+        let (bf, bp) = pad_ix(&board, "P2", "1");
+        // Both pads are plain F.Cu SMD (no In1.Cu exposure) — start unconnected.
+        {
+            let mut c0 = ConnectivityData::build(&board);
+            assert!(!c0
+                .connected_items(BoardItemRef::Pad(af, ap), 0)
+                .contains(&BoardItemRef::Pad(bf, bp)));
+        }
+
+        // Request In1.Cu: route_one takes the inner-dip path (neither pad exposes it).
+        let (r, layer) = route_one(
+            &mut board, ("P1", "1"), ("P2", "1"), "In1.Cu", Some(250_000), &[], None, None,
+        );
+        assert_eq!(layer, "F.Cu->In1.Cu->F.Cu", "must take the inner-dip path");
+        assert_eq!(
+            r.status,
+            RouteStatus::Connected,
+            "inner-dip must actually JOIN the two SMD pads (got {}: {})",
+            r.status.as_str(),
+            r.reason
+        );
+        assert!(r.connected);
+        assert_eq!(r.vias, 2, "two through vias: down to In1.Cu and back up");
+
+        // Independent rebuild: the pads are genuinely in one cluster now.
+        let mut c1 = ConnectivityData::build(&board);
+        assert!(
+            c1.connected_items(BoardItemRef::Pad(af, ap), 0)
+                .contains(&BoardItemRef::Pad(bf, bp)),
+            "P1.1 and P2.1 must be connected after the inner-dip"
+        );
+
+        // The decongesting middle leg landed on In1.Cu (id 4), not F.Cu.
+        let pwr = board.net_info.iter().find(|n| n.net_name == "PWR").unwrap().net_code;
+        let on_in1 = board.tracks.iter().any(|t| {
+            matches!(t, TrackItem::Track(x) if track_net(t) == pwr && x.item.layer == PcbLayerId::In1Cu)
+        });
+        assert!(on_in1, "the inner-dip's middle leg must be on In1.Cu");
     }
 }

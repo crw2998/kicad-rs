@@ -31,20 +31,42 @@ pub struct RenderOpts {
     pub waypoints: Vec<(f64, f64)>,
 }
 
+/// Distinct colours per inner copper layer, so overlaid inner layers are
+/// visually distinguishable. `In{n}.Cu` ids are 4,6,8,… (`(id-4)/2` = the
+/// 0-based inner index); we cycle a fixed palette of well-separated hues by
+/// that index. F.Cu/B.Cu keep their historic red/blue (handled in
+/// `layer_color`), so 2-layer renders are unchanged.
+fn inner_layer_color(layer: PcbLayerId) -> &'static str {
+    // Greens/purples/teals/oranges — each clearly distinct from the F.Cu red
+    // and B.Cu blue, and from each other, for the common 4-6 inner layers.
+    const PALETTE: &[&str] = &[
+        "#27ae60", // In1.Cu — green
+        "#8e44ad", // In2.Cu — purple
+        "#16a085", // In3.Cu — teal
+        "#d35400", // In4.Cu — orange
+        "#2980b9", // In5.Cu — azure
+        "#c0392b", // In6.Cu — (wraps; kept distinct from neighbours)
+    ];
+    let idx = (((layer as i32) - (PcbLayerId::In1Cu as i32)) / 2).max(0) as usize;
+    PALETTE[idx % PALETTE.len()]
+}
+
 fn layer_color(layer: PcbLayerId) -> &'static str {
     match layer {
         PcbLayerId::FCu => "#c0392b",
         PcbLayerId::BCu => "#2c6fb3",
-        _ => "#27ae60",
+        // Every other copper layer is an inner layer — give it a distinct hue.
+        _ => inner_layer_color(layer),
     }
 }
 
+/// Map a layer NAME to its `PcbLayerId`, restricted to COPPER layers (F.Cu,
+/// B.Cu, In1.Cu, …). Uses the canonical `Lset::name_to_layer` so any enabled
+/// copper layer name resolves — so `--layers In1.Cu,In2.Cu` draws inner-layer
+/// tracks, not just via dots. A non-copper name (or unknown name) yields `None`,
+/// keeping the layer filter copper-only.
 fn layer_from_name(name: &str) -> Option<PcbLayerId> {
-    match name {
-        "F.Cu" => Some(PcbLayerId::FCu),
-        "B.Cu" => Some(PcbLayerId::BCu),
-        _ => None,
-    }
+    kicad_pcb::lset::Lset::name_to_layer(name).filter(|l| l.is_copper())
 }
 
 struct Bbox {

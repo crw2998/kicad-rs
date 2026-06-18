@@ -15,27 +15,42 @@
 //! `<board>.history/` before any write so `undo` can restore, and persisted once
 //! at the end (`--out` redirects to a fresh file; no snapshot of a new target).
 
+use kicad_connectivity::{BoardItemRef, ConnectivityData};
 use kicad_pcb::board::Board;
 
 use serde_json::{json, Value};
 
 use crate::connect::{ratsnest, RatEdge};
 use crate::load::{die, load};
-use crate::route::{mm_to_iu, route_one, snapshot, write_board};
+use crate::route::{mm_to_iu, route_one, snapshot, write_board, RouteStatus};
 
 /// One connection's outcome from the greedy loop, JSON-serialized for the agent
 /// (mirrors `route`'s per-route fields, plus the connection + net it was for).
+///
+/// `status`/`reason` are the per-route honest outcome captured AS WE GO (no
+/// per-edge connectivity rebuild — too slow over a whole board). The REAL
+/// headline `connected` count is computed once after the loop by a single
+/// connectivity sweep over the recorded pad-pairs (`report` below), so a route
+/// whose link a later shove broke is counted honestly.
 struct Record {
     /// `"R1.2-C1.1"` — the `from`/`to` ref.pin pair.
     connection: String,
     net: i32,
     net_name: String,
-    completed: bool,
+    /// The per-route honest status from `route_one` (e.g. the route did lay
+    /// copper but did not join the pads at the moment it ran).
+    status: RouteStatus,
+    /// The per-route actionable reason (surfaced per-result in the rollup).
+    reason: String,
     length_mm: f64,
     vias: usize,
     shoved: usize,
     /// `"F.Cu"` or `"F.Cu->B.Cu"` (the report layer `route_one` resolved).
     layer: String,
+    /// The two pads this edge connects — `((from_f,from_p),(to_f,to_p))` — for
+    /// the single post-loop connectivity sweep that yields the REAL connected
+    /// count.
+    pads: ((usize, usize), (usize, usize)),
 }
 
 impl Record {
@@ -44,7 +59,8 @@ impl Record {
             "connection": self.connection,
             "net": self.net,
             "net_name": self.net_name,
-            "completed": self.completed,
+            "status": self.status.as_str(),
+            "reason": self.reason,
             "length_mm": self.length_mm,
             "vias": self.vias,
             "shoved": self.shoved,
@@ -92,11 +108,15 @@ fn run_edges(
             connection: format!("{}.{}-{}.{}", e.a.refdes, e.a.pin, e.b.refdes, e.b.pin),
             net: e.net,
             net_name: e.net_name.clone(),
-            completed: result.completed,
+            status: result.status,
+            reason: result.reason,
             length_mm: result.length_mm,
             vias: result.vias,
             shoved: result.shoved,
             layer,
+            // The pad indices (carried on the ratsnest edge) for the single
+            // post-loop connectivity sweep that yields the REAL connected count.
+            pads: ((e.a.f, e.a.p), (e.b.f, e.b.p)),
         });
     }
     records
@@ -155,7 +175,7 @@ pub fn autoroute(
     let dest = out.unwrap_or(board_path);
     write_board(&board, dest);
 
-    report("autoroute", &records, as_json);
+    report("autoroute", &board, &records, as_json);
 }
 
 /// Route a single net by NAME — the same greedy loop pre-filtered to that net.
@@ -199,7 +219,7 @@ pub fn route_net(
     let dest = out.unwrap_or(board_path);
     write_board(&board, dest);
 
-    report("route-net", &records, as_json);
+    report("route-net", &board, &records, as_json);
 }
 
 /// Snapshot the board file before an in-place write (so `undo` can restore);
@@ -210,14 +230,36 @@ fn snapshot_if_inplace(board_path: &str, out: Option<&str>, cmd: &str) {
     }
 }
 
-/// Report the pass: a `{attempted,completed,failed,length_mm_total,vias_total,
-/// results}` JSON document, or a one-line human summary.
-fn report(cmd: &str, records: &[Record], as_json: bool) {
+/// Report the pass. The HEADLINE `connected` count is the honest one: a single
+/// connectivity rebuild over the final board, counting how many of the attempted
+/// pad-pairs actually share a cluster now — NOT a per-route tally (a later shove
+/// can break an earlier route's link, so the per-route count over-reports). The
+/// per-route `status`/`reason` ride along in `results` + the `no_path`/`no_copper`
+/// aggregates so the agent can see WHY the misses missed. Emits
+/// `{attempted,connected,unconnected,no_path,no_copper,length_mm_total,vias_total,
+/// results}` JSON, or a one-line human summary.
+fn report(cmd: &str, board: &Board, records: &[Record], as_json: bool) {
     let attempted = records.len();
-    let completed = records.iter().filter(|r| r.completed).count();
-    let failed = attempted - completed;
-    // `+ 0.0` normalizes the empty-sum `-0.0` (the f64 `Sum` identity) to `0.0`
-    // so a no-op pass reports "0.0 mm", not "-0.0 mm".
+    // REAL connectivity (the dirty-flag-free measure `status` uses): build once,
+    // count attempted pad-pairs now in the same cluster.
+    let connected = {
+        let mut data = ConnectivityData::build(board);
+        records
+            .iter()
+            .filter(|r| {
+                let (a, b) = r.pads;
+                data.connected_items(BoardItemRef::Pad(a.0, a.1), 0)
+                    .contains(&BoardItemRef::Pad(b.0, b.1))
+            })
+            .count()
+    };
+    let unconnected = attempted - connected;
+    // Per-route miss diagnostics: PNS found no route at all vs. laid 0 mm (a
+    // boxed-in pad). (A route that laid copper but did not join the pads shows as
+    // `committed_not_connected` in its per-result `status`.)
+    let no_path = records.iter().filter(|r| r.status == RouteStatus::NoPath).count();
+    let no_copper = records.iter().filter(|r| r.status == RouteStatus::NoCopper).count();
+    // `+ 0.0` normalizes the empty-sum `-0.0` (the f64 `Sum` identity) to `0.0`.
     let length_mm_total: f64 = records.iter().map(|r| r.length_mm).sum::<f64>() + 0.0;
     let vias_total: usize = records.iter().map(|r| r.vias).sum();
 
@@ -225,8 +267,10 @@ fn report(cmd: &str, records: &[Record], as_json: bool) {
         let results: Vec<Value> = records.iter().map(Record::to_json).collect();
         let doc = json!({
             "attempted": attempted,
-            "completed": completed,
-            "failed": failed,
+            "connected": connected,
+            "unconnected": unconnected,
+            "no_path": no_path,
+            "no_copper": no_copper,
             "length_mm_total": length_mm_total,
             "vias_total": vias_total,
             "results": results,
@@ -235,8 +279,9 @@ fn report(cmd: &str, records: &[Record], as_json: bool) {
     } else {
         let via_word = if vias_total == 1 { "via" } else { "vias" };
         println!(
-            "{cmd}: {completed}/{attempted} connections routed ({failed} failed), \
-             {length_mm_total:.1} mm, {vias_total} {via_word}"
+            "{cmd}: {connected}/{attempted} connected, {unconnected} not \
+             ({no_path} no-path / {no_copper} boxed-in), {length_mm_total:.1} mm, \
+             {vias_total} {via_word}"
         );
     }
 }
@@ -314,7 +359,7 @@ mod tests {
         let records = run_edges(&mut board, &edges, "F.Cu", Some(250_000), None);
         assert_eq!(records.len(), edges.len(), "one record per attempted edge");
         assert!(
-            records.iter().any(|r| r.completed),
+            records.iter().any(|r| r.status == RouteStatus::Connected),
             "at least one GND connection must route"
         );
 
@@ -371,37 +416,44 @@ mod tests {
         assert!(edge_in_region(&edge_at(12.0, 2.0, 18.0, 6.0), (20.0, 8.0, 10.0, 0.0)));
     }
 
-    /// The report rollup tallies attempted/completed/failed and sums length +
-    /// vias across records (the shape the CLI prints).
+    /// A synthetic record with a given status (the connectivity-independent
+    /// fields the rollup aggregates); `pads` is irrelevant here since this test
+    /// checks only the per-record aggregates, not the board sweep.
+    fn rec(status: RouteStatus, length_mm: f64, vias: usize) -> Record {
+        Record {
+            connection: "A.1-B.1".into(),
+            net: 1,
+            net_name: "N".into(),
+            status,
+            reason: String::new(),
+            length_mm,
+            vias,
+            shoved: 0,
+            layer: "F.Cu".into(),
+            pads: ((0, 0), (0, 0)),
+        }
+    }
+
+    /// The report rollup's per-record aggregates: the status breakdown
+    /// (`no_path`/`no_copper`) and the length/via sums the CLI prints. (The
+    /// headline `connected` count comes from a board connectivity sweep, proven
+    /// by `greedy_loop_forms_persistent_copper`, not here.)
     #[test]
     fn report_rollup_counts() {
         let records = vec![
-            Record {
-                connection: "A.1-B.1".into(),
-                net: 1,
-                net_name: "N".into(),
-                completed: true,
-                length_mm: 2.0,
-                vias: 0,
-                shoved: 0,
-                layer: "F.Cu".into(),
-            },
-            Record {
-                connection: "C.1-D.1".into(),
-                net: 1,
-                net_name: "N".into(),
-                completed: false,
-                length_mm: 0.0,
-                vias: 0,
-                shoved: 0,
-                layer: "F.Cu".into(),
-            },
+            rec(RouteStatus::Connected, 2.0, 0),
+            rec(RouteStatus::NoPath, 0.0, 0),
+            rec(RouteStatus::NoCopper, 0.0, 0),
         ];
-        let attempted = records.len();
-        let completed = records.iter().filter(|r| r.completed).count();
-        assert_eq!(attempted, 2);
-        assert_eq!(completed, 1);
-        assert_eq!(attempted - completed, 1);
+        assert_eq!(records.len(), 3, "attempted");
+        assert_eq!(
+            records.iter().filter(|r| r.status == RouteStatus::NoPath).count(),
+            1
+        );
+        assert_eq!(
+            records.iter().filter(|r| r.status == RouteStatus::NoCopper).count(),
+            1
+        );
         let total: f64 = records.iter().map(|r| r.length_mm).sum();
         assert_eq!(total, 2.0);
     }
