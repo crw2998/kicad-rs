@@ -136,7 +136,10 @@ pub fn merge(base_path: &str, add_path: &str, nets: Option<&str>, out: Option<&s
     };
 
     let (applied, removed, skipped, merged) = merge_nets(&mut base, &add, &names);
-    let new_conflicts = count_conflicts(&base);
+    // Thread the base board's net classes so the conflict count honors per-class
+    // clearance/shorting (the same project the `drc`/`conflicts` commands use).
+    let project = crate::netclass::load_sibling_project(base_path);
+    let new_conflicts = count_conflicts(&base, project.as_ref());
 
     // Persist: `--out` writes a fresh file; in-place snapshots the base first.
     let dest = out.unwrap_or(base_path);

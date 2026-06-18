@@ -2,17 +2,20 @@
 //! gates on. A board is partitioned into spatial clusters, each routed in a
 //! parallel subagent on its own board copy, and the results merged back; two
 //! clusters can independently lay copper that overlaps or violates clearance
-//! between DIFFERENT nets. This command reuses the SAME DRC the `drc`/`status`
-//! commands run (`metrics::run_drc`) and FILTERS it to just those inter-net
-//! copper collisions — never the silk/edge/courtyard/unconnected noise — so the
-//! orchestrator (and `merge`'s `new_conflicts`) gets a single honest count.
+//! between DIFFERENT nets. This command reuses the SAME DRC the `drc` command
+//! runs — `metrics::run_drc_with_project`, threading the sibling `.kicad_pro`
+//! net classes (without which it misses project-dependent shorts/clearances) —
+//! and FILTERS it to just those inter-net copper collisions, never the
+//! silk/edge/courtyard/unconnected noise, so the orchestrator (and `merge`'s
+//! `new_conflicts`) gets a single honest count.
 
 use serde_json::{json, Value};
 
 use kicad_pcb::board::Board;
 
 use crate::load::load;
-use crate::metrics::run_drc;
+use crate::metrics::run_drc_with_project;
+use crate::netclass::load_sibling_project;
 
 /// The DRC settings keys that ARE an inter-net copper collision (verified
 /// empirically against a deliberately-shorted board, see the module test):
@@ -38,17 +41,31 @@ fn is_conflict(v: &kicad_drc::ResolvedViolation) -> bool {
 /// The board's inter-net copper-collision count — the metric `merge` reports as
 /// `new_conflicts` and `conflicts` prints. Runs the shared DRC and keeps only
 /// the copper-collision violation types.
-pub fn count_conflicts(board: &Board) -> usize {
-    // Inter-net copper collisions are board-geometry facts, independent of any
-    // fab profile, so this always runs against the board's own settings.
-    run_drc(board, None).iter().filter(|v| is_conflict(v)).count()
+///
+/// `project` is the parsed sibling `.kicad_pro` (net classes). It MUST be
+/// threaded: per-class clearance + shorting violations are project-dependent, so
+/// running the DRC with `None` (the old bug) misses them — `conflicts` reported
+/// 0 while `drc`, which threads the project, found 12 shorting_items on a real
+/// board. Callers load it with `netclass::load_sibling_project(path)`. (Fab stays
+/// `None`: a fab only tightens design-rule minimums, which `drc` likewise leaves
+/// to an explicit `--fab`; the net-class rules are what `conflicts` was blind to.)
+pub fn count_conflicts(board: &Board, project: Option<&Value>) -> usize {
+    run_drc_with_project(board, None, project)
+        .iter()
+        .filter(|v| is_conflict(v))
+        .count()
 }
 
 /// `conflicts` — run DRC, filter to inter-net copper collisions, report them.
 pub fn conflicts(board_path: &str, as_json: bool) {
     let board = load(board_path);
-    let items: Vec<kicad_drc::ResolvedViolation> =
-        run_drc(&board, None).into_iter().filter(is_conflict).collect();
+    // Load the sibling `.kicad_pro` so per-net-class clearances bind — EXACTLY as
+    // the `drc` command does (cmd_drc). Without it `conflicts` under-reports.
+    let project = load_sibling_project(board_path);
+    let items: Vec<kicad_drc::ResolvedViolation> = run_drc_with_project(&board, None, project.as_ref())
+        .into_iter()
+        .filter(is_conflict)
+        .collect();
     let count = items.len();
 
     if as_json {

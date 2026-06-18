@@ -518,4 +518,31 @@ mod tests {
             "the project Default class (0.2 mm) must enforce its clearance"
         );
     }
+
+    /// REGRESSION: `conflicts` (`count_conflicts`) MUST thread the sibling
+    /// project's net classes, exactly like `drc`. The bug shipped a shorted board
+    /// because `conflicts` ran the DRC with `None` and so missed every
+    /// project-dependent inter-net copper collision — it reported 0 while `drc`,
+    /// which threads the project, found the violation. Same close-nets fixture as
+    /// the clearance tests: a 0.1 mm two-net gap, legal at the board default but
+    /// flagged by the project's 0.3 mm Power-class clearance.
+    #[test]
+    fn conflicts_count_threads_project_netclasses() {
+        let board = close_nets();
+        let project = power_project_json();
+        // OLD behaviour (no project): the project-dependent collision is INVISIBLE.
+        assert_eq!(
+            crate::conflicts::count_conflicts(&board, None),
+            0,
+            "no project: the 0.1 mm two-net gap is legal at the board default"
+        );
+        // FIXED: with the project threaded, the Power-class 0.3 mm clearance flags
+        // it — `conflicts` now agrees with `drc`. (With the old `run_drc(_, None)`
+        // this returns 0, the exact bug this test guards.)
+        assert_eq!(
+            crate::conflicts::count_conflicts(&board, Some(&project)),
+            1,
+            "conflicts MUST honor the project net classes (the bug: it passed None)"
+        );
+    }
 }
