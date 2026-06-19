@@ -72,6 +72,22 @@ pub fn conflicts(board_path: &str, as_json: bool) {
         let arr: Vec<Value> = items
             .iter()
             .map(|v| {
+                // The affected items (with mm positions + a ref/net description) —
+                // surfaced so a `clearance` / `solder_mask_bridge` conflict tells you
+                // WHERE and WHICH copper pinched, not just "actual 0.06 mm". (Only
+                // `shorting_items`' message named the nets before; the others were
+                // unlocatable without rendering and guessing.)
+                let at: Vec<Value> = v
+                    .affected
+                    .iter()
+                    .map(|a| {
+                        json!({
+                            "what": a.description,
+                            "x": (a.pos.0 * 1000.0).round() / 1000.0,
+                            "y": (a.pos.1 * 1000.0).round() / 1000.0,
+                        })
+                    })
+                    .collect();
                 json!({
                     "type": v.item.settings_key(),
                     "severity": format!("{:?}", v.severity),
@@ -79,6 +95,7 @@ pub fn conflicts(board_path: &str, as_json: bool) {
                     // (e.g. "... items with different nets"), so we surface it
                     // verbatim rather than re-deriving it.
                     "message": v.item.error_message(),
+                    "at": at,
                 })
             })
             .collect();
@@ -88,6 +105,11 @@ pub fn conflicts(board_path: &str, as_json: bool) {
         println!("conflicts: {count} inter-net copper conflict(s)");
         for v in &items {
             println!("  [{:?}] {} — {}", v.severity, v.item.settings_key(), v.item.error_message());
+            // Where + what pinched (each affected item's mm position + ref/net), so
+            // a clearance/mask conflict is locatable without rendering and guessing.
+            for a in &v.affected {
+                println!("      @ ({:.3}, {:.3})  {}", a.pos.0, a.pos.1, a.description);
+            }
         }
     }
 }
