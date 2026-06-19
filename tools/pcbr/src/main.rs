@@ -572,19 +572,19 @@ fn cmd_route(rest: &[String]) {
     let width = args
         .get("width")
         .map(|w| w.parse::<f64>().unwrap_or_else(|_| die("bad --width number")));
-    route::route(
+    route::route(route::RouteCmd {
         board_path,
-        from,
-        to,
-        args.get("layer"),
-        width,
-        args.get("waypoints"),
-        args.get("via-at"),
-        args.has("dry-run"),
-        args.get("out"),
-        args.has("json"),
-        args.has("suggest"),
-    );
+        from_spec: from,
+        to_spec: to,
+        layer: args.get("layer"),
+        width_mm: width,
+        waypoints: args.get("waypoints"),
+        via_at: args.get("via-at"),
+        dry_run: args.has("dry-run"),
+        out: args.get("out"),
+        as_json: args.has("json"),
+        suggest: args.has("suggest"),
+    });
 }
 
 fn cmd_autoroute(rest: &[String]) {
@@ -596,16 +596,16 @@ fn cmd_autoroute(rest: &[String]) {
         .get("width")
         .map(|w| w.parse::<f64>().unwrap_or_else(|_| die("bad --width number")));
     let region = args.get("region").map(parse_area);
-    autoroute::autoroute(
-        args.req("board"),
+    autoroute::autoroute(autoroute::AutorouteCmd {
+        board_path: args.req("board"),
         max_len,
-        args.get("nets"),
-        args.get("layer"),
-        width,
+        nets: args.get("nets"),
+        layer: args.get("layer"),
+        width_mm: width,
         region,
-        args.get("out"),
-        args.has("json"),
-    );
+        out: args.get("out"),
+        as_json: args.has("json"),
+    });
 }
 
 fn cmd_route_net(rest: &[String]) {

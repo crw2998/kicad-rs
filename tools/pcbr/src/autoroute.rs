@@ -23,16 +23,22 @@ use serde_json::{json, Value};
 use crate::connect::{ratsnest, RatEdge};
 use crate::geom::Rect;
 use crate::load::{die, load};
-use crate::route::{mm_to_iu, route_one, snapshot, write_board, RouteStatus};
+use crate::route::{
+    mm_to_iu, route_one, snapshot, write_board, Connection, PadIdx, RefPin, RouteRequest,
+    RouteStatus,
+};
 
 /// One connection's outcome from the greedy loop, JSON-serialized for the agent
 /// (mirrors `route`'s per-route fields, plus the connection + net it was for).
 ///
-/// `status`/`reason` are the per-route honest outcome captured AS WE GO (no
-/// per-edge connectivity rebuild — too slow over a whole board). The REAL
-/// headline `connected` count is computed once after the loop by a single
-/// connectivity sweep over the recorded pad-pairs (`report` below), so a route
-/// whose link a later shove broke is counted honestly.
+/// `status`/`reason` are the per-route honest outcome captured AS WE GO. The
+/// batch path runs NO per-edge connectivity rebuild — that would be O(N·board)
+/// over a whole board, so the per-route `status` is classified from the cheap
+/// copper-added signal (`route_one` with `verify_connectivity:false`). [review C4]
+/// The REAL headline `connected` count is computed once after the loop by a
+/// single connectivity sweep over the recorded pad-pairs (`report` below), so a
+/// route whose link a later shove broke is counted honestly — that sweep is the
+/// authoritative measure, not the per-route tally.
 struct Record {
     /// `"R1.2-C1.1"` — the `from`/`to` ref.pin pair.
     connection: String,
@@ -48,10 +54,10 @@ struct Record {
     shoved: usize,
     /// `"F.Cu"` or `"F.Cu->B.Cu"` (the report layer `route_one` resolved).
     layer: String,
-    /// The two pads this edge connects — `((from_f,from_p),(to_f,to_p))` — for
-    /// the single post-loop connectivity sweep that yields the REAL connected
-    /// count.
-    pads: ((usize, usize), (usize, usize)),
+    /// The two pads this edge connects, for the single post-loop connectivity
+    /// sweep that yields the REAL connected count. A `Connection` newtype rather
+    /// than the nested `((usize,usize),(usize,usize))` tuple. [review A7]
+    pads: Connection,
 }
 
 impl Record {
@@ -98,9 +104,21 @@ fn run_edges(
 ) -> Vec<Record> {
     let mut records = Vec::with_capacity(edges.len());
     for e in edges {
-        let from = (e.a.refdes.as_str(), e.a.pin.as_str());
-        let to = (e.b.refdes.as_str(), e.b.pin.as_str());
-        let (result, layer) = route_one(board, from, to, layer_name, width_iu, &[], None, project);
+        let req = RouteRequest {
+            from: RefPin::new(&e.a.refdes, &e.a.pin),
+            to: RefPin::new(&e.b.refdes, &e.b.pin),
+            layer: layer_name,
+            width_iu,
+            waypoints: &[],
+            via_at: None,
+            project,
+            // Batch path: do NOT rebuild whole-board connectivity per edge (that
+            // is O(N·board)); classify from the cheap copper-added signal and let
+            // `report`'s single post-loop sweep own the authoritative `connected`
+            // count. [review C4]
+            verify_connectivity: false,
+        };
+        let (result, layer) = route_one(board, &req);
         records.push(Record {
             connection: format!("{}.{}-{}.{}", e.a.refdes, e.a.pin, e.b.refdes, e.b.pin),
             net: e.net,
@@ -113,7 +131,7 @@ fn run_edges(
             layer,
             // The pad indices (carried on the ratsnest edge) for the single
             // post-loop connectivity sweep that yields the REAL connected count.
-            pads: ((e.a.f, e.a.p), (e.b.f, e.b.p)),
+            pads: Connection::new(PadIdx::new(e.a.f, e.a.p), PadIdx::new(e.b.f, e.b.p)),
         });
     }
     records
@@ -125,17 +143,32 @@ fn run_edges(
 /// once. `region` (x0,y0,x1,y1 mm) is the fan-out scope: when set, only
 /// connections with BOTH endpoints inside the tile are routed, so a cluster
 /// agent stays in its lane.
-#[allow(clippy::too_many_arguments)]
-pub fn autoroute(
-    board_path: &str,
-    max_len: Option<f64>,
-    nets: Option<&str>,
-    layer: Option<&str>,
-    width_mm: Option<f64>,
-    region: Option<Rect>,
-    out: Option<&str>,
-    as_json: bool,
-) {
+/// The `autoroute` CLI command's parameters, bundled so the entry point doesn't
+/// take a long positional argument list (the `too_many_arguments` allow it
+/// carried). [review A8] Fields match the `--max-len`/`--nets`/`--layer`/
+/// `--width`/`--region`/`--out`/`--json` flags.
+pub struct AutorouteCmd<'a> {
+    pub board_path: &'a str,
+    pub max_len: Option<f64>,
+    pub nets: Option<&'a str>,
+    pub layer: Option<&'a str>,
+    pub width_mm: Option<f64>,
+    pub region: Option<Rect>,
+    pub out: Option<&'a str>,
+    pub as_json: bool,
+}
+
+pub fn autoroute(cmd: AutorouteCmd) {
+    let AutorouteCmd {
+        board_path,
+        max_len,
+        nets,
+        layer,
+        width_mm,
+        region,
+        out,
+        as_json,
+    } = cmd;
     let layer_name = layer.unwrap_or("F.Cu");
     // Explicit `--width` wins; `None` lets each routed net's class width (or the
     // default) apply per connection.
@@ -178,7 +211,6 @@ pub fn autoroute(
 /// Route a single net by NAME — the same greedy loop pre-filtered to that net.
 /// `order` is accepted for forward compatibility; `mst` (route the ratsnest's
 /// MST edges, which is what we already have) is the default and only order.
-#[allow(clippy::too_many_arguments)]
 pub fn route_net(
     board_path: &str,
     net_name: &str,
@@ -244,9 +276,9 @@ fn report(cmd: &str, board: &Board, records: &[Record], as_json: bool) {
         records
             .iter()
             .filter(|r| {
-                let (a, b) = r.pads;
-                data.connected_items(BoardItemRef::Pad(a.0, a.1), 0)
-                    .contains(&BoardItemRef::Pad(b.0, b.1))
+                let Connection { from, to } = r.pads;
+                data.connected_items(BoardItemRef::Pad(from.fp, from.pad), 0)
+                    .contains(&BoardItemRef::Pad(to.fp, to.pad))
             })
             .count()
     };
@@ -290,22 +322,23 @@ mod tests {
 
     const REAL_BOARD: &str = "/root/workspace/kicad/qa/data/pcbnew/issue16182.kicad_pcb";
 
-    fn pad_ix(b: &Board, r: &str, p: &str) -> (usize, usize) {
+    fn pad_ix(b: &Board, r: &str, p: &str) -> PadIdx {
         let f = b.footprints.iter().position(|x| x.reference() == r).unwrap();
         let pi = b.footprints[f].pads.iter().position(|x| x.number == p).unwrap();
-        (f, pi)
+        PadIdx::new(f, pi)
     }
 
-    /// Count, over a fixed list of pad-pairs, how many are physically connected
+    /// Count, over a fixed list of connections, how many are physically connected
     /// (same cluster) on the board right now. An INDEPENDENT connectivity
-    /// rebuild — the dirty-flag-free completion measure.
-    fn connected_pairs(board: &Board, pairs: &[((usize, usize), (usize, usize))]) -> usize {
+    /// rebuild — the dirty-flag-free completion measure. Takes `&[Connection]`
+    /// (the newtype) rather than the nested tuple clippy flagged. [review A7]
+    fn connected_pairs(board: &Board, pairs: &[Connection]) -> usize {
         let mut data = ConnectivityData::build(board);
         pairs
             .iter()
-            .filter(|&&(a, b)| {
-                data.connected_items(BoardItemRef::Pad(a.0, a.1), 0)
-                    .contains(&BoardItemRef::Pad(b.0, b.1))
+            .filter(|c| {
+                data.connected_items(BoardItemRef::Pad(c.from.fp, c.from.pad), 0)
+                    .contains(&BoardItemRef::Pad(c.to.fp, c.to.pad))
             })
             .count()
     }
@@ -334,20 +367,20 @@ mod tests {
 
         // The pad-pairs this subset is meant to join (for the strict-increase
         // check) — recorded BEFORE the loop mutates the board.
-        let pairs: Vec<((usize, usize), (usize, usize))> = edges
+        let pairs: Vec<Connection> = edges
             .iter()
-            .map(|e| ((e.a.f, e.a.p), (e.b.f, e.b.p)))
+            .map(|e| Connection::new(PadIdx::new(e.a.f, e.a.p), PadIdx::new(e.b.f, e.b.p)))
             .collect();
 
         // C401.2 -> R405.2 is the known same-layer GND connection (route.rs).
-        let (af, ap) = pad_ix(&board, "C401", "2");
-        let (rf, rp) = pad_ix(&board, "R405", "2");
+        let a = pad_ix(&board, "C401", "2");
+        let r = pad_ix(&board, "R405", "2");
         let before = connected_pairs(&board, &pairs);
         {
             let mut c0 = ConnectivityData::build(&board);
             assert!(
-                !c0.connected_items(BoardItemRef::Pad(af, ap), 0)
-                    .contains(&BoardItemRef::Pad(rf, rp)),
+                !c0.connected_items(BoardItemRef::Pad(a.fp, a.pad), 0)
+                    .contains(&BoardItemRef::Pad(r.fp, r.pad)),
                 "C401.2 and R405.2 must start unconnected"
             );
         }
@@ -363,8 +396,8 @@ mod tests {
         // Independent rebuild: the routed copper persists and joins the pads.
         let mut c1 = ConnectivityData::build(&board);
         assert!(
-            c1.connected_items(BoardItemRef::Pad(af, ap), 0)
-                .contains(&BoardItemRef::Pad(rf, rp)),
+            c1.connected_items(BoardItemRef::Pad(a.fp, a.pad), 0)
+                .contains(&BoardItemRef::Pad(r.fp, r.pad)),
             "after the greedy loop, C401.2 and R405.2 must be connected in memory"
         );
 
@@ -374,6 +407,94 @@ mod tests {
             after > before,
             "greedy loop must increase connected pad-pairs ({before} -> {after})"
         );
+    }
+
+    /// [review C1] A batch must NOT `die()` (process-exit) on one structurally
+    /// unroutable connection — it must record that connection as `Unroutable` and
+    /// keep the routes it already laid. Drive `run_edges` over a list whose FIRST
+    /// edge points at a non-existent pad (`ZZ999.1` — `pad_outer_layer` resolves
+    /// it to no enabled copper layer → the structural miss) followed by the known
+    /// routable same-layer GND connection. Before the fix the bogus edge `die`d
+    /// inside `route_one`→`run_route`→`pad_id_anchor`/`pad_outer_layer` and tore
+    /// the whole pass down (discarding the GND route + the in-memory board). After
+    /// it, the batch returns a record per edge: the bad one `Unroutable` (with an
+    /// actionable reason, nothing committed), the good one still routed.
+    #[test]
+    fn batch_records_unroutable_and_continues() {
+        let mut board = load(REAL_BOARD);
+
+        // The known-routable same-layer GND connection (proven in route.rs).
+        let a = pad_ix(&board, "C401", "2");
+        let r = pad_ix(&board, "R405", "2");
+        let good = RatEdge {
+            net: board.net_info.iter().find(|n| n.net_name == "GND").unwrap().net_code,
+            net_name: "GND".into(),
+            a: pad_end_at(&board, a, "C401", "2"),
+            b: pad_end_at(&board, r, "R405", "2"),
+            len_mm: 0.0,
+        };
+        // A structurally-unroutable edge: `ZZ999.1` does not exist, so
+        // `pad_outer_layer` returns None and `route_one` yields `Unroutable`
+        // WITHOUT `die`ing. Its pad indices are placeholders (never resolved).
+        let bad = RatEdge {
+            net: good.net,
+            net_name: "GND".into(),
+            a: crate::connect::PadEnd {
+                refdes: "ZZ999".into(),
+                pin: "1".into(),
+                f: 0,
+                p: 0,
+                x_mm: 0.0,
+                y_mm: 0.0,
+            },
+            b: pad_end_at(&board, r, "R405", "2"),
+            len_mm: 0.0,
+        };
+
+        // Bad FIRST so a process-exit would have discarded the good route after.
+        let edges = vec![bad, good];
+        let records = run_edges(&mut board, &edges, "F.Cu", Some(250_000), None);
+
+        // One record per attempted edge — the batch did not abort.
+        assert_eq!(records.len(), 2, "every edge must produce a record");
+        // The bogus edge is recorded `Unroutable` with a non-empty, actionable
+        // reason, and committed nothing (no copper, no vias).
+        let unroutable = &records[0];
+        assert_eq!(
+            unroutable.status,
+            RouteStatus::Unroutable,
+            "the bogus connection must be recorded Unroutable (got {})",
+            unroutable.status.as_str()
+        );
+        assert!(!unroutable.reason.is_empty(), "Unroutable must carry a reason");
+        assert_eq!(unroutable.length_mm, 0.0, "an Unroutable miss commits nothing");
+        assert_eq!(unroutable.vias, 0);
+        // The good connection still routed — the structural miss did not abort it.
+        assert_eq!(
+            records[1].status,
+            RouteStatus::Connected,
+            "the routable GND connection must still route after the unroutable one"
+        );
+        // Independent rebuild: the good route's copper really persists on the board.
+        let mut c = ConnectivityData::build(&board);
+        assert!(
+            c.connected_items(BoardItemRef::Pad(a.fp, a.pad), 0)
+                .contains(&BoardItemRef::Pad(r.fp, r.pad)),
+            "C401.2 and R405.2 must be connected — the unroutable edge did not discard the route"
+        );
+    }
+
+    /// A `PadEnd` for a real resolved pad (`PadIdx` + its ref.pin). The mm
+    /// coordinates are irrelevant to `run_edges` (it routes by ref.pin), so 0,0.
+    fn pad_end_at(_board: &Board, idx: PadIdx, refdes: &str, pin: &str) -> crate::connect::PadEnd {
+        crate::connect::PadEnd {
+            refdes: refdes.into(),
+            pin: pin.into(),
+            f: idx.fp,
+            p: idx.pad,
+            x_mm: 0.0,
+            y_mm: 0.0,
+        }
     }
 
     /// A synthetic ratsnest edge between two mm points (only the endpoint
@@ -427,7 +548,7 @@ mod tests {
             vias,
             shoved: 0,
             layer: "F.Cu".into(),
-            pads: ((0, 0), (0, 0)),
+            pads: Connection::new(PadIdx::new(0, 0), PadIdx::new(0, 0)),
         }
     }
 

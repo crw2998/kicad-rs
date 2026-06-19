@@ -37,6 +37,70 @@ use crate::load::{die, find_pad, iu_mm, load, split_ref_pin};
 use crate::suggest;
 
 // ---------------------------------------------------------------------------
+// Self-documenting newtypes for the route/autoroute cluster. [review A7]
+//
+// The routing core used to pass `(usize,usize)` for a pad index, `(&str,&str)`
+// for a (refdes,pin), and `((usize,usize),(usize,usize))` for a connection —
+// positional tuples whose meaning lived only in argument names and which made
+// `route_one`/`run_route*` signatures read as a wall of anonymous pairs (and
+// tripped clippy's `type_complexity`). These newtypes name the parts, so a
+// signature says WHAT it takes, and a `.fp`/`.refdes` access can't be silently
+// swapped with its sibling. They are deliberately thin (and `Copy` where the
+// payload is) so the call sites stay terse.
+// ---------------------------------------------------------------------------
+
+/// A pad's position on the board: `(footprint index, pad index)`. Replaces the
+/// bare `(usize,usize)` that every connectivity/`find_pad` call used to pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PadIdx {
+    pub(crate) fp: usize,
+    pub(crate) pad: usize,
+}
+
+impl PadIdx {
+    pub(crate) fn new(fp: usize, pad: usize) -> PadIdx {
+        PadIdx { fp, pad }
+    }
+}
+
+/// A pad addressed by `refdes` + `pin` (e.g. `R1.2`) — the form an agent / the
+/// CLI speaks before it is resolved to a `PadIdx`. Borrowed (`&str`) because the
+/// strings live on the board / the parsed CLI args; nothing here owns them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RefPin<'a> {
+    pub(crate) refdes: &'a str,
+    pub(crate) pin: &'a str,
+}
+
+impl<'a> RefPin<'a> {
+    pub(crate) fn new(refdes: &'a str, pin: &'a str) -> RefPin<'a> {
+        RefPin { refdes, pin }
+    }
+}
+
+impl std::fmt::Display for RefPin<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.refdes, self.pin)
+    }
+}
+
+/// The two pads a connection joins — replaces the nested
+/// `((usize,usize),(usize,usize))` pair (which clippy flagged as a complex type
+/// at `autoroute.rs`). Carried on a route record for the single post-loop
+/// connectivity sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Connection {
+    pub(crate) from: PadIdx,
+    pub(crate) to: PadIdx,
+}
+
+impl Connection {
+    pub(crate) fn new(from: PadIdx, to: PadIdx) -> Connection {
+        Connection { from, to }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // PNS driving boilerplate (ported verbatim from the Phase 0 keystone test).
 // ---------------------------------------------------------------------------
 
@@ -107,22 +171,26 @@ fn install_placer(router: &mut Router, sizes: &SizesSettings, ccount: i32) {
 
 /// `ref.pin` → (arena ItemId, anchor point) via the pad UUID → `uuid_to_item`
 /// map (PNS only exposes UUID→ItemId). Mirrors `pad()` in the keystone test.
+///
+/// Returns `Err(reason)` for the two STRUCTURAL misses — the pad does not exist,
+/// or it was not synced into the PNS world (no copper anchor) — instead of
+/// `die`ing the whole process. The caller turns a miss into an `Unroutable`
+/// `RouteResult` so a batch (`autoroute`/`route-net`) records this one connection
+/// and keeps the routes it already computed, rather than aborting before the
+/// write. [review C1]
 fn pad_id_anchor(
     board: &Board,
     bw: &BoardWorld,
-    refdes: &str,
-    pin: &str,
-) -> (ItemId, Vector2I) {
-    let (f, p) = find_pad(board, refdes, pin)
-        .unwrap_or_else(|| die(&format!("no pad {refdes}.{pin}")));
+    pad: RefPin,
+) -> Result<(ItemId, Vector2I), String> {
+    let (f, p) = find_pad(board, pad.refdes, pad.pin)
+        .ok_or_else(|| format!("no pad {pad}"))?;
     let uuid = board.footprints[f].pads[p].item.uuid.as_string();
-    let id = *bw.uuid_to_item.get(&uuid).unwrap_or_else(|| {
-        die(&format!(
-            "pad {refdes}.{pin} was not synced into the PNS world (no copper anchor)"
-        ))
-    });
+    let id = *bw.uuid_to_item.get(&uuid).ok_or_else(|| {
+        format!("pad {pad} was not synced into the PNS world (no copper anchor)")
+    })?;
     let anchor = bw.world.arena().view(id).anchor(0);
-    (id, anchor)
+    Ok((id, anchor))
 }
 
 /// mm → PCB internal units (nm).
@@ -392,6 +460,13 @@ pub(crate) enum RouteStatus {
     /// Copper was added but the pads are still in DIFFERENT clusters (e.g. a
     /// cross-layer route with no via, or a shove that broke an existing link).
     CommittedNotConnected,
+    /// A STRUCTURAL miss that PNS never even got to attempt: a pad resolves to no
+    /// PNS copper anchor (`pad_id_anchor`) or to no enabled copper layer
+    /// (`pad_outer_layer`). Previously these `die`d mid-loop and discarded every
+    /// route already computed in the batch; now they ride back as a result so the
+    /// batch records the bad connection and continues. The `reason` carries the
+    /// specific structural cause. [review C1]
+    Unroutable,
 }
 
 impl RouteStatus {
@@ -402,6 +477,7 @@ impl RouteStatus {
             RouteStatus::NoPath => "no_path",
             RouteStatus::NoCopper => "no_copper",
             RouteStatus::CommittedNotConnected => "committed_not_connected",
+            RouteStatus::Unroutable => "unroutable",
         }
     }
 }
@@ -462,6 +538,24 @@ impl RouteResult {
     fn failed() -> RouteResult {
         RouteResult::new(RouteStatus::NoPath, 0.0, 0, 0, 0)
     }
+
+    /// A STRUCTURAL miss (`Unroutable`): a pad has no PNS copper anchor or no
+    /// enabled copper layer, so PNS could never attempt this connection. Nothing
+    /// is committed; `reason` carries the specific cause so a batch's record (and
+    /// the single `route` command's exit message) is actionable. [review C1]
+    fn unroutable(reason: String) -> RouteResult {
+        RouteResult {
+            status: RouteStatus::Unroutable,
+            completed: false,
+            copper_added: false,
+            connected: false,
+            length_mm: 0.0,
+            segments: 0,
+            vias: 0,
+            shoved: 0,
+            reason,
+        }
+    }
 }
 
 /// The actionable explanation for a status — what the agent should try next.
@@ -481,6 +575,12 @@ fn reason_for(status: RouteStatus, length_mm: f64) -> String {
             "laid {length_mm:.3} mm but the pads are still electrically separate — likely a \
              missing via (pads on different copper layers) or a shove that broke an existing trace."
         ),
+        // `Unroutable` reasons are structural and pad-specific, so they are built
+        // at the miss site (`RouteResult::unroutable`) — this generic fallback is
+        // only here to keep `reason_for` total and never actually escapes.
+        RouteStatus::Unroutable => "the connection is structurally unroutable \
+             (a pad has no copper anchor or is on no enabled copper layer)."
+            .to_string(),
     }
 }
 
@@ -499,117 +599,275 @@ fn classify_committed(copper_added: bool, pads_connected: bool) -> RouteStatus {
 /// Are the two pad refs in the same connectivity cluster on `board` right now?
 /// Builds `ConnectivityData` ONCE (cheap for a single route) and asks whether
 /// `to` is reachable from `from`. This is the SAME API the route tests use.
-fn pads_connected(
-    board: &Board,
-    from: (usize, usize),
-    to: (usize, usize),
-) -> bool {
+fn pads_connected(board: &Board, from: PadIdx, to: PadIdx) -> bool {
     use kicad_connectivity::{BoardItemRef, ConnectivityData};
     let mut data = ConnectivityData::build(board);
-    data.connected_items(BoardItemRef::Pad(from.0, from.1), 0)
-        .contains(&BoardItemRef::Pad(to.0, to.1))
+    data.connected_items(BoardItemRef::Pad(from.fp, from.pad), 0)
+        .contains(&BoardItemRef::Pad(to.fp, to.pad))
 }
 
-/// Run a single route from `from` (refdes,pin) to `to` (refdes,pin), through
-/// optional waypoints (mm), on `layer_name`. Returns the diff counts; on
-/// success `board` carries the committed copper (caller persists).
-///
-/// `width_iu` is the explicit `--width` (IU) when the caller passed one; `None`
-/// means "use the routed net's class width if it has one, else the board/CLI
-/// default". `project` is the parsed sibling `.kicad_pro` (net classes); it is
-/// threaded into `prepare_drc` so the router's clearance resolver shoves to keep
-/// the routed net's CLASS clearance (the netclass backfill in `build_from_board`
-/// reads the prepared snapshot), and it supplies the class WIDTH stamped onto
-/// `SizesSettings` below.
-fn run_route(
-    board: &mut Board,
-    from: (&str, &str),
-    to: (&str, &str),
-    layer_name: &str,
-    width_iu: Option<i32>,
-    waypoints_mm: &[(f64, f64)],
-    project: Option<&Value>,
-) -> RouteResult {
-    let prepared = prepare_drc_with_project(board, project);
-    let (bw, iface) = build_from_board(board, prepared);
-    let ccount = bw.copper_layer_count;
-    let pns_layer = pns_layer_for(layer_name, ccount);
+// ---------------------------------------------------------------------------
+// Shared routing scaffold — `RouteRequest` / `RouteCtx` / `route_leg`. [review A6, A8]
+//
+// The three `run_route*` functions (same-layer, cross-layer-via, inner-dip) were
+// ~250 lines of near-identical boilerplate: prepare_drc + build_from_board +
+// ccount, `pad_id_anchor`×2, the same class-sizes + width-default block, make_
+// router + baseline, the `shoved` set diff, the `before_uuids` snapshot,
+// commit_routing + account_additions, and the find_pad + classify + RouteResult
+// tail — three copies each. That obscured what the three paths actually ARE: one
+// fixed leg / two legs + a via / three legs + two vias. This scaffold factors the
+// shared parts out so each path reads as exactly that.
+//   * `RouteRequest` bundles the call params (was `#[allow(too_many_arguments)]`).
+//   * `RouteCtx` is built ONCE: it resolves the pads, applies the class sizes,
+//     and stands up the router + baseline. Structural pad misses surface as an
+//     `Unroutable` `RouteResult` (not a `die`). [review C1]
+//   * `route_leg` drives one fixed route leg (install placer, switch layer,
+//     start, waypoints, move, fix_route) — a leg that PNS won't close returns a
+//     `NoPath` result via `Err`.
+//   * `finish` is the shared commit + honest-classification tail.
+// ---------------------------------------------------------------------------
 
-    let (from_id, from_anchor) = pad_id_anchor(board, &bw, from.0, from.1);
-    let (to_id, to_anchor) = pad_id_anchor(board, &bw, to.0, to.1);
-    let uuid_map = bw.uuid_to_item.clone();
+/// The parameters of one routing attempt, bundled so the route fns don't carry a
+/// long positional argument list (which clippy flagged `too_many_arguments`).
+/// [review A8] `from`/`to` name the pads; `layer` is the requested side;
+/// `width_iu` is the explicit `--width` (IU) or `None` ("use the routed net's
+/// class width, else the 0.25 mm default"); `waypoints` (mm) steer the route;
+/// `via_at` overrides the default cross-layer via location; `project` is the
+/// parsed sibling `.kicad_pro` whose net classes bind clearance (shove) + width.
+pub(crate) struct RouteRequest<'a> {
+    pub(crate) from: RefPin<'a>,
+    pub(crate) to: RefPin<'a>,
+    pub(crate) layer: &'a str,
+    pub(crate) width_iu: Option<i32>,
+    pub(crate) waypoints: &'a [(f64, f64)],
+    pub(crate) via_at: Option<(f64, f64)>,
+    pub(crate) project: Option<&'a Value>,
+    /// TRUE for the single `route` command (classify by an exact per-route
+    /// connectivity rebuild); FALSE for the batch (`autoroute`/`route-net`) path,
+    /// where we classify from the cheap copper-added signal and let the report's
+    /// single post-loop connectivity sweep own the authoritative `connected`
+    /// count — so an N-connection pass does NOT do N full board rebuilds in the
+    /// loop. [review C4]
+    pub(crate) verify_connectivity: bool,
+}
 
-    // The routed net's class sizes (width + via geometry). Explicit `--width`
-    // always wins; otherwise the class width (if any) is the default.
-    let net_code = from_pad_net(board, from);
-    let class = class_sizes_for_net(board, project, net_code);
-    let mut sizes = import_sizes(board);
-    apply_class_sizes(&mut sizes, &class);
-    if let Some(w) = width_iu {
-        sizes.track_width = w;
-    } else if class.track_width.is_none() {
-        sizes.track_width = DEFAULT_WIDTH_IU;
+/// Everything a `run_route*` leg needs that is computed ONCE before any leg runs:
+/// the router (world + iface), the resolved pad anchors/ids, the net's effective
+/// sizes (width + via geometry), the copper-layer count, the via geometry, and
+/// the pre-route baseline. Built by `RouteCtx::new`, which converts a structural
+/// pad miss into an `Unroutable` result rather than `die`ing. [review A6, C1]
+struct RouteCtx {
+    router: Router,
+    /// The net's effective sizes (track width + via geometry) — what each leg's
+    /// placer and any planted via use; resolved once from the class/board/CLI.
+    sizes: SizesSettings,
+    ccount: i32,
+    uuid_map: std::collections::HashMap<String, ItemId>,
+    /// World root items BEFORE routing — the diff anchor for `commit_routing` and
+    /// the `shoved` count.
+    baseline: Vec<ItemId>,
+    from_id: ItemId,
+    from_anchor: Vector2I,
+    to_id: ItemId,
+    to_anchor: Vector2I,
+    /// The via geometry (IU) for any through via this route plants (cross-layer
+    /// and inner-dip); resolved from the same class/board sizes as the track.
+    via_diameter: i32,
+    via_drill: i32,
+}
+
+impl RouteCtx {
+    /// Stand up the PNS world for `req`'s two pads and the routed net's class
+    /// sizes. Returns `Err(RouteResult::unroutable(..))` for a structural pad miss
+    /// (no copper anchor) so the batch records and continues instead of `die`ing
+    /// the whole pass. [review C1]
+    fn new(board: &mut Board, req: &RouteRequest) -> Result<RouteCtx, RouteResult> {
+        let prepared = prepare_drc_with_project(board, req.project);
+        let (bw, iface) = build_from_board(board, prepared);
+        let ccount = bw.copper_layer_count;
+
+        let (from_id, from_anchor) =
+            pad_id_anchor(board, &bw, req.from).map_err(RouteResult::unroutable)?;
+        let (to_id, to_anchor) =
+            pad_id_anchor(board, &bw, req.to).map_err(RouteResult::unroutable)?;
+        let uuid_map = bw.uuid_to_item.clone();
+
+        // The routed net's class sizes (width + via geometry). Explicit `--width`
+        // always wins; otherwise the class width (if any) is the default, falling
+        // back to the 0.25 mm CLI default when the class sets no width.
+        let net_code = from_pad_net(board, req.from);
+        let class = class_sizes_for_net(board, req.project, net_code);
+        let mut sizes = import_sizes(board);
+        apply_class_sizes(&mut sizes, &class);
+        if let Some(w) = req.width_iu {
+            sizes.track_width = w;
+        } else if class.track_width.is_none() {
+            sizes.track_width = DEFAULT_WIDTH_IU;
+        }
+        let via_diameter = sizes.via_diameter;
+        let via_drill = sizes.via_drill;
+
+        let router = make_router(bw, iface, &sizes);
+        // Baseline: world root items BEFORE routing. (`install_placer` only sets
+        // a placer + sizes on the router; it adds nothing to the root, so taking
+        // the baseline here — before any leg installs its placer — is identical to
+        // the historic "install then snapshot" order in the same-layer path.)
+        let baseline: Vec<ItemId> = {
+            let w = router.world();
+            w.index_items(w.root())
+        };
+
+        Ok(RouteCtx {
+            router,
+            sizes,
+            ccount,
+            uuid_map,
+            baseline,
+            from_id,
+            from_anchor,
+            to_id,
+            to_anchor,
+            via_diameter,
+            via_drill,
+        })
     }
-    let mut router = make_router(bw, iface, &sizes);
-    install_placer(&mut router, &sizes, ccount);
-    // Baseline: world items at the root BEFORE routing (the diff anchor for
-    // commit_routing and the `shoved` count).
-    let baseline: Vec<ItemId> = {
-        let w = router.world();
-        w.index_items(w.root())
+
+    /// Drive ONE fixed route leg: install a fresh placer, switch to `pns_layer`,
+    /// `start_routing` from (`start_anchor`, `start_id`), thread the `waypoints`
+    /// as intermediate (non-committing) fix hints, then `move` + final `fix_route`
+    /// to (`end`, `end_id`). Returns `Err(RouteResult::failed())` (a `NoPath`
+    /// result) if PNS will not start or close the leg. The single shared body of
+    /// every leg in all three paths. [review A6]
+    fn route_leg(
+        &mut self,
+        pns_layer: i32,
+        start_anchor: Vector2I,
+        start_id: ItemId,
+        waypoints_mm: &[(f64, f64)],
+        end: Vector2I,
+        end_id: Option<ItemId>,
+    ) -> Result<(), RouteResult> {
+        let sizes = self.sizes.clone();
+        install_placer(&mut self.router, &sizes, self.ccount);
+        // `start_routing`'s layer arg is ignored by the placer (it takes its layer
+        // from `current_layer`, which a fresh placer sets to F.Cu), so set the
+        // active routing layer explicitly. For an F.Cu leg this is a no-op against
+        // the placer default — so 2-layer F.Cu routing is unchanged (B3).
+        self.router.switch_layer(pns_layer);
+        if !self.router.start_routing(start_anchor, Some(start_id), pns_layer) {
+            return Err(RouteResult::failed());
+        }
+        // Waypoints steer the route: move to each, then an intermediate (non-final,
+        // non-committing) fix_route to plant the head there as a hint.
+        for &(x, y) in waypoints_mm {
+            let wp = Vector2I::new(mm_to_iu(x), mm_to_iu(y));
+            self.router.r#move(wp, None);
+            self.router.fix_route(wp, None, false, false);
+        }
+        self.router.r#move(end, end_id);
+        if !self.router.fix_route(end, end_id, true, true) {
+            return Err(RouteResult::failed());
+        }
+        Ok(())
+    }
+
+    /// Plant a through via at `pt` on the connection's net into the shared world
+    /// root and return its arena id, so the next leg can start ON it (inheriting
+    /// the net) and `commit_routing` lands it with the legs. The connection's net
+    /// is `from`'s; PNS handles encode `board_net_code + 1` (handle 0 is the
+    /// orphan sentinel).
+    fn plant_via(&mut self, board: &Board, from: RefPin, pt: Vector2I) -> ItemId {
+        let (ff, fp) = find_pad(board, from.refdes, from.pin)
+            .unwrap_or_else(|| die(&format!("no pad {from}")));
+        let net = board.footprints[ff].pads[fp].connected.net_code;
+        let sizes = self.sizes.clone();
+        let mut via = make_via(self.router.interface(), &sizes, pt);
+        via.base.net = Some(NetHandle((net as u64) + 1));
+        let root = self.router.world().root();
+        self.router.world_mut().add_via(root, via)
+    }
+
+    /// The shared commit + honest-classification tail. `commit_routing` diffs the
+    /// post-route world against the baseline and lands the new copper (+ vias); if
+    /// `finalize_vias` the just-added vias are stamped to real DRC-legal through
+    /// holes. Then tally the additions and classify: copper-added crossed with
+    /// whether the two pads now share a cluster — but skip the per-route
+    /// connectivity rebuild when `req.verify_connectivity` is FALSE (the batch
+    /// path, where `report`'s single sweep is authoritative). [review A6, C4]
+    fn finish(self, board: &mut Board, req: &RouteRequest, finalize_vias: bool) -> RouteResult {
+        // `shoved` = baseline world items now absent from the root.
+        let shoved = {
+            let w = self.router.world();
+            let now: std::collections::HashSet<ItemId> =
+                w.index_items(w.root()).into_iter().collect();
+            self.baseline.iter().filter(|id| !now.contains(id)).count()
+        };
+
+        // Snapshot the board's existing tracks so we can attribute the additions
+        // (commit_routing only returns a total count).
+        let before_uuids: std::collections::HashSet<String> =
+            board.tracks.iter().map(track_uuid).collect();
+
+        commit_routing(board, self.router.world(), &self.baseline, &self.uuid_map, self.ccount);
+        if finalize_vias {
+            finalize_added_vias(board, &before_uuids, self.via_diameter, self.via_drill);
+        }
+
+        let (length_mm, segments, vias) = account_additions(board, &before_uuids);
+        let copper_added = segments > 0 || vias > 0;
+
+        // The HONEST outcome: did the route lay copper, and are the two pads now in
+        // the same cluster? The `route` command verifies connectivity per route
+        // (an exact, cluster-correct classification). The batch path does NOT —
+        // running `ConnectivityData::build` per edge over the whole board is
+        // O(N·board); `report`'s single post-loop sweep is the authoritative
+        // `connected` count there. So for the batch we classify from the cheap
+        // copper-added signal: laid copper ⇒ `Connected` (provisionally),
+        // 0 mm ⇒ `NoCopper`. [review C4]
+        let status = if req.verify_connectivity {
+            let from_ix = pad_idx(board, req.from);
+            let to_ix = pad_idx(board, req.to);
+            classify_committed(copper_added, pads_connected(board, from_ix, to_ix))
+        } else if copper_added {
+            RouteStatus::Connected
+        } else {
+            RouteStatus::NoCopper
+        };
+        RouteResult::new(status, length_mm, segments, vias, shoved)
+    }
+}
+
+/// Resolve a `RefPin` to its `PadIdx` on the committed board (it must exist — the
+/// pad was already resolved when the world was built).
+fn pad_idx(board: &Board, p: RefPin) -> PadIdx {
+    let (f, pi) = find_pad(board, p.refdes, p.pin)
+        .unwrap_or_else(|| die(&format!("no pad {p}")));
+    PadIdx::new(f, pi)
+}
+
+/// Route a SAME-LAYER connection: both pads expose `layer` (the resolved routing
+/// side, which may differ from `req.layer` when neither pad is on the requested
+/// side but they share another), so it is one fixed leg `from` → `to`. The
+/// minimal path — no via. [review A6]
+fn run_route(board: &mut Board, req: &RouteRequest, layer: &str) -> RouteResult {
+    let mut ctx = match RouteCtx::new(board, req) {
+        Ok(c) => c,
+        Err(unroutable) => return unroutable,
     };
+    let pns_layer = pns_layer_for(layer, ctx.ccount);
 
-    // `start_routing`'s layer arg is ignored by the placer (the stage takes its
-    // layer from the placer's `current_layer`, which a fresh placer sets to 0 =
-    // F.Cu). Set the active routing layer explicitly so an inner-layer route
-    // (`--layer In1.Cu`) actually lands on In1.Cu. For F.Cu this is pns_layer=0,
-    // i.e. a no-op against the placer default — so 2-layer F.Cu routing is
-    // unchanged (B3). (The cross-layer path already does this per segment.)
-    router.switch_layer(pns_layer);
-    if !router.start_routing(from_anchor, Some(from_id), pns_layer) {
-        return RouteResult::failed();
+    // One leg: from pad -> to pad on the requested layer.
+    if let Err(no_path) = ctx.route_leg(
+        pns_layer,
+        ctx.from_anchor,
+        ctx.from_id,
+        req.waypoints,
+        ctx.to_anchor,
+        Some(ctx.to_id),
+    ) {
+        return no_path;
     }
-
-    // Waypoints steer the route: move to each, then an intermediate (non-final,
-    // non-committing) fix_route to plant the head there as a hint.
-    for &(x, y) in waypoints_mm {
-        let wp = Vector2I::new(mm_to_iu(x), mm_to_iu(y));
-        router.r#move(wp, None);
-        router.fix_route(wp, None, false, false);
-    }
-
-    router.r#move(to_anchor, Some(to_id));
-    let fixed = router.fix_route(to_anchor, Some(to_id), true, true);
-    if !fixed {
-        return RouteResult::failed();
-    }
-
-    // `shoved` = baseline world items now absent from the root.
-    let shoved = {
-        let w = router.world();
-        let now: std::collections::HashSet<ItemId> =
-            w.index_items(w.root()).into_iter().collect();
-        baseline.iter().filter(|id| !now.contains(id)).count()
-    };
-
-    // Snapshot the board's existing tracks so we can attribute the additions
-    // (commit_routing only returns a total count).
-    let before_uuids: std::collections::HashSet<String> =
-        board.tracks.iter().map(track_uuid).collect();
-
-    commit_routing(board, router.world(), &baseline, &uuid_map, ccount);
-
-    let (length_mm, segments, vias) = account_additions(board, &before_uuids);
-    // The HONEST outcome: PNS returned from fix_route, but did it actually lay
-    // copper, and are the two pads now in the same cluster? Resolve the pad
-    // indices on the (committed) board and build connectivity ONCE.
-    let copper_added = segments > 0 || vias > 0;
-    let from_ix = find_pad(board, from.0, from.1)
-        .unwrap_or_else(|| die(&format!("no pad {}.{}", from.0, from.1)));
-    let to_ix = find_pad(board, to.0, to.1)
-        .unwrap_or_else(|| die(&format!("no pad {}.{}", to.0, to.1)));
-    let status = classify_committed(copper_added, pads_connected(board, from_ix, to_ix));
-    RouteResult::new(status, length_mm, segments, vias, shoved)
+    ctx.finish(board, req, false)
 }
 
 /// `commit_routing` materializes new vias as `PcbVia::default()` — through
@@ -686,115 +944,45 @@ fn account_additions(
 /// board together. The via point defaults to a short hop off the target pad
 /// (toward the source) to avoid dropping a hole directly in the SMD pad;
 /// `--via-at` overrides it.
-#[allow(clippy::too_many_arguments)]
 fn run_route_cross_layer(
     board: &mut Board,
-    from: (&str, &str),
-    to: (&str, &str),
+    req: &RouteRequest,
     from_layer: &str,
     to_layer: &str,
-    width_iu: Option<i32>,
-    via_at_mm: Option<(f64, f64)>,
-    waypoints_mm: &[(f64, f64)],
-    project: Option<&Value>,
 ) -> RouteResult {
-    let prepared = prepare_drc_with_project(board, project);
-    let (bw, iface) = build_from_board(board, prepared);
-    let ccount = bw.copper_layer_count;
-    let from_pns = pns_layer_for(from_layer, ccount);
-    let to_pns = pns_layer_for(to_layer, ccount);
-
-    let (from_id, from_anchor) = pad_id_anchor(board, &bw, from.0, from.1);
-    let (to_id, to_anchor) = pad_id_anchor(board, &bw, to.0, to.1);
-    let uuid_map = bw.uuid_to_item.clone();
+    let mut ctx = match RouteCtx::new(board, req) {
+        Ok(c) => c,
+        Err(unroutable) => return unroutable,
+    };
+    let from_pns = pns_layer_for(from_layer, ctx.ccount);
+    let to_pns = pns_layer_for(to_layer, ctx.ccount);
 
     // Via location: explicit `--via-at`, else a short hop off the target pad
     // toward the source (keeps the hole out of the SMD pad copper).
-    let via_pt = match via_at_mm {
+    let via_pt = match req.via_at {
         Some((x, y)) => Vector2I::new(mm_to_iu(x), mm_to_iu(y)),
-        None => via_near_target(from_anchor, to_anchor),
+        None => via_near_target(ctx.from_anchor, ctx.to_anchor),
     };
 
-    // The routed net's class sizes: class width + via geometry (explicit
-    // `--width` wins for width; the class via diameter/drill apply to the
-    // bridging through via).
-    let net_code = from_pad_net(board, from);
-    let class = class_sizes_for_net(board, project, net_code);
-    let mut sizes = import_sizes(board);
-    apply_class_sizes(&mut sizes, &class);
-    if let Some(w) = width_iu {
-        sizes.track_width = w;
-    } else if class.track_width.is_none() {
-        sizes.track_width = DEFAULT_WIDTH_IU;
+    // Two legs joined by a via: from pad -> via point (source layer), plant a
+    // through via, via point -> to pad (target layer). Switching the active layer
+    // to the target side before leg 2 keeps it off F.Cu (the placer's layer is
+    // otherwise sticky at F.Cu, which would leave the B.Cu pad unconnected).
+    if let Err(no_path) = ctx.route_leg(
+        from_pns,
+        ctx.from_anchor,
+        ctx.from_id,
+        req.waypoints,
+        via_pt,
+        None,
+    ) {
+        return no_path;
     }
-    let via_diameter = sizes.via_diameter;
-    let via_drill = sizes.via_drill;
-
-    let mut router = make_router(bw, iface, &sizes);
-    let baseline: Vec<ItemId> = {
-        let w = router.world();
-        w.index_items(w.root())
-    };
-
-    // --- segment 1: from pad -> via point, on the source layer --------------
-    install_placer(&mut router, &sizes, ccount);
-    // `start_routing`'s layer arg is ignored by the placer; set the active
-    // routing layer explicitly (the fresh placer is idle, so this takes).
-    router.switch_layer(from_pns);
-    if !router.start_routing(from_anchor, Some(from_id), from_pns) {
-        return RouteResult::failed();
+    let via_id = ctx.plant_via(board, req.from, via_pt);
+    if let Err(no_path) = ctx.route_leg(to_pns, via_pt, via_id, &[], ctx.to_anchor, Some(ctx.to_id))
+    {
+        return no_path;
     }
-    for &(x, y) in waypoints_mm {
-        let wp = Vector2I::new(mm_to_iu(x), mm_to_iu(y));
-        router.r#move(wp, None);
-        router.fix_route(wp, None, false, false);
-    }
-    router.r#move(via_pt, None);
-    if !router.fix_route(via_pt, None, true, true) {
-        return RouteResult::failed();
-    }
-
-    // --- the bridging through via at the via point (carried on the net) ------
-    let (ff, fp) = find_pad(board, from.0, from.1)
-        .unwrap_or_else(|| die(&format!("no pad {}.{}", from.0, from.1)));
-    let net = board.footprints[ff].pads[fp].connected.net_code;
-    let via_id = {
-        let mut via = make_via(router.interface(), &sizes, via_pt);
-        // PNS net handles encode `board_net_code + 1` (NetHandle(0) is the
-        // orphan/unconnected sentinel). Set the via's handle so it commits back
-        // to the right board net AND so segment 2 — which inherits its net from
-        // this via as its start item — routes on the connection's net.
-        via.base.net = Some(NetHandle((net as u64) + 1));
-        let root = router.world().root();
-        router.world_mut().add_via(root, via)
-    };
-
-    // --- segment 2: via point -> to pad, on the target layer ----------------
-    install_placer(&mut router, &sizes, ccount);
-    // Switch the active layer to the target side BEFORE starting (the placer's
-    // layer is otherwise sticky at F.Cu and segment 2 would land on F.Cu,
-    // leaving the B.Cu pad unconnected).
-    router.switch_layer(to_pns);
-    if !router.start_routing(via_pt, Some(via_id), to_pns) {
-        return RouteResult::failed();
-    }
-    router.r#move(to_anchor, Some(to_id));
-    if !router.fix_route(to_anchor, Some(to_id), true, true) {
-        return RouteResult::failed();
-    }
-
-    let shoved = {
-        let w = router.world();
-        let now: std::collections::HashSet<ItemId> =
-            w.index_items(w.root()).into_iter().collect();
-        baseline.iter().filter(|id| !now.contains(id)).count()
-    };
-
-    let before_uuids: std::collections::HashSet<String> =
-        board.tracks.iter().map(track_uuid).collect();
-
-    commit_routing(board, router.world(), &baseline, &uuid_map, ccount);
-    finalize_added_vias(board, &before_uuids, via_diameter, via_drill);
 
     // NOTE: `route` lays copper ONLY — it does NOT mutate zones. The new via +
     // target-layer copper land inside the board's (now stale) copper pours, so
@@ -802,18 +990,7 @@ fn run_route_cross_layer(
     // explicit `fill` command is the refill step (`fill::refill_zones`); this
     // keeps the same-layer and cross-layer paths consistent (neither touches
     // zones). Run `pcbr fill` after a cross-layer route to clear the pours.
-
-    let (length_mm, segments, vias) = account_additions(board, &before_uuids);
-    // Honest outcome (same as the same-layer path): copper-added crossed with
-    // whether the pads now share a cluster. A cross-layer route that laid both
-    // segments but no working via reads as `committed_not_connected`.
-    let copper_added = segments > 0 || vias > 0;
-    let from_ix = find_pad(board, from.0, from.1)
-        .unwrap_or_else(|| die(&format!("no pad {}.{}", from.0, from.1)));
-    let to_ix = find_pad(board, to.0, to.1)
-        .unwrap_or_else(|| die(&format!("no pad {}.{}", to.0, to.1)));
-    let status = classify_committed(copper_added, pads_connected(board, from_ix, to_ix));
-    RouteResult::new(status, length_mm, segments, vias, shoved)
+    ctx.finish(board, req, true)
 }
 
 /// Route a connection whose BOTH pads sit on the same OUTER copper layer
@@ -832,130 +1009,46 @@ fn run_route_cross_layer(
 /// Both vias are through vias spanning the whole stack, so connectivity chains
 /// outer-pad → via → inner-trace → via → outer-pad. A single `commit_routing`
 /// lands all three legs + both vias together; run `pcbr fill` to refill pours.
-#[allow(clippy::too_many_arguments)]
 fn run_route_via_inner(
     board: &mut Board,
-    from: (&str, &str),
-    to: (&str, &str),
+    req: &RouteRequest,
     outer_layer: &str,
     inner_layer: &str,
-    width_iu: Option<i32>,
-    waypoints_mm: &[(f64, f64)],
-    project: Option<&Value>,
 ) -> RouteResult {
-    let prepared = prepare_drc_with_project(board, project);
-    let (bw, iface) = build_from_board(board, prepared);
-    let ccount = bw.copper_layer_count;
-    let outer_pns = pns_layer_for(outer_layer, ccount);
-    let inner_pns = pns_layer_for(inner_layer, ccount);
-
-    let (from_id, from_anchor) = pad_id_anchor(board, &bw, from.0, from.1);
-    let (to_id, to_anchor) = pad_id_anchor(board, &bw, to.0, to.1);
-    let uuid_map = bw.uuid_to_item.clone();
+    let mut ctx = match RouteCtx::new(board, req) {
+        Ok(c) => c,
+        Err(unroutable) => return unroutable,
+    };
+    let outer_pns = pns_layer_for(outer_layer, ctx.ccount);
+    let inner_pns = pns_layer_for(inner_layer, ctx.ccount);
 
     // A via just off each pad (toward the other), so the holes sit beside the SMD
     // pads, not in them; the inner leg runs between the two vias.
     // `via_near_target(a, b)` hops off `a` toward `b`.
-    let via1_pt = via_near_target(from_anchor, to_anchor); // beside `from`, toward `to`
-    let via2_pt = via_near_target(to_anchor, from_anchor); // beside `to`,   toward `from`
+    let via1_pt = via_near_target(ctx.from_anchor, ctx.to_anchor); // beside `from`, toward `to`
+    let via2_pt = via_near_target(ctx.to_anchor, ctx.from_anchor); // beside `to`,   toward `from`
 
-    // The routed net's class sizes (width + via geometry); explicit `--width` wins.
-    let net_code = from_pad_net(board, from);
-    let class = class_sizes_for_net(board, project, net_code);
-    let mut sizes = import_sizes(board);
-    apply_class_sizes(&mut sizes, &class);
-    if let Some(w) = width_iu {
-        sizes.track_width = w;
-    } else if class.track_width.is_none() {
-        sizes.track_width = DEFAULT_WIDTH_IU;
+    // Three legs joined by two through vias: from pad -> via1 (outer), via1 ->
+    // via2 (the decongesting INNER leg; `--waypoints` apply here), via2 -> to pad
+    // (outer). Each leg starts ON the prior via, inheriting the connection's net.
+    if let Err(no_path) =
+        ctx.route_leg(outer_pns, ctx.from_anchor, ctx.from_id, &[], via1_pt, None)
+    {
+        return no_path;
     }
-    let via_diameter = sizes.via_diameter;
-    let via_drill = sizes.via_drill;
+    let via1_id = ctx.plant_via(board, req.from, via1_pt);
 
-    let mut router = make_router(bw, iface, &sizes);
-    let baseline: Vec<ItemId> = {
-        let w = router.world();
-        w.index_items(w.root())
-    };
-
-    let (ff, fp) = find_pad(board, from.0, from.1)
-        .unwrap_or_else(|| die(&format!("no pad {}.{}", from.0, from.1)));
-    let net = board.footprints[ff].pads[fp].connected.net_code;
-    // PNS net handles encode `board_net_code + 1` (NetHandle(0) is the orphan
-    // sentinel); set it on each planted via so the via commits to the right net
-    // AND so the leg starting from it inherits the connection's net.
-    let net_handle = NetHandle((net as u64) + 1);
-
-    // --- leg 1: from pad -> via1, on the outer layer ------------------------
-    install_placer(&mut router, &sizes, ccount);
-    router.switch_layer(outer_pns);
-    if !router.start_routing(from_anchor, Some(from_id), outer_pns) {
-        return RouteResult::failed();
+    if let Err(no_path) = ctx.route_leg(inner_pns, via1_pt, via1_id, req.waypoints, via2_pt, None) {
+        return no_path;
     }
-    router.r#move(via1_pt, None);
-    if !router.fix_route(via1_pt, None, true, true) {
-        return RouteResult::failed();
-    }
-    let via1_id = {
-        let mut via = make_via(router.interface(), &sizes, via1_pt);
-        via.base.net = Some(net_handle);
-        let root = router.world().root();
-        router.world_mut().add_via(root, via)
-    };
+    let via2_id = ctx.plant_via(board, req.from, via2_pt);
 
-    // --- leg 2: via1 -> via2, on the INNER layer (the decongesting leg) ------
-    install_placer(&mut router, &sizes, ccount);
-    router.switch_layer(inner_pns);
-    if !router.start_routing(via1_pt, Some(via1_id), inner_pns) {
-        return RouteResult::failed();
+    if let Err(no_path) =
+        ctx.route_leg(outer_pns, via2_pt, via2_id, &[], ctx.to_anchor, Some(ctx.to_id))
+    {
+        return no_path;
     }
-    for &(x, y) in waypoints_mm {
-        let wp = Vector2I::new(mm_to_iu(x), mm_to_iu(y));
-        router.r#move(wp, None);
-        router.fix_route(wp, None, false, false);
-    }
-    router.r#move(via2_pt, None);
-    if !router.fix_route(via2_pt, None, true, true) {
-        return RouteResult::failed();
-    }
-    let via2_id = {
-        let mut via = make_via(router.interface(), &sizes, via2_pt);
-        via.base.net = Some(net_handle);
-        let root = router.world().root();
-        router.world_mut().add_via(root, via)
-    };
-
-    // --- leg 3: via2 -> to pad, on the outer layer --------------------------
-    install_placer(&mut router, &sizes, ccount);
-    router.switch_layer(outer_pns);
-    if !router.start_routing(via2_pt, Some(via2_id), outer_pns) {
-        return RouteResult::failed();
-    }
-    router.r#move(to_anchor, Some(to_id));
-    if !router.fix_route(to_anchor, Some(to_id), true, true) {
-        return RouteResult::failed();
-    }
-
-    let shoved = {
-        let w = router.world();
-        let now: std::collections::HashSet<ItemId> =
-            w.index_items(w.root()).into_iter().collect();
-        baseline.iter().filter(|id| !now.contains(id)).count()
-    };
-
-    let before_uuids: std::collections::HashSet<String> =
-        board.tracks.iter().map(track_uuid).collect();
-    commit_routing(board, router.world(), &baseline, &uuid_map, ccount);
-    finalize_added_vias(board, &before_uuids, via_diameter, via_drill);
-
-    let (length_mm, segments, vias) = account_additions(board, &before_uuids);
-    let copper_added = segments > 0 || vias > 0;
-    let from_ix = find_pad(board, from.0, from.1)
-        .unwrap_or_else(|| die(&format!("no pad {}.{}", from.0, from.1)));
-    let to_ix = find_pad(board, to.0, to.1)
-        .unwrap_or_else(|| die(&format!("no pad {}.{}", to.0, to.1)));
-    let status = classify_committed(copper_added, pads_connected(board, from_ix, to_ix));
-    RouteResult::new(status, length_mm, segments, vias, shoved)
+    ctx.finish(board, req, true)
 }
 
 /// Default via location for a cross-layer route: a short hop (~1 mm, but no
@@ -1000,14 +1093,15 @@ fn parse_waypoints(s: &str) -> Vec<(f64, f64)> {
 /// the pad exposes it (and that layer is enabled on the board). Searches ALL
 /// enabled copper layers — F.Cu, B.Cu and any inner In{n}.Cu — so an inner-only
 /// pad on a 4-layer board is reachable. Returns the layer NAME, or `None` if the
-/// pad is on no enabled copper layer at all.
+/// pad does not exist OR is on no enabled copper layer at all — a STRUCTURAL miss
+/// the caller turns into an `Unroutable` result (not a `die`) so a batch keeps
+/// going. [review C1]
 ///
 /// Preference order: `wanted` if exposed; else F.Cu, then B.Cu, then the first
 /// enabled inner copper layer the pad is on. On a 2-layer board only F.Cu/B.Cu
 /// can be enabled, so this reduces to the historic F.Cu/B.Cu behaviour exactly.
-fn pad_outer_layer(board: &Board, p: (&str, &str), wanted: &str) -> Option<String> {
-    let (f, pi) = find_pad(board, p.0, p.1)
-        .unwrap_or_else(|| die(&format!("no pad {}.{}", p.0, p.1)));
+fn pad_outer_layer(board: &Board, p: RefPin, wanted: &str) -> Option<String> {
+    let (f, pi) = find_pad(board, p.refdes, p.pin)?;
     let ls = &board.footprints[f].pads[pi].padstack.layer_set;
     // The board's enabled copper stack, front-to-back (F.Cu, In1.Cu, …, B.Cu).
     let enabled = board.enabled_layers();
@@ -1035,39 +1129,43 @@ fn pad_outer_layer(board: &Board, p: (&str, &str), wanted: &str) -> Option<Strin
 }
 
 /// Route ONE connection on an in-memory board (no I/O). Resolves each pad's
-/// outer layer (preferring `layer_name`), dispatches same-layer vs cross-layer
-/// (via), and returns the result plus a human report-layer string
+/// outer layer (preferring `req.layer`), dispatches same-layer vs cross-layer
+/// (via) vs inner-dip, and returns the result plus a human report-layer string
 /// ("F.Cu" or "F.Cu->B.Cu"). On success `board` carries the committed copper.
 ///
-/// `width_iu` is the explicit `--width` (IU) or `None` ("use class / default");
-/// `project` is the parsed sibling `.kicad_pro` so the routed net's CLASS
-/// clearance binds (shove) and its class width is laid.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn route_one(
-    board: &mut Board,
-    from: (&str, &str),
-    to: (&str, &str),
-    layer_name: &str,
-    width_iu: Option<i32>,
-    waypoints_mm: &[(f64, f64)],
-    via_at_mm: Option<(f64, f64)>,
-    project: Option<&Value>,
-) -> (RouteResult, String) {
-    // Resolve each pad to the outer copper layer we'll route it on. `layer_name`
+/// A STRUCTURAL miss — a pad on no enabled copper layer (here) or with no PNS
+/// copper anchor (inside `RouteCtx::new`) — returns an `Unroutable` result rather
+/// than `die`ing, so a batch caller (`autoroute`/`route-net`) records this one
+/// connection and keeps the routes it already laid. [review C1]
+pub(crate) fn route_one(board: &mut Board, req: &RouteRequest) -> (RouteResult, String) {
+    // Resolve each pad to the outer copper layer we'll route it on. `req.layer`
     // is the preferred side; a pad that doesn't expose it falls back to the
-    // side it IS on (which is what triggers a cross-layer route + via).
-    let from_layer = pad_outer_layer(board, from, layer_name).unwrap_or_else(|| {
-        die(&format!(
-            "pad {}.{} is on no enabled copper layer; cannot route it",
-            from.0, from.1
-        ))
-    });
-    let to_layer = pad_outer_layer(board, to, layer_name).unwrap_or_else(|| {
-        die(&format!(
-            "pad {}.{} is on no enabled copper layer; cannot route it",
-            to.0, to.1
-        ))
-    });
+    // side it IS on (which is what triggers a cross-layer route + via). A pad on
+    // no enabled copper layer (or that doesn't exist) is structurally unroutable.
+    let from_layer = match pad_outer_layer(board, req.from, req.layer) {
+        Some(l) => l,
+        None => {
+            return (
+                RouteResult::unroutable(format!(
+                    "pad {} is on no enabled copper layer; cannot route it",
+                    req.from
+                )),
+                req.layer.to_string(),
+            )
+        }
+    };
+    let to_layer = match pad_outer_layer(board, req.to, req.layer) {
+        Some(l) => l,
+        None => {
+            return (
+                RouteResult::unroutable(format!(
+                    "pad {} is on no enabled copper layer; cannot route it",
+                    req.to
+                )),
+                req.layer.to_string(),
+            )
+        }
+    };
 
     let cross_layer = from_layer != to_layer;
     // Inner-dip: both pads sit on the SAME outer layer, but the agent asked to
@@ -1075,29 +1173,26 @@ pub(crate) fn route_one(
     // fell back to the outer side). Dip onto the inner layer with two through
     // vias instead of mazing on the congested outer layer — the PNS placer won't
     // move an SMD→SMD net onto an inner layer on its own.
-    let wants_inner = kicad_pcb::lset::Lset::name_to_layer(layer_name)
+    let wants_inner = kicad_pcb::lset::Lset::name_to_layer(req.layer)
         .map(|l| l.is_copper() && l != PcbLayerId::FCu && l != PcbLayerId::BCu)
         .unwrap_or(false);
-    let inner_dip = !cross_layer && wants_inner && from_layer != layer_name;
+    let inner_dip = !cross_layer && wants_inner && from_layer != req.layer;
 
     let result = if inner_dip {
         // Same outer pads, inner middle leg: F.Cu → via → In{n}.Cu → via → F.Cu.
-        run_route_via_inner(
-            board, from, to, &from_layer, layer_name, width_iu, waypoints_mm, project,
-        )
+        run_route_via_inner(board, req, &from_layer, req.layer)
     } else if cross_layer {
         // Cross-layer: route both sides and drop a through via to bridge them.
-        run_route_cross_layer(
-            board, from, to, &from_layer, &to_layer, width_iu, via_at_mm, waypoints_mm, project,
-        )
+        run_route_cross_layer(board, req, &from_layer, &to_layer)
     } else {
         // Same-layer: the original single-layer path, unchanged. (`from_layer`
-        // == `to_layer`; both pads expose it.)
-        run_route(board, from, to, &from_layer, width_iu, waypoints_mm, project)
+        // == `to_layer`; both pads expose it. Route on the resolved side, which
+        // may differ from `req.layer` if neither pad was on the requested side.)
+        run_route(board, req, &from_layer)
     };
 
     let report_layer = if inner_dip {
-        format!("{from_layer}->{layer_name}->{from_layer}")
+        format!("{from_layer}->{}->{from_layer}", req.layer)
     } else if cross_layer {
         format!("{from_layer}->{to_layer}")
     } else {
@@ -1107,24 +1202,45 @@ pub(crate) fn route_one(
     (result, report_layer)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn route(
-    board_path: &str,
-    from_spec: &str,
-    to_spec: &str,
-    layer: Option<&str>,
-    width_mm: Option<f64>,
-    waypoints: Option<&str>,
-    via_at: Option<&str>,
-    dry_run: bool,
-    out: Option<&str>,
-    as_json: bool,
-    suggest: bool,
-) {
-    let from = split_ref_pin(from_spec)
+/// The `route` CLI command's parameters, bundled so the entry point doesn't take
+/// a long positional argument list (the `too_many_arguments` allow it carried).
+/// [review A8] `cmd_route` fills this from the parsed args; the field meanings
+/// match the `--from`/`--to`/`--layer`/`--width`/`--waypoints`/`--via-at`/
+/// `--dry-run`/`--out`/`--json`/`--suggest` flags.
+pub struct RouteCmd<'a> {
+    pub board_path: &'a str,
+    pub from_spec: &'a str,
+    pub to_spec: &'a str,
+    pub layer: Option<&'a str>,
+    pub width_mm: Option<f64>,
+    pub waypoints: Option<&'a str>,
+    pub via_at: Option<&'a str>,
+    pub dry_run: bool,
+    pub out: Option<&'a str>,
+    pub as_json: bool,
+    pub suggest: bool,
+}
+
+pub fn route(cmd: RouteCmd) {
+    let RouteCmd {
+        board_path,
+        from_spec,
+        to_spec,
+        layer,
+        width_mm,
+        waypoints,
+        via_at,
+        dry_run,
+        out,
+        as_json,
+        suggest,
+    } = cmd;
+    let (from_ref, from_pin) = split_ref_pin(from_spec)
         .unwrap_or_else(|| die(&format!("bad --from ref.pin: {from_spec}")));
-    let to =
+    let (to_ref, to_pin) =
         split_ref_pin(to_spec).unwrap_or_else(|| die(&format!("bad --to ref.pin: {to_spec}")));
+    let from = RefPin::new(from_ref, from_pin);
+    let to = RefPin::new(to_ref, to_pin);
     let layer_name = layer.unwrap_or("F.Cu");
     // An explicit `--width` wins; `None` lets the routed net's class width (or
     // the 0.25 mm default) apply inside `route_one`.
@@ -1147,7 +1263,13 @@ pub fn route(
         let from_layer =
             pad_outer_layer(&board, from, layer_name).unwrap_or_else(|| layer_name.to_string());
         let net_code = from_pad_net(&board, from);
-        suggest::suggest_waypoints(&board, from, to, &from_layer, net_code)
+        suggest::suggest_waypoints(
+            &board,
+            (from.refdes, from.pin),
+            (to.refdes, to.pin),
+            &from_layer,
+            net_code,
+        )
     } else {
         Vec::new()
     };
@@ -1159,16 +1281,19 @@ pub fn route(
         suggested.clone()
     };
 
-    let (result, report_layer) = route_one(
-        &mut board,
+    let req = RouteRequest {
         from,
         to,
-        layer_name,
+        layer: layer_name,
         width_iu,
-        &wps,
-        via_at_mm,
-        project.as_ref(),
-    );
+        waypoints: &wps,
+        via_at: via_at_mm,
+        project: project.as_ref(),
+        // The single `route` command keeps the exact per-route connectivity
+        // classification (a cluster-correct status for the one connection). [review C4]
+        verify_connectivity: true,
+    };
+    let (result, report_layer) = route_one(&mut board, &req);
 
     if !result.completed {
         // Do not write anything; report and exit non-zero.
@@ -1206,9 +1331,9 @@ pub fn route(
 
 /// The from-pad's board net code (the connection's net), for the suggest
 /// obstacle map. Resolved via `find_pad` on the loaded board.
-fn from_pad_net(board: &Board, from: (&str, &str)) -> i32 {
-    let (f, p) = find_pad(board, from.0, from.1)
-        .unwrap_or_else(|| die(&format!("no pad {}.{}", from.0, from.1)));
+fn from_pad_net(board: &Board, from: RefPin) -> i32 {
+    let (f, p) = find_pad(board, from.refdes, from.pin)
+        .unwrap_or_else(|| die(&format!("no pad {from}")));
     board.footprints[f].pads[p].connected.net_code
 }
 
@@ -1411,6 +1536,45 @@ mod tests {
         (f, pi)
     }
 
+    /// Build a `RouteRequest` for a test, verifying connectivity per route (the
+    /// single-`route`-command behavior the per-route classification tests rely on
+    /// — e.g. asserting `CommittedNotConnected`).
+    fn req<'a>(
+        from: (&'a str, &'a str),
+        to: (&'a str, &'a str),
+        layer: &'a str,
+        width_iu: Option<i32>,
+        waypoints: &'a [(f64, f64)],
+        via_at: Option<(f64, f64)>,
+        project: Option<&'a Value>,
+    ) -> RouteRequest<'a> {
+        RouteRequest {
+            from: RefPin::new(from.0, from.1),
+            to: RefPin::new(to.0, to.1),
+            layer,
+            width_iu,
+            waypoints,
+            via_at,
+            project,
+            verify_connectivity: true,
+        }
+    }
+
+    /// Same-layer route, test shape (old positional signature) — routes on the
+    /// requested `layer` (both pads expose it).
+    fn run_route_t(
+        board: &mut Board,
+        from: (&str, &str),
+        to: (&str, &str),
+        layer: &str,
+        width_iu: Option<i32>,
+        waypoints: &[(f64, f64)],
+        project: Option<&Value>,
+    ) -> RouteResult {
+        let r = req(from, to, layer, width_iu, waypoints, None, project);
+        run_route(board, &r, layer)
+    }
+
     // ---- B2: net-class width + clearance binding in the router ----
 
     fn power_route_board() -> Board {
@@ -1471,7 +1635,7 @@ mod tests {
         let sig = board.net_info.iter().find(|n| n.net_name == "SIG").unwrap().net_code;
 
         // Route PWR with no explicit width → class width (0.4 mm) applies.
-        let r = run_route(&mut board, ("P1", "1"), ("P2", "1"), "F.Cu", None, &[], Some(&project));
+        let r = run_route_t(&mut board, ("P1", "1"), ("P2", "1"), "F.Cu", None, &[], Some(&project));
         assert!(r.completed, "PWR route must complete");
         let pwr_widths = track_widths_on_net(&board, pwr);
         assert!(!pwr_widths.is_empty(), "PWR must have committed copper");
@@ -1482,7 +1646,7 @@ mod tests {
 
         // Control: route SIG (default class) on the same board → 0.2 mm (the
         // project's Default class width), distinctly NOT the Power width.
-        let r2 = run_route(&mut board, ("S1", "1"), ("S2", "1"), "F.Cu", None, &[], Some(&project));
+        let r2 = run_route_t(&mut board, ("S1", "1"), ("S2", "1"), "F.Cu", None, &[], Some(&project));
         assert!(r2.completed, "SIG route must complete");
         let sig_widths = track_widths_on_net(&board, sig);
         assert!(!sig_widths.is_empty(), "SIG must have committed copper");
@@ -1499,7 +1663,7 @@ mod tests {
     fn no_project_route_uses_cli_default_width() {
         let mut board = power_route_board();
         let pwr = board.net_info.iter().find(|n| n.net_name == "PWR").unwrap().net_code;
-        let r = run_route(&mut board, ("P1", "1"), ("P2", "1"), "F.Cu", None, &[], None);
+        let r = run_route_t(&mut board, ("P1", "1"), ("P2", "1"), "F.Cu", None, &[], None);
         assert!(r.completed);
         let widths = track_widths_on_net(&board, pwr);
         assert!(
@@ -1535,7 +1699,7 @@ mod tests {
         obstacle.connected.net_code = sig;
         board.tracks.push(TrackItem::Track(obstacle));
 
-        let r = run_route(&mut board, ("P1", "1"), ("P2", "1"), "F.Cu", None, &[], Some(&project));
+        let r = run_route_t(&mut board, ("P1", "1"), ("P2", "1"), "F.Cu", None, &[], Some(&project));
         assert!(r.completed, "PWR route must complete");
         assert!(
             r.shoved >= 1,
@@ -1586,7 +1750,7 @@ mod tests {
             "pads must start unconnected"
         );
 
-        let r = run_route(&mut board, ("C401", "2"), ("R405", "2"), "F.Cu", Some(250_000), &[], None);
+        let r = run_route_t(&mut board, ("C401", "2"), ("R405", "2"), "F.Cu", Some(250_000), &[], None);
         assert!(r.completed, "route must complete");
         assert!(r.segments >= 1, "route must add copper");
 
@@ -1610,7 +1774,7 @@ mod tests {
         assert!(board.footprints[af].pads[ap].padstack.layer_set.test(kicad_pcb::PcbLayerId::FCu));
         assert!(board.footprints[bf].pads[bp].padstack.layer_set.test(kicad_pcb::PcbLayerId::BCu));
 
-        let r = run_route(&mut board, ("R202", "1"), ("SW201", "2"), "F.Cu", Some(250_000), &[], None);
+        let r = run_route_t(&mut board, ("R202", "1"), ("SW201", "2"), "F.Cu", Some(250_000), &[], None);
         // HONEST feedback (the enriched RouteResult): PNS "reached the target
         // geometry" and laid F.Cu copper, but an F.Cu pad and a B.Cu-only pad are
         // NOT joined without a via — so this is committed_not_connected, NOT a
@@ -1654,17 +1818,8 @@ mod tests {
 
         let net = board.footprints[af].pads[ap].connected.net_code;
 
-        let r = run_route_cross_layer(
-            &mut board,
-            ("R202", "1"),
-            ("SW201", "2"),
-            "F.Cu",
-            "B.Cu",
-            Some(250_000),
-            None,
-            &[],
-            None,
-        );
+        let rq = req(("R202", "1"), ("SW201", "2"), "F.Cu", Some(250_000), &[], None, None);
+        let r = run_route_cross_layer(&mut board, &rq, "F.Cu", "B.Cu");
         assert!(r.completed, "cross-layer route must complete");
         assert!(r.vias >= 1, "cross-layer route must place a via (got {})", r.vias);
         assert!(r.segments >= 2, "cross-layer route must add copper on both layers");
@@ -1740,7 +1895,7 @@ mod tests {
         board.footprints[bf].pads[bp].padstack.layer_set.set(PcbLayerId::In1Cu);
 
         // Route the connection on In1.Cu (no project, explicit width).
-        let r = run_route(
+        let r = run_route_t(
             &mut board, ("P1", "1"), ("P2", "1"), "In1.Cu", Some(250_000), &[], None,
         );
         // HONEST result (the enriched RouteResult): the route laid In1.Cu copper,
@@ -1803,9 +1958,8 @@ mod tests {
         }
 
         // Request In1.Cu: route_one takes the inner-dip path (neither pad exposes it).
-        let (r, layer) = route_one(
-            &mut board, ("P1", "1"), ("P2", "1"), "In1.Cu", Some(250_000), &[], None, None,
-        );
+        let rq = req(("P1", "1"), ("P2", "1"), "In1.Cu", Some(250_000), &[], None, None);
+        let (r, layer) = route_one(&mut board, &rq);
         assert_eq!(layer, "F.Cu->In1.Cu->F.Cu", "must take the inner-dip path");
         assert_eq!(
             r.status,
