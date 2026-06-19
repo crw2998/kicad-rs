@@ -32,19 +32,6 @@ fn copper_layer(name: &str) -> PcbLayerId {
     }
 }
 
-/// Resolve `--net NAME|CODE` to a net code (numeric = code, else name lookup).
-fn resolve_net(board: &Board, spec: &str) -> i32 {
-    if let Ok(code) = spec.parse::<i32>() {
-        return code;
-    }
-    board
-        .net_info
-        .iter()
-        .find(|n| n.net_name == spec)
-        .map(|n| n.net_code)
-        .unwrap_or_else(|| die(&format!("no net named '{spec}'")))
-}
-
 /// The board's Edge.Cuts bounding box (mm), falling back to the pad extents
 /// when the board has no outline drawings. Uses the shared `Rect::from_edge_cuts`
 /// (which handles every Edge.Cuts shape, including circles via their radius and
@@ -113,7 +100,9 @@ pub fn zone(
     as_json: bool,
 ) {
     let mut board = load(board_path);
-    let net_code = resolve_net(&board, net_spec);
+    // The shared net index: resolve `--net` and look up the name. [review A4]
+    let index = crate::netindex::NetIndex::build(&board);
+    let net_code = index.resolve(net_spec);
     let layer = copper_layer(layer_name);
 
     let rect = match (full_board, area) {
@@ -122,12 +111,7 @@ pub fn zone(
         (false, None) => die("zone needs --full-board or --area x0,y0,x1,y1"),
     };
 
-    let net_name = board
-        .net_info
-        .iter()
-        .find(|n| n.net_code == net_code)
-        .map(|n| n.net_name.clone())
-        .unwrap_or_default();
+    let net_name = index.code_name(net_code);
 
     let z = build_zone(&board, net_code, layer, &rect);
     board.zones.push(z);

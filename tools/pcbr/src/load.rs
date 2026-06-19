@@ -20,6 +20,9 @@ pub fn iu_mm(iu: i32) -> f64 {
     iu as f64 / 1_000_000.0
 }
 
+// A coordinate-conversion helper kept on the shared `load` surface for later
+// phases; no current caller. [review A9]
+#[allow(dead_code)]
 pub fn xy_mm(p: Vector2I) -> (f64, f64) {
     (iu_mm(p.x), iu_mm(p.y))
 }
@@ -36,6 +39,9 @@ pub fn find_pad(board: &Board, refdes: &str, pin: &str) -> Option<(usize, usize)
     Some((f, p))
 }
 
+// Resolves a ref.pin straight to a `BoardItemRef::Pad` — a convenience over
+// `find_pad` for the connectivity helpers; no current caller. [review A9]
+#[allow(dead_code)]
 pub fn pad_ref(board: &Board, refdes: &str, pin: &str) -> Option<BoardItemRef> {
     find_pad(board, refdes, pin).map(|(f, p)| BoardItemRef::Pad(f, p))
 }

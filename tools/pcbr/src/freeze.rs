@@ -62,19 +62,19 @@ fn track_in_region(t: &TrackItem, region: Rect) -> bool {
 
 /// Resolve a comma-separated list of net NAMES to the set of net codes on the
 /// board, erroring on any name the board does not know (so a typo can't silently
-/// freeze nothing).
+/// freeze nothing). Uses the shared `NetIndex` name→code map. [review A4]
 fn net_codes_for(board: &Board, names: &str) -> Vec<i32> {
-    let mut codes = Vec::new();
-    for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
-        let code = board
-            .net_info
-            .iter()
-            .find(|n| n.net_name == name)
-            .map(|n| n.net_code)
-            .unwrap_or_else(|| die(&format!("freeze: no net named '{name}'")));
-        codes.push(code);
-    }
-    codes
+    let index = crate::netindex::NetIndex::build(board);
+    names
+        .split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(|name| {
+            index
+                .code_of_name(name)
+                .unwrap_or_else(|| die(&format!("freeze: no net named '{name}'")))
+        })
+        .collect()
 }
 
 /// `freeze` — set `locked = true` on the targeted tracks. Exactly one of `nets`

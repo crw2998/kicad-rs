@@ -15,7 +15,7 @@
 //! Like the other mutating commands, an in-place write snapshots the base first
 //! (so `undo` can restore); `--out` writes a fresh file.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use kicad_pcb::board::Board;
 
@@ -23,23 +23,16 @@ use serde_json::{json, Value};
 
 use crate::conflicts::count_conflicts;
 use crate::load::load;
+use crate::netindex::NetIndex;
 use crate::route::{set_track_net, snapshot, track_net, write_board};
-
-/// Map net code → net name on a board (its `net_info` table). The inverse of the
-/// name→code lookup; used to learn the NAME a given add-track is on.
-fn code_to_name(board: &Board) -> HashMap<i32, String> {
-    board
-        .net_info
-        .iter()
-        .map(|n| (n.net_code, n.net_name.clone()))
-        .collect()
-}
 
 /// The set of net NAMES the add-board actually routed: every name carried by at
 /// least one track on `add` (mapped code→name via add's own `net_info`). Net 0
-/// (unconnected / empty name) is never a merge target.
+/// (unconnected / empty name) is never a merge target. Uses the shared
+/// `NetIndex` code→name map. [review A4]
 fn routed_net_names(add: &Board) -> HashSet<String> {
-    let c2n = code_to_name(add);
+    let c2n = NetIndex::build(add);
+    let c2n = c2n.code_to_name_map();
     let mut names = HashSet::new();
     for t in &add.tracks {
         if let Some(name) = c2n.get(&track_net(t)) {
@@ -70,7 +63,8 @@ struct MergeResult {
 /// applied/removed/skipped tallies and the nets actually merged. No I/O — the
 /// caller owns load/snapshot/write.
 fn merge_nets(base: &mut Board, add: &Board, names: &[String]) -> (usize, usize, usize, Vec<String>) {
-    let add_c2n = code_to_name(add);
+    let add_index = NetIndex::build(add);
+    let add_c2n = add_index.code_to_name_map();
     let mut applied = 0;
     let mut removed = 0;
     let mut skipped = 0;
@@ -222,7 +216,8 @@ mod tests {
         // name → code
         assert_eq!(base.net_info.net_by_name("GND").unwrap().net_code, gnd);
         // code → name (the inverse map merge uses to learn an add-track's name)
-        let c2n = code_to_name(&base);
+        let index = NetIndex::build(&base);
+        let c2n = index.code_to_name_map();
         assert_eq!(c2n.get(&gnd).map(String::as_str), Some("GND"));
         assert_eq!(c2n.get(&vin).map(String::as_str), Some("VIN"));
     }

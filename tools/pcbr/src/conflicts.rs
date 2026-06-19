@@ -99,16 +99,23 @@ mod tests {
     /// The conflict filter keeps copper-collision keys and drops the cosmetic /
     /// connectivity ones — the exact discrimination `count_conflicts` makes.
     /// Pure key logic (no board build), so it is deterministic and fast.
+    ///
+    /// (The old version also looped `for k in CONFLICT_KEYS { assert!(...contains(k)) }`,
+    /// which was tautological — a slice always contains its own elements — so it
+    /// was dropped. What carries weight is pinning the EXACT membership: the three
+    /// copper-collision keys are present AND the cosmetic/connectivity keys are
+    /// absent, so neither a dropped collision key nor an accidentally-added
+    /// cosmetic key passes silently. [review conflicts test]
     #[test]
     fn conflict_keys_filter() {
-        for k in CONFLICT_KEYS {
-            assert!(CONFLICT_KEYS.contains(k), "{k} must be a conflict key");
-        }
-        // Copper collisions count.
-        assert!(CONFLICT_KEYS.contains(&"clearance"));
-        assert!(CONFLICT_KEYS.contains(&"shorting_items"));
-        assert!(CONFLICT_KEYS.contains(&"solder_mask_bridge"));
-        // Cosmetic / connectivity / mechanical do NOT.
+        // Pin the exact set: these three copper-collision keys, and no others.
+        assert_eq!(
+            CONFLICT_KEYS,
+            ["clearance", "shorting_items", "solder_mask_bridge"],
+            "the conflict key set must be exactly the three copper-collision keys"
+        );
+        // Cosmetic / connectivity / mechanical keys must NOT be conflict keys —
+        // the negative cases that actually constrain the filter.
         for k in [
             "silk_edge_clearance",
             "silk_over_copper",

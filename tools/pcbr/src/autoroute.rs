@@ -288,8 +288,7 @@ fn report(cmd: &str, board: &Board, records: &[Record], as_json: bool) {
     // `committed_not_connected` in its per-result `status`.)
     let no_path = records.iter().filter(|r| r.status == RouteStatus::NoPath).count();
     let no_copper = records.iter().filter(|r| r.status == RouteStatus::NoCopper).count();
-    // `+ 0.0` normalizes the empty-sum `-0.0` (the f64 `Sum` identity) to `0.0`.
-    let length_mm_total: f64 = records.iter().map(|r| r.length_mm).sum::<f64>() + 0.0;
+    let length_mm_total: f64 = records.iter().map(|r| r.length_mm).sum();
     let vias_total: usize = records.iter().map(|r| r.vias).sum();
 
     if as_json {
@@ -452,7 +451,7 @@ mod tests {
         };
 
         // Bad FIRST so a process-exit would have discarded the good route after.
-        let edges = vec![bad, good];
+        let edges = [bad, good];
         let records = run_edges(&mut board, &edges, "F.Cu", Some(250_000), None);
 
         // One record per attempted edge — the batch did not abort.
@@ -558,7 +557,7 @@ mod tests {
     /// by `greedy_loop_forms_persistent_copper`, not here.)
     #[test]
     fn report_rollup_counts() {
-        let records = vec![
+        let records = [
             rec(RouteStatus::Connected, 2.0, 0),
             rec(RouteStatus::NoPath, 0.0, 0),
             rec(RouteStatus::NoCopper, 0.0, 0),

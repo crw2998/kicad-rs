@@ -43,20 +43,6 @@ fn via_count(board: &Board) -> usize {
         .count()
 }
 
-/// Connections needed = Σ max(0, pads_on_net − 1) over real nets.
-fn connections_needed(board: &Board) -> usize {
-    use std::collections::BTreeMap;
-    let mut counts: BTreeMap<i32, usize> = BTreeMap::new();
-    for fp in &board.footprints {
-        for pad in &fp.pads {
-            if pad.connected.net_code > 0 {
-                *counts.entry(pad.connected.net_code).or_default() += 1;
-            }
-        }
-    }
-    counts.values().map(|&n| n.saturating_sub(1)).sum()
-}
-
 /// Error-severity DRC violation count (the exact DRC the `drc`/`status`
 /// commands run, including the `--fab` profile gate and the board's sibling
 /// `.kicad_pro` net classes via `metrics::run_drc_with_project`).
@@ -75,7 +61,8 @@ pub fn score(board_path: &str, fab: Option<&str>, as_json: bool) {
     // `drc`/`status` honor, from the board's sibling `.kicad_pro`.
     let project = crate::netclass::load_sibling_project(board_path);
 
-    let connections = connections_needed(&board);
+    // Connections needed = Σ max(0, pads-1) over real nets, via the shared index. [review A4]
+    let connections = crate::netindex::NetIndex::build(&board).connections_needed();
     let unconnected = ratsnest(&board).len();
     let routed = connections.saturating_sub(unconnected);
     let completion_pct = if connections == 0 {

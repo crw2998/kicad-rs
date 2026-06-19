@@ -48,39 +48,6 @@ fn board_bbox(board: &Board) -> Rect {
 }
 
 // ---------------------------------------------------------------------------
-// Spine (high-fanout nets) detection
-// ---------------------------------------------------------------------------
-
-/// Pad counts per real net (net_code > 0), as `(name, pads)`, sorted by pad
-/// count descending then name (deterministic ties).
-fn pad_counts_by_name(board: &Board) -> Vec<(String, usize)> {
-    use std::collections::HashMap;
-    let mut counts: HashMap<i32, usize> = HashMap::new();
-    for fp in &board.footprints {
-        for pad in &fp.pads {
-            if pad.connected.net_code > 0 {
-                *counts.entry(pad.connected.net_code).or_default() += 1;
-            }
-        }
-    }
-    let mut out: Vec<(String, usize)> = counts
-        .into_iter()
-        .map(|(code, n)| {
-            let name = board
-                .net_info
-                .iter()
-                .find(|x| x.net_code == code)
-                .map(|x| x.net_name.clone())
-                .unwrap_or_default();
-            (name, n)
-        })
-        .filter(|(name, _)| !name.is_empty())
-        .collect();
-    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    out
-}
-
-// ---------------------------------------------------------------------------
 // Grid tiling
 // ---------------------------------------------------------------------------
 
@@ -230,7 +197,8 @@ pub fn partition(
     let spine: Vec<String> = spine_nets
         .map(|s| s.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect())
         .unwrap_or_default();
-    let pad_counts = pad_counts_by_name(&board);
+    // Top-fanout nets as `(name, pads)`, via the shared index. [review A4]
+    let pad_counts = crate::netindex::NetIndex::build(&board).pad_counts_by_name();
     let suggested_spine: Vec<(String, usize)> =
         pad_counts.iter().take(SUGGESTED_SPINE_N).cloned().collect();
 

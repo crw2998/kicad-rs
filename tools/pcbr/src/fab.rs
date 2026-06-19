@@ -210,31 +210,35 @@ pub fn render_gerber(dir: &str, out_png: &str, as_json: bool) {
 /// Stack `pngs` (bottom-up, equal-origin) onto a white canvas sized to the
 /// largest input, writing `out`. Uses PIL via `python3` (already the renderer's
 /// rasteriser dependency); each layer is alpha-composited.
+///
+/// Paths are passed through `sys.argv`, NOT interpolated into the program text.
+/// The old version built the program with Rust `{:?}`, whose escaping coincides
+/// with Python's only for ASCII — a non-ASCII path (Rust emits `\u{1f4a9}`, which
+/// Python does not accept in a `'...'` literal) produced a broken program. argv
+/// sidesteps escaping entirely. [review fab::composite_pngs]
 fn composite_pngs(pngs: &[String], out: &str) {
-    // Build a small Python program: open all layers, size a white RGBA canvas
-    // to the max W/H, alpha_composite each (top-left aligned), flatten to RGB.
-    let list = pngs
-        .iter()
-        .map(|p| format!("{p:?}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let prog = format!(
-        "import sys\n\
-         from PIL import Image\n\
-         paths = [{list}]\n\
-         imgs = [Image.open(p).convert('RGBA') for p in paths]\n\
-         W = max(i.width for i in imgs)\n\
-         H = max(i.height for i in imgs)\n\
-         canvas = Image.new('RGBA', (W, H), (255, 255, 255, 255))\n\
-         for im in imgs:\n\
-         \x20   layer = Image.new('RGBA', (W, H), (0, 0, 0, 0))\n\
-         \x20   layer.paste(im, (0, 0))\n\
-         \x20   canvas = Image.alpha_composite(canvas, layer)\n\
-         canvas.convert('RGB').save({out:?})\n",
-    );
+    // The program reads `out = argv[1]` and `paths = argv[2:]`: open all layers,
+    // size a white RGBA canvas to the max W/H, alpha_composite each (top-left
+    // aligned), flatten to RGB.
+    const PROG: &str = "\
+import sys\n\
+from PIL import Image\n\
+out = sys.argv[1]\n\
+paths = sys.argv[2:]\n\
+imgs = [Image.open(p).convert('RGBA') for p in paths]\n\
+W = max(i.width for i in imgs)\n\
+H = max(i.height for i in imgs)\n\
+canvas = Image.new('RGBA', (W, H), (255, 255, 255, 255))\n\
+for im in imgs:\n\
+    layer = Image.new('RGBA', (W, H), (0, 0, 0, 0))\n\
+    layer.paste(im, (0, 0))\n\
+    canvas = Image.alpha_composite(canvas, layer)\n\
+canvas.convert('RGB').save(out)\n";
     let status = Command::new("python3")
         .arg("-c")
-        .arg(&prog)
+        .arg(PROG)
+        .arg(out)
+        .args(pngs)
         .status()
         .unwrap_or_else(|e| die(&format!("python3 (PIL composite) not runnable: {e}")));
     if !status.success() {

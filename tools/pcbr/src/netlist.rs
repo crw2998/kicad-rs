@@ -115,8 +115,11 @@ fn tokenise(input: &str, source: &str) -> Vec<Token> {
             }
             b'"' => {
                 // Quoted string: consume to the matching unescaped quote.
+                // Accumulate BYTES (not `char as u8` latin1 views) so multibyte
+                // UTF-8 names survive, exactly like the bare-atom path below —
+                // then decode the whole run once. [review A10]
                 i += 1;
-                let mut s = String::new();
+                let mut buf: Vec<u8> = Vec::new();
                 loop {
                     if i >= bytes.len() {
                         die(&format!("{source}: unterminated string literal"));
@@ -128,21 +131,22 @@ fn tokenise(input: &str, source: &str) -> Vec<Token> {
                         if i >= bytes.len() {
                             die(&format!("{source}: dangling escape in string"));
                         }
-                        s.push(bytes[i] as char);
+                        buf.push(bytes[i]);
                         i += 1;
                     } else if ch == b'"' {
                         i += 1;
                         break;
                     } else {
-                        // Push the raw byte; KiCad strings are UTF-8 and we only
-                        // index ASCII delimiters, so collect bytes then reinterpret.
-                        s.push(ch as char);
+                        // Collect the raw byte; KiCad strings are UTF-8 and we
+                        // only index ASCII delimiters, so a multibyte char's
+                        // continuation bytes pass through untouched.
+                        buf.push(ch);
                         i += 1;
                     }
                 }
-                // Reinterpret the byte-collected string as UTF-8 (the char-cast
-                // above is a latin1 view; redo it properly for multibyte names).
-                out.push(Token::Atom(fix_utf8(&s)));
+                let atom = String::from_utf8(buf)
+                    .unwrap_or_else(|_| die(&format!("{source}: non-utf8 string literal")));
+                out.push(Token::Atom(atom));
             }
             _ if c.is_ascii_whitespace() => {
                 i += 1;
@@ -165,13 +169,6 @@ fn tokenise(input: &str, source: &str) -> Vec<Token> {
         }
     }
     out
-}
-
-/// The latin1 char-cast in the lexer mangles multibyte UTF-8 in quoted strings;
-/// re-encode those chars back to their original bytes and decode as UTF-8.
-fn fix_utf8(s: &str) -> String {
-    let bytes: Vec<u8> = s.chars().map(|c| c as u8).collect();
-    String::from_utf8(bytes).unwrap_or_else(|_| s.to_string())
 }
 
 /// Recursive-descent: a node is either `( … )` or a single atom.
@@ -377,5 +374,15 @@ mod tests {
         let nl = parse_netlist(s, "esc");
         assert_eq!(nl.components[0].reference, "U\"1");
         assert_eq!(nl.components[0].value, "a\\b");
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_in_quoted_strings() {
+        // A quoted value with multibyte UTF-8 (µΩ and an emoji) must survive
+        // verbatim — the old `char as u8` latin1 round-trip mangled these.
+        // [review A10]
+        let s = "(export (components (comp (ref \"R1\") (value \"4.7µΩ 💩\"))))";
+        let nl = parse_netlist(s, "utf8");
+        assert_eq!(nl.components[0].value, "4.7µΩ 💩");
     }
 }

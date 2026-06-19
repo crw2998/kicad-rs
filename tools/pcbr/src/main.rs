@@ -27,10 +27,10 @@
 //!   pcbr freeze   --board B (--nets ..|--region x0,y0,x1,y1) [--out FILE] [--json]
 //!   pcbr conflicts --board B [--json]
 
-// The helper surface (connect::connected, load::xy_mm, load::pad_ref,
-// PadEnd.f/.p, etc.) intentionally exceeds current use; later harness phases
-// (route, inspect, …) will consume it.
-#![allow(dead_code)]
+// Dead-code detection stays LIVE (no crate-wide `#![allow(dead_code)]`): the few
+// helpers that intentionally exceed current use carry a PER-ITEM
+// `#[allow(dead_code)]` with a one-line why, so a NEWLY dead item is still
+// flagged. [review A9]
 
 mod autoroute;
 mod conflicts;
@@ -45,6 +45,7 @@ mod load;
 mod merge;
 mod metrics;
 mod netcheck;
+mod netindex;
 mod netclass;
 mod netlist;
 mod partition;
@@ -188,12 +189,15 @@ usage:
                   so the footprint stays intact; --rot rotates them about the
                   origin. --from applies a JSON batch
                   [{\"ref\":\"U1\",\"x\":..,\"y\":..,\"rot\":..}]. Snapshots first.
-  pcbr autoplace --board B --strategy grid [--seed N] [--out place.json]
-                [--json]
+  pcbr autoplace --board B --strategy grid [--out place.json] [--json]
                   A naive SEED placement: unstack parts onto a grid (sorted by
                   refdes, row-major, ~spacing from the largest bbox + margin,
-                  inside the board outline if present). Writes the placement JSON
-                  (the --from format) and applies it to the board. Not a finish.
+                  inside the board outline if present). NOTE: this command ALWAYS
+                  rewrites the board in place (snapshotting first). Unlike every
+                  other mutating command, --out does NOT redirect the board — it
+                  names a file to ALSO write the placement JSON (the --from
+                  format) to; the board is still written to --board either way.
+                  The grid strategy is deterministic (no --seed). Not a finish.
   pcbr place-check --board B [--json]
                   Placement quality — the cheap, PRE-ROUTE routability check; run
                   it in the placement loop (see PLACEMENT WORKFLOW below). Reports
@@ -282,9 +286,16 @@ struct Args {
 }
 
 impl Args {
-    /// Parse the argv tail. Known value-taking keys consume the next token;
-    /// everything else `--x` is a boolean flag.
-    fn parse(argv: &[String], value_keys: &[&str]) -> Args {
+    /// Parse the argv tail. Known `value_keys` consume the next token; a bare
+    /// `--x` must be in `bool_flags` (else it is rejected as unknown).
+    ///
+    /// VALIDATION: previously any unrecognised `--x` was silently absorbed as a
+    /// no-op boolean. For an LLM-driven CLI that is a real footgun — a typo'd
+    /// `--dry-run`→`--dryrun` would be ignored and the route would COMMIT, and
+    /// `--rasntest` would render nothing. Each `cmd_*` now declares BOTH its
+    /// value keys and its allowed boolean flags, and an unknown `--key` is a
+    /// loud `die` rather than a silent no-op. [review unknown-flag validation]
+    fn parse(argv: &[String], value_keys: &[&str], bool_flags: &[&str]) -> Args {
         let mut map = std::collections::HashMap::new();
         let mut flags = std::collections::HashSet::new();
         let mut i = 0;
@@ -297,15 +308,32 @@ impl Args {
                         .unwrap_or_else(|| die(&format!("--{key} needs a value")));
                     map.insert(key.to_string(), v.clone());
                     i += 2;
-                } else {
+                } else if bool_flags.contains(&key) {
                     flags.insert(key.to_string());
                     i += 1;
+                } else {
+                    die(&format!(
+                        "unknown flag --{key} (allowed: {})",
+                        Self::usage_keys(value_keys, bool_flags)
+                    ));
                 }
             } else {
                 die(&format!("unexpected argument: {a}"));
             }
         }
         Args { map, flags }
+    }
+
+    /// A sorted, comma-joined list of a command's accepted `--keys` (value keys
+    /// suffixed ` <v>`), for the unknown-flag error message.
+    fn usage_keys(value_keys: &[&str], bool_flags: &[&str]) -> String {
+        let mut all: Vec<String> = value_keys
+            .iter()
+            .map(|k| format!("--{k} <v>"))
+            .chain(bool_flags.iter().map(|k| format!("--{k}")))
+            .collect();
+        all.sort();
+        all.join(", ")
     }
 
     fn get(&self, key: &str) -> Option<&str> {
@@ -365,7 +393,11 @@ fn main() {
 }
 
 fn cmd_init(rest: &[String]) {
-    let args = Args::parse(rest, &["net", "sch", "fp-dir", "outline", "fab", "layers", "out"]);
+    let args = Args::parse(
+        rest,
+        &["net", "sch", "fp-dir", "outline", "fab", "layers", "out"],
+        &["json"],
+    );
     init::init(
         args.get("net"),
         args.get("sch"),
@@ -379,7 +411,7 @@ fn cmd_init(rest: &[String]) {
 }
 
 fn cmd_relayer(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "layers", "out"]);
+    let args = Args::parse(rest, &["board", "layers", "out"], &["json"]);
     let layers = args
         .req("layers")
         .parse::<i32>()
@@ -388,7 +420,7 @@ fn cmd_relayer(rest: &[String]) {
 }
 
 fn cmd_netcheck(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "net", "sch", "out"]);
+    let args = Args::parse(rest, &["board", "net", "sch", "out"], &["json"]);
     let board = args.req("board");
     // Like `init`, accept a schematic and shell out to produce the .net first.
     let net_path: String = match (args.get("net"), args.get("sch")) {
@@ -401,17 +433,10 @@ fn cmd_netcheck(rest: &[String]) {
 }
 
 /// Resolve `--net NAME|CODE` to a net code: numeric is taken as the code, a
-/// name is looked up in `board.net_info`.
+/// name is looked up. Delegates to the one shared `NetIndex::resolve` (was a
+/// verbatim duplicate of `zone::resolve_net`). [review A4]
 fn resolve_net(board: &kicad_pcb::board::Board, spec: &str) -> i32 {
-    if let Ok(code) = spec.parse::<i32>() {
-        return code;
-    }
-    board
-        .net_info
-        .iter()
-        .find(|n| n.net_name == spec)
-        .map(|n| n.net_code)
-        .unwrap_or_else(|| die(&format!("no net named '{spec}'")))
+    netindex::NetIndex::build(board).resolve(spec)
 }
 
 /// Parse `x0,y0,x1,y1` (mm) — the rect used by both `--area` and `--region`.
@@ -424,6 +449,7 @@ fn cmd_render(rest: &[String]) {
     let args = Args::parse(
         rest,
         &["board", "out", "layers", "net", "connection", "area"],
+        &["ratsnest", "grid", "refs", "json"],
     );
     let board = load(args.req("board"));
     let out = args.req("out");
@@ -493,9 +519,8 @@ pub(crate) fn write_render(svg: &str, out: &str) {
 /// executable and fall back to `python3 -m cairosvg`.
 fn rasterise(svg: &str, png: &str) {
     let direct = Command::new("cairosvg").arg(svg).arg("-o").arg(png).status();
-    match direct {
-        Ok(s) if s.success() => return,
-        _ => {}
+    if matches!(direct, Ok(s) if s.success()) {
+        return;
     }
     let fallback = Command::new("python3")
         .arg("-m")
@@ -512,7 +537,7 @@ fn rasterise(svg: &str, png: &str) {
 }
 
 fn cmd_status(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "region", "fab"]);
+    let args = Args::parse(rest, &["board", "region", "fab"], &["json"]);
     let board_path = args.req("board");
     let board = load(board_path);
     let region = args.get("region").map(parse_area);
@@ -523,14 +548,14 @@ fn cmd_status(rest: &[String]) {
 }
 
 fn cmd_ratsnest(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "net"]);
+    let args = Args::parse(rest, &["board", "net"], &["json"]);
     let board = load(args.req("board"));
     let net = args.get("net").map(|n| resolve_net(&board, n));
     metrics::ratsnest_json(&board, net, args.has("json"));
 }
 
 fn cmd_locate(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "ref", "at"]);
+    let args = Args::parse(rest, &["board", "ref", "at"], &["json"]);
     let board = load(args.req("board"));
     let as_json = args.has("json");
     if let Some(rp) = args.get("ref") {
@@ -550,7 +575,7 @@ fn cmd_locate(rest: &[String]) {
 }
 
 fn cmd_drc(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "region", "fab"]);
+    let args = Args::parse(rest, &["board", "region", "fab"], &["json"]);
     let board_path = args.req("board");
     let board = load(board_path);
     let region = args.get("region").map(parse_area);
@@ -565,6 +590,7 @@ fn cmd_route(rest: &[String]) {
     let args = Args::parse(
         rest,
         &["board", "from", "to", "layer", "width", "waypoints", "via-at", "out"],
+        &["dry-run", "suggest", "json"],
     );
     let board_path = args.req("board");
     let from = args.req("from");
@@ -588,7 +614,11 @@ fn cmd_route(rest: &[String]) {
 }
 
 fn cmd_autoroute(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "max-len", "nets", "layer", "width", "region", "out"]);
+    let args = Args::parse(
+        rest,
+        &["board", "max-len", "nets", "layer", "width", "region", "out"],
+        &["json"],
+    );
     let max_len = args
         .get("max-len")
         .map(|m| m.parse::<f64>().unwrap_or_else(|_| die("bad --max-len number")));
@@ -609,7 +639,11 @@ fn cmd_autoroute(rest: &[String]) {
 }
 
 fn cmd_route_net(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "net", "order", "width", "region", "out"]);
+    let args = Args::parse(
+        rest,
+        &["board", "net", "order", "width", "region", "out"],
+        &["json"],
+    );
     let width = args
         .get("width")
         .map(|w| w.parse::<f64>().unwrap_or_else(|_| die("bad --width number")));
@@ -641,34 +675,31 @@ fn connection_net(board: &kicad_pcb::board::Board, spec: &str) -> (i32, String) 
              use --net to be explicit"
         ));
     }
-    let name = board
-        .net_info
-        .iter()
-        .find(|n| n.net_code == na)
-        .map(|n| n.net_name.clone())
-        .unwrap_or_default();
+    let name = netindex::NetIndex::build(board).code_name(na);
     (na, name)
 }
 
 fn cmd_rip(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "net", "connection", "out"]);
-    let board = load(args.req("board"));
+    let args = Args::parse(rest, &["board", "net", "connection", "out"], &["json"]);
+    let board_path = args.req("board");
+    // Load ONCE: resolve the net here and hand the loaded board to `route::rip`
+    // so it does not parse the file a second time. [review cmd_rip double-parse]
+    let board = load(board_path);
     let (net_code, net_label) = match (args.get("net"), args.get("connection")) {
         (Some(n), None) => {
-            let code = resolve_net(&board, n);
-            let name = board
-                .net_info
-                .iter()
-                .find(|x| x.net_code == code)
-                .map(|x| x.net_name.clone())
-                .unwrap_or_else(|| n.to_string());
+            let idx = netindex::NetIndex::build(&board);
+            let code = idx.resolve(n);
+            // A numeric --net resolves to a code that may have no name; fall back
+            // to the spec the user typed (the old behavior).
+            let name = idx.code_to_name_or(code, n);
             (code, name)
         }
         (None, Some(c)) => connection_net(&board, c),
         _ => die("rip needs exactly one of --net or --connection"),
     };
     route::rip(
-        args.req("board"),
+        board,
+        board_path,
         net_code,
         &net_label,
         args.get("out"),
@@ -677,17 +708,21 @@ fn cmd_rip(rest: &[String]) {
 }
 
 fn cmd_undo(rest: &[String]) {
-    let args = Args::parse(rest, &["board"]);
+    let args = Args::parse(rest, &["board"], &["json"]);
     route::undo(args.req("board"), args.has("json"));
 }
 
 fn cmd_fill(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "out"]);
+    let args = Args::parse(rest, &["board", "out"], &["json"]);
     fill::fill(args.req("board"), args.get("out"), args.has("json"));
 }
 
 fn cmd_zone(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "net", "layer", "area", "out"]);
+    let args = Args::parse(
+        rest,
+        &["board", "net", "layer", "area", "out"],
+        &["full-board", "json"],
+    );
     let area = args.get("area").map(parse_area);
     zone::zone(
         args.req("board"),
@@ -701,7 +736,7 @@ fn cmd_zone(rest: &[String]) {
 }
 
 fn cmd_gerbers(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "out"]);
+    let args = Args::parse(rest, &["board", "out"], &["drill", "json"]);
     fab::gerbers(
         args.req("board"),
         args.req("out"),
@@ -711,12 +746,12 @@ fn cmd_gerbers(rest: &[String]) {
 }
 
 fn cmd_render_gerber(rest: &[String]) {
-    let args = Args::parse(rest, &["dir", "out"]);
+    let args = Args::parse(rest, &["dir", "out"], &["json"]);
     fab::render_gerber(args.req("dir"), args.req("out"), args.has("json"));
 }
 
 fn cmd_score(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "fab"]);
+    let args = Args::parse(rest, &["board", "fab"], &["json"]);
     score::score(args.req("board"), args.get("fab"), args.has("json"));
 }
 
@@ -724,6 +759,7 @@ fn cmd_place(rest: &[String]) {
     let args = Args::parse(
         rest,
         &["board", "ref", "at", "rot", "from", "side", "out"],
+        &["lock", "json"],
     );
     let rot = args
         .get("rot")
@@ -742,7 +778,7 @@ fn cmd_place(rest: &[String]) {
 }
 
 fn cmd_autoplace(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "strategy", "seed", "out"]);
+    let args = Args::parse(rest, &["board", "strategy", "seed", "out"], &["json"]);
     let seed = args
         .get("seed")
         .map(|s| s.parse::<u64>().unwrap_or_else(|_| die("bad --seed number")));
@@ -756,12 +792,16 @@ fn cmd_autoplace(rest: &[String]) {
 }
 
 fn cmd_place_check(rest: &[String]) {
-    let args = Args::parse(rest, &["board"]);
+    let args = Args::parse(rest, &["board"], &["json"]);
     place::place_check(args.req("board"), args.has("json"));
 }
 
 fn cmd_partition(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "grid", "spine-nets", "out"]);
+    let args = Args::parse(
+        rest,
+        &["board", "grid", "spine-nets", "out"],
+        &["by-cluster", "json"],
+    );
     partition::partition(
         args.req("board"),
         args.get("grid"),
@@ -773,7 +813,7 @@ fn cmd_partition(rest: &[String]) {
 }
 
 fn cmd_merge(rest: &[String]) {
-    let args = Args::parse(rest, &["base", "add", "nets", "out"]);
+    let args = Args::parse(rest, &["base", "add", "nets", "out"], &["json"]);
     merge::merge(
         args.req("base"),
         args.req("add"),
@@ -784,7 +824,7 @@ fn cmd_merge(rest: &[String]) {
 }
 
 fn cmd_freeze(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "nets", "region", "out"]);
+    let args = Args::parse(rest, &["board", "nets", "region", "out"], &["json"]);
     let region = args.get("region").map(parse_area);
     freeze::freeze(
         args.req("board"),
@@ -796,7 +836,7 @@ fn cmd_freeze(rest: &[String]) {
 }
 
 fn cmd_conflicts(rest: &[String]) {
-    let args = Args::parse(rest, &["board"]);
+    let args = Args::parse(rest, &["board"], &["json"]);
     conflicts::conflicts(args.req("board"), args.has("json"));
 }
 
@@ -804,6 +844,7 @@ fn cmd_netclass(rest: &[String]) {
     let args = Args::parse(
         rest,
         &["board", "class", "width", "clearance", "via-size", "via-drill", "nets"],
+        &["json"],
     );
     let mm = |key: &str| {
         args.get(key)

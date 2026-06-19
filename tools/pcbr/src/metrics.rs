@@ -28,40 +28,6 @@ fn via_count(board: &Board) -> usize {
         .count()
 }
 
-fn net_name(board: &Board, net: i32) -> String {
-    board
-        .net_info
-        .iter()
-        .find(|n| n.net_code == net)
-        .map(|n| n.net_name.clone())
-        .unwrap_or_default()
-}
-
-/// Is a pad's mm position inside the (corner-normalized, inclusive) region rect?
-/// Used to scope `status --region` to the cluster agent's tile. [review A1]
-fn pad_in_region(board: &Board, f: usize, p: usize, region: Rect) -> bool {
-    let pos = pad_pos(board, f, p);
-    region.contains(iu_mm(pos.x), iu_mm(pos.y))
-}
-
-/// Pad counts per real net (net_code > 0), sorted by net code. With `region`
-/// set, only pads whose position falls inside the rect are counted (so the
-/// region's connection denominator, Σ max(0, pads-1), is tile-local).
-fn pad_counts(board: &Board, region: Option<Rect>) -> Vec<(i32, usize)> {
-    use std::collections::BTreeMap;
-    let mut counts: BTreeMap<i32, usize> = BTreeMap::new();
-    for (f, fp) in board.footprints.iter().enumerate() {
-        for (p, pad) in fp.pads.iter().enumerate() {
-            if pad.connected.net_code > 0
-                && region.map(|r| pad_in_region(board, f, p, r)).unwrap_or(true)
-            {
-                *counts.entry(pad.connected.net_code).or_default() += 1;
-            }
-        }
-    }
-    counts.into_iter().collect()
-}
-
 /// `status` — completion + per-net breakdown. With `region` (x0,y0,x1,y1 mm)
 /// set, the metric is scoped to the cluster agent's tile: only ratsnest edges
 /// with BOTH endpoints in-rect count as unconnected, and only in-rect pads
@@ -90,7 +56,9 @@ pub fn status(
         *rats_per_net.entry(e.net).or_default() += 1;
     }
 
-    let counts = pad_counts(board, region);
+    // The shared net index: pad counts (region-scoped) + code→name. [review A4]
+    let index = crate::netindex::NetIndex::build(board);
+    let counts = index.pad_counts(board, region);
     // Connections needed = Σ max(0, pads_on_net - 1).
     let connections: usize = counts
         .iter()
@@ -108,7 +76,7 @@ pub fn status(
         .map(|&(net, pads)| {
             json!({
                 "net": net,
-                "name": net_name(board, net),
+                "name": index.code_name(net),
                 "pads": pads,
                 "unconnected": rats_per_net.get(&net).copied().unwrap_or(0),
             })
@@ -240,8 +208,11 @@ pub fn locate_at(board: &Board, x: f64, y: f64, as_json: bool) {
 ///
 /// The `board`-path overload [`run_drc`] additionally loads the board's sibling
 /// `.kicad_pro` and passes it through so per-net-class clearance rules
-/// (`NET_SETTINGS`) bind. This bare-board entry keeps `None` project (used by
-/// `conflicts`, an inter-net collision check that needs no class context).
+/// (`NET_SETTINGS`) bind. This bare-board entry keeps `None` project.
+// Live only in the test suite (the fab-gate tests exercise this no-project
+// path), but kept as the documented bare-board DRC entry; flagged dead only in
+// the non-test build, hence the cfg-gated allow. [review A9]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn run_drc(board: &Board, fab: Option<&str>) -> Vec<kicad_drc::ResolvedViolation> {
     run_drc_with_project(board, fab, None)
 }
@@ -279,7 +250,11 @@ pub(crate) fn run_drc_with_project(
         }
         None => board,
     };
-    let result = run_all_drc(target, project, None, &options).expect("drc");
+    // Use `die` for consistency with the rest of the tool (the bare `.expect`
+    // panicked with a useless message). The engine reports its errors as a
+    // `Vec<String>`. [review metrics .expect]
+    let result = run_all_drc(target, project, None, &options)
+        .unwrap_or_else(|e| die(&format!("DRC failed: {}", e.join("; "))));
     result.violations
 }
 

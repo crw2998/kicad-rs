@@ -150,7 +150,37 @@ pub fn render_svg(board: &Board, opts: &RenderOpts) -> String {
     let hl_net = opts.net;
     let hl_conn = opts.connection;
 
-    // --- tracks ---
+    draw_tracks(&mut s, board, &want_layer, hl_net);
+    draw_pads(&mut s, board, opts, &want_layer, hl_net, hl_conn);
+
+    // --- ratsnest overlay ---
+    if opts.ratsnest {
+        for e in ratsnest(board) {
+            let hot = hl_net == Some(e.net);
+            let col = if hot { "#d35400" } else { "#9aa0a6" };
+            let w = if hot { 0.12 } else { 0.07 };
+            let _ = write!(
+                s,
+                r##"<line x1="{:.3}" y1="{:.3}" x2="{:.3}" y2="{:.3}" stroke="{col}" stroke-width="{w}" stroke-dasharray="0.5,0.4"/>"##,
+                e.a.x_mm, e.a.y_mm, e.b.x_mm, e.b.y_mm
+            );
+        }
+    }
+
+    // --- suggested-waypoint overlay (the `--suggest` corridor) ---
+    if !opts.waypoints.is_empty() {
+        draw_waypoints(&mut s, &opts.waypoints);
+    }
+
+    s.push_str("</svg>");
+    s
+}
+
+/// Draw the copper tracks + vias: each drawn-layer track segment as a coloured
+/// line (highlit if on the focused net), each via as a grey dot. Pulled out of
+/// `render_svg` for symmetry with `draw_grid`/`draw_outline`/`draw_waypoints`.
+/// [review render split]
+fn draw_tracks(s: &mut String, board: &Board, want_layer: &impl Fn(PcbLayerId) -> bool, hl_net: Option<i32>) {
     for t in &board.tracks {
         match t {
             TrackItem::Track(tr) => {
@@ -177,13 +207,26 @@ pub fn render_svg(board: &Board, opts: &RenderOpts) -> String {
             _ => {}
         }
     }
+}
 
-    // --- pads ---
+/// Draw the pads: each pad whose copper stack intersects a drawn layer as a
+/// circle/rect in its front-layer colour (highlit if on the focused net or in
+/// the focused connection), plus the footprint refdes on pad 0 when `--refs`.
+/// Pulled out of `render_svg`. [review render split]
+fn draw_pads(
+    s: &mut String,
+    board: &Board,
+    opts: &RenderOpts,
+    want_layer: &impl Fn(PcbLayerId) -> bool,
+    hl_net: Option<i32>,
+    hl_conn: Option<((usize, usize), (usize, usize))>,
+) {
     for (f, fp) in board.footprints.iter().enumerate() {
         for (p, pad) in fp.pads.iter().enumerate() {
-            let layers = pad.padstack.layer_set.cu_stack();
-            let front = layers.first().copied().unwrap_or(PcbLayerId::FCu);
-            if !pad.padstack.layer_set.cu_stack().iter().any(|l| want_layer(*l)) {
+            // Compute the copper stack once (it was previously built twice). [review render split]
+            let cu = pad.padstack.layer_set.cu_stack();
+            let front = cu.first().copied().unwrap_or(PcbLayerId::FCu);
+            if !cu.iter().any(|l| want_layer(*l)) {
                 continue;
             }
             let pos = pad_pos(board, f, p);
@@ -219,28 +262,6 @@ pub fn render_svg(board: &Board, opts: &RenderOpts) -> String {
             }
         }
     }
-
-    // --- ratsnest overlay ---
-    if opts.ratsnest {
-        for e in ratsnest(board) {
-            let hot = hl_net == Some(e.net);
-            let col = if hot { "#d35400" } else { "#9aa0a6" };
-            let w = if hot { 0.12 } else { 0.07 };
-            let _ = write!(
-                s,
-                r##"<line x1="{:.3}" y1="{:.3}" x2="{:.3}" y2="{:.3}" stroke="{col}" stroke-width="{w}" stroke-dasharray="0.5,0.4"/>"##,
-                e.a.x_mm, e.a.y_mm, e.b.x_mm, e.b.y_mm
-            );
-        }
-    }
-
-    // --- suggested-waypoint overlay (the `--suggest` corridor) ---
-    if !opts.waypoints.is_empty() {
-        draw_waypoints(&mut s, &opts.waypoints);
-    }
-
-    s.push_str("</svg>");
-    s
 }
 
 /// Draw the suggested routing corridor: a magenta dashed polyline through the

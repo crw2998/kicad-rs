@@ -7,12 +7,13 @@
 //! dirty-flag-independent: a net's pads are grouped into the clusters they
 //! physically form, and an unconnected net is one with >1 cluster.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use kicad_connectivity::{BoardItemRef, ConnectivityData};
 use kicad_pcb::board::Board;
 
 use crate::load::{iu_mm, pad_pos};
+use crate::netindex::NetIndex;
 
 /// Index pair `(footprint_index, pad_index)` identifying a pad on the board.
 type PadIx = (usize, usize);
@@ -47,28 +48,6 @@ fn pad_end(board: &Board, f: usize, p: usize) -> PadEnd {
         x_mm: iu_mm(pos.x),
         y_mm: iu_mm(pos.y),
     }
-}
-
-fn net_name(board: &Board, net: i32) -> String {
-    board
-        .net_info
-        .iter()
-        .find(|n| n.net_code == net)
-        .map(|n| n.net_name.clone())
-        .unwrap_or_default()
-}
-
-/// All pads carrying a real net, grouped by net code.
-fn pads_by_net(board: &Board) -> HashMap<i32, Vec<(usize, usize)>> {
-    let mut by_net: HashMap<i32, Vec<(usize, usize)>> = HashMap::new();
-    for (f, fp) in board.footprints.iter().enumerate() {
-        for (p, pad) in fp.pads.iter().enumerate() {
-            if pad.connected.net_code > 0 {
-                by_net.entry(pad.connected.net_code).or_default().push((f, p));
-            }
-        }
-    }
-    by_net
 }
 
 /// Group a net's pads into the clusters they physically form (copper-connected).
@@ -117,12 +96,11 @@ fn closest_pair(
 
 /// Prim's MST over clusters (closest-pair distance), one ratsnest edge per
 /// tree edge — the minimal set of connections that would join the net.
-fn mst_edges(board: &Board, net: i32, clusters: &[Vec<(usize, usize)>]) -> Vec<RatEdge> {
+fn mst_edges(board: &Board, net: i32, name: &str, clusters: &[Vec<(usize, usize)>]) -> Vec<RatEdge> {
     let n = clusters.len();
     let mut in_tree = vec![false; n];
     in_tree[0] = true;
     let mut edges = Vec::new();
-    let name = net_name(board, net);
     for _ in 1..n {
         let mut best: Option<PadPairDist> = None;
         let mut best_j = 0;
@@ -145,7 +123,7 @@ fn mst_edges(board: &Board, net: i32, clusters: &[Vec<(usize, usize)>]) -> Vec<R
             in_tree[best_j] = true;
             edges.push(RatEdge {
                 net,
-                net_name: name.clone(),
+                net_name: name.to_string(),
                 a: pad_end(board, pa.0, pa.1),
                 b: pad_end(board, pb.0, pb.1),
                 len_mm: d,
@@ -158,24 +136,29 @@ fn mst_edges(board: &Board, net: i32, clusters: &[Vec<(usize, usize)>]) -> Vec<R
 /// The board's full ratsnest: one edge per still-needed connection.
 pub fn ratsnest(board: &Board) -> Vec<RatEdge> {
     let mut data = ConnectivityData::build(board);
-    let by_net = pads_by_net(board);
-    let mut nets: Vec<_> = by_net.into_iter().collect();
+    // The shared real-net pad grouping (was the local `pads_by_net`). [review A4]
+    let index = NetIndex::build(board);
+    let mut nets: Vec<(i32, &Vec<(usize, usize)>)> =
+        index.pads_by_net().iter().map(|(&n, pads)| (n, pads)).collect();
     nets.sort_by_key(|(n, _)| *n);
     let mut out = Vec::new();
     for (net, pads) in nets {
         if pads.len() < 2 {
             continue;
         }
-        let clusters = cluster_pads(&mut data, &pads);
+        let clusters = cluster_pads(&mut data, pads);
         if clusters.len() < 2 {
             continue;
         }
-        out.extend(mst_edges(board, net, &clusters));
+        out.extend(mst_edges(board, net, &index.code_name(net), &clusters));
     }
     out
 }
 
 /// Are two pads physically connected (same cluster)?
+// Part of the connectivity helper surface for later harness phases (inspect /
+// per-pad queries); not yet wired to a command. [review A9]
+#[allow(dead_code)]
 pub fn connected(board: &Board, a: BoardItemRef, b: BoardItemRef) -> bool {
     let mut data = ConnectivityData::build(board);
     data.connected_items(a, 0).contains(&b)

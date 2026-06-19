@@ -226,9 +226,11 @@ mod tests {
         apply_layer_count(&mut board, 4);
 
         // Lay a track on In1.Cu.
-        let mut t = PcbTrack::default();
-        t.start = Vector2I::new(1_000_000, 1_000_000);
-        t.end = Vector2I::new(2_000_000, 1_000_000);
+        let mut t = PcbTrack {
+            start: Vector2I::new(1_000_000, 1_000_000),
+            end: Vector2I::new(2_000_000, 1_000_000),
+            ..Default::default()
+        };
         t.item.layer = PcbLayerId::In1Cu;
         board.tracks.push(TrackItem::Track(t));
 
@@ -251,9 +253,11 @@ mod tests {
         apply_layer_count(&mut board, 4);
 
         // A track on F.Cu only (a kept layer).
-        let mut t = PcbTrack::default();
-        t.start = Vector2I::new(1_000_000, 1_000_000);
-        t.end = Vector2I::new(2_000_000, 1_000_000);
+        let mut t = PcbTrack {
+            start: Vector2I::new(1_000_000, 1_000_000),
+            end: Vector2I::new(2_000_000, 1_000_000),
+            ..Default::default()
+        };
         t.item.layer = PcbLayerId::FCu;
         board.tracks.push(TrackItem::Track(t));
 

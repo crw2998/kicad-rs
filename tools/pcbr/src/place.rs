@@ -237,8 +237,11 @@ fn apply_place(board: &mut Board, spec: &PlaceSpec, lock: bool, side_bottom: Opt
         board.footprints[fi].fp_status |= FP_IS_LOCKED;
     }
     // `--side bottom`: best-effort flag flip (sets the footprint board layer).
-    // We do NOT geometrically mirror the footprint's children (a true flip
-    // would mirror pad layers + silk), so this is marked best-effort.
+    // CAVEAT: we do NOT geometrically mirror the footprint's children (a true
+    // flip would mirror pad layers F.Cu<->B.Cu + silk), so the part's pads stay
+    // on F.Cu while its layer flag reads bottom — an electrically inconsistent
+    // "bottom" footprint. Use only when the layer flag alone is what you need.
+    // [review place --side bottom]
     if let Some(bottom) = side_bottom {
         board.footprints[fi].item.layer = if bottom {
             PcbLayerId::BCu
@@ -374,9 +377,26 @@ fn parse_xy(s: &str) -> (f64, f64) {
 /// row-major within the board outline (if present) at a spacing derived from the
 /// largest footprint bbox + a margin. This only UNSTACKS parts so the agent can
 /// refine — it is explicitly NOT a finished placement.
-pub fn autoplace(board_path: &str, strategy: &str, _seed: Option<u64>, out: Option<&str>, as_json: bool) {
+///
+/// `--out` is OVERLOADED here vs. every other mutating command: autoplace ALWAYS
+/// rewrites `board_path` in place (snapshotting first); `out`, when given, is an
+/// ADDITIONAL file the placement JSON (the `--from` format) is written to — it
+/// does NOT redirect the board. [review autoplace --out]
+///
+/// `seed` is rejected (the grid strategy is deterministic). [review autoplace --seed]
+pub fn autoplace(board_path: &str, strategy: &str, seed: Option<u64>, out: Option<&str>, as_json: bool) {
     if strategy != "grid" {
         die(&format!("autoplace: only --strategy grid is implemented (got {strategy})"));
+    }
+    // `--seed` is REJECTED rather than silently ignored. [review autoplace --seed]
+    // The grid strategy is fully deterministic: parts are ordered by refdes for a
+    // legible, reproducible layout, with no random component a seed could steer.
+    // Accepting a seed and doing nothing with it would mislead the agent into
+    // thinking it had requested a different placement. If a future strategy
+    // introduces randomness, it can honor `--seed` then.
+    if seed.is_some() {
+        die("autoplace --strategy grid is deterministic and takes no --seed \
+             (the layout is ordered by refdes, not randomized)");
     }
     let mut board = load(board_path);
 

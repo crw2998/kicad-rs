@@ -313,12 +313,8 @@ fn class_sizes_for_net(board: &Board, project: Option<&Value>, net_code: i32) ->
     let Some(doc) = project else {
         return ClassSizes::default();
     };
-    let net_name = board
-        .net_info
-        .iter()
-        .find(|n| n.net_code == net_code)
-        .map(|n| n.net_name.clone())
-        .unwrap_or_default();
+    // Code→name via the shared index (was an inline `net_info` scan). [review A4]
+    let net_name = crate::netindex::NetIndex::build(board).code_name(net_code);
     if net_name.is_empty() {
         return ClassSizes::default();
     }
@@ -1461,14 +1457,18 @@ fn rip_net(board: &mut Board, net_code: i32) -> usize {
     before - board.tracks.len()
 }
 
+/// Remove every track on `net_code` and persist. Takes the ALREADY-LOADED board
+/// (the caller resolved the net code from it) plus `board_path` for the snapshot
+/// / write target — so the file is parsed once, not twice. [review cmd_rip
+/// double-parse]
 pub fn rip(
+    mut board: Board,
     board_path: &str,
     net_code: i32,
     net_label: &str,
     out: Option<&str>,
     as_json: bool,
 ) {
-    let mut board = load(board_path);
     let removed = rip_net(&mut board, net_code);
 
     let dest = out.unwrap_or(board_path);
@@ -1691,10 +1691,12 @@ mod tests {
         // copper with 0.3 mm clearance.
         use kicad_pcb::pcb_track::PcbTrack;
         let sig = board.net_info.iter().find(|n| n.net_name == "SIG").unwrap().net_code;
-        let mut obstacle = PcbTrack::default();
-        obstacle.start = Vector2I::new(mm_to_iu(110.0), mm_to_iu(98.0));
-        obstacle.end = Vector2I::new(mm_to_iu(110.0), mm_to_iu(102.0));
-        obstacle.width = mm_to_iu(0.2);
+        let mut obstacle = PcbTrack {
+            start: Vector2I::new(mm_to_iu(110.0), mm_to_iu(98.0)),
+            end: Vector2I::new(mm_to_iu(110.0), mm_to_iu(102.0)),
+            width: mm_to_iu(0.2),
+            ..Default::default()
+        };
         obstacle.item.layer = PcbLayerId::FCu;
         obstacle.connected.net_code = sig;
         board.tracks.push(TrackItem::Track(obstacle));
