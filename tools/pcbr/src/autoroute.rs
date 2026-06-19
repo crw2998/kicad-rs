@@ -61,12 +61,15 @@ struct Record {
 }
 
 impl Record {
-    fn to_json(&self) -> Value {
+    /// `status` is the EFFECTIVE status `report` resolved from the authoritative
+    /// post-loop connectivity sweep (not the provisional per-route `self.status`),
+    /// so the emitted `results` agree with the real outcome. [#1]
+    fn to_json(&self, status: RouteStatus) -> Value {
         json!({
             "connection": self.connection,
             "net": self.net,
             "net_name": self.net_name,
-            "status": self.status.as_str(),
+            "status": status.as_str(),
             "reason": self.reason,
             "length_mm": self.length_mm,
             "vias": self.vias,
@@ -318,36 +321,54 @@ fn snapshot_if_inplace(board_path: &str, out: Option<&str>, cmd: &str) {
 /// results}` JSON, or a one-line human summary.
 fn report(cmd: &str, board: &Board, records: &[Record], as_json: bool) {
     let attempted = records.len();
-    // REAL connectivity (the dirty-flag-free measure `status` uses): build once,
-    // count attempted pad-pairs now in the same cluster.
-    let connected = {
-        let mut data = ConnectivityData::build(board);
-        records
-            .iter()
-            .filter(|r| {
-                let Connection { from, to } = r.pads;
-                data.connected_items(BoardItemRef::Pad(from.fp, from.pad), 0)
-                    .contains(&BoardItemRef::Pad(to.fp, to.pad))
-            })
-            .count()
-    };
+    // REAL connectivity, built ONCE. Per recorded pad-pair: are the two pads now in
+    // the same cluster? This gives the honest headline count AND the EFFECTIVE
+    // per-route status shown in `results`. The batch path provisionally calls EVERY
+    // copper-laid route `Connected`, but a dip/route that laid copper without
+    // reaching the (small) target pad — or whose link a later shove broke — is
+    // really `CommittedNotConnected`. Correcting it here makes `results` agree with
+    // `status`, so the agent can trust the per-route outcome and stop re-verifying
+    // each route by hand. [#1]
+    let mut data = ConnectivityData::build(board);
+    let effective: Vec<RouteStatus> = records
+        .iter()
+        .map(|r| {
+            let Connection { from, to } = r.pads;
+            let conn = data
+                .connected_items(BoardItemRef::Pad(from.fp, from.pad), 0)
+                .contains(&BoardItemRef::Pad(to.fp, to.pad));
+            if conn {
+                RouteStatus::Connected
+            } else if r.status == RouteStatus::Connected {
+                RouteStatus::CommittedNotConnected
+            } else {
+                r.status
+            }
+        })
+        .collect();
+    let connected = effective.iter().filter(|s| **s == RouteStatus::Connected).count();
     let unconnected = attempted - connected;
-    // Per-route miss diagnostics: PNS found no route at all vs. laid 0 mm (a
-    // boxed-in pad). (A route that laid copper but did not join the pads shows as
-    // `committed_not_connected` in its per-result `status`.)
-    let no_path = records.iter().filter(|r| r.status == RouteStatus::NoPath).count();
-    let no_copper = records.iter().filter(|r| r.status == RouteStatus::NoCopper).count();
+    // Per-route miss diagnostics, from the EFFECTIVE status: no route at all vs.
+    // laid 0 mm (boxed-in pad) vs. laid copper that didn't join the pads.
+    let no_path = effective.iter().filter(|s| **s == RouteStatus::NoPath).count();
+    let no_copper = effective.iter().filter(|s| **s == RouteStatus::NoCopper).count();
+    let laid_not_connected = effective
+        .iter()
+        .filter(|s| **s == RouteStatus::CommittedNotConnected)
+        .count();
     let length_mm_total: f64 = records.iter().map(|r| r.length_mm).sum();
     let vias_total: usize = records.iter().map(|r| r.vias).sum();
 
     if as_json {
-        let results: Vec<Value> = records.iter().map(Record::to_json).collect();
+        let results: Vec<Value> =
+            records.iter().zip(&effective).map(|(r, s)| r.to_json(*s)).collect();
         let doc = json!({
             "attempted": attempted,
             "connected": connected,
             "unconnected": unconnected,
             "no_path": no_path,
             "no_copper": no_copper,
+            "laid_not_connected": laid_not_connected,
             "length_mm_total": length_mm_total,
             "vias_total": vias_total,
             "results": results,
@@ -357,8 +378,8 @@ fn report(cmd: &str, board: &Board, records: &[Record], as_json: bool) {
         let via_word = if vias_total == 1 { "via" } else { "vias" };
         println!(
             "{cmd}: {connected}/{attempted} connected, {unconnected} not \
-             ({no_path} no-path / {no_copper} boxed-in), {length_mm_total:.1} mm, \
-             {vias_total} {via_word}"
+             ({no_path} no-path / {no_copper} boxed-in / {laid_not_connected} laid-but-unjoined), \
+             {length_mm_total:.1} mm, {vias_total} {via_word}"
         );
     }
 }
