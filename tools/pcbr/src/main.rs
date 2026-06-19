@@ -193,10 +193,13 @@ usage:
                   inside the board outline if present). Writes the placement JSON
                   (the --from format) and applies it to the board. Not a finish.
   pcbr place-check --board B [--json]
-                  Placement quality: footprint bbox overlaps (a courtyard
-                  stand-in), off-board parts, total ratsnest length (a
-                  routability proxy), and ratsnest crossings (a congestion
-                  proxy).
+                  Placement quality — the cheap, PRE-ROUTE routability check; run
+                  it in the placement loop (see PLACEMENT WORKFLOW below). Reports
+                  {overlaps (footprint bbox overlap pairs, a courtyard stand-in),
+                  offboard (parts outside the outline), ratsnest_len_mm (total
+                  unrouted length, a routability proxy), crossings (ratsnest
+                  crossings, a congestion proxy)}. Keep overlaps + offboard at 0
+                  and minimize ratsnest_len_mm + crossings BEFORE routing.
   pcbr partition --board B [--grid NxM] [--by-cluster] [--spine-nets G,V]
                 [--out plan.json] [--json]
                   Suggest a spatial clustering of the ratsnest for parallel
@@ -248,7 +251,27 @@ usage:
                   class binds BOTH in DRC (drc/status/score read the project) and
                   in the router (route/autoroute/route-net resolve the class
                   clearance to shove and the class width to lay). Reports
-                  {classes:[..], assignments:{..}}.";
+                  {classes:[..], assignments:{..}}.
+
+PLACEMENT WORKFLOW — place, CHECK, SEE, then route:
+  Placement decides routability: a good layout routes; a bad one fights every
+  net. Treat placement as a loop and DO NOT route a placement you have not both
+  CHECKED and LOOKED AT.
+    1. place / autoplace / place --from    — lay the parts out.
+    2. pcbr place-check --board B --json    — run this after EVERY placement change.
+         Drive `overlaps` and `offboard` to 0, and minimize `ratsnest_len_mm` and
+         `crossings` (fewer crossings = less congestion = more routable). If they
+         are high, re-place (move/rotate parts) BEFORE you route — not after.
+    3. pcbr render --board B --refs --ratsnest --out place.png   — then OPEN the
+         image and look: are the buses short and parallel to their connector? do
+         any parts collide? does a net have no escape corridor out of its pad? The
+         picture reveals congestion the numbers miss; an agent should view it.
+    4. Iterate 1-3 until place-check is clean and the render looks routable, THEN
+         route. Re-placing AFTER routing rips the moved nets' copper, so converge
+         on the placement first.
+  For routed boards, render the copper layers to inspect the result:
+  `render --board B --layers F.Cu,In1.Cu,In2.Cu,B.Cu --refs` (each layer a distinct
+  colour; inner-layer traces are drawn, not just vias).";
 
 /// A tiny flag bag: `--key value` and bare `--flag` toggles.
 struct Args {

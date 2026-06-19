@@ -93,7 +93,11 @@ fn merge_nets(base: &mut Board, add: &Board, names: &[String]) -> (usize, usize,
         // before laying the cluster's (handles stale/duplicate/shoved copper).
         let before = base.tracks.len();
         base.tracks.retain(|t| track_net(t) != base_code);
-        removed += before - base.tracks.len();
+        // Per-iteration removals — `removed` is the cumulative total and must NOT
+        // gate this net's `merged` membership (else a later no-op net is falsely
+        // reported merged once any earlier net had removals). [review C5]
+        let removed_this = before - base.tracks.len();
+        removed += removed_this;
 
         // Copy add's tracks on this name, remapping the clone's net code to the
         // base's code for the name.
@@ -108,7 +112,7 @@ fn merge_nets(base: &mut Board, add: &Board, names: &[String]) -> (usize, usize,
             applied += 1;
             copied_any = true;
         }
-        if copied_any || removed > 0 {
+        if copied_any || removed_this > 0 {
             merged.push(name.clone());
         }
     }

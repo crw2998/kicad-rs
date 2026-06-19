@@ -165,8 +165,10 @@ fn track_uuid(t: &TrackItem) -> String {
     }
 }
 
-/// Copper length (mm) of a single track item (vias contribute 0).
-fn track_len_mm(t: &TrackItem) -> f64 {
+/// Copper length (mm) of a single track item (vias contribute 0). The canonical
+/// per-item length — `status` and `score` sum THIS, so they never disagree about
+/// a board's track length (status previously ignored arcs). [review C2]
+pub(crate) fn track_len_mm(t: &TrackItem) -> f64 {
     let seg = match t {
         TrackItem::Track(x) => Some((x.start, x.end)),
         TrackItem::Arc(x) => Some((x.track.start, x.track.end)),

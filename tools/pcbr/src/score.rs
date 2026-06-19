@@ -27,24 +27,12 @@ use serde_json::json;
 use kicad_pcb::board::{Board, TrackItem};
 
 use crate::connect::ratsnest;
-use crate::load::{iu_mm, load};
+use crate::load::load;
 
-/// Total routed copper length (mm), summing every straight + arc segment.
+/// Total routed copper length (mm) — straight + arc. Delegates to the canonical
+/// per-item `route::track_len_mm`, shared so `status`/`score`/`route` agree. [C2]
 fn track_len_mm(board: &Board) -> f64 {
-    let mut total = 0.0;
-    for t in &board.tracks {
-        let seg = match t {
-            TrackItem::Track(x) => Some((x.start, x.end)),
-            TrackItem::Arc(x) => Some((x.track.start, x.track.end)),
-            TrackItem::Via(_) => None,
-        };
-        if let Some((a, b)) = seg {
-            let dx = iu_mm(a.x - b.x);
-            let dy = iu_mm(a.y - b.y);
-            total += (dx * dx + dy * dy).sqrt();
-        }
-    }
-    total
+    board.tracks.iter().map(crate::route::track_len_mm).sum()
 }
 
 fn via_count(board: &Board) -> usize {

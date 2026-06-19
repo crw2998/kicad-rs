@@ -11,22 +11,12 @@ use crate::autoroute::edge_in_region;
 use crate::connect::{ratsnest, RatEdge};
 use crate::load::{die, find_pad, iu_mm, pad_pos};
 
-/// Euclidean distance (mm) between two IU points.
-fn seg_len_mm(ax: i32, ay: i32, bx: i32, by: i32) -> f64 {
-    let dx = iu_mm(ax - bx);
-    let dy = iu_mm(ay - by);
-    (dx * dx + dy * dy).sqrt()
-}
-
-/// Total routed copper length (mm), summing every `Track` segment.
+/// Total routed copper length (mm) — straight + arc segments. Delegates to the
+/// canonical per-item `route::track_len_mm` so `status`/`score`/`route` never
+/// disagree (this previously summed only `Track` and under-reported vs `score`,
+/// which includes arcs). [review C2]
 fn track_len_mm(board: &Board) -> f64 {
-    let mut total = 0.0;
-    for t in &board.tracks {
-        if let TrackItem::Track(tr) = t {
-            total += seg_len_mm(tr.start.x, tr.start.y, tr.end.x, tr.end.y);
-        }
-    }
-    total
+    board.tracks.iter().map(crate::route::track_len_mm).sum()
 }
 
 fn via_count(board: &Board) -> usize {

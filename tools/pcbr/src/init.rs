@@ -375,19 +375,20 @@ fn build_board(
         nets_added += 1;
 
         for node in &net.nodes {
-            match find_pad_mut(&mut board, &node.reference, &node.pin) {
-                Some((fi, pi)) => {
-                    board.footprints[fi].pads[pi].connected.net_code = code;
-                    pads_assigned += 1;
-                }
-                None => {
-                    nodes_unmatched.push(format!(
-                        "{}.{} (net {})",
-                        node.reference,
-                        node.pin,
-                        if net.name.is_empty() { "<unnamed>" } else { &net.name }
-                    ));
-                }
+            // Stamp EVERY pad sharing this (ref,pin): KiCad nets all duplicate-
+            // number pads (thermal/exposed pads, split pads, shield/mount pins),
+            // so init must too — the old first-match left the rest on net 0 and
+            // reading unconnected. 0 stamped ⇒ the node has no matching pad. [C3]
+            let stamped = stamp_net(&mut board, &node.reference, &node.pin, code);
+            if stamped == 0 {
+                nodes_unmatched.push(format!(
+                    "{}.{} (net {})",
+                    node.reference,
+                    node.pin,
+                    if net.name.is_empty() { "<unnamed>" } else { &net.name }
+                ));
+            } else {
+                pads_assigned += stamped;
             }
         }
     }
@@ -406,12 +407,22 @@ fn build_board(
     (board, report)
 }
 
-/// Locate a pad by refdes + pin number → `(footprint index, pad index)` over a
-/// `&mut Board` (the immutable `load::find_pad` can't be reused for stamping).
-fn find_pad_mut(board: &mut Board, refdes: &str, pin: &str) -> Option<(usize, usize)> {
-    let fi = board.footprints.iter().position(|fp| fp.reference() == refdes)?;
-    let pi = board.footprints[fi].pads.iter().position(|pd| pd.number == pin)?;
-    Some((fi, pi))
+/// Stamp `code` onto EVERY pad of footprint `refdes` whose number is `pin`,
+/// returning how many were stamped (0 ⇒ no such ref/pad). KiCad nets all pads
+/// sharing a number (thermal/exposed/shield/split), so init nets them all rather
+/// than only the first `(ref,pin)` match. [review C3]
+fn stamp_net(board: &mut Board, refdes: &str, pin: &str, code: i32) -> usize {
+    let Some(fi) = board.footprints.iter().position(|fp| fp.reference() == refdes) else {
+        return 0;
+    };
+    let mut stamped = 0;
+    for pad in board.footprints[fi].pads.iter_mut() {
+        if pad.number == pin {
+            pad.connected.net_code = code;
+            stamped += 1;
+        }
+    }
+    stamped
 }
 
 /// `init --net FILE.net [--fp-dir DIR] [--outline WxH] [--layers N]
