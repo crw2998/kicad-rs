@@ -616,7 +616,7 @@ fn cmd_route(rest: &[String]) {
 fn cmd_autoroute(rest: &[String]) {
     let args = Args::parse(
         rest,
-        &["board", "max-len", "nets", "layer", "width", "region", "out"],
+        &["board", "max-len", "nets", "except", "layer", "width", "region", "out"],
         &["json"],
     );
     let max_len = args
@@ -630,6 +630,7 @@ fn cmd_autoroute(rest: &[String]) {
         board_path: args.req("board"),
         max_len,
         nets: args.get("nets"),
+        except: args.get("except"),
         layer: args.get("layer"),
         width_mm: width,
         region,
@@ -824,12 +825,13 @@ fn cmd_merge(rest: &[String]) {
 }
 
 fn cmd_freeze(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "nets", "region", "out"], &["json"]);
+    let args = Args::parse(rest, &["board", "nets", "region", "out"], &["json", "thaw"]);
     let region = args.get("region").map(parse_area);
     freeze::freeze(
         args.req("board"),
         args.get("nets"),
         region,
+        args.has("thaw"),
         args.get("out"),
         args.has("json"),
     );

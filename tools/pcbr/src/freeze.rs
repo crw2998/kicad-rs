@@ -30,7 +30,7 @@ use crate::route::{snapshot, track_net, write_board};
 /// Set a track item's `locked` flag (the field that serializes as
 /// `(locked yes)` and that the PNS sync reads to mark the world item
 /// `MK_LOCKED`).
-fn set_track_locked(t: &mut TrackItem, locked: bool) {
+pub(crate) fn set_track_locked(t: &mut TrackItem, locked: bool) {
     match t {
         TrackItem::Track(x) => x.item.is_locked = locked,
         TrackItem::Arc(x) => x.track.item.is_locked = locked,
@@ -86,12 +86,18 @@ pub fn freeze(
     board_path: &str,
     nets: Option<&str>,
     region: Option<Rect>,
+    thaw: bool,
     out: Option<&str>,
     as_json: bool,
 ) {
     let mut board = load(board_path);
+    // `--thaw` inverts the verb: clear `locked` instead of setting it, so the
+    // agent can release a pinned base (e.g. `autoroute`'s lock-as-you-go copper)
+    // and reflow it. `lock` is the value written onto every selected track.
+    let lock = !thaw;
 
-    // Build the predicate over the chosen selector (exactly one).
+    // Build the predicate over the chosen selector (exactly one). With `--thaw`
+    // and NO selector, release EVERY track (the common "unpin the whole board").
     let (frozen, net_labels): (usize, Vec<String>) = match (nets, region) {
         (Some(names), None) => {
             let codes = net_codes_for(&board, names);
@@ -100,7 +106,7 @@ pub fn freeze(
             let mut n = 0;
             for t in board.tracks.iter_mut() {
                 if codes.contains(&track_net(t)) {
-                    set_track_locked(t, true);
+                    set_track_locked(t, lock);
                     n += 1;
                 }
             }
@@ -110,14 +116,25 @@ pub fn freeze(
             let mut n = 0;
             for t in board.tracks.iter_mut() {
                 if track_in_region(t, r) {
-                    set_track_locked(t, true);
+                    set_track_locked(t, lock);
                     n += 1;
                 }
             }
             (n, Vec::new())
         }
         (Some(_), Some(_)) => die("freeze: give exactly one of --nets or --region"),
-        (None, None) => die("freeze needs --nets n1,n2,... or --region x0,y0,x1,y1"),
+        (None, None) => {
+            if thaw {
+                let mut n = 0;
+                for t in board.tracks.iter_mut() {
+                    set_track_locked(t, false);
+                    n += 1;
+                }
+                (n, vec!["<all>".to_string()])
+            } else {
+                die("freeze needs --nets n1,n2,... or --region x0,y0,x1,y1 (or --thaw to release all)")
+            }
+        }
     };
 
     let dest = out.unwrap_or(board_path);

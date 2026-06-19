@@ -1164,18 +1164,21 @@ pub(crate) fn route_one(board: &mut Board, req: &RouteRequest) -> (RouteResult, 
     };
 
     let cross_layer = from_layer != to_layer;
-    // Inner-dip: both pads sit on the SAME outer layer, but the agent asked to
-    // route on an INNER layer (which neither SMD pad exposes, so `pad_outer_layer`
-    // fell back to the outer side). Dip onto the inner layer with two through
-    // vias instead of mazing on the congested outer layer — the PNS placer won't
-    // move an SMD→SMD net onto an inner layer on its own.
-    let wants_inner = kicad_pcb::lset::Lset::name_to_layer(req.layer)
-        .map(|l| l.is_copper() && l != PcbLayerId::FCu && l != PcbLayerId::BCu)
+    // Dip: both pads sit on the SAME home layer, but the agent asked to route on a
+    // DIFFERENT enabled copper layer (which neither SMD pad exposes, so
+    // `pad_outer_layer` fell back to the home layer). Drop two through vias and run
+    // the middle leg on the requested layer rather than mazing on the congested
+    // home layer — the PNS placer won't move an SMD→SMD net off its home layer on
+    // its own. This covers BOTH an INNER layer (4-layer In{n}.Cu) AND B.Cu (the
+    // 2-layer SMD→SMD crossing: F.Cu → via → B.Cu → via → F.Cu), which is what lets
+    // a 2-layer board route the connections that won't fit on F.Cu.
+    let req_layer_enabled = kicad_pcb::lset::Lset::name_to_layer(req.layer)
+        .map(|l| l.is_copper() && board.enabled_layers().test(l))
         .unwrap_or(false);
-    let inner_dip = !cross_layer && wants_inner && from_layer != req.layer;
+    let dip = !cross_layer && req_layer_enabled && from_layer != req.layer;
 
-    let result = if inner_dip {
-        // Same outer pads, inner middle leg: F.Cu → via → In{n}.Cu → via → F.Cu.
+    let result = if dip {
+        // Same home pads, dipped middle leg: home → via → req.layer → via → home.
         run_route_via_inner(board, req, &from_layer, req.layer)
     } else if cross_layer {
         // Cross-layer: route both sides and drop a through via to bridge them.
@@ -1187,7 +1190,7 @@ pub(crate) fn route_one(board: &mut Board, req: &RouteRequest) -> (RouteResult, 
         run_route(board, req, &from_layer)
     };
 
-    let report_layer = if inner_dip {
+    let report_layer = if dip {
         format!("{from_layer}->{}->{from_layer}", req.layer)
     } else if cross_layer {
         format!("{from_layer}->{to_layer}")
@@ -1987,5 +1990,54 @@ mod tests {
             matches!(t, TrackItem::Track(x) if track_net(t) == pwr && x.item.layer == PcbLayerId::In1Cu)
         });
         assert!(on_in1, "the inner-dip's middle leg must be on In1.Cu");
+    }
+
+    /// 2-layer analog of the inner-dip: two F.Cu SMD pads routed with `--layer B.Cu`
+    /// get JOINED by dipping onto the BACK layer through two through vias
+    /// (F.Cu → via → B.Cu → via → F.Cu). On a 2-layer board B.Cu is the only "other"
+    /// layer to decongest onto; before the fix `route_one` only dipped to INNER
+    /// layers (`l != B.Cu`), so a 2-layer board could NEVER move an SMD→SMD net off
+    /// F.Cu — the gap that left the trail-camera autoroute cramming every net onto
+    /// one layer (0 vias, shorts). Now `route_one` dips to any enabled layer the
+    /// pads don't expose, including B.Cu. [2-layer dip]
+    #[test]
+    fn bcu_dip_connects_two_smd_pads_on_two_layer_board() {
+        let mut board = power_route_board(); // a plain 2-copper-layer board (F.Cu/B.Cu)
+        let (af, ap) = pad_ix(&board, "P1", "1");
+        let (bf, bp) = pad_ix(&board, "P2", "1");
+        // Both pads are plain F.Cu SMD — start unconnected.
+        {
+            let mut c0 = ConnectivityData::build(&board);
+            assert!(!c0
+                .connected_items(BoardItemRef::Pad(af, ap), 0)
+                .contains(&BoardItemRef::Pad(bf, bp)));
+        }
+
+        // Request B.Cu: neither F.Cu pad exposes it, so route_one takes the dip path.
+        let rq = req(("P1", "1"), ("P2", "1"), "B.Cu", Some(250_000), &[], None, None);
+        let (r, layer) = route_one(&mut board, &rq);
+        assert_eq!(layer, "F.Cu->B.Cu->F.Cu", "must take the B.Cu-dip path");
+        assert_eq!(
+            r.status,
+            RouteStatus::Connected,
+            "B.Cu-dip must JOIN the two SMD pads (got {}: {})",
+            r.status.as_str(),
+            r.reason
+        );
+        assert_eq!(r.vias, 2, "two through vias: down to B.Cu and back up");
+
+        let mut c1 = ConnectivityData::build(&board);
+        assert!(
+            c1.connected_items(BoardItemRef::Pad(af, ap), 0)
+                .contains(&BoardItemRef::Pad(bf, bp)),
+            "P1.1 and P2.1 must be connected after the B.Cu-dip"
+        );
+
+        // The decongesting middle leg landed on B.Cu, not F.Cu.
+        let pwr = board.net_info.iter().find(|n| n.net_name == "PWR").unwrap().net_code;
+        let on_bcu = board.tracks.iter().any(|t| {
+            matches!(t, TrackItem::Track(x) if track_net(t) == pwr && x.item.layer == PcbLayerId::BCu)
+        });
+        assert!(on_bcu, "the B.Cu-dip's middle leg must be on B.Cu");
     }
 }

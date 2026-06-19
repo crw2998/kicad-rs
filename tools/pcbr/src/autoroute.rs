@@ -118,7 +118,44 @@ fn run_edges(
             // count. [review C4]
             verify_connectivity: false,
         };
-        let (result, layer) = route_one(board, &req);
+        let before = board.tracks.len();
+        let (mut result, mut layer) = route_one(board, &req);
+        // 2-layer move: if the home-layer route is BLOCKED (no path / boxed in,
+        // both of which commit no copper), retry by DIPPING to the opposite outer
+        // layer via two through vias (B.Cu↔F.Cu). This is what lets autoroute use
+        // BOTH copper layers instead of cramming every net onto F.Cu — without it a
+        // dense 2-layer board leaves crossing nets unroutable and pushes PNS into
+        // laying shorting copper. Only retry the clean-miss statuses (the home route
+        // left the board untouched, so the dip starts from the same state). [2-layer dip]
+        if matches!(result.status, RouteStatus::NoPath | RouteStatus::NoCopper) {
+            let alt = if layer_name == "B.Cu" { "F.Cu" } else { "B.Cu" };
+            let alt_req = RouteRequest { layer: alt, ..req };
+            let (r2, l2) = route_one(board, &alt_req);
+            if r2.status == RouteStatus::Connected {
+                result = r2;
+                layer = l2;
+            }
+        }
+        if result.status == RouteStatus::Connected {
+            // Freeze-as-you-go: lock THIS connection's newly-laid copper so a LATER
+            // route in the same greedy pass walks AROUND it instead of SHOVING it.
+            // PNS shove on a dense 2-layer board collaterally splits an already-routed
+            // net into an inter-net short; a walk-around keeps the laid copper intact,
+            // which drives the conflict count toward 0. The locks persist on the
+            // written board (the routed base is pinned); `freeze --thaw` releases them
+            // if the agent wants to reflow. [2-layer: lock-as-you-go]
+            for t in board.tracks[before..].iter_mut() {
+                crate::freeze::set_track_locked(t, true);
+            }
+        } else {
+            // DISCARD copper from a non-connecting attempt. A route that laid copper
+            // but didn't join the pads (CommittedNotConnected — e.g. a shove that
+            // half-finished) otherwise leaves a SHORTING stub on the board that every
+            // later route and the final DRC trips over. Deliberate single routes stay
+            // clean precisely because the agent doesn't keep these; autoroute now does
+            // the same — roll the board back to before this attempt. [2-layer: drop stubs]
+            board.tracks.truncate(before);
+        }
         records.push(Record {
             connection: format!("{}.{}-{}.{}", e.a.refdes, e.a.pin, e.b.refdes, e.b.pin),
             net: e.net,
@@ -151,6 +188,12 @@ pub struct AutorouteCmd<'a> {
     pub board_path: &'a str,
     pub max_len: Option<f64>,
     pub nets: Option<&'a str>,
+    /// `--except` — comma-separated net NAMES to SKIP. The 2-layer power move: a
+    /// ground (or power) net handled by a copper POUR must NOT be point-to-point
+    /// routed — its MST edges would lay traces that collide with every signal they
+    /// cross (most of the inter-net shorts on a dense 2-layer board). Skip GND
+    /// here, then `zone`+`fill` it after the signals are down.
+    pub except: Option<&'a str>,
     pub layer: Option<&'a str>,
     pub width_mm: Option<f64>,
     pub region: Option<Rect>,
@@ -163,6 +206,7 @@ pub fn autoroute(cmd: AutorouteCmd) {
         board_path,
         max_len,
         nets,
+        except,
         layer,
         width_mm,
         region,
@@ -173,9 +217,13 @@ pub fn autoroute(cmd: AutorouteCmd) {
     // Explicit `--width` wins; `None` lets each routed net's class width (or the
     // default) apply per connection.
     let width_iu = width_mm.map(mm_to_iu);
-    // `nets` is a comma-separated set of net NAMES to restrict the pass to.
+    // `nets` is a comma-separated set of net NAMES to restrict the pass to;
+    // `except` is a comma-separated set to SKIP (e.g. a poured GND net).
     let net_filter: Option<Vec<String>> =
         nets.map(|s| s.split(',').map(|n| n.trim().to_string()).collect());
+    let except_filter: Vec<String> = except
+        .map(|s| s.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect())
+        .unwrap_or_default();
 
     let mut board = load(board_path);
     // Net classes are project-scoped: load the sibling `.kicad_pro` once so
@@ -194,6 +242,7 @@ pub fn autoroute(cmd: AutorouteCmd) {
                 .map(|set| set.iter().any(|n| n == &e.net_name))
                 .unwrap_or(true)
         })
+        .filter(|e| !except_filter.iter().any(|n| n == &e.net_name))
         .filter(|e| max_len.map(|m| e.len_mm <= m).unwrap_or(true))
         .filter(|e| region.map(|r| edge_in_region(e, r)).unwrap_or(true))
         .collect();
