@@ -25,7 +25,7 @@ use crate::geom::Rect;
 use crate::load::{die, load};
 use crate::route::{
     mm_to_iu, route_one, snapshot, write_board, Connection, PadIdx, RefPin, RouteRequest,
-    RouteStatus,
+    RouteResult, RouteStatus,
 };
 
 /// One connection's outcome from the greedy loop, JSON-serialized for the agent
@@ -104,8 +104,17 @@ fn run_edges(
     layer_name: &str,
     width_iu: Option<i32>,
     project: Option<&Value>,
+    clean: bool,
 ) -> Vec<Record> {
     let mut records = Vec::with_capacity(edges.len());
+    // `--clean`: the running inter-net conflict count, so each route can be checked
+    // for "did it add a short?" and backed out if so. Computed once up front, then
+    // maintained incrementally (only re-counted after a route that stuck).
+    let mut conflicts_now = if clean {
+        crate::conflicts::count_conflicts(board, project)
+    } else {
+        0
+    };
     for e in edges {
         let req = RouteRequest {
             from: RefPin::new(&e.a.refdes, &e.a.pin),
@@ -115,11 +124,11 @@ fn run_edges(
             waypoints: &[],
             via_at: None,
             project,
-            // Batch path: do NOT rebuild whole-board connectivity per edge (that
-            // is O(N·board)); classify from the cheap copper-added signal and let
-            // `report`'s single post-loop sweep own the authoritative `connected`
-            // count. [review C4]
-            verify_connectivity: false,
+            // Plain batch path classifies from the cheap copper-added signal (the
+            // post-loop sweep owns the real count) [review C4]. `--clean` must
+            // decide per-edge whether to KEEP the route, so it pays for an exact
+            // per-route connectivity check here.
+            verify_connectivity: clean,
         };
         let before = board.tracks.len();
         let (mut result, mut layer) = route_one(board, &req);
@@ -139,7 +148,23 @@ fn run_edges(
                 layer = l2;
             }
         }
-        if result.status == RouteStatus::Connected {
+        let mut kept = result.status == RouteStatus::Connected;
+        if clean && kept {
+            // CLEAN-OR-BACK-OUT: a route that connected but pushed the inter-net
+            // conflict count UP shorted something — roll it back so the base stays
+            // 0-conflict. (Only re-count after a route that actually stuck.)
+            let after = crate::conflicts::count_conflicts(board, project);
+            if after > conflicts_now {
+                board.tracks.truncate(before);
+                result = RouteResult::unroutable(
+                    "backed out (--clean): would short another net".to_string(),
+                );
+                kept = false;
+            } else {
+                conflicts_now = after;
+            }
+        }
+        if kept {
             // Freeze-as-you-go: lock THIS connection's newly-laid copper so a LATER
             // route in the same greedy pass walks AROUND it instead of SHOVING it.
             // PNS shove on a dense 2-layer board collaterally splits an already-routed
@@ -151,12 +176,12 @@ fn run_edges(
                 crate::freeze::set_track_locked(t, true);
             }
         } else {
-            // DISCARD copper from a non-connecting attempt. A route that laid copper
-            // but didn't join the pads (CommittedNotConnected — e.g. a shove that
-            // half-finished) otherwise leaves a SHORTING stub on the board that every
-            // later route and the final DRC trips over. Deliberate single routes stay
-            // clean precisely because the agent doesn't keep these; autoroute now does
-            // the same — roll the board back to before this attempt. [2-layer: drop stubs]
+            // DISCARD copper from a non-connecting (or backed-out) attempt. A route
+            // that laid copper but didn't join the pads (CommittedNotConnected — a
+            // shove that half-finished) otherwise leaves a SHORTING stub on the board
+            // that every later route and the final DRC trips over. Deliberate single
+            // routes stay clean precisely because the agent doesn't keep these;
+            // autoroute does the same — roll the board back to before this attempt.
             board.tracks.truncate(before);
         }
         records.push(Record {
@@ -197,6 +222,13 @@ pub struct AutorouteCmd<'a> {
     /// cross (most of the inter-net shorts on a dense 2-layer board). Skip GND
     /// here, then `zone`+`fill` it after the signals are down.
     pub except: Option<&'a str>,
+    /// `--clean` — route each connection with CLEAN-OR-BACK-OUT: keep it only if it
+    /// genuinely joins the pads AND adds no inter-net conflict; otherwise roll that
+    /// one route's copper back. The pass then ends with **0 conflicts** (a clean,
+    /// frozen base) at the cost of lower completion + a per-edge DRC check — so the
+    /// agent skips the rip-the-shorts grind and just finishes the backed-out nets
+    /// deliberately. Slower than a plain pass; worth it for a trustworthy base.
+    pub clean: bool,
     pub layer: Option<&'a str>,
     pub width_mm: Option<f64>,
     pub region: Option<Rect>,
@@ -210,6 +242,7 @@ pub fn autoroute(cmd: AutorouteCmd) {
         max_len,
         nets,
         except,
+        clean,
         layer,
         width_mm,
         region,
@@ -252,7 +285,7 @@ pub fn autoroute(cmd: AutorouteCmd) {
     edges.sort_by(|a, b| a.len_mm.total_cmp(&b.len_mm));
 
     snapshot_if_inplace(board_path, out, "autoroute");
-    let records = run_edges(&mut board, &edges, layer_name, width_iu, project.as_ref());
+    let records = run_edges(&mut board, &edges, layer_name, width_iu, project.as_ref(), clean);
 
     let dest = out.unwrap_or(board_path);
     write_board(&board, dest);
@@ -295,7 +328,7 @@ pub fn route_net(
     edges.sort_by(|a, b| a.len_mm.total_cmp(&b.len_mm));
 
     snapshot_if_inplace(board_path, out, "route-net");
-    let records = run_edges(&mut board, &edges, "F.Cu", width_iu, project.as_ref());
+    let records = run_edges(&mut board, &edges, "F.Cu", width_iu, project.as_ref(), false);
 
     let dest = out.unwrap_or(board_path);
     write_board(&board, dest);
@@ -455,7 +488,7 @@ mod tests {
         }
 
         // Drive the greedy core directly on the in-memory board.
-        let records = run_edges(&mut board, &edges, "F.Cu", Some(250_000), None);
+        let records = run_edges(&mut board, &edges, "F.Cu", Some(250_000), None, false);
         assert_eq!(records.len(), edges.len(), "one record per attempted edge");
         assert!(
             records.iter().any(|r| r.status == RouteStatus::Connected),
@@ -522,7 +555,7 @@ mod tests {
 
         // Bad FIRST so a process-exit would have discarded the good route after.
         let edges = [bad, good];
-        let records = run_edges(&mut board, &edges, "F.Cu", Some(250_000), None);
+        let records = run_edges(&mut board, &edges, "F.Cu", Some(250_000), None, false);
 
         // One record per attempted edge — the batch did not abort.
         assert_eq!(records.len(), 2, "every edge must produce a record");

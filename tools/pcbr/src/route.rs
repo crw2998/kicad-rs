@@ -539,7 +539,7 @@ impl RouteResult {
     /// enabled copper layer, so PNS could never attempt this connection. Nothing
     /// is committed; `reason` carries the specific cause so a batch's record (and
     /// the single `route` command's exit message) is actionable. [review C1]
-    fn unroutable(reason: String) -> RouteResult {
+    pub(crate) fn unroutable(reason: String) -> RouteResult {
         RouteResult {
             status: RouteStatus::Unroutable,
             completed: false,

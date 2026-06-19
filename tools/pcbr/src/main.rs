@@ -617,7 +617,7 @@ fn cmd_autoroute(rest: &[String]) {
     let args = Args::parse(
         rest,
         &["board", "max-len", "nets", "except", "layer", "width", "region", "out"],
-        &["json"],
+        &["json", "clean"],
     );
     let max_len = args
         .get("max-len")
@@ -631,6 +631,7 @@ fn cmd_autoroute(rest: &[String]) {
         max_len,
         nets: args.get("nets"),
         except: args.get("except"),
+        clean: args.has("clean"),
         layer: args.get("layer"),
         width_mm: width,
         region,
