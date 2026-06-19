@@ -151,8 +151,17 @@ impl Rect {
     /// only `place`'s copy covering `Poly`). [review A2]
     pub fn add_shape(&mut self, s: &kicad_eda::eda_shape::EdaShape) {
         use kicad_eda::eda_shape::ShapeT;
-        self.union_point(iu_mm(s.start.x), iu_mm(s.start.y));
-        self.union_point(iu_mm(s.end.x), iu_mm(s.end.y));
+        // `start`/`end` are the geometry for segments/rects/circles/arcs/beziers,
+        // but for a POLYGON they are unused sentinels left at (0,0) — the polygon's
+        // real extent is its vertices. Unioning them unconditionally dragged every
+        // poly-bearing footprint's bbox to board origin (0,0), which `place-check`
+        // then read as a huge phantom overlap (an `fp_poly` pin-1 marker on an IC
+        // made it appear to collide with everything between it and the origin). So
+        // only fold in `start`/`end` for the shapes that actually use them.
+        if !matches!(s.shape, ShapeT::Poly) {
+            self.union_point(iu_mm(s.start.x), iu_mm(s.start.y));
+            self.union_point(iu_mm(s.end.x), iu_mm(s.end.y));
+        }
         match s.shape {
             ShapeT::Circle => {
                 // start = center, end = a point on the circle → radius.
@@ -198,5 +207,51 @@ impl Rect {
                 self.union_point(iu_mm(tr.end.x), iu_mm(tr.end.y));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kicad_eda::eda_shape::{EdaShape, FillT, ShapeT};
+    use kicad_math::vector2d::Vector2I;
+
+    use crate::route::mm_to_iu;
+
+    /// A polygon's bbox must bound its VERTICES only. The parser leaves an
+    /// `fp_poly`'s `start`/`end` at the (0,0) sentinel, so unioning them (the old
+    /// bug) dragged any poly-bearing footprint's box to board origin — `place-check`
+    /// then saw a huge phantom overlap with everything between it and (0,0). The fix
+    /// skips `start`/`end` for `Poly`; this pins that the box stays on the polygon.
+    #[test]
+    fn add_shape_poly_ignores_unused_start_end_sentinel() {
+        let mut s = EdaShape::new(ShapeT::Poly, 0, FillT::FilledShape);
+        // The unused sentinels the parser leaves on a polygon.
+        s.start = Vector2I::new(0, 0);
+        s.end = Vector2I::new(0, 0);
+        // A small square far from the origin (e.g. an IC's pin-1 marker at (45,50)).
+        s.poly.new_outline();
+        for (x, y) in [(45.0, 50.0), (47.0, 50.0), (47.0, 52.0), (45.0, 52.0)] {
+            s.poly.append(Vector2I::new(mm_to_iu(x), mm_to_iu(y)));
+        }
+
+        let mut b = Rect::empty();
+        b.add_shape(&s);
+
+        // The box is the polygon, NOT dragged to (0,0).
+        assert!(b.x0 >= 44.9 && b.y0 >= 49.9, "bbox {:?} dragged toward origin", b);
+        assert!(b.x1 <= 47.1 && b.y1 <= 52.1, "bbox {:?} overshoots polygon", b);
+    }
+
+    /// A segment, by contrast, IS defined by `start`/`end`; those must still count.
+    #[test]
+    fn add_shape_segment_uses_start_end() {
+        let mut s = EdaShape::new(ShapeT::Segment, 0, FillT::NoFill);
+        s.start = Vector2I::new(mm_to_iu(10.0), mm_to_iu(20.0));
+        s.end = Vector2I::new(mm_to_iu(30.0), mm_to_iu(5.0));
+        let mut b = Rect::empty();
+        b.add_shape(&s);
+        assert!((b.x0 - 10.0).abs() < 1e-6 && (b.y0 - 5.0).abs() < 1e-6);
+        assert!((b.x1 - 30.0).abs() < 1e-6 && (b.y1 - 20.0).abs() < 1e-6);
     }
 }
