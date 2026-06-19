@@ -23,6 +23,7 @@ use kicad_pcb::board::{Board, TrackItem};
 
 use serde_json::json;
 
+use crate::geom::Rect;
 use crate::load::{die, iu_mm, load};
 use crate::route::{snapshot, track_net, write_board};
 
@@ -53,11 +54,8 @@ fn track_endpoints(t: &TrackItem) -> ((f64, f64), (f64, f64)) {
 /// in-box? Mirrors the autoroute/status edge filter, so a track is frozen only
 /// when it lies wholly inside the tile (a track straddling the boundary is left
 /// movable, since it is partly some other tile's concern).
-fn track_in_region(t: &TrackItem, region: (f64, f64, f64, f64)) -> bool {
-    let (x0, y0, x1, y1) = region;
-    let (xlo, xhi) = (x0.min(x1), x0.max(x1));
-    let (ylo, yhi) = (y0.min(y1), y0.max(y1));
-    let inside = |(x, y): (f64, f64)| x >= xlo && x <= xhi && y >= ylo && y <= yhi;
+fn track_in_region(t: &TrackItem, region: Rect) -> bool {
+    let inside = |(x, y): (f64, f64)| region.contains(x, y);
     let (a, b) = track_endpoints(t);
     inside(a) && inside(b)
 }
@@ -87,7 +85,7 @@ fn net_codes_for(board: &Board, names: &str) -> Vec<i32> {
 pub fn freeze(
     board_path: &str,
     nets: Option<&str>,
-    region: Option<(f64, f64, f64, f64)>,
+    region: Option<Rect>,
     out: Option<&str>,
     as_json: bool,
 ) {
@@ -130,7 +128,7 @@ pub fn freeze(
 
     if as_json {
         let mut doc = json!({ "frozen": frozen });
-        if let Some((x0, y0, x1, y1)) = region {
+        if let Some(Rect { x0, y0, x1, y1 }) = region {
             doc["region"] = json!([x0, y0, x1, y1]);
         } else {
             doc["nets"] = json!(net_labels);
@@ -170,7 +168,7 @@ mod tests {
     /// one endpoint outside leaves it movable.
     #[test]
     fn region_freezes_only_fully_inside_tracks() {
-        let r = (10.0, 0.0, 20.0, 8.0);
+        let r = Rect::new(10.0, 0.0, 20.0, 8.0);
         assert!(track_in_region(&seg(12.0, 2.0, 18.0, 6.0), r), "wholly inside");
         assert!(!track_in_region(&seg(8.0, 2.0, 18.0, 6.0), r), "one end x<10 outside");
         assert!(!track_in_region(&seg(12.0, 2.0, 18.0, 9.0), r), "one end y>8 outside");

@@ -9,6 +9,7 @@ use kicad_pcb::board::{Board, TrackItem};
 
 use crate::autoroute::edge_in_region;
 use crate::connect::{ratsnest, RatEdge};
+use crate::geom::Rect;
 use crate::load::{die, find_pad, iu_mm, pad_pos};
 
 /// Total routed copper length (mm) — straight + arc segments. Delegates to the
@@ -36,21 +37,17 @@ fn net_name(board: &Board, net: i32) -> String {
         .unwrap_or_default()
 }
 
-/// Is a pad's mm position inside the (normalized) region rect? Used to scope
-/// `status --region` to the cluster agent's tile.
-fn pad_in_region(board: &Board, f: usize, p: usize, region: (f64, f64, f64, f64)) -> bool {
-    let (x0, y0, x1, y1) = region;
-    let (xlo, xhi) = (x0.min(x1), x0.max(x1));
-    let (ylo, yhi) = (y0.min(y1), y0.max(y1));
+/// Is a pad's mm position inside the (corner-normalized, inclusive) region rect?
+/// Used to scope `status --region` to the cluster agent's tile. [review A1]
+fn pad_in_region(board: &Board, f: usize, p: usize, region: Rect) -> bool {
     let pos = pad_pos(board, f, p);
-    let (x, y) = (iu_mm(pos.x), iu_mm(pos.y));
-    x >= xlo && x <= xhi && y >= ylo && y <= yhi
+    region.contains(iu_mm(pos.x), iu_mm(pos.y))
 }
 
 /// Pad counts per real net (net_code > 0), sorted by net code. With `region`
 /// set, only pads whose position falls inside the rect are counted (so the
 /// region's connection denominator, Σ max(0, pads-1), is tile-local).
-fn pad_counts(board: &Board, region: Option<(f64, f64, f64, f64)>) -> Vec<(i32, usize)> {
+fn pad_counts(board: &Board, region: Option<Rect>) -> Vec<(i32, usize)> {
     use std::collections::BTreeMap;
     let mut counts: BTreeMap<i32, usize> = BTreeMap::new();
     for (f, fp) in board.footprints.iter().enumerate() {
@@ -73,7 +70,7 @@ fn pad_counts(board: &Board, region: Option<(f64, f64, f64, f64)>) -> Vec<(i32, 
 #[allow(clippy::too_many_arguments)]
 pub fn status(
     board: &Board,
-    region: Option<(f64, f64, f64, f64)>,
+    region: Option<Rect>,
     fab: Option<&str>,
     project: Option<&Value>,
     as_json: bool,
@@ -130,7 +127,7 @@ pub fn status(
         });
         // Surface the tile when scoped so the agent sees its self-check is local
         // (and that the copper/DRC totals above remain board-wide).
-        if let Some((x0, y0, x1, y1)) = region {
+        if let Some(Rect { x0, y0, x1, y1 }) = region {
             doc["region"] = json!([x0, y0, x1, y1]);
         }
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
@@ -300,16 +297,10 @@ fn drc_error_count(board: &Board, fab: Option<&str>, project: Option<&Value>) ->
 /// carries `affected: Vec<AffectedItem{ pos: (f64,f64) }>` (mm marker
 /// positions), so `drc --region` is genuinely position-filterable: a violation
 /// with no affected item in-tile is another cluster's problem.
-fn violation_in_region(
-    v: &kicad_drc::ResolvedViolation,
-    region: (f64, f64, f64, f64),
-) -> bool {
-    let (x0, y0, x1, y1) = region;
-    let (xlo, xhi) = (x0.min(x1), x0.max(x1));
-    let (ylo, yhi) = (y0.min(y1), y0.max(y1));
+fn violation_in_region(v: &kicad_drc::ResolvedViolation, region: Rect) -> bool {
     v.affected.iter().any(|a| {
         let (x, y) = a.pos;
-        x >= xlo && x <= xhi && y >= ylo && y <= yhi
+        region.contains(x, y)
     })
 }
 
@@ -321,7 +312,7 @@ fn violation_in_region(
 #[allow(clippy::too_many_arguments)]
 pub fn drc(
     board: &Board,
-    region: Option<(f64, f64, f64, f64)>,
+    region: Option<Rect>,
     fab: Option<&str>,
     project: Option<&Value>,
     as_json: bool,
@@ -349,7 +340,7 @@ pub fn drc(
             })
             .collect();
         let mut doc = json!({ "count": count, "violations": arr });
-        if let Some((x0, y0, x1, y1)) = region {
+        if let Some(Rect { x0, y0, x1, y1 }) = region {
             doc["region"] = json!([x0, y0, x1, y1]);
         }
         if let Some(name) = fab {

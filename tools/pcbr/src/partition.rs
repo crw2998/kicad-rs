@@ -12,105 +12,37 @@
 //! tile fan-out would freeze them globally — and the top nets by pad count are
 //! always reported as a `suggested_spine` for the orchestrator to choose from.
 
-use kicad_pcb::board::{Board, BoardDrawingItem, TrackItem};
-use kicad_pcb::PcbLayerId;
+use kicad_pcb::board::Board;
 
 use serde_json::{json, Value};
 
 use crate::connect::{ratsnest, RatEdge};
-use crate::load::{die, iu_mm, load, pad_pos};
+use crate::geom::Rect;
+use crate::load::{die, load};
 
 /// How many top-fanout nets to surface as the suggested spine.
 const SUGGESTED_SPINE_N: usize = 5;
 
 // ---------------------------------------------------------------------------
-// Bbox (mm) — mirrors the suggest/place idiom (Edge.Cuts, else pad+track extent).
+// Board bbox (mm) — the shared `geom::Rect` (Edge.Cuts, else pad+track extent).
 // ---------------------------------------------------------------------------
-
-struct Bbox {
-    x0: f64,
-    y0: f64,
-    x1: f64,
-    y1: f64,
-}
-impl Bbox {
-    fn empty() -> Bbox {
-        Bbox {
-            x0: f64::INFINITY,
-            y0: f64::INFINITY,
-            x1: f64::NEG_INFINITY,
-            y1: f64::NEG_INFINITY,
-        }
-    }
-    fn add(&mut self, x: f64, y: f64) {
-        self.x0 = self.x0.min(x);
-        self.y0 = self.y0.min(y);
-        self.x1 = self.x1.max(x);
-        self.y1 = self.y1.max(y);
-    }
-    fn valid(&self) -> bool {
-        self.x1 >= self.x0 && self.y1 >= self.y0
-    }
-}
-
-/// Add an Edge.Cuts shape's extent to a bbox (coarse chord/center approximation
-/// is fine — this only sizes the tiling region). Mirrors `suggest.rs`.
-fn add_shape_to_bbox(b: &mut Bbox, s: &kicad_eda::eda_shape::EdaShape) {
-    use kicad_eda::eda_shape::ShapeT;
-    b.add(iu_mm(s.start.x), iu_mm(s.start.y));
-    b.add(iu_mm(s.end.x), iu_mm(s.end.y));
-    match s.shape {
-        ShapeT::Circle => {
-            let r = ((iu_mm(s.end.x) - iu_mm(s.start.x)).powi(2)
-                + (iu_mm(s.end.y) - iu_mm(s.start.y)).powi(2))
-            .sqrt();
-            let (cx, cy) = (iu_mm(s.start.x), iu_mm(s.start.y));
-            b.add(cx - r, cy - r);
-            b.add(cx + r, cy + r);
-        }
-        ShapeT::Arc => {
-            b.add(iu_mm(s.arc_center.x), iu_mm(s.arc_center.y));
-            b.add(iu_mm(s.arc_mid_data.mid.x), iu_mm(s.arc_mid_data.mid.y));
-        }
-        _ => {}
-    }
-}
 
 /// The board bbox (mm): the Edge.Cuts outline if present, else the pad + track
 /// extent. Mirrors `suggest::region_bbox` but without the search margin (the
-/// tiles must cover exactly the board, so a midpoint never falls outside).
-fn board_bbox(board: &Board) -> Bbox {
-    let mut edge = Bbox::empty();
-    let mut have_edge = false;
-    for d in &board.drawings {
-        if let BoardDrawingItem::Shape(sh) = d {
-            if sh.item.layer == PcbLayerId::EdgeCuts {
-                have_edge = true;
-                add_shape_to_bbox(&mut edge, &sh.shape);
-            }
-        }
-    }
-    let mut b = if have_edge && edge.valid() {
-        edge
-    } else {
-        let mut pe = Bbox::empty();
-        for (f, fp) in board.footprints.iter().enumerate() {
-            for (p, _) in fp.pads.iter().enumerate() {
-                let pos = pad_pos(board, f, p);
-                pe.add(iu_mm(pos.x), iu_mm(pos.y));
-            }
-        }
-        for t in &board.tracks {
-            if let TrackItem::Track(tr) = t {
-                pe.add(iu_mm(tr.start.x), iu_mm(tr.start.y));
-                pe.add(iu_mm(tr.end.x), iu_mm(tr.end.y));
-            }
-        }
+/// tiles must cover exactly the board, so a midpoint never falls outside). The
+/// shared `Rect::from_edge_cuts` sizes the outline (handling every Edge.Cuts
+/// shape, including `Poly`); the pad-center + track fallback matches the prior
+/// behavior. [review A1, A2]
+fn board_bbox(board: &Board) -> Rect {
+    let mut b = Rect::from_edge_cuts(board).unwrap_or_else(|| {
+        let mut pe = Rect::empty();
+        pe.union_pad_centers(board);
+        pe.union_track_segments(board);
         pe
-    };
+    });
     if !b.valid() {
-        b.add(0.0, 0.0);
-        b.add(10.0, 10.0);
+        b.union_point(0.0, 0.0);
+        b.union_point(10.0, 10.0);
     }
     b
 }
@@ -187,7 +119,7 @@ fn auto_grid(k: usize, aspect: f64) -> (usize, usize) {
 
 /// The tile (col, row) a point (mm) falls in, for an `cols`×`rows` grid over the
 /// bbox. Points on/beyond the high edge clamp into the last tile.
-fn tile_of(b: &Bbox, cols: usize, rows: usize, x: f64, y: f64) -> (usize, usize) {
+fn tile_of(b: &Rect, cols: usize, rows: usize, x: f64, y: f64) -> (usize, usize) {
     let span_x = (b.x1 - b.x0).max(f64::MIN_POSITIVE);
     let span_y = (b.y1 - b.y0).max(f64::MIN_POSITIVE);
     let cx = (((x - b.x0) / span_x) * cols as f64).floor() as isize;
@@ -199,7 +131,7 @@ fn tile_of(b: &Bbox, cols: usize, rows: usize, x: f64, y: f64) -> (usize, usize)
 }
 
 /// The mm rectangle `[x0,y0,x1,y1]` of tile (col, row).
-fn tile_region(b: &Bbox, cols: usize, rows: usize, col: usize, row: usize) -> [f64; 4] {
+fn tile_region(b: &Rect, cols: usize, rows: usize, col: usize, row: usize) -> [f64; 4] {
     let w = (b.x1 - b.x0) / cols as f64;
     let h = (b.y1 - b.y0) / rows as f64;
     [
@@ -239,7 +171,7 @@ struct Plan {
 /// in, unless its two endpoints land in different tiles (then it is inter
 /// cluster). Empty clusters are omitted. Cluster ids are row-major
 /// (`row * cols + col`).
-fn carve(b: &Bbox, cols: usize, rows: usize, edges: &[RatEdge]) -> (Vec<Cluster>, Vec<String>) {
+fn carve(b: &Rect, cols: usize, rows: usize, edges: &[RatEdge]) -> (Vec<Cluster>, Vec<String>) {
     // Per-tile connection lists, indexed row-major; built lazily then compacted.
     let mut tiles: Vec<Vec<String>> = vec![Vec::new(); cols * rows];
     let mut inter_cluster: Vec<String> = Vec::new();
@@ -416,7 +348,7 @@ mod tests {
     /// deterministic carve.
     #[test]
     fn grid_assignment_and_inter_cluster() {
-        let b = Bbox { x0: 0.0, y0: 0.0, x1: 10.0, y1: 10.0 };
+        let b = Rect { x0: 0.0, y0: 0.0, x1: 10.0, y1: 10.0 };
         let edges = vec![
             // Both endpoints in the lower-left tile (col0,row0) → cluster id 0.
             edge("N", ("A", "1", 1.0, 1.0), ("B", "1", 2.0, 2.0)),
@@ -448,7 +380,7 @@ mod tests {
     /// midpoint exactly on the bbox boundary never escapes the grid).
     #[test]
     fn tile_of_clamps_high_edge() {
-        let b = Bbox { x0: 0.0, y0: 0.0, x1: 10.0, y1: 10.0 };
+        let b = Rect { x0: 0.0, y0: 0.0, x1: 10.0, y1: 10.0 };
         assert_eq!(tile_of(&b, 2, 2, 0.0, 0.0), (0, 0));
         assert_eq!(tile_of(&b, 2, 2, 10.0, 10.0), (1, 1), "high corner clamps in");
         assert_eq!(tile_of(&b, 2, 2, 4.9, 5.1), (0, 1));

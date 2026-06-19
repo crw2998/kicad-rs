@@ -27,23 +27,15 @@
 use kicad_math::eda_angle::{EdaAngle, EdaAngleUnit};
 use kicad_math::trigo::rotate_point_about;
 use kicad_math::vector2d::Vector2I;
-use kicad_pcb::board::{Board, BoardDrawingItem};
+use kicad_pcb::board::Board;
 use kicad_pcb::footprint::{Footprint, FootprintGraphicItem, FP_IS_LOCKED};
 use kicad_pcb::layer_ids::PcbLayerId;
 use serde_json::{json, Value};
 
 use crate::connect::ratsnest;
+use crate::geom::Rect;
 use crate::load::{die, iu_mm, load};
-use crate::route::{snapshot, write_board};
-
-// ---------------------------------------------------------------------------
-// mm <-> IU
-// ---------------------------------------------------------------------------
-
-/// mm → PCB internal units (nm). `iu_mm` is the inverse (load.rs).
-fn mm_to_iu(mm: f64) -> i32 {
-    (mm * 1_000_000.0).round() as i32
-}
+use crate::route::{mm_to_iu, snapshot, write_board};
 
 // ---------------------------------------------------------------------------
 // The point visitor — the heart of a correct footprint move.
@@ -172,118 +164,37 @@ fn find_footprint(board: &Board, refdes: &str) -> Option<usize> {
 /// A footprint's APPROXIMATE bounding box (mm): the union of its pad extents and
 /// its graphic (silk/courtyard/etc.) points. KiCad caches no courtyard polygon
 /// in this model, so this pad+graphics box is our courtyard stand-in — it is an
-/// over/under-approximation noted wherever it is used.
-struct Bbox {
-    x0: f64,
-    y0: f64,
-    x1: f64,
-    y1: f64,
-}
-
-impl Bbox {
-    fn empty() -> Bbox {
-        Bbox {
-            x0: f64::INFINITY,
-            y0: f64::INFINITY,
-            x1: f64::NEG_INFINITY,
-            y1: f64::NEG_INFINITY,
-        }
-    }
-    fn add(&mut self, x: f64, y: f64) {
-        self.x0 = self.x0.min(x);
-        self.y0 = self.y0.min(y);
-        self.x1 = self.x1.max(x);
-        self.y1 = self.y1.max(y);
-    }
-    fn valid(&self) -> bool {
-        self.x1 >= self.x0 && self.y1 >= self.y0
-    }
-    fn width(&self) -> f64 {
-        (self.x1 - self.x0).max(0.0)
-    }
-    fn height(&self) -> f64 {
-        (self.y1 - self.y0).max(0.0)
-    }
-    /// Axis-aligned overlap area (mm²) with another box, 0 if disjoint.
-    fn overlap_area(&self, o: &Bbox) -> f64 {
-        let ix = (self.x1.min(o.x1) - self.x0.max(o.x0)).max(0.0);
-        let iy = (self.y1.min(o.y1) - self.y0.max(o.y0)).max(0.0);
-        ix * iy
-    }
-}
-
-/// Add a shape's points to a bbox (mm).
-fn add_shape_to_bbox(b: &mut Bbox, s: &kicad_eda::eda_shape::EdaShape) {
-    use kicad_eda::eda_shape::ShapeT;
-    let mut pt = |p: Vector2I| b.add(iu_mm(p.x), iu_mm(p.y));
-    pt(s.start);
-    pt(s.end);
-    match s.shape {
-        ShapeT::Circle => {
-            // start = center, end = a point on the circle → radius.
-            let r = ((iu_mm(s.end.x) - iu_mm(s.start.x)).powi(2)
-                + (iu_mm(s.end.y) - iu_mm(s.start.y)).powi(2))
-            .sqrt();
-            let (cx, cy) = (iu_mm(s.start.x), iu_mm(s.start.y));
-            b.add(cx - r, cy - r);
-            b.add(cx + r, cy + r);
-        }
-        ShapeT::Arc => {
-            pt(s.arc_center);
-            pt(s.arc_mid_data.mid);
-        }
-        ShapeT::Poly => {
-            for p in s.poly.iterate_with_holes() {
-                b.add(iu_mm(p.x), iu_mm(p.y));
-            }
-        }
-        _ => {}
-    }
-}
-
-/// The pad+graphics bounding box of a footprint (mm). Pads contribute their
-/// half-size extent; graphics contribute their points.
-fn footprint_bbox(fp: &Footprint) -> Bbox {
+/// over/under-approximation noted wherever it is used. Pads contribute their
+/// half-size extent; graphics (`add_shape`, which covers `Poly`) contribute
+/// their points. [review A1]
+fn footprint_bbox(fp: &Footprint) -> Rect {
     use kicad_pcb::padstack::ALL_LAYERS;
-    let mut b = Bbox::empty();
+    let mut b = Rect::empty();
     for pad in &fp.pads {
         let props = pad.padstack.copper_layer(ALL_LAYERS);
         let hw = iu_mm(props.shape.size.x) / 2.0;
         let hh = iu_mm(props.shape.size.y) / 2.0;
         let (x, y) = (iu_mm(pad.pos.x), iu_mm(pad.pos.y));
-        b.add(x - hw, y - hh);
-        b.add(x + hw, y + hh);
+        b.union_point(x - hw, y - hh);
+        b.union_point(x + hw, y + hh);
     }
     for g in &fp.drawings {
         if let FootprintGraphicItem::Shape(s) = g {
-            add_shape_to_bbox(&mut b, &s.shape);
+            b.add_shape(&s.shape);
         }
     }
     // Degenerate footprints (no pads, no silk) fall back to a point at fp.pos.
     if !b.valid() {
         let (x, y) = (iu_mm(fp.pos.x), iu_mm(fp.pos.y));
-        b.add(x, y);
+        b.union_point(x, y);
     }
     b
 }
 
-/// The board outline bbox (mm) from the Edge.Cuts rectangle/lines, if any.
-fn board_outline_bbox(board: &Board) -> Option<Bbox> {
-    let mut b = Bbox::empty();
-    let mut found = false;
-    for d in &board.drawings {
-        if let BoardDrawingItem::Shape(sh) = d {
-            if sh.item.layer == PcbLayerId::EdgeCuts {
-                found = true;
-                add_shape_to_bbox(&mut b, &sh.shape);
-            }
-        }
-    }
-    if found && b.valid() {
-        Some(b)
-    } else {
-        None
-    }
+/// The board outline bbox (mm) from the Edge.Cuts rectangle/lines, if any. Thin
+/// wrapper over the shared `Rect::from_edge_cuts`. [review A1, A2]
+fn board_outline_bbox(board: &Board) -> Option<Rect> {
+    Rect::from_edge_cuts(board)
 }
 
 // ---------------------------------------------------------------------------
@@ -592,7 +503,7 @@ pub fn place_check(board_path: &str, as_json: bool) {
     let board = load(board_path);
 
     // --- bboxes per footprint ---
-    let boxes: Vec<(String, Bbox)> = board
+    let boxes: Vec<(String, Rect)> = board
         .footprints
         .iter()
         .map(|fp| (fp.reference().to_string(), footprint_bbox(fp)))

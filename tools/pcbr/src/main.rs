@@ -39,6 +39,7 @@ mod fab;
 mod fab_profiles;
 mod fill;
 mod freeze;
+mod geom;
 mod init;
 mod load;
 mod merge;
@@ -53,6 +54,7 @@ mod render;
 mod route;
 mod score;
 mod suggest;
+mod util;
 mod zone;
 
 use std::process::Command;
@@ -413,19 +415,9 @@ fn resolve_net(board: &kicad_pcb::board::Board, spec: &str) -> i32 {
 }
 
 /// Parse `x0,y0,x1,y1` (mm) — the rect used by both `--area` and `--region`.
-fn parse_area(s: &str) -> (f64, f64, f64, f64) {
-    let parts: Vec<f64> = s
-        .split(',')
-        .map(|p| {
-            p.trim()
-                .parse::<f64>()
-                .unwrap_or_else(|_| die(&format!("bad rect number: {p} (want x0,y0,x1,y1)")))
-        })
-        .collect();
-    if parts.len() != 4 {
-        die("rect needs x0,y0,x1,y1");
-    }
-    (parts[0], parts[1], parts[2], parts[3])
+/// Delegates to the one shared `geom::Rect::parse`. [review A1]
+fn parse_area(s: &str) -> geom::Rect {
+    geom::Rect::parse(s)
 }
 
 fn cmd_render(rest: &[String]) {

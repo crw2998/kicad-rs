@@ -21,6 +21,7 @@ use kicad_pcb::board::Board;
 use serde_json::{json, Value};
 
 use crate::connect::{ratsnest, RatEdge};
+use crate::geom::Rect;
 use crate::load::{die, load};
 use crate::route::{mm_to_iu, route_one, snapshot, write_board, RouteStatus};
 
@@ -74,12 +75,8 @@ impl Record {
 /// these, so a cluster agent routes nothing that leaves its tile. Inclusive on
 /// the edges; the rect corners are accepted in any order. `pub(crate)` so
 /// `status --region` scopes its completion metric by the exact same predicate.
-pub(crate) fn edge_in_region(e: &RatEdge, region: (f64, f64, f64, f64)) -> bool {
-    let (x0, y0, x1, y1) = region;
-    let (xlo, xhi) = (x0.min(x1), x0.max(x1));
-    let (ylo, yhi) = (y0.min(y1), y0.max(y1));
-    let inside = |x: f64, y: f64| x >= xlo && x <= xhi && y >= ylo && y <= yhi;
-    inside(e.a.x_mm, e.a.y_mm) && inside(e.b.x_mm, e.b.y_mm)
+pub(crate) fn edge_in_region(e: &RatEdge, region: Rect) -> bool {
+    region.contains(e.a.x_mm, e.a.y_mm) && region.contains(e.b.x_mm, e.b.y_mm)
 }
 
 /// The shared greedy loop: walk a pre-filtered/sorted `edges` list and ask PNS
@@ -135,7 +132,7 @@ pub fn autoroute(
     nets: Option<&str>,
     layer: Option<&str>,
     width_mm: Option<f64>,
-    region: Option<(f64, f64, f64, f64)>,
+    region: Option<Rect>,
     out: Option<&str>,
     as_json: bool,
 ) {
@@ -187,7 +184,7 @@ pub fn route_net(
     net_name: &str,
     order: &str,
     width_mm: Option<f64>,
-    region: Option<(f64, f64, f64, f64)>,
+    region: Option<Rect>,
     out: Option<&str>,
     as_json: bool,
 ) {
@@ -403,7 +400,7 @@ mod tests {
     /// is inclusive on the boundary, and accepts the rect corners in any order.
     #[test]
     fn region_filter_requires_both_endpoints() {
-        let r = (10.0, 0.0, 20.0, 8.0);
+        let r = Rect::new(10.0, 0.0, 20.0, 8.0);
         // Both inside -> kept.
         assert!(edge_in_region(&edge_at(12.0, 2.0, 18.0, 6.0), r));
         // One endpoint outside (x < 10) -> dropped.
@@ -413,7 +410,7 @@ mod tests {
         // Boundary is inclusive.
         assert!(edge_in_region(&edge_at(10.0, 0.0, 20.0, 8.0), r));
         // Corner order does not matter (rect given flipped).
-        assert!(edge_in_region(&edge_at(12.0, 2.0, 18.0, 6.0), (20.0, 8.0, 10.0, 0.0)));
+        assert!(edge_in_region(&edge_at(12.0, 2.0, 18.0, 6.0), Rect::new(20.0, 8.0, 10.0, 0.0)));
     }
 
     /// A synthetic record with a given status (the connectivity-independent

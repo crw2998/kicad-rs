@@ -18,10 +18,9 @@
 //! we use the code it RETURNS (not the netlist's) when stamping pads — the
 //! formatter resolves a pad's net *name* through `net_info` by that code.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
-use kicad_core::base_units::PCB_IU_SCALE;
 use kicad_eda::eda_shape::ShapeT;
 use kicad_eda::lib_id::LibId;
 use kicad_math::vector2d::Vector2I;
@@ -36,31 +35,10 @@ use serde_json::json;
 
 use crate::load::die;
 use crate::netlist::{load_netlist, Netlist};
-use crate::route::write_board;
+use crate::route::{mm_to_iu, write_board};
+use crate::util::kicad_cli;
 
 const DEFAULT_FP_DIR: &str = "/usr/share/kicad/footprints";
-
-fn mm_to_iu(mm: f64) -> i32 {
-    PCB_IU_SCALE.mm_to_iu(mm)
-}
-
-/// Locate the `kicad-cli-rs` binary (sibling of our exe, then the conventional
-/// debug path, then `PATH`). Mirrors `fab::kicad_cli`.
-fn kicad_cli() -> String {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let cand = dir.join("kicad-cli-rs");
-            if cand.is_file() {
-                return cand.to_string_lossy().into_owned();
-            }
-        }
-    }
-    let debug = Path::new("/root/workspace/kicad-rs/target/debug/kicad-cli-rs");
-    if debug.is_file() {
-        return debug.to_string_lossy().into_owned();
-    }
-    "kicad-cli-rs".to_string()
-}
 
 /// Export a `.net` from a schematic via `kicad-cli-rs`, returning the netlist
 /// path written next to the requested board output.

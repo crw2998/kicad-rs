@@ -12,6 +12,7 @@ use kicad_pcb::PcbLayerId;
 use kicad_eda::eda_shape::ShapeT;
 
 use crate::connect::ratsnest;
+use crate::geom::Rect;
 use crate::load::{iu_mm, pad_pos};
 
 #[derive(Default)]
@@ -24,7 +25,7 @@ pub struct RenderOpts {
     pub net: Option<i32>,
     pub connection: Option<((usize, usize), (usize, usize))>,
     /// Crop window (x0,y0,x1,y1) in mm.
-    pub area: Option<(f64, f64, f64, f64)>,
+    pub area: Option<Rect>,
     /// Suggested routing waypoints (mm) to overlay as a dashed corridor with
     /// circle markers (empty = none). Drawn on top of copper so the proposed
     /// path is eyeballable. See `suggest`.
@@ -69,52 +70,30 @@ fn layer_from_name(name: &str) -> Option<PcbLayerId> {
     kicad_pcb::lset::Lset::name_to_layer(name).filter(|l| l.is_copper())
 }
 
-struct Bbox {
-    x0: f64,
-    y0: f64,
-    x1: f64,
-    y1: f64,
-}
-impl Bbox {
-    fn new() -> Self {
-        Bbox { x0: f64::INFINITY, y0: f64::INFINITY, x1: f64::NEG_INFINITY, y1: f64::NEG_INFINITY }
-    }
-    fn add(&mut self, x: f64, y: f64) {
-        self.x0 = self.x0.min(x);
-        self.y0 = self.y0.min(y);
-        self.x1 = self.x1.max(x);
-        self.y1 = self.y1.max(y);
-    }
-    fn valid(&self) -> bool {
-        self.x1 >= self.x0 && self.y1 >= self.y0
-    }
-}
-
 fn pad_size_mm(board: &Board, f: usize, p: usize) -> (PadShape, f64, f64) {
     let props = board.footprints[f].pads[p].padstack.copper_layer(ALL_LAYERS);
     (props.shape.shape, iu_mm(props.shape.size.x), iu_mm(props.shape.size.y))
 }
 
-fn board_bbox(board: &Board) -> Bbox {
-    let mut b = Bbox::new();
+/// The board's draw extent (mm): every pad's full-size box plus every track
+/// segment, falling back to a 10 mm unit box for an empty board. (Render bounds
+/// pads by their FULL size — not half-extent — so a pad never clips the view.)
+/// [review A1]
+fn board_bbox(board: &Board) -> Rect {
+    let mut b = Rect::empty();
     for (f, fp) in board.footprints.iter().enumerate() {
         for (p, _) in fp.pads.iter().enumerate() {
             let pos = pad_pos(board, f, p);
             let (_, w, h) = pad_size_mm(board, f, p);
             let (x, y) = (iu_mm(pos.x), iu_mm(pos.y));
-            b.add(x - w, y - h);
-            b.add(x + w, y + h);
+            b.union_point(x - w, y - h);
+            b.union_point(x + w, y + h);
         }
     }
-    for t in &board.tracks {
-        if let TrackItem::Track(tr) = t {
-            b.add(iu_mm(tr.start.x), iu_mm(tr.start.y));
-            b.add(iu_mm(tr.end.x), iu_mm(tr.end.y));
-        }
-    }
+    b.union_track_segments(board);
     if !b.valid() {
-        b.add(0.0, 0.0);
-        b.add(10.0, 10.0);
+        b.union_point(0.0, 0.0);
+        b.union_point(10.0, 10.0);
     }
     b
 }
@@ -130,7 +109,9 @@ pub fn render_svg(board: &Board, opts: &RenderOpts) -> String {
 
     // viewBox: crop window, or the board bbox + a margin.
     let (vx, vy, vw, vh) = match opts.area {
-        Some((x0, y0, x1, y1)) => (x0, y0, (x1 - x0).abs().max(1.0), (y1 - y0).abs().max(1.0)),
+        Some(Rect { x0, y0, x1, y1 }) => {
+            (x0, y0, (x1 - x0).abs().max(1.0), (y1 - y0).abs().max(1.0))
+        }
         None => {
             let b = board_bbox(board);
             let m = 2.0;

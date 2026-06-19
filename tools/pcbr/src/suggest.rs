@@ -22,9 +22,10 @@
 //! gets a single-layer hint on the source layer; PNS handles the via. This is a
 //! hint, not a guarantee.
 
-use kicad_pcb::board::{Board, BoardDrawingItem, TrackItem};
+use kicad_pcb::board::{Board, TrackItem};
 use kicad_pcb::PcbLayerId;
 
+use crate::geom::Rect;
 use crate::load::{find_pad, iu_mm, pad_pos};
 
 // ---------------------------------------------------------------------------
@@ -143,97 +144,33 @@ impl Grid {
 }
 
 // ---------------------------------------------------------------------------
-// Bbox (mm) — mirrors the render/place idiom, kept local to the module.
+// Search region (mm) — the shared `geom::Rect` (Edge.Cuts, else pad+track).
 // ---------------------------------------------------------------------------
 
-struct Bbox {
-    x0: f64,
-    y0: f64,
-    x1: f64,
-    y1: f64,
-}
-impl Bbox {
-    fn empty() -> Bbox {
-        Bbox {
-            x0: f64::INFINITY,
-            y0: f64::INFINITY,
-            x1: f64::NEG_INFINITY,
-            y1: f64::NEG_INFINITY,
-        }
-    }
-    fn add(&mut self, x: f64, y: f64) {
-        self.x0 = self.x0.min(x);
-        self.y0 = self.y0.min(y);
-        self.x1 = self.x1.max(x);
-        self.y1 = self.y1.max(y);
-    }
-    fn valid(&self) -> bool {
-        self.x1 >= self.x0 && self.y1 >= self.y0
-    }
-}
-
-/// Add a shape's extent to a bbox (Edge.Cuts segments/rect/circle/arc). A coarse
-/// chord/center approximation is fine — this only sizes the search region.
-fn add_shape_to_bbox(b: &mut Bbox, s: &kicad_eda::eda_shape::EdaShape) {
-    use kicad_eda::eda_shape::ShapeT;
-    b.add(iu_mm(s.start.x), iu_mm(s.start.y));
-    b.add(iu_mm(s.end.x), iu_mm(s.end.y));
-    match s.shape {
-        ShapeT::Circle => {
-            let r = ((iu_mm(s.end.x) - iu_mm(s.start.x)).powi(2)
-                + (iu_mm(s.end.y) - iu_mm(s.start.y)).powi(2))
-            .sqrt();
-            let (cx, cy) = (iu_mm(s.start.x), iu_mm(s.start.y));
-            b.add(cx - r, cy - r);
-            b.add(cx + r, cy + r);
-        }
-        ShapeT::Arc => {
-            b.add(iu_mm(s.arc_center.x), iu_mm(s.arc_center.y));
-            b.add(iu_mm(s.arc_mid_data.mid.x), iu_mm(s.arc_mid_data.mid.y));
-        }
-        _ => {}
-    }
-}
-
 /// The search region (mm): the Edge.Cuts outline if present, else the pad+track
-/// extent. A small margin is always added.
-fn region_bbox(board: &Board) -> Bbox {
-    // Prefer the board outline (Edge.Cuts).
-    let mut edge = Bbox::empty();
-    let mut have_edge = false;
-    for d in &board.drawings {
-        if let BoardDrawingItem::Shape(sh) = d {
-            if sh.item.layer == PcbLayerId::EdgeCuts {
-                have_edge = true;
-                add_shape_to_bbox(&mut edge, &sh.shape);
-            }
-        }
-    }
-    let mut b = if have_edge && edge.valid() {
-        edge
-    } else {
+/// extent. A small margin is always added. The shared `Rect::from_edge_cuts`
+/// supplies the outline (handling every Edge.Cuts shape, including `Poly`); the
+/// pad+track fallback below keeps the half-extent pad bound the search wants.
+/// [review A1, A2]
+fn region_bbox(board: &Board) -> Rect {
+    let mut b = Rect::from_edge_cuts(board).unwrap_or_else(|| {
         // Fall back to the pad + track extent.
-        let mut pe = Bbox::empty();
+        let mut pe = Rect::empty();
         for (f, fp) in board.footprints.iter().enumerate() {
             for (p, _) in fp.pads.iter().enumerate() {
                 let pos = pad_pos(board, f, p);
                 let (hw, hh) = pad_half_extent(board, f, p);
                 let (x, y) = (iu_mm(pos.x), iu_mm(pos.y));
-                pe.add(x - hw, y - hh);
-                pe.add(x + hw, y + hh);
+                pe.union_point(x - hw, y - hh);
+                pe.union_point(x + hw, y + hh);
             }
         }
-        for t in &board.tracks {
-            if let TrackItem::Track(tr) = t {
-                pe.add(iu_mm(tr.start.x), iu_mm(tr.start.y));
-                pe.add(iu_mm(tr.end.x), iu_mm(tr.end.y));
-            }
-        }
+        pe.union_track_segments(board);
         pe
-    };
+    });
     if !b.valid() {
-        b.add(0.0, 0.0);
-        b.add(10.0, 10.0);
+        b.union_point(0.0, 0.0);
+        b.union_point(10.0, 10.0);
     }
     b.x0 -= MARGIN_MM;
     b.y0 -= MARGIN_MM;
@@ -614,6 +551,7 @@ fn layer_id(name: &str) -> Option<PcbLayerId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kicad_pcb::board::BoardDrawingItem;
 
     const REAL_BOARD: &str = "/root/workspace/kicad/qa/data/pcbnew/issue16182.kicad_pcb";
 
