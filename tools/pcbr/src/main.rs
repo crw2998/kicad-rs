@@ -121,8 +121,8 @@ usage:
                   min clearance/track/annular/drill/via instead of the board's
                   own — run on a clone, so the board file is never modified.
   pcbr route    --board B --from R.1 --to C.2 [--layer F.Cu] [--width W_mm]
-                [--waypoints \"x,y;x,y\"] [--via-at \"x,y\"] [--suggest]
-                [--dry-run] [--out FILE] [--json]
+                [--waypoints \"x,y;x,y\"] [--via-at \"x,y\"] [--via2-at \"x,y\"]
+                [--suggest] [--dry-run] [--out FILE] [--json]
                   Route from-pad to to-pad with PNS shove. On a completing
                   route, commits copper + writes the board (snapshots first);
                   reports {completed,length_mm,segments,vias,shoved}. A
@@ -131,7 +131,11 @@ usage:
                   (F.Cu/B.Cu) the route bridges them with a through via:
                   routes the source side, drops a via, routes the target side.
                   --via-at x,y (mm) pins the via; default is a short hop off
-                  the target pad. --suggest runs a cheap grid A* first to
+                  the target pad. For a SAME-layer dip onto --layer (e.g. two
+                  F.Cu pads routed on B.Cu), --via-at pins the FROM-side dip via
+                  and --via2-at pins the TO-side dip via — pin BOTH to escape a
+                  congested fan-out where the source FFC row AND the destination
+                  pad row are each fine-pitch. --suggest runs a cheap grid A* first to
                   propose waypoints that steer the route around obstacles (a
                   HINT — empty if a direct shot is clear); reports
                   suggested_waypoints. With --out FILE.png|svg it also writes
@@ -599,7 +603,7 @@ fn cmd_drc(rest: &[String]) {
 fn cmd_route(rest: &[String]) {
     let args = Args::parse(
         rest,
-        &["board", "from", "to", "layer", "width", "waypoints", "via-at", "out"],
+        &["board", "from", "to", "layer", "width", "waypoints", "via-at", "via2-at", "out"],
         &["dry-run", "suggest", "json"],
     );
     let board_path = args.req("board");
@@ -616,6 +620,7 @@ fn cmd_route(rest: &[String]) {
         width_mm: width,
         waypoints: args.get("waypoints"),
         via_at: args.get("via-at"),
+        via2_at: args.get("via2-at"),
         dry_run: args.has("dry-run"),
         out: args.get("out"),
         as_json: args.has("json"),

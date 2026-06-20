@@ -123,6 +123,7 @@ fn run_edges(
             width_iu,
             waypoints: &[],
             via_at: None,
+            via2_at: None,
             project,
             // Plain batch path classifies from the cheap copper-added signal (the
             // post-loop sweep owns the real count) [review C4]. `--clean` must
