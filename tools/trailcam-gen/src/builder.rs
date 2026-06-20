@@ -22,10 +22,10 @@ use kicad_eda::eda_shape::{FillT, ShapeT};
 use kicad_eda::LibId;
 use kicad_math::vector2d::Vector2I;
 use kicad_sch::{
-    save_schematic_to_string, ElectricalPinType, FieldT, LibSymbol, LibSymbolDrawing,
-    LibSymbolOptions, PinOrientation, SchGlobalLabel, SchItem, SchJunction, SchLayerId, SchLine,
-    SchNoConnect, SchPin, SchShape, SchSymbol, SchSymbolInstance, SchText, SchematicFile, SpinStyle,
-    Transform,
+    save_schematic_to_string, ElectricalPinType, FieldParentKind, FieldT, LibSymbol,
+    LibSymbolDrawing, LibSymbolOptions, PinOrientation, SchField, SchGlobalLabel, SchItem,
+    SchJunction, SchLayerId, SchLine, SchNoConnect, SchPin, SchShape, SchSymbol, SchSymbolInstance,
+    SchText, SchematicFile, SpinStyle, Transform,
 };
 use kicad_sch::sch_sheet::SchSheetInstance;
 
@@ -432,6 +432,51 @@ impl Builder {
         let refdes = format!("#FLG{:02}", self.pwr_count);
         let ls = self.parts.get(&name).unwrap().clone();
         self.place_libsym(&ls, &refdes, rail, "", q);
+    }
+
+    /// Attach JLCPCB/LCSC manufacturing data to an already-placed symbol,
+    /// addressed by its FINAL reference designator (after collision
+    /// renumbering). Overrides the Footprint field with the JLC footprint name
+    /// (a bare `<name>.kicad_mod` basename that lives in some `*.pretty` under
+    /// the footprint search path — pcbr resolves it by scanning) and appends a
+    /// user `LCSC` field carrying the part number, which JLCPCB assembly reads.
+    /// Panics if `refdes` was never placed (a loud BOM-vs-schematic mismatch).
+    pub fn set_jlc(&mut self, refdes: &str, lcsc: &str, footprint: &str) {
+        let sym = self
+            .file
+            .items
+            .iter_mut()
+            .find_map(|it| match it {
+                SchItem::Symbol(s)
+                    if s.field(FieldT::Reference).map(|f| f.text.text.as_str()) == Some(refdes) =>
+                {
+                    Some(s)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("set_jlc: no placed symbol with reference {refdes}"));
+
+        // Override the Footprint field text (keeps geometry/visibility).
+        if let Some(f) = sym.field_mut(FieldT::Footprint) {
+            f.set_text(footprint);
+        }
+
+        // Append (or update) a user "LCSC" field with the part number.
+        if let Some(f) = sym
+            .fields
+            .iter_mut()
+            .find(|f| f.id == FieldT::User && f.name == "LCSC")
+        {
+            f.set_text(lcsc);
+        } else {
+            let ord = sym.next_field_ordinal();
+            let mut f = SchField::new(FieldParentKind::Symbol, FieldT::User, "LCSC");
+            f.set_ordinal(ord);
+            f.set_text(lcsc);
+            f.text.pos = Vector2I::new(sym.pos.x, sym.pos.y + mm(6.0));
+            f.text.visible = false; // metadata, not drawn on the sheet
+            sym.fields.push(f);
+        }
     }
 
     pub fn wire(&mut self, a: Vector2I, b: Vector2I) {
