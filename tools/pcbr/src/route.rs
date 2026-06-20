@@ -1020,15 +1020,23 @@ fn run_route_via_inner(
 
     // A via just off each pad (toward the other), so the holes sit beside the SMD
     // pads, not in them; the inner leg runs between the two vias.
-    // `via_near_target(a, b)` hops off `a` toward `b`. `--via-at` pins the FROM-side
-    // via (via1) — route FROM the congested pad and drop its dip via into an open
-    // gap, instead of the default 1 mm hop that can wedge it between fine-pitch pads
-    // (e.g. an FFC's 0.5 mm pad row). via2 (the to-side) stays auto. [via-at dip]
+    // `via_near_target(a, b)` returns a point beside `b` (the SECOND arg, the
+    // target), hopped ~1 mm toward `a`. via1 anchors leg1 (`from` → via1), so it
+    // must sit beside `from`; via2 anchors leg3 (via2 → `to`), so it must sit beside
+    // `to`. (Previously these were swapped: via1 was computed beside `to` and via2
+    // beside `from`. With `--via-at` pinning only via1, the auto via2 then also
+    // landed beside `from`, leaving BOTH vias next to the source pad — so leg3's
+    // `via2 → to` had to span the whole gap on the OUTER layer and the route failed
+    // to connect. The no-via-at case happened to survive the swap because the long
+    // span fell on the B.Cu middle leg, but `--via-at` exposed the bug.) [via-at dip]
+    // `--via-at` pins the FROM-side via (via1) — route FROM the congested pad and
+    // drop its dip via into an open gap, instead of the default 1 mm hop that can
+    // wedge it between fine-pitch pads (e.g. an FFC's 0.5 mm pad row).
     let via1_pt = match req.via_at {
         Some((x, y)) => Vector2I::new(mm_to_iu(x), mm_to_iu(y)),
-        None => via_near_target(ctx.from_anchor, ctx.to_anchor), // beside `from`, toward `to`
+        None => via_near_target(ctx.to_anchor, ctx.from_anchor), // beside `from`, toward `to`
     };
-    let via2_pt = via_near_target(ctx.to_anchor, ctx.from_anchor); // beside `to`,   toward `from`
+    let via2_pt = via_near_target(ctx.from_anchor, ctx.to_anchor); // beside `to`, toward `from`
 
     // Three legs joined by two through vias: from pad -> via1 (outer), via1 ->
     // via2 (the decongesting INNER leg; `--waypoints` apply here), via2 -> to pad
@@ -1050,7 +1058,60 @@ fn run_route_via_inner(
     {
         return no_path;
     }
-    ctx.finish(board, req, true)
+
+    // Capture the geometry we need for a possible leg1 escape repair BEFORE `finish`
+    // consumes `ctx`. With `--via-at`, via1 can be pinned several mm off `from`
+    // (e.g. dropped clear below a fine-pitch FFC pad row). The PNS line placer,
+    // started ON the source pad, will not walk a long OUTER-layer stub straight
+    // through the surrounding pad row to that far point — leg1 commits only a short
+    // stub inside the pad keep-in, so `from` never reaches the pinned via and the
+    // route reads as not-connected. We detect that after commit and lay the escape
+    // as a direct outer-layer segment from the pad to via1.
+    let from_anchor = ctx.from_anchor;
+    let via_width = ctx.sizes.track_width;
+    let outer_layer_id = kicad_pcb::lset::Lset::name_to_layer(outer_layer).unwrap_or(PcbLayerId::FCu);
+    let from_net = from_pad_net(board, req.from);
+
+    let result = ctx.finish(board, req, true);
+
+    // Leg1 escape repair: only when the route laid copper but the two pads are not
+    // yet connected, and only when `--via-at` pinned via1 far enough off `from`
+    // that the placer's in-pad stub could not reach it. Lay ONE direct outer-layer
+    // segment `from`→via1 so connectivity chains pad → escape → via1 → inner → via2
+    // → pad. The agent pinned via1 into an open gap precisely so this short escape
+    // is clear; the caller verifies with `conflicts` and undoes a bad pin. [via-at dip escape]
+    if req.via_at.is_some()
+        && matches!(result.status, RouteStatus::CommittedNotConnected)
+    {
+        let from_ix = pad_idx(board, req.from);
+        let to_ix = pad_idx(board, req.to);
+        let mut seg = kicad_pcb::pcb_track::PcbTrack {
+            start: from_anchor,
+            end: via1_pt,
+            width: via_width,
+            ..Default::default()
+        };
+        seg.item.layer = outer_layer_id;
+        seg.item.uuid = kicad_core::kiid::Kiid::new();
+        seg.connected.net_code = from_net;
+        board.tracks.push(TrackItem::Track(seg));
+
+        if pads_connected(board, from_ix, to_ix) {
+            // Re-account so the report reflects the added escape segment.
+            let len_mm = result.length_mm + iu_mm(via1_pt.x - from_anchor.x).hypot(iu_mm(via1_pt.y - from_anchor.y));
+            return RouteResult::new(
+                RouteStatus::Connected,
+                len_mm,
+                result.segments + 1,
+                result.vias,
+                result.shoved,
+            );
+        }
+        // Escape did not close it either — drop the speculative segment back off.
+        board.tracks.pop();
+    }
+
+    result
 }
 
 /// Default via location for a cross-layer route: a short hop (~1 mm, but no
@@ -2134,5 +2195,95 @@ mod tests {
                 && (iu_mm(v.track.start.y) - vy).abs() < 0.05)
         });
         assert!(pinned, "a via must land at the --via-at point ({vx}, {vy})");
+    }
+
+    /// REGRESSION: in the B.Cu/inner dip the two through vias must straddle the
+    /// connection — via1 (anchoring leg1 `from`→via1) beside `from`, and the AUTO
+    /// via2 (anchoring leg3 via2→`to`) beside `to`. A previous bug computed them
+    /// SWAPPED (via1 beside `to`, via2 beside `from`). The no-via-at case survived
+    /// the swap because its long span fell on the B.Cu middle leg, but pinning via1
+    /// with `--via-at` left BOTH vias next to `from`, so leg3 had to span the whole
+    /// gap on the outer layer and the route never connected. Assert the two vias sit
+    /// on OPPOSITE ends (near `from` and near `to`) of an asymmetric `--via-at` dip,
+    /// and that it connects. [via-at dip]
+    #[test]
+    fn dip_via_at_via2_lands_beside_the_to_pad() {
+        let mut board = power_route_board(); // P1(from) at (100,100), P2(to) at (120,100)
+        // Pin via1 a touch off P1 toward P2 but clearly on the `from` side.
+        let (vx, vy) = (102.0, 100.0);
+
+        let rq = req(("P1", "1"), ("P2", "1"), "B.Cu", Some(250_000), &[], Some((vx, vy)), None);
+        let (r, _layer) = route_one(&mut board, &rq);
+        assert_eq!(
+            r.status,
+            RouteStatus::Connected,
+            "via-at dip must connect — a swapped via2 leaves both vias beside `from` and never closes (got {}: {})",
+            r.status.as_str(),
+            r.reason
+        );
+
+        // Collect the dip's two through-via x positions. via1 is the pinned one
+        // (x≈102, the `from` side). via2 (auto) MUST be on the `to` side (x near
+        // P2≈120, well past the board midpoint x=110) — never back beside `from`.
+        let mid_x = 110.0; // midpoint of P1(100) and P2(120)
+        let via_xs: Vec<f64> = board
+            .tracks
+            .iter()
+            .filter_map(|t| match t {
+                TrackItem::Via(v) => Some(iu_mm(v.track.start.x)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            via_xs.iter().any(|&x| (x - vx).abs() < 0.05),
+            "via1 must stay pinned near `from` at x≈{vx}; vias at {via_xs:?}"
+        );
+        assert!(
+            via_xs.iter().any(|&x| x > mid_x),
+            "the AUTO via2 must land on the `to` side (x>{mid_x}, near P2 at 120); \
+             a swapped via2 sits beside `from` (x≈101). vias at {via_xs:?}"
+        );
+    }
+
+    /// REGRESSION: a `--via-at` via1 pinned several mm off `from` must still connect.
+    /// The PNS line placer, started ON the source pad and aimed at a far point, can
+    /// commit only a short stub and leave `from` electrically separate from the
+    /// pinned via (acute on a real board where a fine-pitch pad row boxes the pad
+    /// in). `run_route_via_inner` repairs that by laying a direct outer-layer escape
+    /// segment `from`→via1 when the routed copper did not reach the via. Pin via1 a
+    /// healthy 4 mm below P1 and assert (a) the route connects, (b) a via sits at the
+    /// pinned point, and (c) `from`'s pad is electrically tied to that via. [via-at dip escape]
+    #[test]
+    fn dip_via_at_far_pin_connects_via_escape() {
+        let mut board = power_route_board(); // P1(from) at (100,100), P2(to) at (120,100)
+        let (vx, vy) = (100.0, 104.0); // 4 mm straight below P1, in the open gap
+
+        let rq = req(("P1", "1"), ("P2", "1"), "B.Cu", Some(250_000), &[], Some((vx, vy)), None);
+        let (r, _layer) = route_one(&mut board, &rq);
+        assert_eq!(
+            r.status,
+            RouteStatus::Connected,
+            "a far-pinned via-at dip must connect (escape repair); got {}: {}",
+            r.status.as_str(),
+            r.reason
+        );
+
+        // via1 landed at the pinned point.
+        let (af, ap) = pad_ix(&board, "P1", "1");
+        let (bf, bp) = pad_ix(&board, "P2", "1");
+        let pinned = board.tracks.iter().any(|t| {
+            matches!(t, TrackItem::Via(v)
+                if (iu_mm(v.track.start.x) - vx).abs() < 0.05
+                && (iu_mm(v.track.start.y) - vy).abs() < 0.05)
+        });
+        assert!(pinned, "a via must land at the far --via-at point ({vx}, {vy})");
+
+        // The two pads are genuinely in one connected cluster (escape segment + vias).
+        let mut c = ConnectivityData::build(&board);
+        assert!(
+            c.connected_items(BoardItemRef::Pad(af, ap), 0)
+                .contains(&BoardItemRef::Pad(bf, bp)),
+            "P1.1 and P2.1 must be electrically connected through the far-pinned via"
+        );
     }
 }
