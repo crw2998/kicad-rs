@@ -156,6 +156,15 @@ usage:
                   edges) is the default and only order. --region (mm) further
                   restricts it to connections wholly inside the tile. Same report
                   shape as autoroute. Snapshots before an in-place write.
+  pcbr via      --board B --at X,Y --net NAME|CODE [--json]
+                  Drop ONE through via at (X,Y) mm carrying net NAME. A
+                  deterministic STITCH primitive: `route` lays nothing between two
+                  pads already on the same net (e.g. two GND pads under a filled
+                  pour), so it can't tie an ISLANDED GND pad down to the B.Cu plane
+                  — this always commits the via. Place it ON the islanded pad (or
+                  over two pours) and run `fill`: the through via bridges
+                  F.Cu<->B.Cu, joining the island to the plane. Uses the board's
+                  default via size/drill. Snapshots before the in-place write.
   pcbr rip      --board B (--net NAME|CODE | --connection R.1-C.2) [--out FILE]
                 [--json]
                   Remove all tracks on a net. --connection rips the WHOLE net
@@ -369,6 +378,7 @@ fn main() {
         "route" => cmd_route(rest),
         "autoroute" => cmd_autoroute(rest),
         "route-net" => cmd_route_net(rest),
+        "via" => cmd_via(rest),
         "rip" => cmd_rip(rest),
         "undo" => cmd_undo(rest),
         "fill" => cmd_fill(rest),
@@ -657,6 +667,16 @@ fn cmd_route_net(rest: &[String]) {
         width,
         region,
         args.get("out"),
+        args.has("json"),
+    );
+}
+
+fn cmd_via(rest: &[String]) {
+    let args = Args::parse(rest, &["board", "at", "net"], &["json"]);
+    route::place_via(
+        args.req("board"),
+        args.req("at"),
+        args.req("net"),
         args.has("json"),
     );
 }

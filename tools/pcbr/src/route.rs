@@ -1020,8 +1020,14 @@ fn run_route_via_inner(
 
     // A via just off each pad (toward the other), so the holes sit beside the SMD
     // pads, not in them; the inner leg runs between the two vias.
-    // `via_near_target(a, b)` hops off `a` toward `b`.
-    let via1_pt = via_near_target(ctx.from_anchor, ctx.to_anchor); // beside `from`, toward `to`
+    // `via_near_target(a, b)` hops off `a` toward `b`. `--via-at` pins the FROM-side
+    // via (via1) — route FROM the congested pad and drop its dip via into an open
+    // gap, instead of the default 1 mm hop that can wedge it between fine-pitch pads
+    // (e.g. an FFC's 0.5 mm pad row). via2 (the to-side) stays auto. [via-at dip]
+    let via1_pt = match req.via_at {
+        Some((x, y)) => Vector2I::new(mm_to_iu(x), mm_to_iu(y)),
+        None => via_near_target(ctx.from_anchor, ctx.to_anchor), // beside `from`, toward `to`
+    };
     let via2_pt = via_near_target(ctx.to_anchor, ctx.from_anchor); // beside `to`,   toward `from`
 
     // Three legs joined by two through vias: from pad -> via1 (outer), via1 ->
@@ -1061,6 +1067,65 @@ fn via_near_target(from: Vector2I, to: Vector2I) -> Vector2I {
     let ux = dx / len;
     let uy = dy / len;
     Vector2I::new(to.x + (ux * hop) as i32, to.y + (uy * hop) as i32)
+}
+
+/// `via` — drop ONE through via at `(x,y)` mm carrying net `net` (a net NAME or a
+/// numeric code). A deterministic STITCH primitive: `route` lays NOTHING between
+/// two pads already on the same net (e.g. two GND pads under a filled pour), so it
+/// can't tie an ISLANDED GND pad down to the B.Cu ground plane — this ALWAYS
+/// commits the via. Place it ON an islanded pad (or over two pours), then `fill`:
+/// the through via bridges F.Cu↔B.Cu, joining the island to the plane. Uses the
+/// board's default via size/drill (fab-seeded), falling back to 0.6/0.3 mm.
+/// Snapshots before the in-place write.
+pub fn place_via(board_path: &str, at: &str, net: &str, as_json: bool) {
+    use kicad_core::kiid::Kiid;
+    use kicad_pcb::pcb_track::PcbVia;
+
+    let mut board = load(board_path);
+    let (x, y) = at
+        .split_once(',')
+        .and_then(|(a, b)| Some((a.trim().parse::<f64>().ok()?, b.trim().parse::<f64>().ok()?)))
+        .unwrap_or_else(|| die("via --at wants X,Y in mm"));
+    // net: a NAME, else a numeric code.
+    let code = board
+        .net_info
+        .net_by_name(net)
+        .map(|n| n.net_code)
+        .or_else(|| net.parse::<i32>().ok())
+        .unwrap_or_else(|| die(&format!("via: unknown net '{net}' (give a net NAME or numeric code)")));
+    let dim = board.design_settings.custom_via_size;
+    let diameter = if dim.diameter > 0 { dim.diameter } else { mm_to_iu(0.6) };
+    let drill = if dim.drill > 0 { dim.drill } else { mm_to_iu(0.3) };
+
+    let pt = Vector2I::new(mm_to_iu(x), mm_to_iu(y));
+    // `PcbVia::default()` is already a THROUGH via (F.Cu→B.Cu drill); stamp the
+    // location, net, fresh uuid, and a real (fab-default) diameter/drill onto it.
+    let mut via = PcbVia::default();
+    via.track.start = pt;
+    via.track.end = pt;
+    via.track.connected.net_code = code;
+    via.track.item.uuid = Kiid::new();
+    via.track.width = diameter;
+    via.padstack.drill.start = Some(PcbLayerId::FCu);
+    via.padstack.drill.end = Some(PcbLayerId::BCu);
+    via.padstack.drill.size = Vector2I::new(drill, drill);
+    via.padstack.copper_layer_mut(PcbLayerId::FCu).shape.size = Vector2I::new(diameter, diameter);
+
+    snapshot(board_path, "via");
+    board.tracks.push(TrackItem::Via(Box::new(via)));
+    write_board(&board, board_path);
+
+    if as_json {
+        let doc = json!({
+            "net": net, "code": code, "at": [x, y],
+            "diameter_mm": iu_mm(diameter), "drill_mm": iu_mm(drill),
+        });
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+    } else {
+        println!(
+            "via: through via on net '{net}' at ({x:.3}, {y:.3}) — run `pcbr fill` to tie it into the pours"
+        );
+    }
 }
 
 /// `--waypoints "x,y;x,y"` → [(x,y), ...] in mm.
@@ -2039,5 +2104,35 @@ mod tests {
             matches!(t, TrackItem::Track(x) if track_net(t) == pwr && x.item.layer == PcbLayerId::BCu)
         });
         assert!(on_bcu, "the B.Cu-dip's middle leg must be on B.Cu");
+    }
+
+    /// `--via-at` pins the DIP's from-side via at a chosen point, instead of the
+    /// default ~1 mm hop off the pad. This is what lets a route drop its dip via
+    /// into an open gap (away from a fine-pitch pad row) rather than wedged beside
+    /// the source pad. Route P1→P2 dipping to B.Cu with the via pinned well off the
+    /// default location, and assert a via actually lands there. [via-at dip]
+    #[test]
+    fn dip_via_at_pins_the_from_side_via() {
+        let mut board = power_route_board(); // P1 at (100,100), P2 at (120,100)
+        let (vx, vy) = (104.0, 103.0); // off the default via1 (~101,100), in open space
+
+        let rq = req(("P1", "1"), ("P2", "1"), "B.Cu", Some(250_000), &[], Some((vx, vy)), None);
+        let (r, layer) = route_one(&mut board, &rq);
+        assert_eq!(layer, "F.Cu->B.Cu->F.Cu", "must take the B.Cu-dip path");
+        assert_eq!(
+            r.status,
+            RouteStatus::Connected,
+            "dip with --via-at must still connect (got {}: {})",
+            r.status.as_str(),
+            r.reason
+        );
+        // A via must sit at the pinned point — proving via-at controlled via1, not
+        // the default hop (which would be ~1 mm off P1 at ~(101, 100)).
+        let pinned = board.tracks.iter().any(|t| {
+            matches!(t, TrackItem::Via(v)
+                if (iu_mm(v.track.start.x) - vx).abs() < 0.05
+                && (iu_mm(v.track.start.y) - vy).abs() < 0.05)
+        });
+        assert!(pinned, "a via must land at the --via-at point ({vx}, {vy})");
     }
 }
