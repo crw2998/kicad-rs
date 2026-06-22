@@ -375,6 +375,12 @@ fn history_dir(board_path: &str) -> PathBuf {
 /// Snapshot the current board file into `<board>.history/NNNN-<cmd>.kicad_pcb`
 /// (zero-padded, incrementing). Done BEFORE any mutating write so `undo` can
 /// restore. No-op-safe if the board file does not yet exist on disk.
+/// Keep at most this many `.history` snapshots. Each is a full board copy, so an
+/// unbounded history fills the disk on a long routing session (one observed run
+/// hit 469 snapshots / 187 MB). `undo` pops the latest, so this only bounds how far
+/// back you can undo — 30 steps is ample. [history cap]
+const MAX_SNAPSHOTS: usize = 30;
+
 pub(crate) fn snapshot(board_path: &str, cmd: &str) {
     let dir = history_dir(board_path);
     std::fs::create_dir_all(&dir)
@@ -388,6 +394,28 @@ pub(crate) fn snapshot(board_path: &str, cmd: &str) {
             dest.display()
         ))
     });
+    prune_snapshots(&dir, MAX_SNAPSHOTS);
+}
+
+/// Delete the oldest (lowest-index) snapshots in `dir` so at most `keep` remain.
+/// Indices are monotonic (never reused), so the newest `keep` are kept and the
+/// `undo` chain stays intact up to the cap. [history cap]
+fn prune_snapshots(dir: &Path, keep: usize) {
+    let mut snaps: Vec<(u32, PathBuf)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            parse_snapshot_index(&e.file_name().to_string_lossy()).map(|n| (n, e.path()))
+        })
+        .collect();
+    if snaps.len() <= keep {
+        return;
+    }
+    snaps.sort_by_key(|(n, _)| *n);
+    for (_, p) in &snaps[..snaps.len() - keep] {
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 /// The next NNNN for a new snapshot = highest existing index + 1.

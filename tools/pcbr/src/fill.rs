@@ -21,7 +21,7 @@ use kicad_zone_filler::ZoneFiller;
 use serde_json::{json, Value};
 
 use crate::load::{die, load};
-use crate::route::{snapshot, write_board};
+use crate::route::write_board;
 
 /// Refill every copper zone on the board in place (`prepare_drc` rule engine +
 /// snapshot, then `ZoneFiller::fill` over all zones). Mirrors `kicad-wasm`'s
@@ -54,10 +54,12 @@ pub fn fill(board_path: &str, out: Option<&str>, as_json: bool) {
     let project = crate::netclass::load_sibling_project(board_path);
     let filled = refill_zones(&mut board, project.as_ref());
 
+    // `fill` does NOT snapshot: a re-pour is deterministic (re-derivable from the
+    // tracks + zones), so there is nothing to "undo" about it — and snapshotting it
+    // tangled `undo`, which would then restore the pre-FILL state (post-route)
+    // instead of the pre-ROUTE state the agent actually wanted to revert. So `undo`
+    // now targets the last STRUCTURAL change (route/rip/via), with fill transparent. [undo nit]
     let dest = out.unwrap_or(board_path);
-    if out.is_none() {
-        snapshot(board_path, "fill");
-    }
     write_board(&board, dest);
 
     if as_json {
