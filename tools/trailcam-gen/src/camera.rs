@@ -146,30 +146,36 @@ pub fn build_ffc(b: &mut Builder) {
     let rx = body_r + 2.54;
     let row = |i: f64| body_t + 4.0 + i * 2.54; // top-anchored row
 
+    // REAL OV2640 24-pin DVP flex pinout (OmniVision "OV2640 Camera Module
+    // Hardware Application Notes" Rev 1.04, the "DV2640 FLEX 24" connector).
+    // Pad numbers are the physical FPC pins 1..24 (= C11057 footprint pads),
+    // shield tabs 25/26. Left column = pads 1..12, right = 13..24; the symbol
+    // x/y are cosmetic — only the pad NUMBERS matter for the netlist/footprint.
     let pins = vec![
-        // Power (left top)
-        Pin::new("1", "VCC", lx, row(0.0), Dir::L, Et::PowerIn),
-        Pin::new("2", "GND", lx, row(1.0), Dir::L, Et::PowerIn),
-        // SCCB / I2C (left)
-        Pin::new("3", "SIOC/SCL", lx, row(2.0), Dir::L, Et::Input),
-        Pin::new("4", "SIOD/SDA", lx, row(3.0), Dir::L, Et::Bidi),
-        // Sync / clocks (left)
-        Pin::new("5", "VSYNC", lx, row(4.0), Dir::L, Et::Output),
-        Pin::new("6", "HREF", lx, row(5.0), Dir::L, Et::Output),
-        Pin::new("7", "PCLK", lx, row(6.0), Dir::L, Et::Output),
-        Pin::new("8", "XCLK", lx, row(7.0), Dir::L, Et::Input),
-        // Control (left)
-        Pin::new("17", "RESET", lx, row(9.0), Dir::L, Et::Input),
-        Pin::new("18", "PWDN", lx, row(10.0), Dir::L, Et::Input),
-        // DVP data bus (right)
-        Pin::new("9", "D0", rx, row(0.0), Dir::R, Et::Output),
-        Pin::new("10", "D1", rx, row(1.0), Dir::R, Et::Output),
-        Pin::new("11", "D2", rx, row(2.0), Dir::R, Et::Output),
-        Pin::new("12", "D3", rx, row(3.0), Dir::R, Et::Output),
-        Pin::new("13", "D4", rx, row(4.0), Dir::R, Et::Output),
-        Pin::new("14", "D5", rx, row(5.0), Dir::R, Et::Output),
-        Pin::new("15", "D6", rx, row(6.0), Dir::R, Et::Output),
-        Pin::new("16", "D7", rx, row(7.0), Dir::R, Et::Output),
+        Pin::new("1", "STROBE", lx, row(0.0), Dir::L, Et::Nc), // LED flash, unused
+        Pin::new("2", "AGND", lx, row(1.0), Dir::L, Et::PowerIn),
+        Pin::new("3", "SIOD/SDA", lx, row(2.0), Dir::L, Et::Bidi),
+        Pin::new("4", "AVDD", lx, row(3.0), Dir::L, Et::PowerIn),
+        Pin::new("5", "SIOC/SCL", lx, row(4.0), Dir::L, Et::Input),
+        Pin::new("6", "RESETB", lx, row(5.0), Dir::L, Et::Input),
+        Pin::new("7", "VSYNC", lx, row(6.0), Dir::L, Et::Output),
+        Pin::new("8", "PWDN", lx, row(7.0), Dir::L, Et::Input),
+        Pin::new("9", "HREF", lx, row(8.0), Dir::L, Et::Output),
+        Pin::new("10", "DVDD", lx, row(9.0), Dir::L, Et::PowerIn),
+        Pin::new("11", "DOVDD", lx, row(10.0), Dir::L, Et::PowerIn),
+        Pin::new("12", "D7", lx, row(11.0), Dir::L, Et::Output), // Y9 (MSB)
+        Pin::new("13", "XCLK", rx, row(0.0), Dir::R, Et::Input),
+        Pin::new("14", "D6", rx, row(1.0), Dir::R, Et::Output), // Y8
+        Pin::new("15", "DGND", rx, row(2.0), Dir::R, Et::PowerIn),
+        Pin::new("16", "D5", rx, row(3.0), Dir::R, Et::Output), // Y7
+        Pin::new("17", "PCLK", rx, row(4.0), Dir::R, Et::Output),
+        Pin::new("18", "D4", rx, row(5.0), Dir::R, Et::Output), // Y6
+        Pin::new("19", "D0", rx, row(6.0), Dir::R, Et::Output), // Y2 (LSB)
+        Pin::new("20", "D3", rx, row(7.0), Dir::R, Et::Output), // Y5
+        Pin::new("21", "D1", rx, row(8.0), Dir::R, Et::Output), // Y3
+        Pin::new("22", "D2", rx, row(9.0), Dir::R, Et::Output), // Y4
+        Pin::new("23", "DATA1", rx, row(10.0), Dir::R, Et::Nc), // Y1, unused (8-bit)
+        Pin::new("24", "DATA0", rx, row(11.0), Dir::R, Et::Nc), // Y0, unused (8-bit)
         // Mechanical shield tabs (bottom) — tied to GND.
         Pin::new("25", "SHIELD", -2.54, body_b + 2.54, Dir::D, Et::PowerIn),
         Pin::new("26", "SHIELD", 2.54, body_b + 2.54, Dir::D, Et::PowerIn),
@@ -193,36 +199,43 @@ pub fn build_ffc(b: &mut Builder) {
         70.0,
     );
 
-    // ---- Power -----------------------------------------------------------
-    b.power("+3V3", u.pin("1")); // VCC
-    b.power("GND", u.pin("2")); // GND
+    // ---- Power / ground (real OV2640 flex pinout) ------------------------
+    // AVDD(4)/DVDD(10) are the sensor analog/core rails (2.8 V / 1.3 V on the
+    // bare die); a real OV2640 *module* regulates them on-board from 3.3 V, so
+    // we feed +3V3 to all three power pins (DOVDD(11) is the 1.8–3.0 V IO rail).
+    b.power("+3V3", u.pin("4")); // AVDD
+    b.power("+3V3", u.pin("10")); // DVDD
+    b.power("+3V3", u.pin("11")); // DOVDD
+    b.power("GND", u.pin("2")); // AGND
+    b.power("GND", u.pin("15")); // DGND
     b.power("GND", u.pin("25")); // shield
     b.power("GND", u.pin("26")); // shield
+    // Active-low RESETB held inactive (high) locally (ESP32 drives no reset net).
+    b.power("+3V3", u.pin("6"));
+    // pins 1 (STROBE), 23 (DATA1), 24 (DATA0) — unused in 8-bit DVP: left NC.
 
     // ---- SCCB / I2C ------------------------------------------------------
-    b.net("CAM_SCL", &[u.pin("3")]);
-    b.net("CAM_SDA", &[u.pin("4")]);
+    b.net("CAM_SDA", &[u.pin("3")]); // SIO_D
+    b.net("CAM_SCL", &[u.pin("5")]); // SIO_C
 
     // ---- Sync / clocks ---------------------------------------------------
-    b.net("CAM_VSYNC", &[u.pin("5")]);
-    b.net("CAM_HREF", &[u.pin("6")]);
-    b.net("CAM_PCLK", &[u.pin("7")]);
-    b.net("CAM_XCLK", &[u.pin("8")]);
+    b.net("CAM_VSYNC", &[u.pin("7")]);
+    b.net("CAM_HREF", &[u.pin("9")]);
+    b.net("CAM_PCLK", &[u.pin("17")]);
+    b.net("CAM_XCLK", &[u.pin("13")]);
 
     // ---- Control ---------------------------------------------------------
-    // Active-low RESET held inactive (high) locally; PWDN on the net contract.
-    b.power("+3V3", u.pin("17"));
-    b.net("CAM_PWDN", &[u.pin("18")]);
+    b.net("CAM_PWDN", &[u.pin("8")]);
 
-    // ---- DVP data bus ----------------------------------------------------
-    b.net("CAM_D0", &[u.pin("9")]);
-    b.net("CAM_D1", &[u.pin("10")]);
-    b.net("CAM_D2", &[u.pin("11")]);
-    b.net("CAM_D3", &[u.pin("12")]);
-    b.net("CAM_D4", &[u.pin("13")]);
-    b.net("CAM_D5", &[u.pin("14")]);
-    b.net("CAM_D6", &[u.pin("15")]);
-    b.net("CAM_D7", &[u.pin("16")]);
+    // ---- DVP data bus (8-bit = camera Y9..Y2, D9:MSB .. D2:LSB) ----------
+    b.net("CAM_D7", &[u.pin("12")]); // Y9
+    b.net("CAM_D6", &[u.pin("14")]); // Y8
+    b.net("CAM_D5", &[u.pin("16")]); // Y7
+    b.net("CAM_D4", &[u.pin("18")]); // Y6
+    b.net("CAM_D3", &[u.pin("20")]); // Y5
+    b.net("CAM_D2", &[u.pin("22")]); // Y4
+    b.net("CAM_D1", &[u.pin("21")]); // Y3
+    b.net("CAM_D0", &[u.pin("19")]); // Y2
 
     // ---- SCCB pull-ups (4.7k to +3V3) ------------------------------------
     let r_sda = b.place("R", "R10", "4.7k", "R_0402_1005Metric", 268.0, 40.0);
