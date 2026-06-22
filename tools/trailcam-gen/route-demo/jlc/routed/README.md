@@ -7,6 +7,11 @@ at the FFC camera connector's mid-row pins; see the session notes.)
 
 ## View it (easiest first)
 
+0. **Full KiCad 10 project (self-contained):** **`trailcam_kicad_project.zip`** — unzip and
+   open `trailcam.kicad_pro` (or the `.kicad_pcb`) in **KiCad 10**. Includes the PCB, the
+   schematic, and the 13 part 3D models (paths rewritten project-relative, so the 3D viewer
+   works). NOTE: written in KiCad 10-dev format — needs **KiCad 10** (stable 9.0.2 won't open it).
+
 1. **JLCPCB's free online gerber viewer** — drag **`trailcam_gerbers.zip`** onto
    <https://www.jlcpcb.com> (the PCB-order/upload page renders the exact board), or any
    online gerber viewer. This is the as-fabricated view, no software install.
