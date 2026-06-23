@@ -165,7 +165,8 @@ pub fn freeze(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kicad_pcb::pcb_track::PcbTrack;
+    use kicad_pcb::netinfo::NetinfoItem;
+    use kicad_pcb::pcb_track::{PcbTrack, PcbVia};
     use kicad_math::vector2d::Vector2I;
 
     fn mm(v: f64) -> i32 {
@@ -179,6 +180,101 @@ mod tests {
             ..Default::default()
         };
         TrackItem::Track(t)
+    }
+
+    /// A `Track` segment on the given net code.
+    fn seg_net(x0: f64, y0: f64, x1: f64, y1: f64, net: i32) -> TrackItem {
+        let mut t = PcbTrack {
+            start: Vector2I::new(mm(x0), mm(y0)),
+            end: Vector2I::new(mm(x1), mm(y1)),
+            ..Default::default()
+        };
+        t.connected.net_code = net;
+        TrackItem::Track(t)
+    }
+
+    /// A `Via` at (x, y) on the given net code.
+    fn via_net(x: f64, y: f64, net: i32) -> TrackItem {
+        let mut v = PcbVia::default();
+        v.track.start = Vector2I::new(mm(x), mm(y));
+        v.track.end = Vector2I::new(mm(x), mm(y));
+        v.track.connected.net_code = net;
+        TrackItem::Via(Box::new(v))
+    }
+
+    /// A board carrying one named net "GND" (code 1) with a segment and a via on
+    /// it, written to a temp file so the real `freeze()` (load → mutate → save)
+    /// can be exercised end-to-end through serialize/parse round-trips.
+    fn write_gnd_board(tag: &str) -> std::path::PathBuf {
+        let mut board = Board::default();
+        board.net_info.append_net(NetinfoItem::new("GND", 1));
+        board.tracks.push(seg_net(1.0, 1.0, 5.0, 1.0, 1));
+        board.tracks.push(via_net(5.0, 1.0, 1));
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "pcbr_freeze_test_{}_{tag}.kicad_pcb",
+            std::process::id()
+        ));
+        write_board(&board, path.to_str().unwrap());
+        path
+    }
+
+    /// `locked` flags of the (segment, via) after a load round-trip.
+    fn locked_flags(path: &std::path::Path) -> (bool, bool) {
+        let b = load(path.to_str().unwrap());
+        let seg = b
+            .tracks
+            .iter()
+            .find_map(|t| match t {
+                TrackItem::Track(x) => Some(x.item.is_locked),
+                _ => None,
+            })
+            .expect("segment present");
+        let via = b
+            .tracks
+            .iter()
+            .find_map(|t| match t {
+                TrackItem::Via(x) => Some(x.track.item.is_locked),
+                _ => None,
+            })
+            .expect("via present");
+        (seg, via)
+    }
+
+    /// Bug #1 regression: `freeze --nets GND` must lock BOTH the track SEGMENT
+    /// and the via of the net (previously only vias were marked `(locked yes)`,
+    /// so PNS kept shoving the frozen segments). End-to-end through a file so the
+    /// serialize/parse round-trip is exercised exactly as the router sees it.
+    #[test]
+    fn freeze_nets_locks_segments_and_vias() {
+        let path = write_gnd_board("freeze");
+        assert_eq!(locked_flags(&path), (false, false), "unlocked before freeze");
+        freeze(path.to_str().unwrap(), Some("GND"), None, false, None, false);
+        assert_eq!(
+            locked_flags(&path),
+            (true, true),
+            "both the segment AND the via must be locked"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Bug #2 regression: `freeze --thaw --nets GND` must UNLOCK the selected
+    /// items (segment and via), not lock them. Previously the `--nets` path
+    /// ignored `--thaw` and froze instead.
+    #[test]
+    fn thaw_nets_unlocks_segments_and_vias() {
+        let path = write_gnd_board("thaw");
+        // Pin both items first.
+        freeze(path.to_str().unwrap(), Some("GND"), None, false, None, false);
+        assert_eq!(locked_flags(&path), (true, true), "locked before thaw");
+        // Now thaw with the same selector.
+        freeze(path.to_str().unwrap(), Some("GND"), None, true, None, false);
+        assert_eq!(
+            locked_flags(&path),
+            (false, false),
+            "--thaw --nets must unlock both the segment AND the via"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A track is frozen by `--region` only when BOTH endpoints lie in the rect;
