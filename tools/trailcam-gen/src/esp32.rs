@@ -152,27 +152,40 @@ pub fn build(b: &mut Builder) {
 
     // ---- contract signal nets (GUIDE NET CONTRACT table) ----
     // pin number -> contract net.
+    // Camera nets are ORDER-MATCHED to U4's FFC pad order (left->right) so the bus
+    // fans from U4 down to U3 WITHOUT crossing itself (the scrambled order was the
+    // 2-layer wall). U4 L->R: SDA SCL VSYNC PWDN HREF D7 XCLK D6 D5 PCLK D4 D0 D3 D1 D2.
+    // 9 signals land on U3's NEAR (top, y24) edge in order; 6 (all camera INPUTS)
+    // land on the FAR (bottom, y42) edge in order. Constraints honoured: input-only
+    // IO34/35/36/39 carry inputs only (PCLK here; the other three left unused);
+    // outputs/bidir (XCLK/PWDN/SDA/SCL) on regular pins; XCLK stays on IO0 (boot
+    // strap, wired above). NOTE: D5/D6 use IO16/IO17 — fine on WROOM-32, but those
+    // are PSRAM pins on an ESP32-WROVER, where D5/D6 would have to move.
     let contract: &[(&str, &str)] = &[
-        ("4", "CAM_D4"),   // IO36
-        ("5", "CAM_D5"),   // IO39
-        ("6", "CAM_D6"),   // IO34
-        ("7", "CAM_D7"),   // IO35
-        ("8", "CAM_PWDN"), // IO32
-        ("10", "CAM_VSYNC"), // IO25
-        ("11", "CAM_SDA"), // IO26
-        ("12", "CAM_SCL"), // IO27
+        // --- NEAR (top) edge, U4 order: SDA SCL VSYNC PWDN HREF D7 D6 D5 ---
+        ("36", "CAM_SDA"),   // IO23  x=13.54
+        ("35", "CAM_SCL"),   // IO22  x=14.81
+        ("32", "CAM_VSYNC"), // IO21  x=18.62
+        ("31", "CAM_PWDN"),  // IO19  x=19.89
+        ("30", "CAM_HREF"),  // IO18  x=21.16
+        ("29", "CAM_D7"),    // IO5   x=22.43
+        ("28", "CAM_D6"),    // IO17  x=23.70 (PSRAM pin on WROVER)
+        ("27", "CAM_D5"),    // IO16  x=24.97 (PSRAM pin on WROVER)
+        // --- FAR (bottom) edge, U4 order: PCLK D4 D0 D3 D1 D2 (all inputs) ---
+        ("7", "CAM_PCLK"),   // IO35  x=18.62 (input-only)
+        ("8", "CAM_D4"),     // IO32  x=19.89
+        ("9", "CAM_D0"),     // IO33  x=21.16
+        ("10", "CAM_D3"),    // IO25  x=22.43
+        ("11", "CAM_D1"),    // IO26  x=23.70
+        ("12", "CAM_D2"),    // IO27  x=24.97
+        // pins 4/5/6 (IO36/39/34, input-only) now unused.
+        // --- SD card (SDMMC-fixed pins, unchanged) ---
         ("13", "SD_CLK"),  // IO14
         ("14", "SD_D2"),   // IO12
         ("16", "SD_D3"),   // IO13
         ("23", "SD_CMD"),  // IO15
         ("24", "SD_D0"),   // IO2
         ("26", "SD_D1"),   // IO4
-        ("29", "CAM_D0"),  // IO5
-        ("30", "CAM_D1"),  // IO18
-        ("31", "CAM_D2"),  // IO19
-        ("32", "CAM_D3"),  // IO21
-        ("35", "CAM_PCLK"),// IO22
-        ("36", "CAM_HREF"),// IO23
     ];
     for (pin, net) in contract.iter().copied() {
         b.net(net, &[u.pin(pin)]);
