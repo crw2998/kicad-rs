@@ -1,10 +1,11 @@
 # Routed trail-camera board (JLCPCB) — COMPLETE, 2-layer
 
-65×65 mm, 2-layer. **All 100 signal connections routed; GND on a full-board pour both
-layers.** Verified: **0 inter-net conflicts · 0 DRC errors (`--fab jlcpcb`) · netcheck
-pad-for-pad OK** (44 nets / 145 pads) · 1146 mm track · 49 vias.
-(`status` reads 95/101 — the 6 are GND pads tied through the pour, which the ratsnest
-metric doesn't count; DRC confirms zero floating pads.)
+65×65 mm, 2-layer. **Fully connected: 101/101 connections routed, 0 unconnected on any net** (GND
+included). Verified: **0 inter-net conflicts · 0 DRC errors (`--fab jlcpcb`, and plain
+DRC) · netcheck pad-for-pad OK** (44 nets / 145 pads) · 1167 mm track · 54 vias. GND is a
+full-board pour on both layers, with 5 stitch vias + one ESP_EN re-route tying the few
+pads the pour didn't bridge locally (notably the buck-regulator FB return and the boot
+button) — those were genuine gaps, now closed.
 
 This closed on 2 layers once the ESP32 camera GPIOs were **order-matched** to the OV2640
 FFC connector's pad order (the bus was crossing itself before). Real OV2640 24-pin DVP
