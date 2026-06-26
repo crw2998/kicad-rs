@@ -1,0 +1,205 @@
+//! Read-only board-GEOMETRY queries — the structured discovery surface the
+//! routing agents kept hand-rolling in Python against the raw `.kicad_pcb`.
+//!
+//! - `list`  (§7.8) — an inventory of the board's refs and nets, so an agent can
+//!   discover what to route/locate without grepping the file.
+//! - `dump`  (§12)  — a net's LAID geometry (every segment/arc/via on it), the
+//!   intended-vs-actual copper path agents extracted by hand ~15×/run. (Distinct
+//!   from `ratsnest --net X`, which lists only the UNCONNECTED edges.)
+//! - `zones` (§12)  — enumerate the board's zones / filled pours (net, layer, and
+//!   each layer's filled-polygon islands), for the GND-island point-in-polygon
+//!   checks agents ran by hand. (Distinct from the `zone` command, which ADDS a
+//!   pour; this only READS.)
+//!
+//! All three are non-mutating: they load, report, and never write the board.
+
+use serde_json::{json, Value};
+
+use kicad_pcb::board::TrackItem;
+use kicad_pcb::lset::Lset;
+
+use crate::load::{iu_mm, load};
+use crate::netindex::NetIndex;
+
+/// `list` (§7.8) — enumerate the board's refs (footprints) and nets so an agent
+/// can DISCOVER what to operate on. Refs report their pad count; nets report
+/// their pad count too (the routing-relevant size).
+pub fn list(board_path: &str, as_json: bool) {
+    let board = load(board_path);
+    let idx = NetIndex::build(&board);
+
+    let mut refs: Vec<Value> = board
+        .footprints
+        .iter()
+        .map(|fp| json!({ "ref": fp.reference(), "pads": fp.pads.len() }))
+        .collect();
+    refs.sort_by(|a, b| a["ref"].as_str().cmp(&b["ref"].as_str()));
+
+    let nets: Vec<Value> = idx
+        .pad_counts_by_name()
+        .into_iter()
+        .map(|(name, pads)| json!({ "net": name, "pads": pads }))
+        .collect();
+
+    if as_json {
+        let doc = json!({
+            "refs": refs,
+            "nets": nets,
+            "ref_count": refs.len(),
+            "net_count": nets.len(),
+        });
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+    } else {
+        println!("{} ref(s), {} net(s)", refs.len(), nets.len());
+        print!("refs:");
+        for r in &refs {
+            print!(" {}", r["ref"].as_str().unwrap_or(""));
+        }
+        println!();
+        print!("nets:");
+        for n in &nets {
+            print!(" {}", n["net"].as_str().unwrap_or(""));
+        }
+        println!();
+    }
+}
+
+/// `dump --net N` (§12) — enumerate the net's LAID copper geometry: every
+/// segment, arc and via carrying the net, with mm endpoints / centre, width and
+/// layer. The structured form of what agents regex'd out of the file.
+pub fn dump(board_path: &str, net: &str, as_json: bool) {
+    let board = load(board_path);
+    let idx = NetIndex::build(&board);
+    let code = idx.resolve(net);
+    let name = idx.code_to_name_or(code, net);
+
+    let mut items: Vec<Value> = Vec::new();
+    let mut segs = 0usize;
+    let mut arcs = 0usize;
+    let mut vias = 0usize;
+    for t in board.tracks.iter() {
+        if track_net(t) != code {
+            continue;
+        }
+        match t {
+            TrackItem::Track(s) => {
+                segs += 1;
+                items.push(json!({
+                    "kind": "segment",
+                    "start": [iu_mm(s.start.x), iu_mm(s.start.y)],
+                    "end": [iu_mm(s.end.x), iu_mm(s.end.y)],
+                    "width_mm": iu_mm(s.width),
+                    "layer": Lset::name(s.item.layer),
+                }));
+            }
+            TrackItem::Arc(a) => {
+                arcs += 1;
+                items.push(json!({
+                    "kind": "arc",
+                    "start": [iu_mm(a.track.start.x), iu_mm(a.track.start.y)],
+                    "mid": [iu_mm(a.mid.x), iu_mm(a.mid.y)],
+                    "end": [iu_mm(a.track.end.x), iu_mm(a.track.end.y)],
+                    "width_mm": iu_mm(a.track.width),
+                    "layer": Lset::name(a.track.item.layer),
+                }));
+            }
+            TrackItem::Via(v) => {
+                vias += 1;
+                let (top, bot) = v.layer_pair();
+                items.push(json!({
+                    "kind": "via",
+                    "at": [iu_mm(v.track.start.x), iu_mm(v.track.start.y)],
+                    "diameter_mm": iu_mm(v.track.width),
+                    "layers": [
+                        top.map(Lset::name).unwrap_or_default(),
+                        bot.map(Lset::name).unwrap_or_default(),
+                    ],
+                }));
+            }
+        }
+    }
+
+    if as_json {
+        let doc = json!({
+            "net": name,
+            "code": code,
+            "segments": segs,
+            "arcs": arcs,
+            "vias": vias,
+            "items": items,
+        });
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+    } else {
+        println!(
+            "dump net {name} [{code}]: {segs} segment(s), {arcs} arc(s), {vias} via(s)"
+        );
+    }
+}
+
+/// `zones` (§12) — enumerate the board's zones / filled pours: each zone's net,
+/// layer set, fill state and per-layer filled-polygon islands (outline + point
+/// counts). The read-only counterpart of the `zone` command (which adds a pour).
+pub fn zones(board_path: &str, as_json: bool) {
+    let board = load(board_path);
+    let idx = NetIndex::build(&board);
+
+    let mut out: Vec<Value> = Vec::new();
+    for z in board.zones.iter() {
+        let net_code = z.connected.net_code;
+        let net = if net_code > 0 { idx.code_name(net_code) } else { String::new() };
+        let layers: Vec<String> = z.layer_set.cu_stack().into_iter().filter(|&l| z.layer_set.test(l)).map(Lset::name).collect();
+        // Per-layer filled polygons: each layer maps to a ShapePolySet whose
+        // outlines are the filled islands. Report each island's point count
+        // (enough for "how many GND islands and how big" without dumping every
+        // vertex).
+        let mut fills: Vec<Value> = Vec::new();
+        let mut island_total = 0usize;
+        for (layer, polys) in z.filled_polys_list.iter() {
+            let n = polys.outline_count();
+            let islands: Vec<Value> = (0..n)
+                .map(|i| json!({ "points": polys.outline(i).point_count() }))
+                .collect();
+            island_total += n as usize;
+            fills.push(json!({
+                "layer": Lset::name(*layer),
+                "islands": islands,
+            }));
+        }
+        out.push(json!({
+            "net": net,
+            "name": z.zone_name,
+            "layers": layers,
+            "filled": z.is_filled,
+            "islands": island_total,
+            "fills": fills,
+        }));
+    }
+
+    if as_json {
+        let doc = json!({ "count": out.len(), "zones": out });
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+    } else if out.is_empty() {
+        println!("zones: board has no zones");
+    } else {
+        println!("{} zone(s):", out.len());
+        for z in &out {
+            println!(
+                "  net={} layers={} filled={} islands={}",
+                z["net"].as_str().unwrap_or(""),
+                z["layers"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default(),
+                z["filled"].as_bool().unwrap_or(false),
+                z["islands"].as_u64().unwrap_or(0),
+            );
+        }
+    }
+}
+
+/// Net code of a track item (mirrors `route::track_net`, kept local so `query`
+/// doesn't reach across modules for a one-liner).
+fn track_net(t: &TrackItem) -> i32 {
+    match t {
+        TrackItem::Track(x) => x.connected.net_code,
+        TrackItem::Arc(x) => x.track.connected.net_code,
+        TrackItem::Via(x) => x.track.connected.net_code,
+    }
+}

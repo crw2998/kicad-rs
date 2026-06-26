@@ -1242,6 +1242,77 @@ pub fn place_via(board_path: &str, at: &str, net: &str, as_json: bool) {
     }
 }
 
+/// §8.7/§12 — remove the SINGLE via nearest a coordinate (the inverse of
+/// `place_via`), so an agent can dedup a co-located via or delete a stray one
+/// WITHOUT `rip --net`'s whole-net wipe. Picks the closest via to (x, y); with
+/// `net` set, only vias on that net are considered (so a coincident other-net
+/// via is never deleted by accident). The via must lie within a small tolerance
+/// of the point (its own radius, min 0.5 mm) so a far-away click is a no-op
+/// error rather than removing an unrelated via. Snapshots before the write.
+pub fn remove_via(board_path: &str, at: &str, net: Option<&str>, as_json: bool) {
+    let mut board = load(board_path);
+    let (x, y) = at
+        .split_once(',')
+        .and_then(|(a, b)| Some((a.trim().parse::<f64>().ok()?, b.trim().parse::<f64>().ok()?)))
+        .unwrap_or_else(|| die("--at wants X,Y in mm"));
+
+    // Optional net filter → code.
+    let want_code = net.map(|n| {
+        let idx = crate::netindex::NetIndex::build(&board);
+        idx.resolve(n)
+    });
+
+    // Find the closest via (optionally net-filtered) to the point.
+    let mut best: Option<(usize, f64)> = None;
+    for (i, t) in board.tracks.iter().enumerate() {
+        let TrackItem::Via(v) = t else { continue };
+        if let Some(code) = want_code {
+            if v.track.connected.net_code != code {
+                continue;
+            }
+        }
+        let c = v.track.start;
+        let d = ((iu_mm(c.x) - x).powi(2) + (iu_mm(c.y) - y).powi(2)).sqrt();
+        // Tolerance: the via's own radius, but at least 0.5 mm so a click that
+        // is "on" the via (within its footprint) always matches.
+        let tol = (iu_mm(v.track.width).max(0.0) / 2.0).max(0.5);
+        if d <= tol && best.map(|b| d < b.1).unwrap_or(true) {
+            best = Some((i, d));
+        }
+    }
+
+    let Some((idx_rm, dist)) = best else {
+        die(&format!(
+            "remove-via: no via at ({x:.3}, {y:.3}){} (within tolerance)",
+            net.map(|n| format!(" on net '{n}'")).unwrap_or_default()
+        ));
+    };
+    let removed_code = match &board.tracks[idx_rm] {
+        TrackItem::Via(v) => v.track.connected.net_code,
+        _ => 0,
+    };
+    let removed_net = crate::netindex::NetIndex::build(&board).code_name(removed_code);
+
+    snapshot(board_path, "remove-via");
+    board.tracks.remove(idx_rm);
+    write_board(&board, board_path);
+
+    if as_json {
+        let doc = json!({
+            "removed": 1,
+            "at": [x, y],
+            "net": removed_net,
+            "code": removed_code,
+            "dist_mm": dist,
+        });
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+    } else {
+        println!(
+            "remove-via: removed 1 via on net '{removed_net}' near ({x:.3}, {y:.3}) ({dist:.3} mm away) — run `pcbr fill` to re-pour"
+        );
+    }
+}
+
 /// `--waypoints "x,y;x,y"` → [(x,y), ...] in mm.
 fn parse_waypoints(s: &str) -> Vec<(f64, f64)> {
     s.split(';')
@@ -1682,31 +1753,40 @@ pub fn rip(
 // undo
 // ---------------------------------------------------------------------------
 
-/// Restore the board from its latest history snapshot and consume (delete) it.
-pub fn undo(board_path: &str, as_json: bool) {
+/// Restore the board from its history, walking back `count` snapshots (§8.6).
+/// Each step pops the latest snapshot, restores it, and deletes it; the LAST
+/// restore is the one the board lands on. `count == 1` is the historic
+/// single-step undo. Restoring more steps than exist stops at the oldest
+/// snapshot (and reports how many it actually walked back) rather than erroring
+/// — the agent asked to "go back as far as you can".
+pub fn undo(board_path: &str, count: usize, as_json: bool) {
+    let count = count.max(1);
     let dir = history_dir(board_path);
-    let Some(snap) = latest_snapshot(&dir) else {
+    let mut restored: Option<String> = None;
+    let mut steps = 0usize;
+    for _ in 0..count {
+        let Some(snap) = latest_snapshot(&dir) else { break };
+        std::fs::copy(&snap, board_path).unwrap_or_else(|e| {
+            die(&format!("restore {} -> {board_path}: {e}", snap.display()))
+        });
+        std::fs::remove_file(&snap)
+            .unwrap_or_else(|e| die(&format!("remove snapshot {}: {e}", snap.display())));
+        restored = snap.file_name().map(|s| s.to_string_lossy().to_string());
+        steps += 1;
+    }
+    if steps == 0 {
         die(&format!(
             "no snapshots to undo in {} (nothing to restore)",
             dir.display()
         ));
-    };
-    std::fs::copy(&snap, board_path).unwrap_or_else(|e| {
-        die(&format!(
-            "restore {} -> {board_path}: {e}",
-            snap.display()
-        ))
-    });
-    std::fs::remove_file(&snap)
-        .unwrap_or_else(|e| die(&format!("remove snapshot {}: {e}", snap.display())));
+    }
 
-    let restored = snap.file_name().map(|s| s.to_string_lossy().to_string());
     if as_json {
-        let doc = json!({ "restored_from": restored, "board": board_path });
+        let doc = json!({ "restored_from": restored, "steps": steps, "board": board_path });
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
         println!(
-            "undo: restored {board_path} from {}",
+            "undo: walked back {steps} snapshot(s); restored {board_path} from {}",
             restored.unwrap_or_default()
         );
     }

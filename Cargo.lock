@@ -1305,6 +1305,7 @@ dependencies = [
  "kicad-settings",
  "kicad-zone-filler",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

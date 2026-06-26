@@ -151,22 +151,97 @@ pub fn ratsnest_json(board: &Board, net_filter: Option<i32>, as_json: bool) {
     }
 }
 
-/// `locate --ref R.1` — resolve a ref.pin to its mm position.
+/// The net NAME a pad carries (`""` if unconnected), via the shared `NetIndex`.
+fn pad_net_name(board: &Board, f: usize, p: usize) -> String {
+    let code = board.footprints[f].pads[p].connected.net_code;
+    if code <= 0 {
+        return String::new();
+    }
+    crate::netindex::NetIndex::build(board).code_name(code)
+}
+
+/// The copper layers a pad is on, as a comma-joined NAME list (e.g. `"F.Cu"` or
+/// `"F.Cu,B.Cu"` for a through pad). Reads the pad's `layer_set`, filtered to
+/// copper, in stack order.
+fn pad_copper_layers(board: &Board, f: usize, p: usize) -> Vec<String> {
+    use kicad_pcb::lset::Lset;
+    let ls = &board.footprints[f].pads[p].padstack.layer_set;
+    ls.cu_stack()
+        .into_iter()
+        .filter(|&l| ls.test(l))
+        .map(Lset::name)
+        .collect()
+}
+
+/// `locate --ref R.1` — resolve a ref.pin to its mm position. §7.5: also report
+/// the pad's NET and LAYER, the two facts the agents next reached for.
 pub fn locate_ref(board: &Board, refdes: &str, pin: &str, as_json: bool) {
     let (f, p) = find_pad(board, refdes, pin)
         .unwrap_or_else(|| die(&format!("no pad {refdes}.{pin}")));
     let pos = pad_pos(board, f, p);
     let (x, y) = (iu_mm(pos.x), iu_mm(pos.y));
+    let net = pad_net_name(board, f, p);
+    let layers = pad_copper_layers(board, f, p);
+    let layer = layers.join(",");
     if as_json {
-        let doc = json!({ "ref": refdes, "pin": pin, "x": x, "y": y });
+        let doc = json!({
+            "ref": refdes, "pin": pin, "x": x, "y": y,
+            "net": net, "layer": layer, "layers": layers,
+        });
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
-        println!("{refdes}.{pin} at ({x:.3}, {y:.3}) mm");
+        println!("{refdes}.{pin} at ({x:.3}, {y:.3}) mm  net={net} layer={layer}");
     }
 }
 
-/// `locate --at x,y` — the nearest pad to a mm coordinate.
+/// §7.6 — `locate --ref U4` (whole footprint, no `.pin`): enumerate the
+/// footprint's pads with each pad's position, net and layer.
+pub fn locate_footprint(board: &Board, refdes: &str, as_json: bool) {
+    let f = board
+        .footprints
+        .iter()
+        .position(|fp| fp.reference() == refdes)
+        .unwrap_or_else(|| die(&format!("no footprint {refdes}")));
+    let mut pads = Vec::new();
+    for p in 0..board.footprints[f].pads.len() {
+        let pos = pad_pos(board, f, p);
+        let (x, y) = (iu_mm(pos.x), iu_mm(pos.y));
+        let pin = board.footprints[f].pads[p].number.clone();
+        let net = pad_net_name(board, f, p);
+        let layers = pad_copper_layers(board, f, p);
+        pads.push(json!({
+            "pin": pin, "x": x, "y": y, "net": net, "layer": layers.join(","),
+        }));
+    }
+    if as_json {
+        let doc = json!({ "ref": refdes, "pads": pads });
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+    } else {
+        println!("{refdes}: {} pad(s)", pads.len());
+        for pad in &pads {
+            println!(
+                "  {}.{} at ({:.3}, {:.3}) mm  net={} layer={}",
+                refdes,
+                pad["pin"].as_str().unwrap_or(""),
+                pad["x"].as_f64().unwrap_or(0.0),
+                pad["y"].as_f64().unwrap_or(0.0),
+                pad["net"].as_str().unwrap_or(""),
+                pad["layer"].as_str().unwrap_or(""),
+            );
+        }
+    }
+}
+
+/// `locate --at x,y` — what is at a mm coordinate. §12: a POINT QUERY, not just
+/// the nearest pad. We report the copper OCCUPANT at the point (the via or trace
+/// segment whose body covers it, with its net + layer) AND, as before, the
+/// nearest pad — so an agent asking "what's on net X at (x,y)?" gets a structured
+/// answer instead of hand-parsing the file. `items` lists every occupant; the
+/// first occupant's `net` is surfaced at the top level for the common case.
 pub fn locate_at(board: &Board, x: f64, y: f64, as_json: bool) {
+    let occupants = items_at(board, x, y);
+
+    // The nearest pad (the historic answer), kept for context.
     let mut best: Option<(usize, usize, f64)> = None;
     for (f, fp) in board.footprints.iter().enumerate() {
         for (p, _) in fp.pads.iter().enumerate() {
@@ -184,16 +259,93 @@ pub fn locate_at(board: &Board, x: f64, y: f64, as_json: bool) {
     let pin = board.footprints[f].pads[p].number.clone();
     let pos = pad_pos(board, f, p);
     let (px, py) = (iu_mm(pos.x), iu_mm(pos.y));
+
     if as_json {
-        let doc = json!({
+        let mut doc = json!({
+            "at": [x, y],
             "ref": refdes, "pin": pin, "x": px, "y": py, "dist_mm": dist,
+            "items": occupants,
         });
+        // Surface the first occupant's net/kind at the top level (the common
+        // "what net is this point on?" question).
+        if let Some(first) = occupants.first() {
+            doc["net"] = first["net"].clone();
+            doc[first["kind"].as_str().unwrap_or("item")] = json!(true);
+        }
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+    } else if let Some(first) = occupants.first() {
+        println!(
+            "({x:.3}, {y:.3}) is on {} net={} layer={} ({} occupant(s)); nearest pad {refdes}.{pin}, {dist:.3} mm away",
+            first["kind"].as_str().unwrap_or("item"),
+            first["net"].as_str().unwrap_or(""),
+            first["layer"].as_str().unwrap_or(""),
+            occupants.len(),
+        );
     } else {
         println!(
-            "nearest pad to ({x:.3}, {y:.3}): {refdes}.{pin} at ({px:.3}, {py:.3}) mm, {dist:.3} mm away"
+            "nearest pad to ({x:.3}, {y:.3}): {refdes}.{pin} at ({px:.3}, {py:.3}) mm, {dist:.3} mm away (no trace/via at point)"
         );
     }
+}
+
+/// Every copper item (via or trace/arc segment) whose body covers (x, y) mm.
+/// A via covers the point when it lies within the via radius; a segment when the
+/// point is within half its width of the segment line. Each occupant is a JSON
+/// `{kind, net, layer}` (kind ∈ via|segment|arc). The nearest-first order lets
+/// the caller surface the dominant occupant. Used by `locate --at` (§12).
+fn items_at(board: &Board, x: f64, y: f64) -> Vec<Value> {
+    let idx = crate::netindex::NetIndex::build(board);
+    let mut out: Vec<(f64, Value)> = Vec::new();
+    for t in board.tracks.iter() {
+        let (kind, net_code, layer, hit_dist) = match t {
+            TrackItem::Via(v) => {
+                let c = v.track.start;
+                let d = ((iu_mm(c.x) - x).powi(2) + (iu_mm(c.y) - y).powi(2)).sqrt();
+                let r = iu_mm(v.track.width).max(0.0) / 2.0;
+                if d > r {
+                    continue;
+                }
+                ("via", v.track.connected.net_code, "F.Cu<->B.Cu".to_string(), d)
+            }
+            TrackItem::Track(s) => {
+                let d = point_to_seg_mm(s.start, s.end, x, y);
+                let r = iu_mm(s.width).max(0.0) / 2.0;
+                if d > r {
+                    continue;
+                }
+                let layer = kicad_pcb::lset::Lset::name(s.item.layer);
+                ("segment", s.connected.net_code, layer, d)
+            }
+            TrackItem::Arc(a) => {
+                let d = point_to_seg_mm(a.track.start, a.track.end, x, y);
+                let r = iu_mm(a.track.width).max(0.0) / 2.0;
+                if d > r {
+                    continue;
+                }
+                let layer = kicad_pcb::lset::Lset::name(a.track.item.layer);
+                ("arc", a.track.connected.net_code, layer, d)
+            }
+        };
+        let net = if net_code > 0 { idx.code_name(net_code) } else { String::new() };
+        out.push((hit_dist, json!({ "kind": kind, "net": net, "layer": layer })));
+    }
+    out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    out.into_iter().map(|(_, v)| v).collect()
+}
+
+/// Perpendicular mm distance from point (x, y) to the segment a→b (IU endpoints),
+/// clamped to the segment ends. Used by the point query to test trace coverage.
+fn point_to_seg_mm(a: kicad_math::vector2d::Vector2I, b: kicad_math::vector2d::Vector2I, x: f64, y: f64) -> f64 {
+    let (ax, ay) = (iu_mm(a.x), iu_mm(a.y));
+    let (bx, by) = (iu_mm(b.x), iu_mm(b.y));
+    let (dx, dy) = (bx - ax, by - ay);
+    let len2 = dx * dx + dy * dy;
+    if len2 <= f64::EPSILON {
+        return ((x - ax).powi(2) + (y - ay).powi(2)).sqrt();
+    }
+    let t = (((x - ax) * dx + (y - ay) * dy) / len2).clamp(0.0, 1.0);
+    let (px, py) = (ax + t * dx, ay + t * dy);
+    ((x - px).powi(2) + (y - py).powi(2)).sqrt()
 }
 
 /// Shared DRC invocation — returns the resolved (marker) violations. `conflicts`

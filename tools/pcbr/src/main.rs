@@ -50,6 +50,7 @@ mod netclass;
 mod netlist;
 mod partition;
 mod place;
+mod query;
 mod relayer;
 mod render;
 mod route;
@@ -102,7 +103,10 @@ usage:
                   exits non-zero (ok:false) on any disagreement.
   pcbr render   --board B --out FILE [--layers F.Cu,B.Cu] [--ratsnest] [--grid]
                 [--refs] [--net NAME|CODE] [--connection R1.1-C2.2]
-                [--area x0,y0,x1,y1]
+                [--area x0,y0,x1,y1] [--no-sidecar]
+                  Render to FILE.svg or FILE.png. A .png is rasterised via an
+                  intermediate sibling .svg; --no-sidecar deletes that .svg after
+                  the PNG is written, leaving only the requested image.
   pcbr status   --board B [--region x0,y0,x1,y1] [--fab PROFILE] [--json]
                   Completion + per-net breakdown. --region (mm) scopes the
                   completion metric to a fan-out tile: only ratsnest edges with
@@ -112,7 +116,12 @@ usage:
                   totals stay board-wide. --fab PROFILE counts DRC errors against
                   that fabrication profile's minimums (see `drc --fab`).
   pcbr ratsnest --board B [--net NAME|CODE] [--json]
-  pcbr locate   --board B (--ref R.1 | --at x,y)
+  pcbr locate   --board B (--ref R.N | --ref R | --at x,y) [--json]
+                  --ref R.N locates a single pad and reports its position, NET
+                  and LAYER; --ref R (no .pin) enumerates the whole footprint's
+                  pads. --at x,y reports the copper OCCUPANT at the point (the via
+                  or trace segment covering it, with net + layer — `items`), plus
+                  the nearest pad as context.
   pcbr drc      --board B [--region x0,y0,x1,y1] [--fab PROFILE] [--json]
                   Run DRC and report the violations (top ~50). --region (mm)
                   reports only violations whose marker position falls inside the
@@ -142,7 +151,8 @@ usage:
                   an overlay image of the proposed corridor. Explicit
                   --waypoints win, but suggest still prints its proposal.
   pcbr autoroute --board B [--max-len MM] [--nets N1,N2] [--layer F.Cu]
-                [--width W_mm] [--region x0,y0,x1,y1] [--out FILE] [--json]
+                [--width W_mm] [--region x0,y0,x1,y1] [--progress] [--out FILE]
+                [--json]
                   Greedily route the board's still-needed connections with no
                   agent in the loop: take the ratsnest, keep the ones passing
                   --nets (comma-separated net NAMES) and --max-len (mm), route
@@ -150,9 +160,11 @@ usage:
                   the rest), and skip any that PNS won't close (a miss writes no
                   copper). --region (mm) restricts the pass to one fan-out tile:
                   only connections with BOTH endpoints in-rect are routed, so a
-                  cluster agent stays in its lane. Reports {attempted,completed,
-                  failed,length_mm_total,vias_total,results}. Snapshots before an
-                  in-place write.
+                  cluster agent stays in its lane. --progress announces the pass
+                  has started on stderr (which the harness flushes live) so a
+                  backgrounded run is observable before the end-of-run summary.
+                  Reports {attempted,completed,failed,length_mm_total,vias_total,
+                  results}. Snapshots before an in-place write.
   pcbr route-net --board B --net NAME [--order mst] [--width W_mm]
                 [--region x0,y0,x1,y1] [--out FILE] [--json]
                   Greedily route just one net (the same loop pre-filtered to
@@ -173,13 +185,38 @@ usage:
                 [--json]
                   Remove all tracks on a net. --connection rips the WHOLE net
                   the connection's pads belong to (simplest correct behaviour).
-  pcbr undo     --board B [--json]
-                  Restore the board from its latest .history snapshot.
-  pcbr fill     --board B [--out FILE] [--json]
-                  Refill ALL copper zones (the zone-filler). Routing lays
-                  copper only; run this afterwards so the pours knock copper
-                  out around new tracks/vias. Snapshots before an in-place
-                  write; --out redirects.
+  pcbr via      --board B --at X,Y --remove [--net NAME|CODE] [--json]
+                  Remove the SINGLE via nearest (X,Y) — the inverse of `via`
+                  placement (also `remove-via`/`unvia`). With --net only that
+                  net's vias are candidates (so a coincident other-net via is
+                  never deleted). Dedup a co-located via or delete a stray one
+                  WITHOUT `rip --net`'s whole-net wipe. Snapshots; run `fill`
+                  after to re-pour.
+  pcbr undo     --board B [--count N] [--json]
+                  Restore the board from its history snapshots. --count N walks
+                  back N snapshots in one call (default 1); restoring past the
+                  oldest snapshot stops there and reports how many steps it took.
+  pcbr fill     --board B [--region x0,y0,x1,y1] [--out FILE] [--json]
+                  Refill copper zones (the zone-filler). Routing lays copper
+                  only; run this afterwards so the pours knock copper out around
+                  new tracks/vias. --region (mm) re-pours ONLY the zones whose
+                  outline overlaps the tile (incremental fill after a local
+                  edit), instead of the whole-board re-pour. Snapshots before an
+                  in-place write; --out redirects.
+  pcbr list     --board B [--json]
+                  Enumerate the board's refs (footprints, with pad counts) and
+                  nets (with pad counts) — the discovery surface, so an agent can
+                  find what to route/locate without grepping the file.
+  pcbr dump     --board B --net NAME|CODE [--json]
+                  Dump a net's LAID copper geometry: every segment/arc/via on it,
+                  with mm endpoints, width and layer (the intended-vs-actual path
+                  agents hand-parsed). Distinct from `ratsnest --net`, which lists
+                  only the UNCONNECTED edges.
+  pcbr zones    --board B [--json]
+                  Enumerate the board's zones / filled pours (read-only): each
+                  zone's net, layer set, fill state and per-layer filled-polygon
+                  islands (for GND-island point-in-polygon checks). Distinct from
+                  `zone`, which ADDS a pour.
   pcbr zone     --board B --net NAME|CODE --layer F.Cu|B.Cu
                 (--full-board | --area x0,y0,x1,y1) [--out FILE] [--json]
                   Add a rectangular copper pour on the net+layer (board
@@ -240,17 +277,21 @@ usage:
                   --nets restricts it. A net absent from base is skipped. Reports
                   {applied,removed,skipped,nets,new_conflicts}. Snapshots before
                   an in-place write.
-  pcbr freeze   --board B (--nets N1,N2 | --region x0,y0,x1,y1) [--out FILE]
-                [--json]
+  pcbr freeze   --board B [--net N | --nets N1,N2 | --region x0,y0,x1,y1]
+                [--thaw] [--out FILE] [--json]
                   Mark tracks immovable (set their (locked yes) flag) so the PNS
                   router routes AROUND them instead of shoving them — the fan-out
-                  lane-keeper for the shared spine. --nets (net NAMES) locks every
-                  track on those nets; --region (mm) locks every track lying
-                  wholly inside the rect. The PNS world build honours the flag
-                  (locked tracks are marked MK_LOCKED; the shove core walks around
-                  a locked obstacle), so freezing genuinely prevents a shove.
-                  Reports {frozen, nets:[..] | region}. Snapshots before an
-                  in-place write.
+                  lane-keeper for the shared spine. --net/--nets (net NAMES, the
+                  singular form mirrors route/via/rip) locks every track on those
+                  nets; --region (mm) locks every track lying wholly inside the
+                  rect. The PNS world build honours the flag (locked tracks are
+                  marked MK_LOCKED; the shove core walks around a locked obstacle),
+                  so freezing genuinely prevents a shove. --thaw inverts the verb
+                  (UNLOCK the selected tracks; with no selector it releases the
+                  whole board) and reports {thawed}. With NO selector and no
+                  --thaw it is a read-only lock-STATE query (reports {locked,
+                  tracks}, exit 0). Reports {frozen, nets:[..] | region}.
+                  Snapshots before an in-place write.
   pcbr conflicts --board B [--json]
                   Count inter-net copper collisions via DRC (clearance /
                   shorting / solder-mask bridge between DIFFERENT nets) — the
@@ -363,13 +404,61 @@ impl Args {
     }
 }
 
+/// §7.1 — reorder argv so the subcommand leads, regardless of where the caller
+/// put it: `pcbr --board B status` becomes `pcbr status --board B`. The
+/// subcommand is the first bare token that is NOT the VALUE of a preceding
+/// `--flag` — so the `B` in `--board B` is skipped and `status` is found. Every
+/// other token keeps its order, so the per-command parser still sees an intact
+/// `--board B` pair. If argv already leads with a bare token, or there is no
+/// bare subcommand at all (e.g. only `--help`), it is returned unchanged.
+fn hoist_subcommand(argv: Vec<String>) -> Vec<String> {
+    let mut i = 0;
+    let mut sub = None;
+    while i < argv.len() {
+        if argv[i].starts_with("--") {
+            // A `--key value` pair: skip the value too (it is not the
+            // subcommand). A trailing `--key` with no value just advances by one.
+            i += 2;
+        } else if argv[i].starts_with('-') {
+            // A short flag like `-h`; not a subcommand value carrier.
+            i += 1;
+        } else {
+            sub = Some(i);
+            break;
+        }
+    }
+    match sub {
+        Some(0) | None => argv,
+        Some(pos) => {
+            let mut out = Vec::with_capacity(argv.len());
+            out.push(argv[pos].clone());
+            out.extend(argv[..pos].iter().cloned());
+            out.extend(argv[pos + 1..].iter().cloned());
+            out
+        }
+    }
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    // §7.1 — tolerate a flag BEFORE the subcommand (`pcbr --board B status`):
+    // the agents naturally wrote the global `--board` first. The subcommand is
+    // the first NON-`--flag` token; everything else stays in argv order so the
+    // per-command parser still sees its flags. (A leading `-h/--help/help` is a
+    // command in its own right and is handled below.)
+    let argv = hoist_subcommand(argv);
     let Some(cmd) = argv.first() else {
         eprintln!("{USAGE}");
         std::process::exit(2);
     };
     let rest = &argv[1..];
+    // §7.2 — `<subcommand> --help` prints help and exits 0 (was: the per-command
+    // parser rejected `--help` as an unknown flag, exit 2). Intercept it before
+    // dispatch so EVERY subcommand answers `--help` uniformly.
+    if rest.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{USAGE}");
+        return;
+    }
     match cmd.as_str() {
         "init" => cmd_init(rest),
         "relayer" => cmd_relayer(rest),
@@ -398,6 +487,10 @@ fn main() {
         "freeze" => cmd_freeze(rest),
         "conflicts" => cmd_conflicts(rest),
         "netclass" => cmd_netclass(rest),
+        "list" => cmd_list(rest),
+        "dump" => cmd_dump(rest),
+        "zones" => cmd_zones(rest),
+        "remove-via" | "unvia" => cmd_remove_via(rest),
         "-h" | "--help" | "help" => println!("{USAGE}"),
         other => {
             eprintln!("pcbr: unknown command '{other}'\n\n{USAGE}");
@@ -463,10 +556,14 @@ fn cmd_render(rest: &[String]) {
     let args = Args::parse(
         rest,
         &["board", "out", "layers", "net", "connection", "area"],
-        &["ratsnest", "grid", "refs", "json"],
+        &["ratsnest", "grid", "refs", "json", "no-sidecar"],
     );
     let board = load(args.req("board"));
     let out = args.req("out");
+    // §10.2 — a PNG render normally drops an intermediate `.svg` sidecar (the
+    // rasteriser reads it); `--no-sidecar` removes that clutter once the PNG is
+    // written. (Harmless on a `.svg` render, which writes no sidecar.)
+    let no_sidecar = args.has("no-sidecar");
 
     let mut opts = RenderOpts {
         ratsnest: args.has("ratsnest"),
@@ -488,7 +585,7 @@ fn cmd_render(rest: &[String]) {
     }
 
     let svg = render_svg(&board, &opts);
-    write_render(&svg, out);
+    write_render_opts(&svg, out, no_sidecar);
 }
 
 /// `--connection R1.1-C2.2` → `((f,p),(f,p))` via `load::find_pad`.
@@ -510,8 +607,16 @@ fn resolve_connection(
 /// Write the rendered SVG: directly for `.svg`, or via `cairosvg` for `.png`
 /// (writing a sibling `.svg` first — the SVG carries width/height so the
 /// rasteriser sizes the image). `pub(crate)` so the routing commands can reuse
-/// the same SVG→PNG path for the `--suggest` overlay.
+/// the same SVG→PNG path for the `--suggest` overlay. Keeps the sidecar (the
+/// historic default).
 pub(crate) fn write_render(svg: &str, out: &str) {
+    write_render_opts(svg, out, false);
+}
+
+/// `write_render` with §10.2's sidecar opt-out: when `no_sidecar` and `out` is a
+/// PNG, the intermediate `.svg` is deleted after rasterisation so only the
+/// requested PNG remains.
+fn write_render_opts(svg: &str, out: &str, no_sidecar: bool) {
     if out.ends_with(".svg") {
         std::fs::write(out, svg).unwrap_or_else(|e| die(&format!("write {out}: {e}")));
         println!("wrote {out}");
@@ -522,7 +627,13 @@ pub(crate) fn write_render(svg: &str, out: &str) {
         std::fs::write(&svg_path, svg)
             .unwrap_or_else(|e| die(&format!("write {svg_path}: {e}")));
         rasterise(&svg_path, out);
-        println!("wrote {out} (via {svg_path})");
+        if no_sidecar {
+            // Remove the intermediate sidecar so only the PNG is left behind.
+            let _ = std::fs::remove_file(&svg_path);
+            println!("wrote {out}");
+        } else {
+            println!("wrote {out} (via {svg_path})");
+        }
         return;
     }
     die("--out must end in .svg or .png");
@@ -573,9 +684,17 @@ fn cmd_locate(rest: &[String]) {
     let board = load(args.req("board"));
     let as_json = args.has("json");
     if let Some(rp) = args.get("ref") {
-        let (refdes, pin) =
-            split_ref_pin(rp).unwrap_or_else(|| die(&format!("bad --ref ref.pin: {rp}")));
-        metrics::locate_ref(&board, refdes, pin, as_json);
+        // §7.6 — a bare footprint ref (`U4`, no `.pin`) enumerates the
+        // footprint's pads; `R.1` still locates the single pad. We treat a `.`
+        // as a pad separator ONLY when the trailing token names a real pad, so a
+        // refdes that happens to contain a dot still falls back to the whole
+        // footprint.
+        match split_ref_pin(rp) {
+            Some((refdes, pin)) if find_pad(&board, refdes, pin).is_some() => {
+                metrics::locate_ref(&board, refdes, pin, as_json);
+            }
+            _ => metrics::locate_footprint(&board, rp, as_json),
+        }
     } else if let Some(at) = args.get("at") {
         let (x, y) = at
             .split_once(',')
@@ -632,7 +751,7 @@ fn cmd_autoroute(rest: &[String]) {
     let args = Args::parse(
         rest,
         &["board", "max-len", "nets", "except", "layer", "width", "region", "out"],
-        &["json", "clean"],
+        &["json", "clean", "progress"],
     );
     let max_len = args
         .get("max-len")
@@ -641,6 +760,14 @@ fn cmd_autoroute(rest: &[String]) {
         .get("width")
         .map(|w| w.parse::<f64>().unwrap_or_else(|_| die("bad --width number")));
     let region = args.get("region").map(parse_area);
+    // §9.1 — `--progress` is an opt-in observability flag: a backgrounded run's
+    // stdout is otherwise empty until the end-of-run summary, so we announce the
+    // pass has STARTED on stderr (which the harness flushes live) before the
+    // batch runs. The per-connection result detail is in the final report's
+    // `results` array. stderr keeps stdout/`--json` clean for the summary.
+    if args.has("progress") {
+        eprintln!("autoroute: starting pass (progress) — summary follows at exit");
+    }
     autoroute::autoroute(autoroute::AutorouteCmd {
         board_path: args.req("board"),
         max_len,
@@ -677,7 +804,18 @@ fn cmd_route_net(rest: &[String]) {
 }
 
 fn cmd_via(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "at", "net"], &["json"]);
+    // §8.7/§12 — `via --at X,Y --remove` removes the single via at that point
+    // (the inverse of placement), so `--net` is optional in the remove path.
+    let args = Args::parse(rest, &["board", "at", "net"], &["json", "remove"]);
+    if args.has("remove") {
+        route::remove_via(
+            args.req("board"),
+            args.req("at"),
+            args.get("net"),
+            args.has("json"),
+        );
+        return;
+    }
     route::place_via(
         args.req("board"),
         args.req("at"),
@@ -735,13 +873,22 @@ fn cmd_rip(rest: &[String]) {
 }
 
 fn cmd_undo(rest: &[String]) {
-    let args = Args::parse(rest, &["board"], &["json"]);
-    route::undo(args.req("board"), args.has("json"));
+    // §8.6 — `undo --count N` walks back N snapshots in one call (multi-undo no
+    // longer needs a shell loop). Default 1 (the historic single-step undo).
+    let args = Args::parse(rest, &["board", "count"], &["json"]);
+    let count = args
+        .get("count")
+        .map(|c| c.parse::<usize>().unwrap_or_else(|_| die("--count wants a positive integer")))
+        .unwrap_or(1);
+    route::undo(args.req("board"), count, args.has("json"));
 }
 
 fn cmd_fill(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "out"], &["json"]);
-    fill::fill(args.req("board"), args.get("out"), args.has("json"));
+    // §9.2 — `--region x0,y0,x1,y1` scopes the re-pour to zones overlapping the
+    // tile, so a local edit doesn't force a whole-board 2-zone re-pour.
+    let args = Args::parse(rest, &["board", "out", "region"], &["json"]);
+    let region = args.get("region").map(parse_area);
+    fill::fill(args.req("board"), region, args.get("out"), args.has("json"));
 }
 
 fn cmd_zone(rest: &[String]) {
@@ -851,11 +998,15 @@ fn cmd_merge(rest: &[String]) {
 }
 
 fn cmd_freeze(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "nets", "region", "out"], &["json", "thaw"]);
+    // §3.4 — accept `--net` (singular) like route/via/rip, in addition to the
+    // existing `--nets` (plural). Either flag feeds the same comma-separated
+    // net-name selector.
+    let args = Args::parse(rest, &["board", "nets", "net", "region", "out"], &["json", "thaw"]);
     let region = args.get("region").map(parse_area);
+    let nets = args.get("nets").or_else(|| args.get("net"));
     freeze::freeze(
         args.req("board"),
-        args.get("nets"),
+        nets,
         region,
         args.has("thaw"),
         args.get("out"),
@@ -886,6 +1037,35 @@ fn cmd_netclass(rest: &[String]) {
         mm("via-size"),
         mm("via-drill"),
         args.get("nets"),
+        args.has("json"),
+    );
+}
+
+/// §7.8 — `list` enumerates the board's refs and nets (discovery).
+fn cmd_list(rest: &[String]) {
+    let args = Args::parse(rest, &["board"], &["json"]);
+    query::list(args.req("board"), args.has("json"));
+}
+
+/// §12 — `dump --net N` enumerates a net's laid segment/arc/via geometry.
+fn cmd_dump(rest: &[String]) {
+    let args = Args::parse(rest, &["board", "net"], &["json"]);
+    query::dump(args.req("board"), args.req("net"), args.has("json"));
+}
+
+/// §12 — `zones` enumerates the board's zones / filled pours.
+fn cmd_zones(rest: &[String]) {
+    let args = Args::parse(rest, &["board", "net"], &["json"]);
+    query::zones(args.req("board"), args.has("json"));
+}
+
+/// §8.7/§12 — `remove-via`/`unvia` remove the single via nearest a coordinate.
+fn cmd_remove_via(rest: &[String]) {
+    let args = Args::parse(rest, &["board", "at", "net"], &["json"]);
+    route::remove_via(
+        args.req("board"),
+        args.req("at"),
+        args.get("net"),
         args.has("json"),
     );
 }

@@ -91,6 +91,15 @@ pub fn freeze(
     as_json: bool,
 ) {
     let mut board = load(board_path);
+
+    // §3.3 — `freeze` with NO selector and NO `--thaw` is a read-only QUERY of
+    // the current lock state, not an error: report how many tracks are locked so
+    // the agent can ask "what's frozen?" without mutating anything.
+    if nets.is_none() && region.is_none() && !thaw {
+        report_lock_state(&board, as_json);
+        return;
+    }
+
     // `--thaw` inverts the verb: clear `locked` instead of setting it, so the
     // agent can release a pinned base (e.g. `autoroute`'s lock-as-you-go copper)
     // and reflow it. `lock` is the value written onto every selected track.
@@ -123,17 +132,16 @@ pub fn freeze(
             (n, Vec::new())
         }
         (Some(_), Some(_)) => die("freeze: give exactly one of --nets or --region"),
+        // The no-selector, no-thaw case is handled above as a lock-state query;
+        // here `(None, None)` can only mean `--thaw` with no selector → release
+        // EVERY track (the common "unpin the whole board").
         (None, None) => {
-            if thaw {
-                let mut n = 0;
-                for t in board.tracks.iter_mut() {
-                    set_track_locked(t, false);
-                    n += 1;
-                }
-                (n, vec!["<all>".to_string()])
-            } else {
-                die("freeze needs --nets n1,n2,... or --region x0,y0,x1,y1 (or --thaw to release all)")
+            let mut n = 0;
+            for t in board.tracks.iter_mut() {
+                set_track_locked(t, false);
+                n += 1;
             }
+            (n, vec!["<all>".to_string()])
         }
     };
 
@@ -143,8 +151,15 @@ pub fn freeze(
     }
     write_board(&board, dest);
 
+    // §3.1 — the verb must match the EFFECT: `--thaw` reports thaw/unlock, not
+    // "locked" (the contradicting freeze verb confused the agents), and the JSON
+    // keys on `thawed`, not `frozen`.
     if as_json {
-        let mut doc = json!({ "frozen": frozen });
+        let mut doc = if thaw {
+            json!({ "thawed": frozen })
+        } else {
+            json!({ "frozen": frozen })
+        };
         if let Some(Rect { x0, y0, x1, y1 }) = region {
             doc["region"] = json!([x0, y0, x1, y1]);
         } else {
@@ -158,7 +173,32 @@ pub fn freeze(
             format!("nets {}", net_labels.join(","))
         };
         let word = if frozen == 1 { "track" } else { "tracks" };
-        println!("freeze: locked {frozen} {word} ({scope})");
+        let verb = if thaw { "thawed" } else { "locked" };
+        println!("freeze: {verb} {frozen} {word} ({scope})");
+    }
+}
+
+/// §3.3 — report the board's current lock state (read-only): how many tracks
+/// carry `(locked yes)`, broken down by item kind. Exit 0 (it's a query).
+fn report_lock_state(board: &Board, as_json: bool) {
+    let mut locked = 0usize;
+    let mut total = 0usize;
+    for t in board.tracks.iter() {
+        total += 1;
+        let is_locked = match t {
+            TrackItem::Track(x) => x.item.is_locked,
+            TrackItem::Arc(x) => x.track.item.is_locked,
+            TrackItem::Via(x) => x.track.item.is_locked,
+        };
+        if is_locked {
+            locked += 1;
+        }
+    }
+    if as_json {
+        let doc = json!({ "locked": locked, "tracks": total });
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+    } else {
+        println!("freeze: {locked} of {total} track item(s) locked");
     }
 }
 

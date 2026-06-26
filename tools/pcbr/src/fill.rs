@@ -20,7 +20,8 @@ use kicad_zone_filler::ZoneFiller;
 
 use serde_json::{json, Value};
 
-use crate::load::{die, load};
+use crate::geom::Rect;
+use crate::load::{die, iu_mm, load};
 use crate::route::write_board;
 
 /// Refill every copper zone on the board in place (`prepare_drc` rule engine +
@@ -32,27 +33,56 @@ use crate::route::write_board;
 /// `project` is the parsed sibling `.kicad_pro`: the pour knockouts must use the
 /// SAME per-net-class clearances `drc`/`status` enforce, else a tighter class
 /// clearance leaves a freshly-filled pour showing DRC violations. [review C6]
-pub fn refill_zones(board: &mut Board, project: Option<&Value>) -> usize {
+/// Optionally scoped to a region (§9.2): with `region` set, only zones whose
+/// outline bounding box OVERLAPS the rect (mm) are re-poured, so a local edit
+/// doesn't force a whole-board re-pour; `region == None` refills every zone (the
+/// historic behaviour).
+pub fn refill_zones(
+    board: &mut Board,
+    project: Option<&Value>,
+    region: Option<Rect>,
+) -> usize {
     let zone_count = board.zones.len();
     if zone_count == 0 {
         return 0;
     }
+    // Select the zones to fill: all of them, or only those overlapping the tile.
+    let zone_idx: Vec<usize> = match region {
+        None => (0..zone_count).collect(),
+        Some(r) => (0..zone_count)
+            .filter(|&i| zone_overlaps(&board.zones[i], r))
+            .collect(),
+    };
+    if zone_idx.is_empty() {
+        return 0;
+    }
     let prepared = prepare_drc(board, project, None, true)
         .unwrap_or_else(|e| die(&format!("prepare_drc (fill): {e:?}")));
-    let zone_idx: Vec<usize> = (0..zone_count).collect();
     let snapshot = prepared.snapshot.clone();
     let mut filler = ZoneFiller::new(board, &prepared.engine, snapshot, FillOptions::default());
     filler.fill(&zone_idx, false);
-    zone_count
+    zone_idx.len()
 }
 
-/// `fill --board B [--out FILE]` — refill all copper zones and persist.
-pub fn fill(board_path: &str, out: Option<&str>, as_json: bool) {
+/// Does a zone's outline bbox overlap the (corner-normalized) region rect (mm)?
+fn zone_overlaps(zone: &kicad_pcb::zone::Zone, region: Rect) -> bool {
+    let bb = zone.poly.bbox(0);
+    let (zx0, zy0) = (iu_mm(bb.get_left()), iu_mm(bb.get_top()));
+    let (zx1, zy1) = (iu_mm(bb.get_right()), iu_mm(bb.get_bottom()));
+    let Rect { x0, y0, x1, y1 } = region;
+    let (rx0, rx1) = (x0.min(x1), x0.max(x1));
+    let (ry0, ry1) = (y0.min(y1), y0.max(y1));
+    zx0 <= rx1 && zx1 >= rx0 && zy0 <= ry1 && zy1 >= ry0
+}
+
+/// `fill --board B [--region x0,y0,x1,y1] [--out FILE]` — refill copper zones
+/// and persist. `--region` re-pours only the overlapping zones (§9.2).
+pub fn fill(board_path: &str, region: Option<Rect>, out: Option<&str>, as_json: bool) {
     let mut board = load(board_path);
     // Thread the sibling project so pour knockouts honour per-net-class clearance,
     // matching drc/status (see refill_zones). [review C6]
     let project = crate::netclass::load_sibling_project(board_path);
-    let filled = refill_zones(&mut board, project.as_ref());
+    let filled = refill_zones(&mut board, project.as_ref(), region);
 
     // `fill` does NOT snapshot: a re-pour is deterministic (re-derivable from the
     // tracks + zones), so there is nothing to "undo" about it — and snapshotting it
