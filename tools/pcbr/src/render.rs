@@ -150,6 +150,12 @@ pub fn render_svg(board: &Board, opts: &RenderOpts) -> String {
     let hl_net = opts.net;
     let hl_conn = opts.connection;
 
+    // §10.1 — draw the filled zone copper (the pour) UNDER the tracks/pads, so a
+    // GND pour is visible (render used to draw only traces+pads, making the pour
+    // — and any GND island — invisible; agents fell back to raw filled_polygon
+    // point-in-polygon tests). Drawn first = lowest layer, faint so copper reads.
+    draw_zones(&mut s, board, &want_layer, hl_net);
+
     draw_tracks(&mut s, board, &want_layer, hl_net);
     draw_pads(&mut s, board, opts, &want_layer, hl_net, hl_conn);
 
@@ -174,6 +180,45 @@ pub fn render_svg(board: &Board, opts: &RenderOpts) -> String {
 
     s.push_str("</svg>");
     s
+}
+
+/// Draw each copper zone's FILLED pour as one SVG `<polygon>` per filled island
+/// (the post-fill `filled_polys_list`), per drawn copper layer. The pour is the
+/// island OUTLINE (`polygon[0]`); inner holes (thermal antipads / cutouts) are
+/// left visually filled — fine for a routing-judgment view where the point is
+/// "is there copper here?". Filled faintly in the layer colour so the pour is
+/// visible (§10.1) without hiding the tracks/pads drawn on top. A pour on the
+/// focused net is tinted hotter so a `--net GND` render highlights the GND pour.
+fn draw_zones(s: &mut String, board: &Board, want_layer: &impl Fn(PcbLayerId) -> bool, hl_net: Option<i32>) {
+    for zone in &board.zones {
+        let hot = hl_net == Some(zone.connected.net_code);
+        for (&layer, filled) in &zone.filled_polys_list {
+            if !want_layer(layer) {
+                continue;
+            }
+            let col = if hot { "#e67e22" } else { layer_color(layer) };
+            let opacity = if hot { 0.45 } else { 0.28 };
+            for i in 0..filled.outline_count() {
+                let poly = filled.polygon(i);
+                if poly.is_empty() {
+                    continue;
+                }
+                let pts: String = poly[0]
+                    .cpoints()
+                    .iter()
+                    .map(|p| format!("{:.3},{:.3}", iu_mm(p.x), iu_mm(p.y)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if pts.is_empty() {
+                    continue;
+                }
+                let _ = write!(
+                    s,
+                    r##"<polygon points="{pts}" fill="{col}" fill-opacity="{opacity}" stroke="{col}" stroke-width="0.05" stroke-opacity="0.5"/>"##
+                );
+            }
+        }
+    }
 }
 
 /// Draw the copper tracks + vias: each drawn-layer track segment as a coloured

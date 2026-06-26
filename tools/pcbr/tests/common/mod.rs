@@ -147,17 +147,27 @@ pub fn routed(board: &Board) -> (i64, i64) {
     )
 }
 
-/// Unconnected count for one net from `status --json` `by_net`.
+/// Unconnected count for one net from `status --json` `by_net`. Reads the
+/// name-keyed object schema (§6.4: `by_net` is an object keyed by net NAME);
+/// falls back to the legacy array-of-rows form so the helper works against
+/// either schema.
 pub fn net_unconnected(board: &Board, net: &str) -> i64 {
     let v = pcbr_board(board, "status", &["--json"]).json();
-    v["by_net"]
-        .as_array()
-        .expect("status.by_net is an array")
-        .iter()
-        .find(|n| n["name"] == net)
-        .unwrap_or_else(|| panic!("net {net} not in by_net"))["unconnected"]
-        .as_i64()
-        .expect("unconnected")
+    let by_net = &v["by_net"];
+    let row = if let Some(obj) = by_net.as_object() {
+        obj.get(net)
+            .unwrap_or_else(|| panic!("net {net} not in by_net"))
+            .clone()
+    } else {
+        by_net
+            .as_array()
+            .expect("status.by_net is an array or object")
+            .iter()
+            .find(|n| n["name"] == net)
+            .unwrap_or_else(|| panic!("net {net} not in by_net"))
+            .clone()
+    };
+    row["unconnected"].as_i64().expect("unconnected")
 }
 
 /// `conflicts` count via `--json` (`count` field), after a fill is the caller's job.

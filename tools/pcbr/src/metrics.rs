@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use kicad_pcb::board::{Board, TrackItem};
 
 use crate::autoroute::edge_in_region;
-use crate::connect::{ratsnest, RatEdge};
+use crate::connect::{ratsnest, ratsnest_completion, RatEdge};
 use crate::geom::Rect;
 use crate::load::{die, find_pad, iu_mm, pad_pos};
 
@@ -42,8 +42,10 @@ pub fn status(
     as_json: bool,
 ) {
     // The still-needed connections, region-scoped to those fully inside the
-    // tile (both endpoints in-rect) when a region is given.
-    let rats: Vec<RatEdge> = ratsnest(board)
+    // tile (both endpoints in-rect) when a region is given. The pour-aware
+    // ratsnest counts a pour-tied pad as connected, so the completion headline
+    // does not call a pour-connected GND pad open (§6.1/§6.2).
+    let rats: Vec<RatEdge> = ratsnest_completion(board)
         .into_iter()
         .filter(|e| region.map(|r| edge_in_region(e, r)).unwrap_or(true))
         .collect();
@@ -71,17 +73,29 @@ pub fn status(
     let vias = via_count(board);
     let drc_errors = drc_error_count(board, fab, project);
 
-    let by_net: Vec<Value> = counts
-        .iter()
-        .map(|&(net, pads)| {
+    // §6.4 — `by_net` is a JSON OBJECT keyed by net NAME (so `by_net["GND"]`
+    // resolves without a list scan + code→name mapping), and each entry carries
+    // per-net `total` (connections needed = pads−1) and `routed` (total minus
+    // the net's still-open ratsnest edges) — the fields that were None before.
+    // `net`/`pads`/`unconnected` stay for back-compat with existing consumers.
+    let mut by_net = serde_json::Map::new();
+    for &(net, pads) in &counts {
+        let net_unconn = rats_per_net.get(&net).copied().unwrap_or(0);
+        let net_total = pads.saturating_sub(1);
+        let net_routed = net_total.saturating_sub(net_unconn);
+        by_net.insert(
+            index.code_name(net),
             json!({
                 "net": net,
                 "name": index.code_name(net),
                 "pads": pads,
-                "unconnected": rats_per_net.get(&net).copied().unwrap_or(0),
-            })
-        })
-        .collect();
+                "unconnected": net_unconn,
+                "total": net_total,
+                "routed": net_routed,
+            }),
+        );
+    }
+    let by_net = Value::Object(by_net);
 
     if as_json {
         let mut doc = json!({
@@ -436,37 +450,83 @@ fn violation_in_region(v: &kicad_drc::ResolvedViolation, region: Rect) -> bool {
 /// tile are reported — the cluster agent's local DRC self-check. With `fab`
 /// (`--fab jlcpcb`) the board's mins are overridden by the fabrication profile
 /// (on a clone) before DRC, so the report reflects the fab gate.
+/// The affected items of a violation as `[{what,x,y}]` (rounded to µm), the same
+/// located-anchor shape `conflicts --json` exposes — so a `drc --json` item is
+/// localizable (§5.3) and the text line can carry an `@ (x,y)` (§5.2). Empty
+/// when the violation carries no positioned items.
+fn drc_affected_json(v: &kicad_drc::ResolvedViolation) -> Vec<Value> {
+    v.affected
+        .iter()
+        .map(|a| {
+            json!({
+                "what": a.description,
+                "x": (a.pos.0 * 1000.0).round() / 1000.0,
+                "y": (a.pos.1 * 1000.0).round() / 1000.0,
+            })
+        })
+        .collect()
+}
+
+/// The `--limit` cap applied to the detail rows of `drc`/`conflicts` (§5.7):
+/// `None` keeps the historic ~50-row cap, `Some(n)` shows at most `n`.
+fn detail_cap(limit: Option<usize>) -> usize {
+    limit.unwrap_or(50)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn drc(
     board: &Board,
     region: Option<Rect>,
     fab: Option<&str>,
     project: Option<&Value>,
+    limit: Option<usize>,
     as_json: bool,
 ) {
+    use kicad_drc::drc_rule::Severity;
     let all = run_drc_with_project(board, fab, project);
     let violations: Vec<&kicad_drc::ResolvedViolation> = all
         .iter()
         .filter(|v| region.map(|r| violation_in_region(v, r)).unwrap_or(true))
         .collect();
     let count = violations.len();
-    let shown = violations.iter().take(50);
+    // §5.5 — split the headline into errors vs warnings so a board with only
+    // Warnings does not read as "N violation(s)" (which hid the 0-errors fact).
+    let errors = violations.iter().filter(|v| v.severity == Severity::Error).count();
+    let warnings = violations.iter().filter(|v| v.severity == Severity::Warning).count();
+    // §6.5 — a green DRC must not hide an INCOMPLETE board: carry the still-open
+    // ratsnest (connection) count so "drc 0" can't pass for "board done". This is
+    // the same minimum-spanning ratsnest `status` reports (zone-pour aware).
+    let unrouted = ratsnest_completion(board).len();
+    let cap = detail_cap(limit);
+    let shown = violations.iter().take(cap);
 
     if as_json {
         let arr: Vec<Value> = shown
             .map(|v| {
                 // `comment` is the spec'd field (the user's exclusion note,
                 // empty for fresh violations); `type`/`message` carry the
-                // actually-informative DRC text from the item.
+                // actually-informative DRC text from the item; `at` localizes
+                // it (the positions `conflicts --json` also surfaces).
                 json!({
                     "severity": format!("{:?}", v.severity),
                     "comment": v.comment,
                     "type": v.item.settings_key(),
                     "message": v.item.error_message(),
+                    "at": drc_affected_json(v),
                 })
             })
             .collect();
-        let mut doc = json!({ "count": count, "violations": arr });
+        let mut doc = json!({
+            "count": count,
+            "errors": errors,
+            "warnings": warnings,
+            // §6.5 completeness signal: a clean (count:0) DRC still reports how
+            // many connections remain unrouted, so the gate reflects done-ness.
+            "unrouted": unrouted,
+            "unconnected": unrouted,
+            "complete": unrouted == 0,
+            "violations": arr,
+        });
         if let Some(Rect { x0, y0, x1, y1 }) = region {
             doc["region"] = json!([x0, y0, x1, y1]);
         }
@@ -477,14 +537,29 @@ pub fn drc(
     } else {
         let scope = if region.is_some() { " (region)" } else { "" };
         let gate = fab.map(|f| format!(" [fab: {f}]")).unwrap_or_default();
-        println!("drc{scope}{gate}: {count} violation(s)");
+        // §11.1 — name the rules source so the answer isn't silently dependent
+        // on the sibling project: WARN when no `.kicad_pro` is present (so
+        // board-default rules apply), else note the project is in effect.
+        let rules = if project.is_some() {
+            " (rules: sibling .kicad_pro net classes)".to_string()
+        } else {
+            " (no .kicad_pro project — board-default netclass rules in effect)".to_string()
+        };
+        println!("drc{scope}{gate}: {errors} error(s), {warnings} warning(s){rules}");
         for v in shown {
             let msg = if v.comment.is_empty() {
                 v.item.error_message()
             } else {
                 v.comment.clone()
             };
-            println!("  [{:?}] {} — {}", v.severity, v.item.settings_key(), msg);
+            // §5.2 — carry an `@ (x,y)` on each located line (the marker anchor),
+            // so a violation like `tracks_crossing` is actionable from the text.
+            let loc = v
+                .affected
+                .first()
+                .map(|a| format!(" @ ({:.3}, {:.3})", a.pos.0, a.pos.1))
+                .unwrap_or_default();
+            println!("  [{:?}] {} — {}{loc}", v.severity, v.item.settings_key(), msg);
         }
     }
 }

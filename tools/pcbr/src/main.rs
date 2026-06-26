@@ -61,7 +61,7 @@ mod zone;
 
 use std::process::Command;
 
-use load::{die, find_pad, load, split_ref_pin};
+use load::{die, find_pad, iu_mm, load, split_ref_pin};
 use render::{render_svg, RenderOpts};
 
 const USAGE: &str = "\
@@ -722,15 +722,18 @@ fn cmd_locate(rest: &[String]) {
 }
 
 fn cmd_drc(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "region", "fab"], &["json"]);
+    let args = Args::parse(rest, &["board", "region", "fab", "limit"], &["json"]);
     let board_path = args.req("board");
     let board = load(board_path);
     let region = args.get("region").map(parse_area);
+    let limit = args.get("limit").map(|l| {
+        l.parse::<usize>().unwrap_or_else(|_| die("bad --limit number"))
+    });
     // Per-net-class clearances bind from the sibling `.kicad_pro` (project-
     // scoped). With no sibling project this is the board-default DRC (today's
-    // behavior).
+    // behavior); the output names which rules are in effect (§11.1).
     let project = netclass::load_sibling_project(board_path);
-    metrics::drc(&board, region, args.get("fab"), project.as_ref(), args.has("json"));
+    metrics::drc(&board, region, args.get("fab"), project.as_ref(), limit, args.has("json"));
 }
 
 fn cmd_route(rest: &[String]) {
@@ -834,12 +837,64 @@ fn cmd_via(rest: &[String]) {
         );
         return;
     }
+    // §5.6 — reject an EXACT-duplicate drill: a free-standing second via at an
+    // existing via's identical coordinate is an unmanufacturable co-located hole
+    // the agents had to delete by hand. Refuse it loudly (exit 2) before
+    // placement so the board never ends with two stray vias at the same point.
+    //
+    // EXCEPTION: a via landing ON a pad is a deliberate pad stitch (taking the
+    // pad's net to the other layer), so duplicates there are NOT a stray-via
+    // accident — we leave them to DRC's `holes_co_located` to flag. Only a
+    // duplicate at a point with no pad is the §5.6 stray-duplicate to reject.
+    let board_path = args.req("board");
+    let at = args.req("at");
+    if let Some((x, y)) = parse_xy(at) {
+        let board = load(board_path);
+        if via_at(&board, x, y) && !pad_at(&board, x, y) {
+            die(&format!(
+                "via: a via already exists at ({x:.3}, {y:.3}); refusing to place an \
+                 exact-duplicate drill (use `via --at {x:.3},{y:.3} --remove` to clear it first)"
+            ));
+        }
+    }
     route::place_via(
-        args.req("board"),
-        args.req("at"),
+        board_path,
+        at,
         args.req("net"),
         args.has("json"),
     );
+}
+
+/// Parse an `"x,y"` mm pair (the `--at` form), or `None` if malformed.
+fn parse_xy(at: &str) -> Option<(f64, f64)> {
+    let (a, b) = at.split_once(',')?;
+    Some((a.trim().parse::<f64>().ok()?, b.trim().parse::<f64>().ok()?))
+}
+
+/// Is there already a via at (near) the exact mm coordinate `(x, y)`? A tiny
+/// tolerance (1 µm) absorbs the mm→IU round-trip so two `--at` placements at the
+/// same printed coordinate collide even after rounding. Used for §5.6 dedup.
+fn via_at(board: &kicad_pcb::board::Board, x: f64, y: f64) -> bool {
+    use kicad_pcb::board::TrackItem;
+    board.tracks.iter().any(|t| {
+        let TrackItem::Via(v) = t else { return false };
+        let c = v.track.start;
+        (iu_mm(c.x) - x).abs() < 1e-3 && (iu_mm(c.y) - y).abs() < 1e-3
+    })
+}
+
+/// Is a pad center at (near) the exact mm coordinate `(x, y)`? A via there is a
+/// deliberate pad stitch, not a stray duplicate (§5.6 exception).
+fn pad_at(board: &kicad_pcb::board::Board, x: f64, y: f64) -> bool {
+    for (f, fp) in board.footprints.iter().enumerate() {
+        for (p, _) in fp.pads.iter().enumerate() {
+            let pos = load::pad_pos(board, f, p);
+            if (iu_mm(pos.x) - x).abs() < 1e-3 && (iu_mm(pos.y) - y).abs() < 1e-3 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn cmd_rip(rest: &[String]) {
@@ -1022,8 +1077,11 @@ fn cmd_freeze(rest: &[String]) {
 }
 
 fn cmd_conflicts(rest: &[String]) {
-    let args = Args::parse(rest, &["board"], &["json"]);
-    conflicts::conflicts(args.req("board"), args.has("json"));
+    let args = Args::parse(rest, &["board", "limit"], &["json"]);
+    let limit = args.get("limit").map(|l| {
+        l.parse::<usize>().unwrap_or_else(|_| die("bad --limit number"))
+    });
+    conflicts::conflicts(args.req("board"), limit, args.has("json"));
 }
 
 fn cmd_netclass(rest: &[String]) {

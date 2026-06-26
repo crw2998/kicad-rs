@@ -265,6 +265,25 @@ fn ignored_checks(prepared: &PreparedDrc) -> Vec<DrcCode> {
     out
 }
 
+/// The point on segment `a→b` closest to `p` (clamped to the endpoints), in
+/// internal units. Used to anchor a track-like affected item at the violation
+/// locus rather than at the track's far-off start endpoint (§4.3/§5.4).
+fn closest_point_on_seg(
+    a: kicad_math::vector2d::Vector2I,
+    b: kicad_math::vector2d::Vector2I,
+    p: kicad_math::vector2d::Vector2I,
+) -> kicad_math::vector2d::Vector2I {
+    let (ax, ay) = (a.x as f64, a.y as f64);
+    let (bx, by) = (b.x as f64, b.y as f64);
+    let (dx, dy) = (bx - ax, by - ay);
+    let len2 = dx * dx + dy * dy;
+    if len2 <= f64::EPSILON {
+        return a;
+    }
+    let t = (((p.x as f64 - ax) * dx + (p.y as f64 - ay) * dy) / len2).clamp(0.0, 1.0);
+    kicad_math::vector2d::Vector2I::new((ax + t * dx).round() as i32, (ay + t * dy).round() as i32)
+}
+
 fn to_resolved(
     snap: &BoardSnapshot,
     r: &ViolationRecord,
@@ -274,6 +293,14 @@ fn to_resolved(
     // C++ `GetJsonViolation`: emit the main + aux affected items (max 2), each
     // at its own `GetPosition()` with its `GetItemDescription`. Fall back to
     // the marker position when the item is not in the snapshot.
+    //
+    // ANCHOR FIDELITY (pcbr §4.3/§5.4): a `PCB_TRACK`'s `GetPosition()` is its
+    // START endpoint, which for a long track can sit many mm from where the
+    // violation actually occurs — the agents saw a short reported ~19 mm from
+    // the real contact because the far net's track was pinned at its start.
+    // The violation's MARKER (`r.position`) sits at the true locus, so for a
+    // track-like affected item we snap its anchor to the point ON the segment
+    // nearest the marker: still the item's own geometry, but at the contact.
     let affected: Vec<AffectedItem> = r
         .item
         .ids
@@ -283,7 +310,11 @@ fn to_resolved(
             let (pos_iu, desc) = match snap.item_by_uuid.get(uuid) {
                 Some(&id) => {
                     let item = snap.item(id);
-                    (item.position, board_item_description(snap, id))
+                    let pos = match item.track_seg {
+                        Some((a, b)) => closest_point_on_seg(a, b, r.position),
+                        None => item.position,
+                    };
+                    (pos, board_item_description(snap, id))
                 }
                 None => (r.position, String::new()),
             };
