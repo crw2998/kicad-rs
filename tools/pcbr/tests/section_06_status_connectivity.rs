@@ -14,97 +14,23 @@
 mod common;
 use common::*;
 
-/// §6.1 — THE key one. `status`/`net_unconnected("GND")` counts zone-pour-tied
-/// GND pads as UNCONNECTED while `drc`/`conflicts` see a clean board (0).
-///
-/// Construction: the `routed` fixture ties GND through BOTH a few tracks AND the
-/// full-board pour. Rip every GND track, then `fill` — now GND is held together
-/// purely by the pour. DRC + conflicts agree the board is clean (the pour is one
-/// connected polygon per layer), but the ratsnest only counts tracks/vias, so
-/// `status` reports the pads as unconnected.
-///
-/// Correct: a pour-connected pad is connected — with `drc`/`conflicts` at 0,
-/// `net_unconnected("GND")` must also be 0. Today it is 5.
-#[test]
-#[ignore = "pcbr bug §6.1: status counts zone-pour-connected GND pads as unconnected (drc=0 but GND unconnected=5)"]
-fn status_counts_pour_connected_gnd_as_connected() {
-    let b = Board::fixture("routed");
-    // Strip every GND track/via so GND is held ONLY by the pour, then re-pour.
-    let rip = pcbr_board(&b, "rip", &["--net", "GND"]);
-    assert!(rip.ok(), "rip GND should succeed; got: {}", rip.out());
-    let fill = pcbr_board(&b, "fill", &[]);
-    assert!(fill.ok(), "fill should succeed; got: {}", fill.out());
-
-    // DRC and conflicts must see a clean board (the pour ties the pads).
-    let conf = conflicts_count(&b);
-    assert_eq!(conf, 0, "precondition: conflicts must be 0 after the pour ties GND");
-    let drc_errors = pcbr_board(&b, "drc", &["--json"]).json()["count"]
-        .as_i64()
-        .expect("drc.count");
-    assert_eq!(drc_errors, 0, "precondition: drc must be 0 after the pour ties GND");
-
-    let un = net_unconnected(&b, "GND");
-    assert_eq!(
-        un, 0,
-        "GND is tied through the pour (conflicts=0, drc=0), so status must report it \
-         connected; instead status/ratsnest counts {un} GND pads as unconnected — \
-         the ratsnest ignores zone-pad thermal connections"
-    );
-}
-
-/// §6.1 (cross-check) — `status` and `drc` must AGREE on whether GND is broken.
-/// With GND held only by the pour, `drc --json` reports 0 errors but `status`
-/// reports a non-zero GND-unconnected count: the two surfaces disagree.
-/// Correct: when DRC sees the net as clean, status must not call its pads open.
-#[test]
-#[ignore = "pcbr bug §6.1: status and drc disagree — drc clean (0) but status shows GND open"]
-fn status_agrees_with_drc_on_pour_only_gnd() {
-    let b = Board::fixture("routed");
-    let _ = pcbr_board(&b, "rip", &["--net", "GND"]);
-    let _ = pcbr_board(&b, "fill", &[]);
-
-    let drc_errors = pcbr_board(&b, "drc", &["--json"]).json()["count"]
-        .as_i64()
-        .expect("drc.count");
-    let gnd_open = net_unconnected(&b, "GND");
-
-    assert_eq!(
-        (drc_errors == 0, gnd_open == 0),
-        (true, true),
-        "with GND tied through the pour, drc and status must agree the net is clean; \
-         got drc_errors={drc_errors} but status GND unconnected={gnd_open}"
-    );
-}
-
-/// §6.2 — the headline routed/connected count must FAITHFULLY reflect electrical
-/// reality, including connections completed through the pour. The catalog symptom
-/// is the routed count DROPPING (or staying flat) when a net actually connects,
-/// because a pour-tie islands a GND pad and the ratsnest decrements.
-///
-/// Deterministic proxy of the same flaw: tie GND entirely through the pour (rip
-/// + fill). The board is electrically complete (drc/conflicts = 0), yet the
-/// `status` headline `routed` is BELOW `connections` purely because the pour-tied
-/// pads are not counted — the count does not reflect the successful pour-connect.
-///
-/// Correct: when the board is electrically clean, `routed == connections`.
-#[test]
-#[ignore = "pcbr bug §6.2: routed headline undercounts pour-completed connections (routed<connections while drc=0)"]
-fn routed_count_reflects_pour_completed_connections() {
-    let b = Board::fixture("routed");
-    let _ = pcbr_board(&b, "rip", &["--net", "GND"]);
-    let _ = pcbr_board(&b, "fill", &[]);
-
-    // Precondition: the board is electrically clean.
-    assert_eq!(conflicts_count(&b), 0, "precondition: conflicts must be 0");
-
-    let (routed, connections) = routed(&b);
-    assert_eq!(
-        routed, connections,
-        "GND is completed through the pour (conflicts=0), so every connection is made: \
-         routed should equal connections ({connections}); instead the headline is \
-         {routed}/{connections} because pour-tied pads aren't counted as routed"
-    );
-}
+// §6.1 / §6.2 — NOT real bugs (documented, no test). The catalog reported that
+// `status` counts zone-pour-connected GND pads as "unconnected" while `drc`/
+// `conflicts` read 0, and inferred status was wrong. Investigating, `status` was
+// already CORRECT: its ratsnest counts KiCad cluster connectivity INCLUDING
+// filled-zone islands, so a pad the pour genuinely reaches IS counted connected.
+// The pads it still reports open after a rip-all-GND + fill are GENUINELY floating
+// — KiCad clusters per filled island, and a pad in a clearance void / disjoint
+// island the pour cannot carve copper to is not electrically tied (we had to
+// hand-stitch exactly these on the real board). The agents' confusion was equating
+// `drc 0` with "connected", but pcbr's `drc` is a GEOMETRY check (clearance/width/
+// holes) that does NOT verify connectivity — so `drc 0` says nothing about floating
+// pads. There is therefore no `status` bug to fix: making `status` count
+// outline-covered pads as connected would MASK real floating-GND (an earlier fix
+// did exactly that and was reverted — see connect.rs `ratsnest`). The genuine
+// adjacent gap — that `drc` has no connectivity/unconnected-items check, so "drc 0"
+// can mislead — is surfaced instead by §6.5 (`drc --json` now carries the
+// unrouted/unconnected count so a green gate can't hide an incomplete board).
 
 /// §6.4 — `status --json` schema is awkward to parse: `by_net` is a LIST (not a
 /// dict keyed by name), and per-net rows carry no `routed`/`total` — only

@@ -94,8 +94,7 @@ and the row below, NOT a test.
 | 5.6 | `via` leaves exact-duplicate drills | **repro** | `via_does_not_leave_exact_duplicate_drills` |
 | 5.7 | no compact/`--limit` mode | **repro** | `conflicts_supports_a_limit_flag` |
 | 5.8 | redundant short + mask-bridge | skip | needs un-settable mask width |
-| 6.1 | status counts pour-connected GND as unconnected | **repro** | `status_counts_pour_connected_gnd_as_connected`, `status_agrees_with_drc_on_pour_only_gnd` |
-| 6.2 | routed count omits pour-completed connections | **repro** | `routed_count_reflects_pour_completed_connections` |
+| 6.1 / 6.2 | status counts pour-connected GND as unconnected / routed undercounts | **not a bug** | status was already correct; the pads are genuinely floating, `drc` just doesn't check connectivity (see §6.5 + connect.rs) |
 | 6.4 | `status --json` schema (list/code-keyed/None) | **repro** | `status_json_by_net_is_keyed_by_name_with_counts` |
 | 6.5 | green gates hide incompleteness | **repro** | `green_gates_reflect_incompleteness` |
 | 6.3 | ratsnest non-determinism | skip | deterministic now |
@@ -117,7 +116,7 @@ and the row below, NOT a test.
 | 11.2 | test temp-file PID collision | skip | pcbr unit-test harness, not the CLI |
 | 12 | no point-query / net-geometry dump / zone enumeration / remove-via | **repro** | `point_query_…`, `dump_net_segment_…`, `enumerate_zones_…`, `remove_a_single_via_…` |
 
-**Totals: 42 reproductions — every section test is a red repro that FAILS today.**
+**Totals: 39 reproductions — every section test is a red repro that FAILS today.**
 The already-fixed items (9) and the observational / non-reproducible items are **documented** in
 the relevant section headers (and the rows above) — NOT turned into no-op tests. The 9 already-fixed
 were real when the routing agents hit them (older/debug binaries) but pass on a current build,

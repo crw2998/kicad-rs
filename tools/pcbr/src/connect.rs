@@ -133,109 +133,15 @@ fn mst_edges(board: &Board, net: i32, name: &str, clusters: &[Vec<(usize, usize)
     edges
 }
 
-/// Is pad `(f, p)` tied into net `net`'s copper POUR — i.e. is the pad covered by
-/// a zone on that net, on a copper layer the pad is on?
-///
-/// This is the zone-pad tie KiCad's connectivity makes, but applied across ALL
-/// of a zone's coverage at once: KiCad clusters per filled island (two disjoint
-/// islands of one zone are separate clusters, so a pad in a side-island — or in
-/// a clearance void the fill couldn't carve copper into — reads as unconnected
-/// even though it sits in the same GND pour region). pcbr's completion metric
-/// instead treats a net's whole pour as ONE electrical node: a pad the pour is
-/// meant to cover is "connected to the pour", so a pour that ties a pad in is
-/// counted as a made connection (§6.1/§6.2).
-///
-/// We accept the pad when, on a layer the pad is on (KiCad's `IsOnLayer` guard —
-/// an F.Cu-only pad never ties to a B.Cu pour), EITHER:
-///   * its center sits in a FILLED island of the zone (a genuine copper tie), OR
-///   * the zone is FILLED on that layer and the pad center sits within the
-///     zone's OUTLINE — the pour region nominally covers the pad even where the
-///     fill could not carve copper all the way to a boxed-in pad (the clearance
-///     void around a pad pinched by neighbouring nets). The pad's own net must
-///     match the zone, so a signal pad sitting over the GND pour is never
-///     mis-counted — only the zone's own net is tied.
-fn pad_in_net_pour(board: &Board, f: usize, p: usize, net: i32) -> bool {
-    use kicad_math::shape_poly_set::ShapePolySet;
-    let pad = &board.footprints[f].pads[p];
-    let pt = pad_pos(board, f, p); // absolute IU
-    let pad_ls = &pad.padstack.layer_set;
-    for zone in &board.zones {
-        if zone.connected.net_code != net {
-            continue;
-        }
-        for (&layer, filled) in &zone.filled_polys_list {
-            // The pad must be present on this poured copper layer (IsOnLayer).
-            if !pad_ls.test(layer) {
-                continue;
-            }
-            // A genuine copper tie: the pad center is in a filled island.
-            for i in 0..filled.outline_count() {
-                let island = ShapePolySet::from_polygon(filled.polygon(i));
-                if island.point_inside(pt, 0, false) {
-                    return true;
-                }
-            }
-            // The pour covers the pad's location (zone outline) even though the
-            // fill left a clearance void around this boxed-in pad — the pour is
-            // meant to tie it, so the completion metric counts it tied.
-            if zone.layer_set.test(layer) && zone.poly.point_inside(pt, 0, false) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Collapse every cluster whose pads are tied into net `net`'s pour into ONE
-/// cluster — so all pour-connected pads count as a single connected node. A
-/// cluster qualifies if ANY of its pads sits in the net's pour (so a cluster
-/// already joined by tracks/vias to a poured pad rides along too). Clusters with
-/// no pour tie are left as-is. Returns the merged cluster list.
-fn merge_pour_clusters(
-    board: &Board,
-    net: i32,
-    clusters: Vec<Vec<(usize, usize)>>,
-) -> Vec<Vec<(usize, usize)>> {
-    let mut poured: Vec<(usize, usize)> = Vec::new();
-    let mut rest: Vec<Vec<(usize, usize)>> = Vec::new();
-    for cluster in clusters {
-        let tied = cluster
-            .iter()
-            .any(|&(f, p)| pad_in_net_pour(board, f, p, net));
-        if tied {
-            poured.extend(cluster);
-        } else {
-            rest.push(cluster);
-        }
-    }
-    if !poured.is_empty() {
-        rest.push(poured);
-    }
-    rest
-}
-
 /// The board's PHYSICAL ratsnest: one edge per still-needed connection, where
-/// "connected" means joined by copper the router laid (tracks/vias) or a zone
-/// island a pad physically sits in. This is the view the ROUTER and autoroute
-/// consume — it must reflect real copper so they know what work remains.
-///
-/// For the agent-facing COMPLETION metric (does the board read as done?), the
-/// pour-aware variant [`ratsnest_completion`] additionally treats a net's whole
-/// pour as one node (§6.1/§6.2); `status` uses that.
+/// "connected" means joined by copper the router laid (tracks/vias) or a FILLED
+/// zone island a pad physically sits in (KiCad cluster connectivity). Used by the
+/// router/autoroute AND by `status`/`drc` alike — so a pad the pour does NOT
+/// physically reach (a boxed-in / knocked-out island) is honestly reported open,
+/// never masked. (An earlier "pour-aware completion" variant that counted a pad
+/// connected merely for sitting inside a zone OUTLINE was removed: it hid
+/// genuinely-floating pads such as a stranded GND, which `status` must surface.)
 pub fn ratsnest(board: &Board) -> Vec<RatEdge> {
-    ratsnest_inner(board, false)
-}
-
-/// The pour-aware ratsnest used by the completion metric: like [`ratsnest`] but
-/// every pad tied into its net's POUR collapses to one node, so a net held
-/// together by its pour (even across disjoint islands / clearance voids) shows
-/// no ratsnest edges. `status`/`net_unconnected` report this so a pour-connected
-/// pad counts as connected (§6.1/§6.2).
-pub fn ratsnest_completion(board: &Board) -> Vec<RatEdge> {
-    ratsnest_inner(board, true)
-}
-
-fn ratsnest_inner(board: &Board, merge_pour: bool) -> Vec<RatEdge> {
     let mut data = ConnectivityData::build(board);
     // The shared real-net pad grouping (was the local `pads_by_net`). [review A4]
     let index = NetIndex::build(board);
@@ -247,12 +153,7 @@ fn ratsnest_inner(board: &Board, merge_pour: bool) -> Vec<RatEdge> {
         if pads.len() < 2 {
             continue;
         }
-        let mut clusters = cluster_pads(&mut data, pads);
-        if merge_pour {
-            // Collapse all pour-tied clusters into one: a net held together by
-            // its pour (even across disjoint islands) is electrically complete.
-            clusters = merge_pour_clusters(board, net, clusters);
-        }
+        let clusters = cluster_pads(&mut data, pads);
         if clusters.len() < 2 {
             continue;
         }

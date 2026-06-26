@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use kicad_pcb::board::{Board, TrackItem};
 
 use crate::autoroute::edge_in_region;
-use crate::connect::{ratsnest, ratsnest_completion, RatEdge};
+use crate::connect::{ratsnest, RatEdge};
 use crate::geom::Rect;
 use crate::load::{die, find_pad, iu_mm, pad_pos};
 
@@ -42,10 +42,12 @@ pub fn status(
     as_json: bool,
 ) {
     // The still-needed connections, region-scoped to those fully inside the
-    // tile (both endpoints in-rect) when a region is given. The pour-aware
-    // ratsnest counts a pour-tied pad as connected, so the completion headline
-    // does not call a pour-connected GND pad open (§6.1/§6.2).
-    let rats: Vec<RatEdge> = ratsnest_completion(board)
+    // tile (both endpoints in-rect) when a region is given. Uses the HONEST
+    // physical ratsnest (cluster connectivity incl. filled-zone islands): a pad
+    // tied into the net's filled cluster counts connected, but a pad the pour
+    // does NOT physically reach (boxed/knocked-out island) is correctly reported
+    // open — `status` must not mask a genuinely-floating pad (e.g. a stranded GND).
+    let rats: Vec<RatEdge> = ratsnest(board)
         .into_iter()
         .filter(|e| region.map(|r| edge_in_region(e, r)).unwrap_or(true))
         .collect();
@@ -494,9 +496,10 @@ pub fn drc(
     let errors = violations.iter().filter(|v| v.severity == Severity::Error).count();
     let warnings = violations.iter().filter(|v| v.severity == Severity::Warning).count();
     // §6.5 — a green DRC must not hide an INCOMPLETE board: carry the still-open
-    // ratsnest (connection) count so "drc 0" can't pass for "board done". This is
-    // the same minimum-spanning ratsnest `status` reports (zone-pour aware).
-    let unrouted = ratsnest_completion(board).len();
+    // ratsnest (connection) count so "drc 0" can't pass for "board done". Uses the
+    // same HONEST physical ratsnest `status` reports (so a floating GND pad is
+    // surfaced here too, not masked).
+    let unrouted = ratsnest(board).len();
     let cap = detail_cap(limit);
     let shown = violations.iter().take(cap);
 
