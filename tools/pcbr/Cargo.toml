@@ -18,3 +18,8 @@ kicad-drc = { workspace = true }
 kicad-zone-filler = { workspace = true }
 kicad-pns = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+# Friction-reproduction integration suite (tests/section_*.rs) copies a fixture
+# board into a fresh temp dir per test before mutating it.
+tempfile = "3"
