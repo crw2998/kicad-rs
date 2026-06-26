@@ -52,18 +52,19 @@ cargo test -p pcbr --test section_05_drc_conflicts -- --ignored   # one section
    pcbr command yourself and confirm today's behaviour is wrong. Then confirm the test
    FAILS for that reason: `cargo test -p pcbr --test section_NN -- --ignored`.
 2. **If an item is ALREADY FIXED** (correct behaviour already happens), do NOT write a
-   failing test — add a short doc-comment "§X.Y: already fixed in current source — excluded"
-   and report it. (E.g. the history cap and fill-no-snapshot landed this session.)
+   test — document it with a `//` comment ("§X.Y: already fixed in current source") and the
+   README table, and move on. No empty test, no green "guard".
 3. **Observational items** (timing/perf, harness backgrounding, shell-quoting footguns,
-   non-determinism): write the closest assertable proxy if one exists; otherwise SKIP it
-   with a doc-comment explaining why it isn't a unit test (do NOT fake a hardcoded panic).
+   non-determinism): write the closest assertable PROXY if one exists; otherwise just
+   DOCUMENT it with a `//` comment and a README row — do NOT add a no-op `fn …_skip() {}`
+   or a hardcoded panic. **Every test in this suite must reproduce a real bug (fail today).**
 4. Don't edit `common/mod.rs` or other sections' files. Don't edit `pcbr` Rust source.
 
 ## Results (per catalog item)
 
-Reproduced = a red `#[ignore]`d test fails on the current binary. Fixed = the issue
-no longer reproduces on the current binary (verified) — a green guard or just noted.
-Skipped = observational / not a CLI contract (documented in the section header, no faked test).
+Reproduced = a red `#[ignore]`d test fails on the current binary. Fixed / skip = the issue no
+longer reproduces (verified) or isn't a crisp CLI contract — **documented** in the section header
+and the row below, NOT a test.
 
 | § | item | outcome | test fn (or note) |
 |---|---|---|---|
@@ -84,7 +85,7 @@ Skipped = observational / not a CLI contract (documented in the section header, 
 | 3.4 | `freeze` rejects `--net` (inconsistent) | **repro** | `freeze_accepts_the_singular_net_flag` |
 | 4.2 | GND stitch via no-ops on the wrong endpoint | skip (flaky) | which endpoint is the island is non-deterministic (rip+fill/ratsnest) |
 | 4.3 | conflict anchor far from the contact | **repro** | `conflict_anchor_is_near_the_true_contact_point` |
-| 4.1 | phantom `(0,0)` short before fill | fixed | green guard |
+| 4.1 | phantom `(0,0)` short before fill | fixed | documented (no test) |
 | 5.1 | `drc` vs `conflicts` disagree | **repro** | `drc_and_conflicts_agree_on_the_same_board` |
 | 5.2 | `drc` violation lines carry no location | **repro** | `drc_violation_lines_carry_a_location` |
 | 5.3 | `drc --json` omits position | **repro** | `drc_json_items_include_a_position` |
@@ -116,15 +117,17 @@ Skipped = observational / not a CLI contract (documented in the section header, 
 | 11.2 | test temp-file PID collision | skip | pcbr unit-test harness, not the CLI |
 | 12 | no point-query / net-geometry dump / zone enumeration / remove-via | **repro** | `point_query_…`, `dump_net_segment_…`, `enumerate_zones_…`, `remove_a_single_via_…` |
 
-**Totals: 42 reproductions (red) · 9 already-fixed (verified) · 11 documented skips.**
-The 9 already-fixed items were real when the routing agents hit them (older/debug binaries) but
-pass on a current build — reinforcing the catalog's "use a fresh release build" note.
+**Totals: 42 reproductions — every section test is a red repro that FAILS today.**
+The already-fixed items (9) and the observational / non-reproducible items are **documented** in
+the relevant section headers (and the rows above) — NOT turned into no-op tests. The 9 already-fixed
+were real when the routing agents hit them (older/debug binaries) but pass on a current build,
+reinforcing the catalog's "use a fresh release build" note.
 
-Two items (§3.2, §4.2) were initially written as red repros but **flipped between fail and pass
-across runs** — because pcbr's `autoroute`/`fill` connectivity outcome is itself **non-deterministic**
-for the same input. Rather than commit flaky tests, they are documented skips. (That non-determinism
-is a real finding in its own right — a stronger version of §6.3.)
+Note: two items (§3.2, §4.2) flipped between fail and pass across runs — pcbr's `autoroute`/`fill`
+connectivity outcome is itself **non-deterministic** for the same input — so they are documented
+rather than committed as flaky tests. (That non-determinism is its own finding, a stronger §6.3.)
 
 Verification: every red test was run on a freshly-built `pcbr` and confirmed to fail for its
-documented reason; `cargo test -p pcbr --no-fail-fast -- --ignored` is reproducible at 42 failed /
-N passed (guards+skips). Default `cargo test -p pcbr` stays green (64 unit tests + 2 guards).
+documented reason. `cargo test -p pcbr --no-fail-fast -- --ignored` → **42 failed, 0 passed**
+(deterministic). Default `cargo test -p pcbr` is green — 64 unit tests; all 42 section tests are
+`#[ignore]`d red repros and don't run by default.

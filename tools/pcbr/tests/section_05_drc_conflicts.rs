@@ -246,22 +246,12 @@ fn conflicts_supports_a_limit_flag() {
     );
 }
 
-/// §5.8 — SKIPPED (observational RULE). The catalog item: the same pad pair is
-/// reported redundantly as BOTH `shorting_items` and `solder_mask_bridge`,
-/// inflating the count. This is NOT reproducible through the CLI on the current
-/// binary: `solder_mask_bridge` only fires when mask apertures collide within a
-/// non-zero `solder_mask_min_width`, and NO pcbr subcommand writes that field
-/// (the fixtures set `pad_to_mask_clearance 0`, masks coincide with copper, and
-/// `netclass` only edits net-class clearance/width/via data — not the project's
-/// `rules/solder_mask_min_width`). So a `solder_mask_bridge` cannot be produced
-/// without hand-editing the board/project, which the harness forbids. Documented
-/// here rather than faked; no red test.
-#[test]
-#[ignore = "§5.8: not CLI-reproducible (solder_mask_min_width unsettable) — skipped, \
-            see doc-comment"]
-fn redundant_short_and_mask_bridge_for_one_pad_pair() {
-    // Intentionally empty: see the doc-comment above for why §5.8 is skipped.
-}
+// §5.8 — NOT reproduced (documented, no test). The catalog item: the same pad pair
+// is reported redundantly as BOTH `shorting_items` and `solder_mask_bridge`,
+// inflating the count. Not reproducible through the CLI: `solder_mask_bridge` only
+// fires when mask apertures collide within a non-zero `solder_mask_min_width`, and
+// NO pcbr subcommand writes that field, so it cannot be produced without hand-
+// editing the board/project. Documented here rather than faked.
 
 /// Number of `Error`-severity DRC violations from `status --json` (`drc_errors`),
 /// used by §5.5 to assert the board really has 0 errors.

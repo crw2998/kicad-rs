@@ -45,16 +45,12 @@ fn thaw_json_uses_a_thaw_key() {
     );
 }
 
-/// §3.2 — thaw is documented as the way to unblock a boxed route, but unlocking a
-/// net only lets PNS *shove*; the physical copper still blocks (the agents found
-/// `freeze --thaw` was a red herring). NOT a crisp unit contract: whether the
-/// previously-boxed route then completes depends on the specific congestion AND
-/// pcbr's non-deterministic autoroute — asserting "SD_CMD routes after thaw" was
-/// observed BOTH failing and passing across runs (flaky). SKIPPED (documented)
-/// rather than committed as an unreliable red test; the catalog keeps the observation.
-#[test]
-#[ignore = "SKIP §3.2: thaw-as-unblock is scenario/route-dependent (flaky), not a crisp contract"]
-fn thaw_unblock_is_scenario_dependent_skip() {}
+// §3.2 — NOT reproduced (documented, no test). Thaw is documented as the way to
+// unblock a boxed route, but unlocking only lets PNS *shove*; the physical copper
+// still blocks (the agents found `freeze --thaw` a red herring). Whether the
+// previously-boxed route then completes depends on the specific congestion AND
+// pcbr's non-deterministic autoroute — an assertion here flipped between fail and
+// pass across runs (flaky), so it is documented rather than committed as a test.
 
 /// §3.3 — there is no way to query what is frozen; `freeze` with no selector
 /// errors instead of reporting state. Correct: `freeze` (no selector) should

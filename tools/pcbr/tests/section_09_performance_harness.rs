@@ -4,10 +4,12 @@
 //! fixed. Run: `cargo test -p pcbr --test section_09_performance_harness -- --ignored`.
 //!
 //! §9 is mostly a HARNESS / observability theme, not a crisp pcbr API contract.
-//! Per the README RULE for observational items, each item below is either a
-//! crisp assertable PROXY (the missing observability/incremental capability) or
-//! a documented SKIP with a note (so it is NOT counted as a reproduction and is
-//! never faked with a hardcoded panic).
+//! Reproduced as PROXY tests below: §9.1 (no `--progress` observability) and §9.2
+//! (no incremental/region `fill`). NOT reproduced — documented here, no test:
+//!   - §9.3 debug-build CPU/wall-clock perf — a build-profile observation, not a
+//!     CLI contract; a timing assertion would be flaky/machine-dependent.
+//!   - §9.4 the harness-blocked `sleep` — purely an agent-harness shell concern,
+//!     no `pcbr` behaviour to assert.
 
 mod common;
 use common::*;
@@ -57,30 +59,4 @@ fn fill_supports_region_scope() {
         r.status,
         r.out()
     );
-}
-
-/// §9.3 — Whole-board `autoroute` pegs one core for minutes and the agents ran a
-/// DEBUG (not release) binary, which worsened it.
-///
-/// SKIPPED (observational, not a pcbr API bug): this is a build-profile / wall-
-/// clock perf observation, not a behaviour the CLI contract can assert. A timing
-/// assertion would be flaky and machine-dependent, and "use a release build" is
-/// an operational fix, not a code defect. No test reproduces it; documented here
-/// so the catalog item is accounted for. (See §9.1/§9.2 for the assertable
-/// observability/incremental proxies that DO have tests.)
-#[test]
-#[ignore = "SKIP §9.3: debug-build CPU/wall-clock perf is observational, not a pcbr API contract"]
-fn perf_debug_build_skip() {
-    // Intentionally empty: documented skip, NOT a reproduction (no assertion to fake).
-}
-
-/// §9.4 — The agent harness blocked `sleep 30 && ps …`, forcing a Monitor/until-loop.
-///
-/// SKIPPED (not pcbr at all): this is purely a property of the agent *harness*
-/// (a blocked shell pattern), with no `pcbr` behaviour involved. There is nothing
-/// in the CLI to assert. Documented here so the catalog item is accounted for.
-#[test]
-#[ignore = "SKIP §9.4: blocked `sleep` is an agent-harness shell concern, not pcbr"]
-fn harness_blocked_sleep_skip() {
-    // Intentionally empty: documented skip, NOT a reproduction.
 }

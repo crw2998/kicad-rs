@@ -1,6 +1,9 @@
 //! Repro suite — FRICTION CATALOG §11 CONFIGURATION / CORRECTNESS GOTCHAS.
 //! See `scratch/route-jlc/PCBR_AGENT_FRICTION.md`. The §11.1 test asserts the
-//! CORRECT behaviour (so it fails today); §11.2 is a documented SKIP.
+//! CORRECT behaviour (so it fails today). NOT reproduced — documented, no test:
+//! §11.2 was a defect in pcbr's own unit-test harness (two tests sharing a
+//! PID-based temp filename), not in the `pcbr` CLI — and it is moot here, since
+//! `common::Board` gives each test a unique `tempfile::tempdir()`.
 //! Run: `cargo test -p pcbr --test section_11_config_gotchas -- --ignored`.
 
 mod common;
@@ -66,22 +69,4 @@ fn drc_signals_which_netclass_rules_are_in_effect() {
          drc output was: {}",
         no_pro.out()
     );
-}
-
-/// §11.2 — A pcbr TEST temp-file collision (two unit tests sharing a PID-based
-/// filename) produced a spurious `die()` / `exit status: 2` that *looked* like
-/// the freeze bug reproducing; unique paths fixed it.
-///
-/// SKIPPED (pcbr TEST-harness bug, not the CLI): this was a defect in pcbr's own
-/// internal test harness (a shared temp filename), not in the `pcbr` binary's
-/// behaviour, and it is moot for THIS suite — `common::Board` already gives each
-/// test a unique `tempfile::tempdir()`, so there is no shared-PID path to collide
-/// on. There is no CLI behaviour to assert; documented here so the catalog item
-/// is accounted for.
-#[test]
-#[ignore = "SKIP §11.2: temp-file PID collision was a pcbr unit-test-harness bug, not the CLI"]
-fn temp_file_pid_collision_skip() {
-    // Intentionally empty: documented skip, NOT a reproduction.
-    // (This suite's Board::fixture uses a unique tempdir per test, so the
-    // original shared-PID-filename collision cannot occur here.)
 }

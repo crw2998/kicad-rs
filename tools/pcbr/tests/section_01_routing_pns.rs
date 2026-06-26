@@ -7,9 +7,8 @@
 //! reproduced because the current source is already correct for the assertable
 //! proxy (added as documented exclusions, not failing tests):
 //!   §1.5  `--waypoints` wild detour — current source keeps a waypointed route
-//!         within ~1.5× the straight-line on every routable net I could probe
-//!         (see `waypoints_path_stays_within_a_sane_bound`); no >2× detour
-//!         reproduces, so it is EXCLUDED as already-fixed.
+//!         within ~1.5× the straight-line on every routable net I could probe;
+//!         no >2× detour reproduces, so it is EXCLUDED as already-fixed.
 //!   §1.7  pinned `--via-at`/`--via2-at` ARE honoured now (the dip vias land at
 //!         the exact pinned coords), so the "pinned position ignored" symptom is
 //!         already fixed; the residual default-via-on-adjacent-pad heuristic is
@@ -107,35 +106,6 @@ fn route_outcome_is_independent_of_pad_order() {
     );
 }
 
-/// §1.5 — EXCLUDED: already fixed for the assertable proxy. A waypointed route
-/// should not detour wildly between honoured waypoints (the catalog saw 50–188
-/// mm committed for ~35 mm point-to-point). On the current binary every
-/// routable net I probed stays within ~1.5× of the straight-line even with
-/// off-axis / zig-zag waypoints, so the >2× wild-detour does NOT reproduce.
-/// This test encodes the bound the catalog wanted and PASSES today (kept as a
-/// guard, not a red repro).
-#[test]
-#[ignore = "pcbr §1.5: already fixed — waypointed route stays within a sane length bound"]
-fn waypoints_path_stays_within_a_sane_bound() {
-    let b = Board::fixture("partial");
-    // U3.26(26.24,24.00) -> R22.1(43.57,39.60); straight-line ~23.32 mm. Route it
-    // on the free B.Cu layer with a reasonable on-line waypoint near the midpoint.
-    let v = pcbr_board(
-        &b,
-        "route",
-        &["--from", "U3.26", "--to", "R22.1", "--layer", "B.Cu", "--waypoints", "35,32", "--json"],
-    )
-    .json();
-    assert_eq!(v["connected"].as_bool(), Some(true), "setup: route should connect; got {v}");
-    let straight = 23.32_f64;
-    let len = v["length_mm"].as_f64().unwrap_or(f64::MAX);
-    assert!(
-        len < 2.0 * straight,
-        "a waypointed route should not detour wildly: laid {len:.2} mm for a {straight:.2} mm \
-         straight-line (bound = {:.2} mm). json: {v}",
-        2.0 * straight
-    );
-}
 
 /// §1.6 — passing two `--waypoints` flags honours only the LAST set; the first
 /// is silently dropped. On `power_route`, `--waypoints "110,108"` alone and
