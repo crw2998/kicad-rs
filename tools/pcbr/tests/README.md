@@ -79,10 +79,10 @@ Skipped = observational / not a CLI contract (documented in the section header, 
 | 2.5 | failed connection commits copper + mislabels | **repro** | `autoroute_failed_connection_commits_no_copper_and_is_labelled_honestly` |
 | 2.4 | `--nets` over-routing | fixed | scoping now correct |
 | 3.1 | `--thaw` reports the freeze verb (text + JSON) | **repro** | `thaw_reports_a_thaw_verb_not_locked`, `thaw_json_uses_a_thaw_key` |
-| 3.2 | thaw doesn't unblock a boxed route | **repro** | `thaw_unblocks_a_boxed_route` |
+| 3.2 | thaw doesn't unblock a boxed route | skip (flaky) | scenario/route-dependent — pcbr autoroute is non-deterministic |
 | 3.3 | no way to query lock state | **repro** | `freeze_without_selector_reports_lock_state` |
 | 3.4 | `freeze` rejects `--net` (inconsistent) | **repro** | `freeze_accepts_the_singular_net_flag` |
-| 4.2 | GND stitch via no-ops on the wrong endpoint | **repro** | `gnd_stitch_via_on_reported_endpoint_ties_the_island` |
+| 4.2 | GND stitch via no-ops on the wrong endpoint | skip (flaky) | which endpoint is the island is non-deterministic (rip+fill/ratsnest) |
 | 4.3 | conflict anchor far from the contact | **repro** | `conflict_anchor_is_near_the_true_contact_point` |
 | 4.1 | phantom `(0,0)` short before fill | fixed | green guard |
 | 5.1 | `drc` vs `conflicts` disagree | **repro** | `drc_and_conflicts_agree_on_the_same_board` |
@@ -116,6 +116,15 @@ Skipped = observational / not a CLI contract (documented in the section header, 
 | 11.2 | test temp-file PID collision | skip | pcbr unit-test harness, not the CLI |
 | 12 | no point-query / net-geometry dump / zone enumeration / remove-via | **repro** | `point_query_…`, `dump_net_segment_…`, `enumerate_zones_…`, `remove_a_single_via_…` |
 
-**Totals: 44 reproductions (red) · 9 already-fixed (verified) · 9 documented skips.**
+**Totals: 42 reproductions (red) · 9 already-fixed (verified) · 11 documented skips.**
 The 9 already-fixed items were real when the routing agents hit them (older/debug binaries) but
 pass on a current build — reinforcing the catalog's "use a fresh release build" note.
+
+Two items (§3.2, §4.2) were initially written as red repros but **flipped between fail and pass
+across runs** — because pcbr's `autoroute`/`fill` connectivity outcome is itself **non-deterministic**
+for the same input. Rather than commit flaky tests, they are documented skips. (That non-determinism
+is a real finding in its own right — a stronger version of §6.3.)
+
+Verification: every red test was run on a freshly-built `pcbr` and confirmed to fail for its
+documented reason; `cargo test -p pcbr --no-fail-fast -- --ignored` is reproducible at 42 failed /
+N passed (guards+skips). Default `cargo test -p pcbr` stays green (64 unit tests + 2 guards).

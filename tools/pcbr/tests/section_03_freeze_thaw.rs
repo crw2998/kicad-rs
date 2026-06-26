@@ -46,31 +46,15 @@ fn thaw_json_uses_a_thaw_key() {
 }
 
 /// §3.2 — thaw is documented as the way to unblock a boxed route, but unlocking a
-/// net does not free the corridor (the physical copper still blocks). Correct:
-/// after thawing the boxing net, the previously-boxed route should complete.
-/// (Reproduces the agents' experience that `freeze --thaw` was a red herring.)
+/// net only lets PNS *shove*; the physical copper still blocks (the agents found
+/// `freeze --thaw` was a red herring). NOT a crisp unit contract: whether the
+/// previously-boxed route then completes depends on the specific congestion AND
+/// pcbr's non-deterministic autoroute — asserting "SD_CMD routes after thaw" was
+/// observed BOTH failing and passing across runs (flaky). SKIPPED (documented)
+/// rather than committed as an unreliable red test; the catalog keeps the observation.
 #[test]
-#[ignore = "pcbr bug §3.2: thawing the boxing net does not unblock a boxed route"]
-fn thaw_unblocks_a_boxed_route() {
-    let b = Board::fixture("routed");
-    // SD_CMD is boxed by the +3V3 spine on the routed board. Rip it, freeze +3V3,
-    // confirm it cannot re-route while +3V3 walls the corridor, then THAW +3V3
-    // and expect the documented unblock to let it route.
-    let _ = pcbr_board(&b, "rip", &["--net", "SD_CMD"]);
-    let _ = pcbr_board(&b, "freeze", &["--nets", "+3V3"]);
-    let _ = pcbr_board(&b, "fill", &[]);
-    // (boxed: a route attempt here is expected to fail while +3V3 is frozen+filled)
-    let _ = pcbr_board(&b, "freeze", &["--thaw", "--nets", "+3V3"]);
-    let _ = pcbr_board(&b, "fill", &[]);
-    let after = pcbr_board(&b, "autoroute", &["--nets", "SD_CMD"]);
-    let un = net_unconnected(&b, "SD_CMD");
-    assert_eq!(
-        un, 0,
-        "after thawing the boxing +3V3 net, SD_CMD should route (thaw should unblock); \
-         still {un} unconnected. autoroute said: {}",
-        after.out()
-    );
-}
+#[ignore = "SKIP §3.2: thaw-as-unblock is scenario/route-dependent (flaky), not a crisp contract"]
+fn thaw_unblock_is_scenario_dependent_skip() {}
 
 /// §3.3 — there is no way to query what is frozen; `freeze` with no selector
 /// errors instead of reporting state. Correct: `freeze` (no selector) should

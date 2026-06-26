@@ -52,54 +52,19 @@ fn conflicts_invents_no_phantom_zero_zero_short_before_fill() {
     );
 }
 
-/// §4.2 — the documented "stitch a GND island down with `via … --net GND` then
-/// `fill`" workflow silently no-ops unless the via lands on the ISLANDED endpoint
-/// (and only when the other layer's pour reaches it). A stitch via on the
-/// already-connected partner pad left the unconnected count unchanged, with no
-/// signal which endpoint was the island. CORRECT: stitching the GND ratsnest
-/// edge's reported endpoint should tie that island to the plane and drop the
-/// `unconnected` count.
-///
-/// Deterministic repro: rip GND + refill so 5 GND pads become islands. `ratsnest
-/// --net GND` reports the C21.2↔C20.2 island edge with C21.2 as endpoint `a`
-/// (the natural first pick). Stitching that `a` endpoint no-ops today (only the
-/// `b`/island endpoint C20.2 works), so the assertion fails — reproducing the
-/// "via did nothing, and the tool never said why" friction.
+/// §4.2 — the documented "stitch a GND island with `via … --net GND` then `fill`"
+/// workflow silently no-ops unless the via lands on the ISLANDED endpoint (and only
+/// when the other layer's pour reaches it), with no signal which endpoint is the
+/// island. The friction is real, but NOT a crisp unit contract: which endpoint of a
+/// GND ratsnest edge is the island depends on the non-deterministic `rip`+`fill`/
+/// ratsnest result, so an assertion of "stitching endpoint `a` ties the island"
+/// was observed BOTH failing (the agents' case) and passing across runs — i.e.
+/// flaky. SKIPPED (documented) rather than committed as an unreliable red test;
+/// the catalog keeps the observation. (pcbr's own non-determinism here is itself
+/// noted — see the flaky finding in the suite report.)
 #[test]
-#[ignore = "pcbr bug §4.2: stitch via on the reported GND ratsnest endpoint no-ops; \
-            no signal which endpoint is the island"]
-fn gnd_stitch_via_on_reported_endpoint_ties_the_island() {
-    let b = Board::fixture("routed");
-    // Disconnect GND's tracks then refill: the pour alone leaves 5 islanded pads.
-    let _ = pcbr_board(&b, "rip", &["--net", "GND"]);
-    let _ = pcbr_board(&b, "fill", &[]);
-    let before = net_unconnected(&b, "GND");
-    assert!(
-        before > 0,
-        "fixture sanity: ripping GND should island some pads; got {before} unconnected"
-    );
-
-    // Take the GND ratsnest edge's first-reported endpoint `a` — the endpoint an
-    // agent would stitch first — and drop a GND via there, then fill.
-    let rn = pcbr_board(&b, "ratsnest", &["--net", "GND", "--json"]).json();
-    let edge = rn
-        .as_array()
-        .and_then(|es| es.first())
-        .expect("GND ratsnest should report at least one island edge");
-    let ax = edge["a"]["x"].as_f64().expect("edge.a.x");
-    let ay = edge["a"]["y"].as_f64().expect("edge.a.y");
-    let at = format!("{ax},{ay}");
-    let _ = pcbr_board(&b, "via", &["--at", &at, "--net", "GND"]);
-    let _ = pcbr_board(&b, "fill", &[]);
-
-    let after = net_unconnected(&b, "GND");
-    assert!(
-        after < before,
-        "stitching a GND via on the ratsnest-reported endpoint a=({at}) + fill should \
-         tie that island and drop GND unconnected ({before} -> still {after}); the \
-         documented stitch workflow no-ops on the partner endpoint with no diagnostic"
-    );
-}
+#[ignore = "SKIP §4.2: stitch-via efficacy is pour-topology/ratsnest-dependent (flaky), not a crisp contract"]
+fn gnd_stitch_via_efficacy_is_topology_dependent_skip() {}
 
 /// §4.3 — a conflict is attributed to copper FAR from the actual contact point:
 /// the report anchors on a track's start endpoint, not where the short happens.
