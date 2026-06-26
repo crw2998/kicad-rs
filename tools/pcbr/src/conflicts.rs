@@ -56,6 +56,37 @@ pub fn count_conflicts(board: &Board, project: Option<&Value>) -> usize {
         .count()
 }
 
+/// The board's inter-net conflict count AND its genuine-short subcount, measured
+/// against a FRESHLY-REFILLED copy of the board so a stale copper pour can't
+/// generate phantom collisions. `route`/`autoroute` lay copper without touching
+/// zones, so the on-board pours are stale immediately after a route — counting
+/// conflicts against them reports the new track "colliding" with pour copper that
+/// a refill would have knocked out (the §2.1 backout bug: a clean route was rolled
+/// back because the un-refilled GND pour read as a clearance violation). Refilling
+/// a clone first makes the count reflect the real, post-fill situation the agent
+/// (and `drc`) would see.
+///
+/// Returns `(total, shorts)`: `total` is every inter-net copper collision
+/// (clearance + shorting + mask bridge); `shorts` is only the genuine ELECTRICAL
+/// shorts (`shorting_items`). The autoroute backout uses `shorts` for `--clean`
+/// (keep a route unless it electrically shorts another net) and `total` for the
+/// default conservative pass (commit only DRC-clean copper).
+pub fn count_conflicts_refilled(board: &Board, project: Option<&Value>) -> (usize, usize) {
+    let mut probe = board.clone();
+    crate::fill::refill_zones(&mut probe, project, None);
+    let mut total = 0usize;
+    let mut shorts = 0usize;
+    for v in run_drc_with_project(&probe, None, project) {
+        if is_conflict(&v) {
+            total += 1;
+            if v.item.settings_key() == "shorting_items" {
+                shorts += 1;
+            }
+        }
+    }
+    (total, shorts)
+}
+
 /// `conflicts` — run DRC, filter to inter-net copper collisions, report them.
 pub fn conflicts(board_path: &str, as_json: bool) {
     let board = load(board_path);

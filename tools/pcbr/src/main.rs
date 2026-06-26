@@ -333,9 +333,11 @@ PLACEMENT WORKFLOW — place, CHECK, SEE, then route:
   `render --board B --layers F.Cu,In1.Cu,In2.Cu,B.Cu --refs` (each layer a distinct
   colour; inner-layer traces are drawn, not just vias).";
 
-/// A tiny flag bag: `--key value` and bare `--flag` toggles.
+/// A tiny flag bag: `--key value` and bare `--flag` toggles. A value key may
+/// REPEAT (`--waypoints A --waypoints B`); every occurrence is kept in order, so
+/// `get` returns the last (back-compat) and `get_joined` concatenates them all.
 struct Args {
-    map: std::collections::HashMap<String, String>,
+    map: std::collections::HashMap<String, Vec<String>>,
     flags: std::collections::HashSet<String>,
 }
 
@@ -350,7 +352,8 @@ impl Args {
     /// value keys and its allowed boolean flags, and an unknown `--key` is a
     /// loud `die` rather than a silent no-op. [review unknown-flag validation]
     fn parse(argv: &[String], value_keys: &[&str], bool_flags: &[&str]) -> Args {
-        let mut map = std::collections::HashMap::new();
+        let mut map: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
         let mut flags = std::collections::HashSet::new();
         let mut i = 0;
         while i < argv.len() {
@@ -360,7 +363,10 @@ impl Args {
                     let v = argv
                         .get(i + 1)
                         .unwrap_or_else(|| die(&format!("--{key} needs a value")));
-                    map.insert(key.to_string(), v.clone());
+                    // §1.6 — accumulate REPEATED occurrences in order (e.g. two
+                    // `--waypoints` flags) instead of silently dropping all but the
+                    // last. `get` still returns the last; `get_joined` sees them all.
+                    map.entry(key.to_string()).or_default().push(v.clone());
                     i += 2;
                 } else if bool_flags.contains(&key) {
                     flags.insert(key.to_string());
@@ -391,7 +397,15 @@ impl Args {
     }
 
     fn get(&self, key: &str) -> Option<&str> {
-        self.map.get(key).map(|s| s.as_str())
+        self.map.get(key).and_then(|v| v.last()).map(|s| s.as_str())
+    }
+
+    /// All occurrences of a repeated value key, joined by `sep` in argv order.
+    /// `--waypoints "110,95" --waypoints "110,108"` → `"110,95;110,108"`, so two
+    /// flags behave exactly like the single combined string (§1.6). Returns `None`
+    /// when the key was never given.
+    fn get_joined(&self, key: &str, sep: &str) -> Option<String> {
+        self.map.get(key).map(|v| v.join(sep))
     }
 
     fn req(&self, key: &str) -> &str {
@@ -731,13 +745,17 @@ fn cmd_route(rest: &[String]) {
     let width = args
         .get("width")
         .map(|w| w.parse::<f64>().unwrap_or_else(|_| die("bad --width number")));
+    // §1.6 — honour ALL `--waypoints` flags (in order), not just the last: a
+    // repeated flag concatenates into one `"x,y;x,y;…"` list, identical to the
+    // combined single string.
+    let waypoints = args.get_joined("waypoints", ";");
     route::route(route::RouteCmd {
         board_path,
         from_spec: from,
         to_spec: to,
         layer: args.get("layer"),
         width_mm: width,
-        waypoints: args.get("waypoints"),
+        waypoints: waypoints.as_deref(),
         via_at: args.get("via-at"),
         via2_at: args.get("via2-at"),
         dry_run: args.has("dry-run"),
@@ -824,52 +842,41 @@ fn cmd_via(rest: &[String]) {
     );
 }
 
-/// The net code a connection's pads belong to (errors if the two pads disagree
-/// or carry no net). `--connection` rips the whole net, so we take the net of
-/// the `from` pad and confirm the `to` pad matches.
-fn connection_net(board: &kicad_pcb::board::Board, spec: &str) -> (i32, String) {
-    let ((af, ap), (bf, bp)) = resolve_connection(board, spec);
-    let na = board.footprints[af].pads[ap].connected.net_code;
-    let nb = board.footprints[bf].pads[bp].connected.net_code;
-    if na <= 0 {
-        die(&format!("connection {spec}: first pad has no net"));
-    }
-    if na != nb {
-        die(&format!(
-            "connection {spec}: pads are on different nets ({na} vs {nb}); \
-             use --net to be explicit"
-        ));
-    }
-    let name = netindex::NetIndex::build(board).code_name(na);
-    (na, name)
-}
-
 fn cmd_rip(rest: &[String]) {
     let args = Args::parse(rest, &["board", "net", "connection", "out"], &["json"]);
     let board_path = args.req("board");
-    // Load ONCE: resolve the net here and hand the loaded board to `route::rip`
-    // so it does not parse the file a second time. [review cmd_rip double-parse]
+    // Load ONCE and hand the loaded board to the rip routine so it does not parse
+    // the file a second time. [review cmd_rip double-parse]
     let board = load(board_path);
-    let (net_code, net_label) = match (args.get("net"), args.get("connection")) {
+    match (args.get("net"), args.get("connection")) {
         (Some(n), None) => {
             let idx = netindex::NetIndex::build(&board);
             let code = idx.resolve(n);
             // A numeric --net resolves to a code that may have no name; fall back
             // to the spec the user typed (the old behavior).
-            let name = idx.code_to_name_or(code, n);
-            (code, name)
+            let net_label = idx.code_to_name_or(code, n);
+            route::rip(board, board_path, code, &net_label, args.get("out"), args.has("json"));
         }
-        (None, Some(c)) => connection_net(&board, c),
+        (None, Some(c)) => {
+            // §8.3 — `--connection A-B` removes ONLY that connection's copper (the
+            // A↔B leg), not the whole net. Parse the two ref.pins and hand them to
+            // the from/to-path rip.
+            let (a, b) = c
+                .split_once('-')
+                .unwrap_or_else(|| die("--connection wants R1.1-C2.2"));
+            let (ar, ap) = split_ref_pin(a).unwrap_or_else(|| die(&format!("bad ref.pin: {a}")));
+            let (br, bp) = split_ref_pin(b).unwrap_or_else(|| die(&format!("bad ref.pin: {b}")));
+            route::rip_connection(
+                board,
+                board_path,
+                route::RefPin::new(ar, ap),
+                route::RefPin::new(br, bp),
+                args.get("out"),
+                args.has("json"),
+            );
+        }
         _ => die("rip needs exactly one of --net or --connection"),
-    };
-    route::rip(
-        board,
-        board_path,
-        net_code,
-        &net_label,
-        args.get("out"),
-        args.has("json"),
-    );
+    }
 }
 
 fn cmd_undo(rest: &[String]) {

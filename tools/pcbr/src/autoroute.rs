@@ -107,14 +107,18 @@ fn run_edges(
     clean: bool,
 ) -> Vec<Record> {
     let mut records = Vec::with_capacity(edges.len());
-    // `--clean`: the running inter-net conflict count, so each route can be checked
-    // for "did it add a short?" and backed out if so. Computed once up front, then
-    // maintained incrementally (only re-counted after a route that stuck).
-    let mut conflicts_now = if clean {
-        crate::conflicts::count_conflicts(board, project)
-    } else {
-        0
-    };
+    // The running inter-net conflict baseline, measured against a REFILLED board so
+    // a stale copper pour can't read as a phantom collision (the §2.1 backout bug:
+    // a clean route was rolled back because the un-refilled GND pour looked like a
+    // clearance violation against the new track). `(total, shorts)`:
+    //   * `--clean` backs out a route only if it adds a genuine inter-net SHORT
+    //     (`shorts` rose) — clearance nits an agent can tidy later are KEPT, so a
+    //     net that routes without electrically shorting anything still routes.
+    //   * the DEFAULT pass backs out a route that adds ANY new conflict (`total`
+    //     rose), so a plain `autoroute` commits only DRC-clean copper and never
+    //     shoves a crossing into a short — the board it leaves is trustworthy.
+    // Recomputed only after a route that actually stuck.
+    let (mut total_now, mut shorts_now) = crate::conflicts::count_conflicts_refilled(board, project);
     for e in edges {
         let req = RouteRequest {
             from: RefPin::new(&e.a.refdes, &e.a.pin),
@@ -125,13 +129,24 @@ fn run_edges(
             via_at: None,
             via2_at: None,
             project,
-            // Plain batch path classifies from the cheap copper-added signal (the
-            // post-loop sweep owns the real count) [review C4]. `--clean` must
-            // decide per-edge whether to KEEP the route, so it pays for an exact
-            // per-route connectivity check here.
-            verify_connectivity: clean,
+            // Verify connectivity per route so the keep/back-out decision and the
+            // recorded length/vias/reason are HONEST: a dip that laid copper but
+            // never reached the (small) target pad is `CommittedNotConnected`, not a
+            // success — keeping + reporting it as connected was the §2.5 bug (a FAILED
+            // row claiming committed copper + "the pads are connected"). One
+            // connectivity build per edge is the price of a trustworthy per-route row.
+            verify_connectivity: true,
         };
         let before = board.tracks.len();
+        // A FULL snapshot of the tracks before this attempt — the only correct way to
+        // roll a route back. PNS shove RELOCATES baseline tracks (commit_routing drops
+        // the shoved originals by uuid and re-adds them repositioned), so a bare
+        // `truncate(before)` would undo only the route's ADDITIONS and leave the shoved
+        // copper in its new, possibly-shorting position — phantom conflicts that
+        // survived the "back-out" (the §2.3 residue: connected:0 yet conflicts:7).
+        // Restoring this snapshot puts every track back exactly. (Routing never mutates
+        // zones, so the tracks vector is the whole footprint of a route.)
+        let tracks_before = board.tracks.clone();
         let (mut result, mut layer) = route_one(board, &req);
         // 2-layer move: if the home-layer route is BLOCKED (no path / boxed in,
         // both of which commit no copper), retry by DIPPING to the opposite outer
@@ -150,19 +165,31 @@ fn run_edges(
             }
         }
         let mut kept = result.status == RouteStatus::Connected;
-        if clean && kept {
-            // CLEAN-OR-BACK-OUT: a route that connected but pushed the inter-net
-            // conflict count UP shorted something — roll it back so the base stays
-            // 0-conflict. (Only re-count after a route that actually stuck.)
-            let after = crate::conflicts::count_conflicts(board, project);
-            if after > conflicts_now {
-                board.tracks.truncate(before);
-                result = RouteResult::unroutable(
-                    "backed out (--clean): would short another net".to_string(),
-                );
+        if kept {
+            // CONFLICT-AWARE BACK-OUT: a route that genuinely connected but pushed the
+            // inter-net conflict count up did so by crossing/shoving another net. Roll
+            // it back so the pass never leaves a short (or, by default, any new
+            // conflict) on the board. The check is against a refilled clone, so the
+            // stale pour is not mistaken for a collision.
+            let (after_total, after_shorts) =
+                crate::conflicts::count_conflicts_refilled(board, project);
+            let introduced_conflict = if clean {
+                after_shorts > shorts_now
+            } else {
+                after_total > total_now
+            };
+            if introduced_conflict {
+                // Mark not-kept; the single restore point below puts the board back.
+                let reason = if clean {
+                    "backed out (--clean): would short another net".to_string()
+                } else {
+                    "backed out: would add an inter-net conflict (clearance/short)".to_string()
+                };
+                result = RouteResult::unroutable(reason);
                 kept = false;
             } else {
-                conflicts_now = after;
+                total_now = after_total;
+                shorts_now = after_shorts;
             }
         }
         if kept {
@@ -177,22 +204,35 @@ fn run_edges(
                 crate::freeze::set_track_locked(t, true);
             }
         } else {
-            // DISCARD copper from a non-connecting (or backed-out) attempt. A route
-            // that laid copper but didn't join the pads (CommittedNotConnected — a
-            // shove that half-finished) otherwise leaves a SHORTING stub on the board
-            // that every later route and the final DRC trips over. Deliberate single
-            // routes stay clean precisely because the agent doesn't keep these;
-            // autoroute does the same — roll the board back to before this attempt.
-            board.tracks.truncate(before);
+            // DISCARD everything a non-connecting (or backed-out) attempt did. A route
+            // that laid copper but didn't join the pads (CommittedNotConnected — a shove
+            // that half-finished), or one backed out for a conflict, otherwise leaves a
+            // shorting stub AND any shoved-aside baseline copper in its relocated spot —
+            // both of which every later route and the final DRC trip over. Restoring the
+            // pre-attempt snapshot (not just truncating the additions) undoes the shove
+            // too, so the board is byte-for-byte as it was before this edge. Deliberate
+            // single routes stay clean precisely because the agent doesn't keep these.
+            board.tracks = tracks_before;
         }
+        // A row that was NOT kept persisted NO copper (the attempt's tracks were
+        // truncated off above), so it must report none: zero length + vias, and the
+        // status's own actionable reason (never a stale "…the pads are connected"
+        // line from a provisional classification). This is the §2.5 honesty fix — a
+        // FAILED / backed-out connection commits no copper and is labelled to match
+        // its real status.
+        let (length_mm, vias, reason) = if kept {
+            (result.length_mm, result.vias, result.reason)
+        } else {
+            (0.0, 0, result.reason)
+        };
         records.push(Record {
             connection: format!("{}.{}-{}.{}", e.a.refdes, e.a.pin, e.b.refdes, e.b.pin),
             net: e.net,
             net_name: e.net_name.clone(),
             status: result.status,
-            reason: result.reason,
-            length_mm: result.length_mm,
-            vias: result.vias,
+            reason,
+            length_mm,
+            vias,
             shoved: result.shoved,
             layer,
             // The pad indices (carried on the ratsnest edge) for the single

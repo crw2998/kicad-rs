@@ -582,6 +582,23 @@ impl RouteResult {
     }
 }
 
+/// A fixed precedence over route outcomes, highest = best, used to make a route
+/// DIRECTION-INDEPENDENT (§1.4): both pad orders evaluate the same two attempts and
+/// report the higher-ranked one, so `A→B` and `B→A` always agree. `Connected` wins
+/// (a real success); among the misses, the ones that got FURTHER outrank the ones
+/// that got nowhere — `CommittedNotConnected` (laid copper, just unjoined) >
+/// `NoCopper` (reached the target, laid nothing) > `NoPath` (no route at all) >
+/// `Unroutable` (structural — never even attempted).
+fn route_status_rank(s: RouteStatus) -> u8 {
+    match s {
+        RouteStatus::Connected => 4,
+        RouteStatus::CommittedNotConnected => 3,
+        RouteStatus::NoCopper => 2,
+        RouteStatus::NoPath => 1,
+        RouteStatus::Unroutable => 0,
+    }
+}
+
 /// The actionable explanation for a status — what the agent should try next.
 /// Kept terse (one line) since it is surfaced verbatim in the human report and
 /// the JSON `reason` field.
@@ -1549,7 +1566,51 @@ pub fn route(cmd: RouteCmd) {
         // classification (a cluster-correct status for the one connection). [review C4]
         verify_connectivity: true,
     };
-    let (result, report_layer) = route_one(&mut board, &req);
+    // `route_one` mutates `board` in place (it commits the computed copper even on a
+    // not-connected result), so keep a pristine copy to fall back to before the
+    // reverse retry / before reporting a non-persisted miss.
+    let pristine = board.clone();
+    let (fwd_result, fwd_layer) = route_one(&mut board, &req);
+
+    // §1.4 — a route between two pads is UNDIRECTED, so its outcome must not depend
+    // on pad order. PNS's source/target handling is asymmetric (one pad may be the
+    // less-congested place to start), so always also evaluate `to → from` and report
+    // the BETTER of the two outcomes by a fixed precedence — that makes both pad
+    // orders converge on the same status (e.g. one order's `no_path` and the other's
+    // `committed_not_connected` both report `committed_not_connected`). The reversed
+    // request swaps the pinned via sides (via-at pins the FROM side, via2-at the TO
+    // side) and reverses the waypoint order so the pinning still means the same thing.
+    // Skip the reverse only when the forward order already CONNECTED (best possible).
+    let (mut result, mut report_layer) = (fwd_result, fwd_layer);
+    if !result.completed {
+        let fwd_board = std::mem::replace(&mut board, pristine.clone());
+        let rev_wps: Vec<(f64, f64)> = wps.iter().rev().copied().collect();
+        let rev_req = RouteRequest {
+            from: to,
+            to: from,
+            layer: layer_name,
+            width_iu,
+            waypoints: &rev_wps,
+            via_at: via2_at_mm,
+            via2_at: via_at_mm,
+            project: project.as_ref(),
+            verify_connectivity: true,
+        };
+        let (rev_result, rev_layer) = route_one(&mut board, &rev_req);
+        // Pick the higher-precedence outcome; on a tie keep the forward direction.
+        if route_status_rank(rev_result.status) > route_status_rank(result.status) {
+            result = rev_result;
+            report_layer = rev_layer;
+            // `board` already holds the reverse attempt's state.
+        } else {
+            board = fwd_board;
+        }
+        // Whichever we picked, if it did not complete nothing should persist — drop
+        // back to the pristine board so a non-persisted miss leaves the file untouched.
+        if !result.completed {
+            board = pristine;
+        }
+    }
 
     if !result.completed {
         // Do not write anything; report and exit non-zero.
@@ -1631,6 +1692,20 @@ fn report_route(
     suggest: bool,
     suggested: &[(f64, f64)],
 ) {
+    // Did this command actually WRITE the copper it computed? A `--dry-run` never
+    // does, and a non-completing route exits without persisting — in BOTH cases the
+    // board is byte-identical afterwards, so the report must not advertise copper it
+    // did not lay (§1.1, §1.11). When nothing was persisted, the copper-claim fields
+    // (`copper_added`/`length_mm`/`segments`/`vias`) are reported as ZERO; `status`
+    // + `reason` still explain WHAT the attempt found, so the result stays
+    // actionable without lying about what is on the board.
+    let persisted = r.completed && !dry_run;
+    let copper_added = persisted && r.copper_added;
+    let (length_mm, segments, vias) = if persisted {
+        (r.length_mm, r.segments, r.vias)
+    } else {
+        (0.0, 0, 0)
+    };
     if as_json {
         let mut doc = json!({
             // `status` is the headline truth; `completed`/`connected`/
@@ -1639,11 +1714,11 @@ fn report_route(
             "status": r.status.as_str(),
             "completed": r.completed,
             "connected": r.connected,
-            "copper_added": r.copper_added,
+            "copper_added": copper_added,
             "reason": r.reason,
-            "length_mm": r.length_mm,
-            "segments": r.segments,
-            "vias": r.vias,
+            "length_mm": length_mm,
+            "segments": segments,
+            "vias": vias,
             "shoved": r.shoved,
             "layer": layer,
             "dry_run": dry_run,
@@ -1746,6 +1821,92 @@ pub fn rip(
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
         println!("rip: removed {removed} track item(s) on net {net_code} [{net_label}]");
+    }
+}
+
+/// §8.3 — `rip --connection A-B` removes ONLY the copper on the A↔B leg, not the
+/// whole net. ESP_EN may span four pads / many sub-routes; ripping one connection
+/// must leave the others intact. We use KiCad's own from/to path primitive
+/// (`FromToCache::is_on_from_to_path`, the length-matching path finder): build
+/// connectivity, then keep only the track/arc/via items that lie on the unique
+/// electrical path between the two named pads and delete just those.
+///
+/// `from`/`to` are `ref.pin` (e.g. `C8.1`); the from/to cache names pads
+/// `<ref>-<pin>` (e.g. `C8-1`). If the two pads share no unique path (they are
+/// already unconnected, or a loop makes the path ambiguous), nothing is removed and
+/// the caller is told — that is safer than falling back to a whole-net wipe (the
+/// very bug this fixes).
+pub fn rip_connection(
+    mut board: Board,
+    board_path: &str,
+    from: RefPin,
+    to: RefPin,
+    out: Option<&str>,
+    as_json: bool,
+) {
+    use kicad_connectivity::{BoardItemRef, ConnectivityData, FromToCache};
+
+    // Resolve the two pads (they must exist) — used only to confirm the connection
+    // and for the report; the path query keys on the `<ref>-<pin>` endpoint names.
+    let _ = pad_idx(&board, from);
+    let _ = pad_idx(&board, to);
+    let from_name = format!("{}-{}", from.refdes, from.pin);
+    let to_name = format!("{}-{}", to.refdes, to.pin);
+
+    // Identify the track indices on the A↔B path. `is_on_from_to_path` answers, per
+    // item, "does this lie on the unique path between the From and To pads?" — so we
+    // ask it of every track/arc/via and collect the ones it claims.
+    let remove: Vec<usize> = {
+        let mut conn = ConnectivityData::build(&board);
+        let mut cache = FromToCache::new();
+        cache.rebuild(&board);
+        (0..board.tracks.len())
+            .filter(|&i| {
+                let item = match &board.tracks[i] {
+                    TrackItem::Track(_) => BoardItemRef::Track(i),
+                    TrackItem::Arc(_) => BoardItemRef::Arc(i),
+                    TrackItem::Via(_) => BoardItemRef::Via(i),
+                };
+                cache.is_on_from_to_path(item, &from_name, &to_name, &mut conn)
+            })
+            .collect()
+    };
+
+    let net_label = {
+        let (f, p) = find_pad(&board, from.refdes, from.pin)
+            .unwrap_or_else(|| die(&format!("no pad {from}")));
+        let code = board.footprints[f].pads[p].connected.net_code;
+        crate::netindex::NetIndex::build(&board).code_name(code)
+    };
+
+    let removed = remove.len();
+    // Remove by descending index so earlier indices stay valid as we delete.
+    let mut remove_sorted = remove;
+    remove_sorted.sort_unstable_by(|a, b| b.cmp(a));
+    for i in remove_sorted {
+        board.tracks.remove(i);
+    }
+
+    let dest = out.unwrap_or(board_path);
+    if out.is_none() {
+        snapshot(board_path, "rip");
+    }
+    write_board(&board, dest);
+
+    if as_json {
+        let doc: Value = json!({
+            "connection": format!("{from_name}-{to_name}"),
+            "net_label": net_label,
+            "removed": removed,
+        });
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+    } else if removed == 0 {
+        println!(
+            "rip: no copper on the {from}-{to} connection (the pads are already \
+             unconnected, or the path is ambiguous); removed 0 items [{net_label}]"
+        );
+    } else {
+        println!("rip: removed {removed} track item(s) on connection {from}-{to} [{net_label}]");
     }
 }
 
