@@ -140,3 +140,304 @@ pub fn zone(
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Zone-connections DRC input builder (host side of the Tier B
+// `zone_connections` / STARVED_THERMAL provider)
+// ---------------------------------------------------------------------------
+//
+// `kicad-drc` cannot depend on `kicad-zone-filler` (it would form a cycle), so
+// the host (here) builds the provider's `ZoneConnectionsInput`. This mirrors
+// the `kicad-drc` test harness `collect_input`, but reads the board's STORED
+// fills (no refill) — `run_all_drc` runs against stored fills (matching
+// `kicad-cli pcb drc` without `--refill-zones`). The four resolver methods
+// (`pad_flashes_layer`, `eval_zone_connection_for`, `eval_thermal_relief_gap_for`,
+// `drc_item_for_uuid`) are read-only and valid without filling.
+
+use kicad_connectivity::board_index::BoardItemRef;
+use kicad_connectivity::{ConnectivityData, EXCLUDE_ZONES};
+use kicad_drc::board_adapter::prepare_drc;
+use kicad_drc::drc_rule::{DrcConstraintType, Severity};
+use kicad_drc::providers::zone_connections::{
+    ShapeSpoke, ThermalCandidate, TrackSpoke, ZoneConnectionsInput, ZoneLayerFill,
+};
+use kicad_eda::eda_shape::ShapeT;
+use kicad_math::shape_poly_set::ShapePolySet;
+use kicad_pcb::board::{BoardDrawingItem, TrackItem};
+use kicad_pcb::padstack::PadShape;
+use kicad_pcb::zones::ZoneConnection;
+use kicad_zone_filler::convert_shapes::ErrorLoc;
+use kicad_zone_filler::item_transforms::pad_transform_shape_to_polygon;
+use kicad_zone_filler::zone_filler::FillOptions;
+use kicad_zone_filler::ZoneFiller;
+
+/// `ARC_LOW_DEF` (0.02 mm) — the pad thermal-relief outline accuracy.
+const ARC_LOW_DEF: i32 = 20_000;
+
+/// Build the `ZoneConnectionsInput` for the board's STORED fills (no refill).
+/// Returns `None` when there are no zones to test.
+pub(crate) fn build_zone_connections_input(
+    board: &Board,
+    project: Option<&serde_json::Value>,
+) -> Option<ZoneConnectionsInput> {
+    if board.zones.is_empty() {
+        return None;
+    }
+
+    let prepared = prepare_drc(board, project, None, true).ok()?;
+    // A `ZoneFiller` is required only for its four inheritance-aware read/resolve
+    // methods (`pad_flashes_layer` / `eval_zone_connection_for` /
+    // `eval_thermal_relief_gap_for` / `drc_item_for_uuid`). We do NOT call
+    // `.fill(...)`; the fill geometry comes from the board's stored
+    // `filled_polys_list`. The filler needs `&mut Board`, so it owns a clone;
+    // we iterate the (identically-indexed) original `board` below.
+    let mut board_for_filler = board.clone();
+    let filler = ZoneFiller::new(
+        &mut board_for_filler,
+        &prepared.engine,
+        prepared.snapshot.clone(),
+        FillOptions { iterative_refill: false },
+    );
+
+    let mut conn = ConnectivityData::build(board);
+    let islands = conn.fill_isolated_islands();
+
+    let mut input = ZoneConnectionsInput::default();
+    let mut fill_index: std::collections::HashMap<(usize, i32), usize> =
+        std::collections::HashMap::new();
+
+    for (zi, zone) in board.zones.iter().enumerate() {
+        // m_DRCCopperZones: copper zones, excluding rule areas and teardrops.
+        if zone.is_rule_area || zone.is_teardrop_area() {
+            continue;
+        }
+        if (zone.layer_set & Lset::all_cu()).is_empty() {
+            continue;
+        }
+
+        let zone_netcode = zone.connected.net_code;
+        let zone_uuid = zone.item.uuid.as_string();
+
+        let copper_layers: Vec<PcbLayerId> = zone
+            .layer_set
+            .iter()
+            .filter(|l| Lset::all_cu().test(*l))
+            .collect();
+
+        for layer in copper_layers {
+            let Some(fill) = zone.filled_polys_list.get(&layer) else { continue };
+            if fill.outline_count() == 0 {
+                continue;
+            }
+
+            for (f, footprint) in board.footprints.iter().enumerate() {
+                for (p, pad) in footprint.pads.iter().enumerate() {
+                    // Quick "connected" tests (net match + flash layer). The C++
+                    // bbox-overlap pre-filter is a pure optimization (omitted).
+                    if pad.connected.net_code != zone_netcode || pad.connected.net_code <= 0 {
+                        continue;
+                    }
+                    if !filler.pad_flashes_layer(f, p, layer) {
+                        continue;
+                    }
+
+                    // Resolve ZONE_CONNECTION (must be THERMAL).
+                    if filler.eval_zone_connection_for(zi, f, p, layer) != ZoneConnection::Thermal {
+                        continue;
+                    }
+
+                    // MIN_RESOLVED_SPOKES (rule-driven; engine resolution).
+                    let pad_uuid = pad.item.uuid.as_string();
+                    let pad_item = filler.drc_item_for_uuid(&pad_uuid).cloned();
+                    let zone_item = filler.drc_item_for_uuid(&zone_uuid).cloned();
+                    let min_constraint = prepared.engine.eval_rules(
+                        DrcConstraintType::MinResolvedSpokes,
+                        pad_item.as_ref(),
+                        zone_item.as_ref(),
+                        layer,
+                    );
+                    let min_count = min_constraint.value().min();
+                    if min_constraint.severity() == Severity::Ignore || min_count <= 0 {
+                        continue;
+                    }
+
+                    // THERMAL_RELIEF_GAP / 2 = mid_gap.
+                    let mid_gap = filler.eval_thermal_relief_gap_for(zi, f, p, layer) / 2;
+
+                    // Pad thermal-relief outline.
+                    let mut pad_poly = ShapePolySet::new();
+                    pad_transform_shape_to_polygon(
+                        pad,
+                        layer,
+                        &mut pad_poly,
+                        mid_gap,
+                        ARC_LOW_DEF,
+                        ErrorLoc::Outside,
+                    );
+                    if pad_poly.outline_count() == 0 {
+                        continue;
+                    }
+                    let pad_outline = pad_poly.outline(0).clone();
+
+                    // Custom-pad proxy spokes.
+                    let mut custom_spokes = 0;
+                    if pad.padstack.shape(layer) == PadShape::Custom {
+                        for prim in &pad.padstack.copper_layer(layer).custom_shapes {
+                            if prim.shape.proxy_item && prim.shape.shape == ShapeT::Segment {
+                                custom_spokes += 1;
+                            }
+                        }
+                    }
+
+                    // Manual spokes from connected tracks / copper graphics.
+                    let (track_spokes, shape_spokes) =
+                        zc_manual_spokes(board, &mut conn, f, p, layer);
+
+                    let fill_idx = *fill_index.entry((zi, layer.as_i32())).or_insert_with(|| {
+                        let single = islands
+                            .get(&(zi, layer))
+                            .map(|i| i.single_connection_outlines.clone())
+                            .unwrap_or_default();
+                        input.fills.push(ZoneLayerFill {
+                            fill: fill.clone(),
+                            single_connection_outlines: single,
+                        });
+                        input.fills.len() - 1
+                    });
+
+                    let violating_rule = if min_constraint.parent_rule.is_some() {
+                        Some(min_constraint.parent_rule_name.clone())
+                    } else {
+                        None
+                    };
+
+                    input.candidates.push((
+                        ThermalCandidate {
+                            zone_uuid: zone_uuid.clone(),
+                            pad_uuid,
+                            layer,
+                            layer_name: board.layer_name(layer),
+                            pad_pos: pad.pos,
+                            min_count,
+                            constraint_name: min_constraint.name(),
+                            violating_rule,
+                            pad_outline,
+                            custom_spokes,
+                            track_spokes,
+                            shape_spokes,
+                        },
+                        fill_idx,
+                    ));
+                }
+            }
+        }
+    }
+
+    Some(input)
+}
+
+/// Manual spokes from connected tracks / copper graphics
+/// (`connectivity->GetConnectedItems(pad, EXCLUDE_ZONES)`).
+fn zc_manual_spokes(
+    board: &Board,
+    conn: &mut ConnectivityData,
+    f: usize,
+    p: usize,
+    layer: PcbLayerId,
+) -> (Vec<TrackSpoke>, Vec<ShapeSpoke>) {
+    let pad_ref = BoardItemRef::Pad(f, p);
+    let connected = conn.connected_items(pad_ref, EXCLUDE_ZONES);
+
+    let mut tracks = Vec::new();
+    let mut shapes = Vec::new();
+
+    for item in connected {
+        match item {
+            BoardItemRef::Track(ti) | BoardItemRef::Arc(ti) => {
+                if let Some(TrackItem::Track(t)) = board.tracks.get(ti) {
+                    if t.item.layer == layer {
+                        tracks.push(TrackSpoke { start: t.start, end: t.end });
+                    }
+                } else if let Some(TrackItem::Arc(a)) = board.tracks.get(ti) {
+                    if a.track.item.layer == layer {
+                        tracks.push(TrackSpoke { start: a.track.start, end: a.track.end });
+                    }
+                }
+            }
+            BoardItemRef::Via(ti) => {
+                // KiCad's `GetConnectedTracks(pad)` returns vias too
+                // (`PCB_VIA : public PCB_TRACK`, and the C++ connectivity walk
+                // explicitly includes `PCB_VIA_T`), so the manual-spoke loop in
+                // `testZoneLayer` counts a via at the pad centre as a thermal
+                // spoke (its centre is inside the pad outline AND collides the
+                // fill). A via has `start == end == centre`; gate it on the via
+                // actually spanning the layer under test. Without this, board-
+                // edge SMD GND pads whose ground stitch is a centred via (rather
+                // than a zero-length F.Cu track, as in the 9.0 export) are
+                // under-counted by one spoke and wrongly flagged starved_thermal.
+                if let Some(TrackItem::Via(v)) = board.tracks.get(ti) {
+                    if via_spans_layer(v, layer) {
+                        tracks.push(TrackSpoke {
+                            start: v.track.start,
+                            end: v.track.end,
+                        });
+                    }
+                }
+            }
+            BoardItemRef::Shape(di) => {
+                if let Some(BoardDrawingItem::Shape(s)) = board.drawings.get(di) {
+                    if s.item.layer == layer {
+                        let pts = zc_shape_connection_points(s);
+                        if !pts.is_empty() {
+                            shapes.push(ShapeSpoke { connection_pts: pts });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (tracks, shapes)
+}
+
+/// Does a via's copper span include `layer`? Mirrors `PCB_VIA::GetLayerSet`
+/// membership: a through via (F.Cu..B.Cu) spans every copper layer; a
+/// blind/buried via spans the inclusive copper sub-range between its top and
+/// bottom layers. Used to gate the via→thermal-spoke contribution to the layer
+/// actually under test.
+fn via_spans_layer(v: &kicad_pcb::pcb_track::PcbVia, layer: PcbLayerId) -> bool {
+    let (top, bot) = v.layer_pair();
+    let top = top.unwrap_or(PcbLayerId::FCu);
+    let bot = bot.unwrap_or(PcbLayerId::BCu);
+
+    // Through via: spans all copper.
+    if top == PcbLayerId::FCu && bot == PcbLayerId::BCu {
+        return Lset::all_cu().test(layer);
+    }
+
+    // Copper layer ordinal: F.Cu first, inner layers by id, B.Cu last.
+    let ord = |l: PcbLayerId| -> i64 {
+        if l == PcbLayerId::FCu {
+            -1
+        } else if l == PcbLayerId::BCu {
+            i64::MAX
+        } else {
+            l.as_i32() as i64
+        }
+    };
+    let (a, b) = (ord(top), ord(bot));
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    let li = ord(layer);
+    Lset::all_cu().test(layer) && li >= lo && li <= hi
+}
+
+/// Connection points of a copper graphic (`GetConnectionPoints`).
+fn zc_shape_connection_points(shape: &kicad_pcb::pcb_shape::PcbShape) -> Vec<Vector2I> {
+    let s = &shape.shape;
+    match s.shape {
+        ShapeT::Segment | ShapeT::Bezier => vec![s.start, s.end],
+        ShapeT::Arc => vec![s.get_arc_mid(), s.start, s.end],
+        _ => Vec::new(),
+    }
+}

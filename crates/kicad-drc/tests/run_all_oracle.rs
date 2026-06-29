@@ -153,6 +153,8 @@ fn run_mine(board_path: &Path, parity: bool) -> Vec<(String, Vec<String>)> {
         check_parity: parity,
         board_path: Some(board_path),
         severity_mask: mask,
+        quick: false,
+        zone_connections: None,
     };
 
     let result =

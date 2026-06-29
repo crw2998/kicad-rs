@@ -110,6 +110,8 @@ pub fn run_drc(
             check_parity: false,
             board_path: None,
             severity_mask: default_drc_mask(),
+            quick: false,
+            zone_connections: None,
         };
         let result = run_all_drc(&doc.board, project.as_ref(), dru.as_deref(), &options)
             .map_err(|errs| ApiError::engine(format!("DRC failed: {}", errs.join("; "))))?;

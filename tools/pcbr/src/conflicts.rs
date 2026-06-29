@@ -65,7 +65,7 @@ fn is_conflict(v: &kicad_drc::ResolvedViolation) -> bool {
 /// `None`: a fab only tightens design-rule minimums, which `drc` likewise leaves
 /// to an explicit `--fab`; the net-class rules are what `conflicts` was blind to.)
 pub fn count_conflicts(board: &Board, project: Option<&Value>) -> usize {
-    run_drc_with_project(board, None, project)
+    run_drc_with_project(board, None, project, false)
         .iter()
         .filter(|v| is_conflict(v))
         .count()
@@ -91,7 +91,7 @@ pub fn count_conflicts_refilled(board: &Board, project: Option<&Value>) -> (usiz
     crate::fill::refill_zones(&mut probe, project, None);
     let mut total = 0usize;
     let mut shorts = 0usize;
-    for v in run_drc_with_project(&probe, None, project) {
+    for v in run_drc_with_project(&probe, None, project, false) {
         if is_conflict(&v) {
             total += 1;
             if v.item.settings_key() == "shorting_items" {
@@ -109,7 +109,7 @@ pub fn conflicts(board_path: &str, limit: Option<usize>, as_json: bool) {
     // Load the sibling `.kicad_pro` so per-net-class clearances bind — EXACTLY as
     // the `drc` command does (cmd_drc). Without it `conflicts` under-reports.
     let project = load_sibling_project(board_path);
-    let items: Vec<kicad_drc::ResolvedViolation> = run_drc_with_project(&board, None, project.as_ref())
+    let items: Vec<kicad_drc::ResolvedViolation> = run_drc_with_project(&board, None, project.as_ref(), false)
         .into_iter()
         .filter(is_conflict)
         .collect();

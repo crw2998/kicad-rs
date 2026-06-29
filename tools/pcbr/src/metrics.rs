@@ -382,7 +382,7 @@ fn point_to_seg_mm(a: kicad_math::vector2d::Vector2I, b: kicad_math::vector2d::V
 // the non-test build, hence the cfg-gated allow. [review A9]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn run_drc(board: &Board, fab: Option<&str>) -> Vec<kicad_drc::ResolvedViolation> {
-    run_drc_with_project(board, fab, None)
+    run_drc_with_project(board, fab, None, false)
 }
 
 /// `run_drc` plus an explicit project JSON (the parsed `.kicad_pro`). The
@@ -396,17 +396,26 @@ pub(crate) fn run_drc_with_project(
     board: &Board,
     fab: Option<&str>,
     project: Option<&Value>,
+    quick: bool,
 ) -> Vec<kicad_drc::ResolvedViolation> {
+    run_drc_result_with_project(board, fab, project, quick).violations
+}
+
+/// Like [`run_drc_with_project`] but returns the full [`DrcRunResult`] — the
+/// `violations`, the `unconnected` (`UNCONNECTED_ITEMS`) and `parity` sections
+/// kept separate (mirroring the C++ `PCB_MARKER` split). The `drc` command
+/// folds `violations` + `unconnected` for its listing so a clean copper DRC
+/// cannot hide missing connections (matching KiCad's DRC report), while
+/// `conflicts`/`status` keep consuming just `violations`.
+pub(crate) fn run_drc_result_with_project(
+    board: &Board,
+    fab: Option<&str>,
+    project: Option<&Value>,
+    quick: bool,
+) -> kicad_drc::run_all::DrcRunResult {
     use kicad_drc::drc_rule::Severity;
     use kicad_drc::run_all::{run_all_drc, DrcRunOptions, DrcUnits};
     let mask = Severity::Error as u32 | Severity::Warning as u32 | Severity::Exclusion as u32;
-    let options = DrcRunOptions {
-        units: DrcUnits::Mm,
-        report_all_track_errors: true,
-        check_parity: false,
-        board_path: None,
-        severity_mask: mask,
-    };
     // Apply a fab profile to a clone so the on-disk board keeps its own mins.
     let storage;
     let target: &Board = match fab {
@@ -418,18 +427,35 @@ pub(crate) fn run_drc_with_project(
         }
         None => board,
     };
+    // Tier B `zone_connections` (STARVED_THERMAL) needs the zone filler's
+    // inheritance-aware resolution + fill geometry, which `kicad-drc` cannot
+    // depend on (cycle). The host (here) builds the input against the board's
+    // stored fills. Skipped under `quick`.
+    let zone_connections = if quick {
+        None
+    } else {
+        crate::zone::build_zone_connections_input(target, project)
+    };
+    let options = DrcRunOptions {
+        units: DrcUnits::Mm,
+        report_all_track_errors: true,
+        check_parity: false,
+        board_path: None,
+        severity_mask: mask,
+        quick,
+        zone_connections,
+    };
     // Use `die` for consistency with the rest of the tool (the bare `.expect`
     // panicked with a useless message). The engine reports its errors as a
     // `Vec<String>`. [review metrics .expect]
-    let result = run_all_drc(target, project, None, &options)
-        .unwrap_or_else(|e| die(&format!("DRC failed: {}", e.join("; "))));
-    result.violations
+    run_all_drc(target, project, None, &options)
+        .unwrap_or_else(|e| die(&format!("DRC failed: {}", e.join("; "))))
 }
 
 /// Number of `Error`-severity violations (for the status summary).
 fn drc_error_count(board: &Board, fab: Option<&str>, project: Option<&Value>) -> usize {
     use kicad_drc::drc_rule::Severity;
-    run_drc_with_project(board, fab, project)
+    run_drc_with_project(board, fab, project, false)
         .iter()
         .filter(|v| v.severity == Severity::Error)
         .count()
@@ -483,11 +509,17 @@ pub fn drc(
     project: Option<&Value>,
     limit: Option<usize>,
     as_json: bool,
+    quick: bool,
 ) {
     use kicad_drc::drc_rule::Severity;
-    let all = run_drc_with_project(board, fab, project);
+    let result = run_drc_result_with_project(board, fab, project, quick);
+    // Fold the `unconnected` (UNCONNECTED_ITEMS) section into the listing so a
+    // clean copper DRC cannot hide missing connections — KiCad's DRC report
+    // surfaces both. `conflicts`/`status` keep consuming `violations` only.
+    let all: Vec<&kicad_drc::ResolvedViolation> =
+        result.violations.iter().chain(result.unconnected.iter()).collect();
     let violations: Vec<&kicad_drc::ResolvedViolation> = all
-        .iter()
+        .into_iter()
         .filter(|v| region.map(|r| violation_in_region(v, r)).unwrap_or(true))
         .collect();
     let count = violations.len();
@@ -660,14 +692,14 @@ mod tests {
 
         // No project: the 0.1 mm gap is legal (board default clearance 0).
         assert_eq!(
-            clearance_count(&run_drc_with_project(&board, None, None)),
+            clearance_count(&run_drc_with_project(&board, None, None, false)),
             0,
             "board-default DRC must pass the 0.1 mm two-net gap"
         );
 
         // Power class (0.3 mm clearance) on N1+N2: the gap now violates.
         assert_eq!(
-            clearance_count(&run_drc_with_project(&board, None, Some(&project))),
+            clearance_count(&run_drc_with_project(&board, None, Some(&project), false)),
             1,
             "the Power-class 0.3 mm clearance must flag the 0.1 mm gap"
         );
@@ -699,7 +731,7 @@ mod tests {
 
         // The default class clearance (0.2 mm) > the 0.1 mm gap → one violation.
         assert_eq!(
-            clearance_count(&run_drc_with_project(&board, None, Some(&project))),
+            clearance_count(&run_drc_with_project(&board, None, Some(&project), false)),
             1,
             "the project Default class (0.2 mm) must enforce its clearance"
         );

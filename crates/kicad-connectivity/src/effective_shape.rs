@@ -54,6 +54,27 @@ impl EffectiveShape {
         &self.shapes
     }
 
+    /// `SHAPE::Collide( const VECTOR2I&, int aClearance )` over a compound:
+    /// true if `point` is within `clearance` of any sub-shape. Used by the
+    /// dangling-endpoint test (`accuracy = track_width / 2`).
+    pub fn collide_point(&self, point: Vector2I, clearance: i32) -> bool {
+        let probe = ShapeCircle::new(point, 0);
+        let probe_ref = kicad_math::shape_collisions::ShapeRef::Circle(&probe);
+        for a in &self.shapes {
+            if kicad_math::shape_collisions::collide_shapes(
+                &a.as_shape_ref(),
+                &probe_ref,
+                clearance,
+                None,
+                None,
+                None,
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// True if any sub-shape collides with `other` within `clearance`.
     pub fn collide(&self, other: &EffectiveShape, clearance: i32) -> bool {
         for a in &self.shapes {

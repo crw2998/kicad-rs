@@ -106,6 +106,8 @@ pub fn run(args: &ParsedArgs) -> Output {
         check_parity: parity,
         board_path: Some(Path::new(input)),
         severity_mask: mask,
+        quick: false,
+        zone_connections: None,
     };
 
     let result = match run_all_drc(&board, project.as_ref(), dru.as_deref(), &options) {

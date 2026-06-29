@@ -20,12 +20,18 @@
 //!   IsolatedIslands { isolated_outlines }` map. Copper-thieving zones are
 //!   skipped exactly as in C++.
 //!
+//! * **`DRCE_DANGLING_TRACK` / `DRCE_DANGLING_VIA`** — one violation per
+//!   track/arc/via whose endpoint connects to nothing
+//!   (`connectivity->TestTrackEndpointDangling(track, true, &pos)`). The Rust
+//!   [`ConnectivityData::test_track_endpoint_dangling`] mirrors the C++
+//!   trace/arc (per-end hit test against connected items, `accuracy =
+//!   width/2`) and via (no connection, or connected on a single layer only)
+//!   branches. The via-dangling severity gating (`VIA_DANGLING_CONSTRAINT`
+//!   resolving to ignore) is handled centrally by the run-state severity
+//!   filter (DanglingVia defaults to Warning); we emit the raw violation here
+//!   exactly as the C++ provider creates the `DRC_ITEM`.
+//!
 //! ## What is deferred (documented)
-//! * **`DRCE_DANGLING_TRACK` / `DRCE_DANGLING_VIA`** — require
-//!   `CONNECTIVITY_DATA::TestTrackEndpointDangling`, which the Rust
-//!   `kicad-connectivity` crate does not expose. The via-dangling path is also
-//!   rule-gated (`VIA_DANGLING_CONSTRAINT` severity-ignore). Deferred until the
-//!   connectivity crate exposes endpoint-dangling testing. See COVERAGE.md.
 //! * **`DRCE_TRACK_ON_POST_MACHINED_LAYER`** — needs per-via/pad
 //!   backdrill/post-machined layer data (`IsBackdrilledOrPostMachined`) absent
 //!   from the Rust model. Deferred.
@@ -34,8 +40,8 @@
 //!   crate does not expose the same `ItemEntry`/`ConnectedItems` walk with via
 //!   geometry. Deferred.
 
-use kicad_connectivity::ConnectivityData;
-use kicad_pcb::board::Board;
+use kicad_connectivity::{BoardItemRef, ConnectivityData};
+use kicad_pcb::board::{Board, TrackItem};
 
 use crate::drc_item::{DrcCode, DrcItem};
 use crate::test_provider::{DrcTestContext, DrcTestProvider};
@@ -77,6 +83,42 @@ impl<'b> ConnectivityProvider<'b> {
                         format!("{} (net {name})", DrcCode::UnconnectedItems.title());
                 }
                 let _ = edge;
+                ctx.report_violation(item);
+            }
+        }
+    }
+
+    /// Dangling tracks/arcs/vias (`TestTrackEndpointDangling`). Mirrors the
+    /// C++ provider loop over `board->Tracks()`: a trace/arc whose endpoint
+    /// connects to nothing emits `DRCE_DANGLING_TRACK`; a via with no
+    /// connection (or connected on a single layer only) emits
+    /// `DRCE_DANGLING_VIA`. `aIgnoreTracksInPads = true` as in the C++.
+    fn report_dangling(&mut self, ctx: &mut DrcTestContext) {
+        for i in 0..self.board.tracks.len() {
+            let (is_via, item_ref, uuid) = match &self.board.tracks[i] {
+                TrackItem::Track(t) => {
+                    (false, BoardItemRef::Track(i), t.item.uuid.to_string())
+                }
+                TrackItem::Arc(a) => {
+                    (false, BoardItemRef::Arc(i), a.track.item.uuid.to_string())
+                }
+                TrackItem::Via(v) => {
+                    (true, BoardItemRef::Via(i), v.track.item.uuid.to_string())
+                }
+            };
+
+            if self
+                .connectivity
+                .test_track_endpoint_dangling(item_ref, true)
+                .is_some()
+            {
+                let code = if is_via {
+                    DrcCode::DanglingVia
+                } else {
+                    DrcCode::DanglingTrack
+                };
+                let mut item = DrcItem::create(code);
+                item.set_items(vec![uuid]);
                 ctx.report_violation(item);
             }
         }
@@ -125,6 +167,7 @@ impl DrcTestProvider for ConnectivityProvider<'_> {
         // map); `run` takes &self per the trait, so we work on a fresh,
         // mutable view built from the same board.
         let mut me = ConnectivityProvider::new(self.board);
+        me.report_dangling(ctx);
         me.report_isolated_copper(ctx);
         me.report_unconnected(ctx);
         true

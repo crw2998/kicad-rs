@@ -260,3 +260,73 @@ fn net_drc_errors(b: &Board) -> i64 {
         .as_i64()
         .expect("status.drc_errors")
 }
+
+/// Tier B provider wiring (footprint_checks + zone_connections), end-to-end on
+/// the real trail-cam JLC board. The board lives outside the fixture corpus
+/// (it needs the sibling `.kicad_pro` for net classes), so this is `--ignored`
+/// and skips gracefully when absent.
+///
+/// Asserts the host-built Tier B inputs flow through `pcbr drc --fab jlcpcb`:
+/// the 2 J2 PTH "leaves no copper" PADSTACK findings and ≥2 STARVED_THERMAL on
+/// U4's GND pads. `--quick` drops both.
+#[test]
+#[ignore = "needs the external trail-cam board (scratch/route-jlc/rvD)"]
+fn section_05_tier_b_providers_fire_on_trailcam() {
+    use std::process::Command;
+    const BOARD: &str = "/root/workspace/scratch/route-jlc/rvD/trailcam.kicad_pcb";
+    if !std::path::Path::new(BOARD).exists() {
+        eprintln!("skip: trail-cam board missing");
+        return;
+    }
+
+    let run = |args: &[&str]| -> serde_json::Value {
+        let o = Command::new(pcbr_bin())
+            .args(args)
+            .output()
+            .expect("spawn pcbr");
+        serde_json::from_slice(&o.stdout)
+            .unwrap_or_else(|e| panic!("pcbr --json not JSON ({e}): {}", String::from_utf8_lossy(&o.stdout)))
+    };
+
+    let full = run(&["drc", "--board", BOARD, "--fab", "jlcpcb", "--json"]);
+    let viols = full["violations"].as_array().expect("violations");
+
+    // footprint_checks: the 2 J2 PTH "leaves no copper" PADSTACK violations.
+    let padstacks = viols
+        .iter()
+        .filter(|v| v["type"] == "padstack")
+        .filter(|v| {
+            v["message"].as_str().is_some_and(|m| m.contains("leaves no copper"))
+        })
+        .count();
+    assert_eq!(padstacks, 2, "two J2 PTH PADSTACK 'leaves no copper'");
+
+    // zone_connections: ≥2 STARVED_THERMAL (U4's two GND pads, host-supplied
+    // via the filler).
+    let starved = viols.iter().filter(|v| v["type"] == "starved_thermal").count();
+    assert!(starved >= 2, "≥2 STARVED_THERMAL (got {starved})");
+    // U4's pads at (13.25,6.63)/(19.75,6.63) are among them.
+    let u4 = viols
+        .iter()
+        .filter(|v| v["type"] == "starved_thermal")
+        .filter(|v| {
+            v["at"].as_array().is_some_and(|at| {
+                at.iter().any(|a| {
+                    let x = a["x"].as_f64().unwrap_or(0.0);
+                    let y = a["y"].as_f64().unwrap_or(0.0);
+                    (x - 13.25).abs() < 0.05 && (y - 6.63).abs() < 0.05
+                        || (x - 19.75).abs() < 0.05 && (y - 6.63).abs() < 0.05
+                })
+            })
+        })
+        .count();
+    assert_eq!(u4, 2, "U4's two GND pads flagged starved");
+
+    // --quick drops every Tier B code.
+    let quick = run(&["drc", "--board", BOARD, "--fab", "jlcpcb", "--quick", "--json"]);
+    let q = quick["violations"].as_array().expect("violations");
+    assert!(
+        !q.iter().any(|v| v["type"] == "padstack" || v["type"] == "starved_thermal"),
+        "--quick skips Tier B (footprint_checks + zone_connections)"
+    );
+}

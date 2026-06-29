@@ -245,6 +245,17 @@ impl<'b> ConnectivityData<'b> {
         self.algo.fill_isolated_islands()
     }
 
+    /// `CONNECTIVITY_DATA::TestTrackEndpointDangling` — `Some(pos)` if the
+    /// track/arc/via has a dangling (unconnected) endpoint.
+    pub fn test_track_endpoint_dangling(
+        &mut self,
+        item: BoardItemRef,
+        ignore_tracks_in_pads: bool,
+    ) -> Option<kicad_math::vector2d::Vector2I> {
+        self.algo
+            .test_track_endpoint_dangling(item, ignore_tracks_in_pads)
+    }
+
     /// Borrow the underlying algo (for from-to cache / advanced queries).
     pub fn algo(&self) -> &ConnectivityAlgo<'b> {
         &self.algo

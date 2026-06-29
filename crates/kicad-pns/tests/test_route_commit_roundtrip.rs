@@ -21,6 +21,7 @@ use std::rc::Rc;
 use kicad_connectivity::{BoardItemRef, ConnectivityData};
 use kicad_core::base_units::PCB_IU_SCALE;
 use kicad_drc::board_adapter::prepare_drc;
+use kicad_drc::drc_item::DrcCode;
 use kicad_drc::drc_rule::Severity;
 use kicad_drc::run_all::{run_all_drc, DrcRunOptions, DrcUnits};
 use kicad_math::vector2d::Vector2I;
@@ -74,9 +75,25 @@ fn drc_violations(board: &Board) -> Vec<String> {
         check_parity: false,
         board_path: None,
         severity_mask: mask,
+        quick: false,
+        zone_connections: None,
     };
     let result = run_all_drc(board, None, None, &options).expect("run_all_drc");
-    result.violations.iter().map(|v| v.comment.clone()).collect()
+    // `comment` is the (usually empty) user EXCLUSION comment; the actual DRC
+    // message lives on `item.error_message()` (this mirrors pcbr's
+    // `tools/pcbr/src/metrics.rs` fall-through). Surfacing `comment` made every
+    // violation print as `""`, hiding the real failure.
+    result
+        .violations
+        .iter()
+        .map(|v| {
+            if v.comment.is_empty() {
+                v.item.error_message()
+            } else {
+                v.comment.clone()
+            }
+        })
+        .collect()
 }
 
 /// `ref.pin` → (ItemId, anchor) via the pad UUID → `uuid_to_item` map — the
@@ -247,8 +264,20 @@ fn shove_commit_roundtrip_is_clean() {
 
     // PNS validated a clean world; the persisted board must match (a stale
     // overlapping obstacle would be a clearance violation here).
-    let drc = drc_violations(&reloaded);
-    assert!(drc.is_empty(), "reloaded board must be DRC-clean after a shove, got: {drc:?}");
+    //
+    // The planted N2 obstacle is a *free-floating* track (connected to no pad),
+    // so once it is shoved into a detour its extreme ends are genuinely
+    // dangling — KiCad's connectivity DRC reports the same `track_dangling`.
+    // That is orthogonal to what this test guards (clearance / stale overlap),
+    // so exclude the dangling-end violations before asserting cleanliness.
+    let drc: Vec<String> = drc_violations(&reloaded)
+        .into_iter()
+        .filter(|m| m != DrcCode::DanglingTrack.title())
+        .collect();
+    assert!(
+        drc.is_empty(),
+        "reloaded board must be free of clearance/stale violations after a shove, got: {drc:?}"
+    );
 
     // And the route still connected the two pads.
     let j1 = pad_ref(&reloaded, "J1", "1");

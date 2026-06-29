@@ -48,7 +48,7 @@ fn via_count(board: &Board) -> usize {
 /// `.kicad_pro` net classes via `metrics::run_drc_with_project`).
 fn drc_error_count(board: &Board, fab: Option<&str>, project: Option<&serde_json::Value>) -> usize {
     use kicad_drc::drc_rule::Severity;
-    crate::metrics::run_drc_with_project(board, fab, project)
+    crate::metrics::run_drc_with_project(board, fab, project, false)
         .iter()
         .filter(|v| v.severity == Severity::Error)
         .count()

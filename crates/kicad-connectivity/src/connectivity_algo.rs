@@ -105,6 +105,15 @@ impl<'b> ConnectivityAlgo<'b> {
     ) -> CnItemId {
         let id = self.list.items.len();
         let board_net = self.access.net_code(parent);
+        // Mirror `CN_CONNECTIVITY_ALGO::Add` -> `markItemNetAsDirty`: every added
+        // connected item marks its net dirty (connectivity_algo.cpp:233). The
+        // Rust port previously only marked zone nets, which left `m_dirtyNets`
+        // (→ `net_count()`) covering only the lowest nets, so the per-net
+        // ratsnest (`RN_NET`) was never built for higher-numbered nets and
+        // `UNCONNECTED_ITEMS` under-fired. This only affects the ratsnest/dirty
+        // bookkeeping; it does not change `search_clusters`/`connected_items`
+        // (the router's cluster path).
+        self.mark_net_dirty(board_net);
         self.list.items.push(CnItem {
             parent,
             kind: parent.kind(),
@@ -817,6 +826,194 @@ impl<'b> ConnectivityAlgo<'b> {
             }
         }
         result
+    }
+
+    // ----- dangling endpoint test -----
+
+    /// Port of `CONNECTIVITY_DATA::TestTrackEndpointDangling`
+    /// (`connectivity_data.cpp:780`).
+    ///
+    /// Returns `Some(pos)` if `track` has a dangling endpoint (the position is
+    /// the unconnected end). Returns `None` if the item is fully connected, is
+    /// not in the connectivity system, or is not a track/arc/via.
+    ///
+    /// Read-only against the already-built connection graph (`connected`); it
+    /// never mutates the cluster/net state the router consumes.
+    pub fn test_track_endpoint_dangling(
+        &mut self,
+        track: BoardItemRef,
+        ignore_tracks_in_pads: bool,
+    ) -> Option<Vector2I> {
+        let citem = *self.item_map.get(&track)?.first()?;
+        if !self.list.items[citem].valid {
+            return None;
+        }
+
+        match track {
+            BoardItemRef::Track(_) | BoardItemRef::Arc(_) => {
+                self.test_trace_dangling(citem, track, ignore_tracks_in_pads)
+            }
+            BoardItemRef::Via(i) => self.test_via_dangling(citem, i),
+            _ => None,
+        }
+    }
+
+    /// Trace/arc branch of `TestTrackEndpointDangling`.
+    fn test_trace_dangling(
+        &mut self,
+        citem: CnItemId,
+        track: BoardItemRef,
+        ignore_tracks_in_pads: bool,
+    ) -> Option<Vector2I> {
+        let (start, end, width, layer) = match track {
+            BoardItemRef::Track(i) => {
+                let t = self.access.track(i);
+                (t.start, t.end, t.width, t.item.layer)
+            }
+            BoardItemRef::Arc(i) => {
+                let a = self.access.arc(i).unwrap();
+                (a.track.start, a.track.end, a.track.width, a.track.item.layer)
+            }
+            _ => return None,
+        };
+
+        // NB: short segments can connect to the *same* other item on each end;
+        // if that's their only connection they're still dangling (C++ comment).
+        let accuracy = ((width as f64) / 2.0).round() as i32;
+        let mut start_count = 0;
+        let mut end_count = 0;
+
+        let connected: Vec<CnItemId> = self.list.items[citem].connected.clone();
+        for c in connected {
+            if !self.list.items[c].valid {
+                continue;
+            }
+            let kind = self.list.items[c].kind;
+            let is_zone = kind == ItemKind::Zone;
+
+            let (hit_start, hit_end) = if is_zone {
+                (
+                    self.zone_collide_circle(c, start, accuracy),
+                    self.zone_collide_circle(c, end, accuracy),
+                )
+            } else {
+                let shp = self.effective_shape(c, layer).clone();
+                (
+                    shp.collide_point(start, accuracy),
+                    shp.collide_point(end, accuracy),
+                )
+            };
+
+            if hit_start && hit_end {
+                if is_zone {
+                    // Both ends in a zone: may be redundant, but not dangling.
+                    return None;
+                } else if kind == ItemKind::Pad || kind == ItemKind::Via {
+                    // Both ends under a pad/via: honour the caller's request.
+                    if ignore_tracks_in_pads {
+                        return None;
+                    }
+                }
+
+                let parent = self.list.items[c].parent;
+                if self.get_min_dist(parent, start) < self.get_min_dist(parent, end) {
+                    start_count += 1;
+                } else {
+                    end_count += 1;
+                }
+            } else if hit_start {
+                start_count += 1;
+            } else if hit_end {
+                end_count += 1;
+            }
+
+            if start_count > 0 && end_count > 0 {
+                return None;
+            }
+        }
+
+        Some(if start_count == 0 { start } else { end })
+    }
+
+    /// Via branch of `TestTrackEndpointDangling`: a via is dangling if it has
+    /// no connections (and a real net) or is connected only on a single layer.
+    fn test_via_dangling(&mut self, citem: CnItemId, via_idx: usize) -> Option<Vector2I> {
+        let via = self.access.via(via_idx).unwrap();
+        let pos = via.track.start;
+
+        let connected: Vec<CnItemId> = self.list.items[citem].connected.clone();
+
+        if connected.is_empty() {
+            // No connections AND no-net is not an error.
+            if self.list.net(citem) <= 0 {
+                return None;
+            }
+            return Some(pos);
+        }
+
+        // Connected only to items on a single layer? -> dangling.
+        let mut first_layer: Option<i32> = None;
+        for c in connected {
+            if !self.list.items[c].valid {
+                continue;
+            }
+            let layer = self.list.items[c].start_layer;
+            match first_layer {
+                None => first_layer = Some(layer),
+                Some(fl) if layer != fl => return None,
+                _ => {}
+            }
+        }
+
+        Some(pos)
+    }
+
+    /// `getMinDist` (`connectivity_data.cpp:762`): min endpoint distance for a
+    /// track/arc, else distance to the item's position.
+    fn get_min_dist(&self, item: BoardItemRef, point: Vector2I) -> f64 {
+        let dist = |a: Vector2I| -> f64 {
+            let dx = (a.x - point.x) as f64;
+            let dy = (a.y - point.y) as f64;
+            (dx * dx + dy * dy).sqrt()
+        };
+        match item {
+            BoardItemRef::Track(i) => {
+                let t = self.access.track(i);
+                dist(t.start).min(dist(t.end))
+            }
+            BoardItemRef::Arc(i) => {
+                let a = self.access.arc(i).unwrap();
+                dist(a.track.start).min(dist(a.track.end))
+            }
+            BoardItemRef::Via(i) => dist(self.access.via(i).unwrap().track.start),
+            BoardItemRef::Pad(f, p) => dist(self.access.pad(f, p).pos),
+            BoardItemRef::Shape(d) => dist(
+                self.access
+                    .shape(d)
+                    .map(|s| s.shape.start)
+                    .unwrap_or_default(),
+            ),
+            // Unreachable: getMinDist is only invoked for non-zone connected
+            // items (the both-ends-in-zone case returns early as not-dangling).
+            BoardItemRef::Zone(_) => f64::MAX,
+        }
+    }
+
+    /// Collide a probe circle (`SHAPE_CIRCLE(center, radius)`) against a zone
+    /// island — the Rust stand-in for the C++ copper-zone RTree query used in
+    /// the dangling test.
+    fn zone_collide_circle(&self, zone_layer: CnItemId, center: Vector2I, radius: i32) -> bool {
+        let z = match self.list.items[zone_layer].zone.as_ref() {
+            Some(z) => z,
+            None => return false,
+        };
+        if z.outline.point_count() == 0 {
+            return false;
+        }
+        let circle = kicad_math::shape_circle::ShapeCircle::new(center, radius);
+        let circle_ref = kicad_math::shape_collisions::ShapeRef::Circle(&circle);
+        let poly_ref = kicad_math::shape_collisions::ShapeRef::PolySet(&z.island);
+        kicad_math::shape_collisions::collide_shapes(&circle_ref, &poly_ref, 0, None, None, None)
     }
 }
 

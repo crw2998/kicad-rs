@@ -122,13 +122,16 @@ usage:
                   pads. --at x,y reports the copper OCCUPANT at the point (the via
                   or trace segment covering it, with net + layer — `items`), plus
                   the nearest pad as context.
-  pcbr drc      --board B [--region x0,y0,x1,y1] [--fab PROFILE] [--json]
+  pcbr drc      --board B [--region x0,y0,x1,y1] [--fab PROFILE] [--quick] [--json]
                   Run DRC and report the violations (top ~50). --region (mm)
                   reports only violations whose marker position falls inside the
                   tile (position-filtered via each violation's affected items).
                   --fab PROFILE (jlcpcb|standard) gates DRC against that fab's
                   min clearance/track/annular/drill/via instead of the board's
                   own — run on a clone, so the board file is never modified.
+                  --quick runs only the clearance/connectivity subset (skips the
+                  track-width/annular/hole/via/text dimensional checks) so a
+                  dense routing loop can self-check fast; full set is the default.
   pcbr route    --board B --from R.1 --to C.2 [--layer F.Cu] [--width W_mm]
                 [--waypoints \"x,y;x,y\"] [--via-at \"x,y\"] [--via2-at \"x,y\"]
                 [--suggest] [--dry-run] [--out FILE] [--json]
@@ -722,7 +725,7 @@ fn cmd_locate(rest: &[String]) {
 }
 
 fn cmd_drc(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "region", "fab", "limit"], &["json"]);
+    let args = Args::parse(rest, &["board", "region", "fab", "limit"], &["json", "quick"]);
     let board_path = args.req("board");
     let board = load(board_path);
     let region = args.get("region").map(parse_area);
@@ -733,7 +736,17 @@ fn cmd_drc(rest: &[String]) {
     // scoped). With no sibling project this is the board-default DRC (today's
     // behavior); the output names which rules are in effect (§11.1).
     let project = netclass::load_sibling_project(board_path);
-    metrics::drc(&board, region, args.get("fab"), project.as_ref(), limit, args.has("json"));
+    // --quick runs only the original clearance/connectivity subset (skips the
+    // Tier A dimensional/text checks) so dense routing loops can self-check fast.
+    metrics::drc(
+        &board,
+        region,
+        args.get("fab"),
+        project.as_ref(),
+        limit,
+        args.has("json"),
+        args.has("quick"),
+    );
 }
 
 fn cmd_route(rest: &[String]) {

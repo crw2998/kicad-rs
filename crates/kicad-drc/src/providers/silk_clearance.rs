@@ -68,15 +68,56 @@ impl DrcTestProvider for SilkClearanceProvider {
     }
 
     fn run(&self, ctx: &mut DrcTestContext) -> bool {
+        // De-duplication, faithful to KiCad 9.0.2's two distinct mechanisms:
+        //
+        // * silk-to-silk / silk-to-edge (`DRCE_OVERLAPPING_SILK`, `silk_overlap`)
+        //   comes from `drc_test_provider_silk_clearance`'s `QueryCollidingPairs`
+        //   + `collidingCompounds`: once a *canonical parent-item pair* collides
+        //   on any sub-shape pair, the rest are skipped (compound / stroked-text
+        //   items decompose into many sub-shapes, but a single sub-shape collision
+        //   is one violation). → key `Pair(a, b)`.
+        //
+        // * silk-to-mask (`silk_over_copper`, "Silkscreen clipped by solder
+        //   mask") is NOT produced by the silk-clearance provider in 9.0.2; it
+        //   comes from the solder-mask provider, which tests each silk feature
+        //   against the *unified whole-board solder-mask polygon* (the union of
+        //   every mask aperture). A silk feature is therefore reported clipped at
+        //   most ONCE, regardless of how many individual pad/aperture masks it
+        //   overlaps. We model that here by de-duplicating the mask path per silk
+        //   feature (`cand.ref_uuid`; mask pairs never swap, `same_layer == false`)
+        //   rather than per (silk, pad) pair — which would over-report a label
+        //   straddling two adjacent pads. → key `SilkItem(ref_uuid)`.
+        #[derive(PartialEq, Eq, Hash)]
+        enum DedupKey {
+            SilkItem(String),
+            Pair(String, String),
+        }
+
+        let mut seen: std::collections::HashSet<DedupKey> = std::collections::HashSet::new();
+
         for cand in &self.candidates {
-            self.check_pair(ctx, cand);
+            let key = if is_mask_layer(cand.layer) {
+                DedupKey::SilkItem(cand.ref_uuid.clone())
+            } else if cand.ref_uuid <= cand.test_uuid {
+                DedupKey::Pair(cand.ref_uuid.clone(), cand.test_uuid.clone())
+            } else {
+                DedupKey::Pair(cand.test_uuid.clone(), cand.ref_uuid.clone())
+            };
+            if seen.contains(&key) {
+                continue;
+            }
+            if self.check_pair(ctx, cand) {
+                seen.insert(key);
+            }
         }
         true
     }
 }
 
 impl SilkClearanceProvider {
-    fn check_pair(&self, ctx: &mut DrcTestContext, cand: &SilkCandidate) {
+    /// Returns `true` iff a collision was reported (so the broad-phase de-dup
+    /// can skip the remaining sub-shape pairs of this item pair).
+    fn check_pair(&self, ctx: &mut DrcTestContext, cand: &SilkCandidate) -> bool {
         let mut error_code = DrcCode::SilkClearance;
 
         let constraint = ctx.engine.eval_rules(
@@ -88,7 +129,15 @@ impl SilkClearanceProvider {
 
         let mut min_clearance = -1;
 
-        if !constraint.is_null() && !severity_is_ignore(constraint.severity()) {
+        // `DRC_CONSTRAINT::IsNull()`: a constraint is non-null iff `EvalRules`
+        // matched an applicable rule. In this port `eval_rules` always returns a
+        // typed constraint, so "matched" is signalled by a resolved parent rule
+        // (`parent_rule.is_some()`); an unmatched silk-clearance constraint
+        // (e.g. on a non-silk target layer the silk rule's layer condition
+        // excludes) leaves the default value 0 and must be treated as null so
+        // it does not fire as a 0-clearance overlap. This is exactly why KiCad
+        // reports silk-vs-copper/fab/courtyard only via the F_Mask/B_Mask path.
+        if constraint.parent_rule.is_some() && !severity_is_ignore(constraint.severity()) {
             min_clearance = constraint.value().min();
         }
 
@@ -100,7 +149,7 @@ impl SilkClearanceProvider {
         }
 
         if min_clearance < 0 {
-            return;
+            return false;
         }
 
         // Same-layer pairs: order ref/test by UUID for deterministic markers.
@@ -124,7 +173,7 @@ impl SilkClearanceProvider {
         );
 
         if !collides {
-            return;
+            return false;
         }
 
         let mut drc = DrcViolation::create(error_code);
@@ -141,5 +190,6 @@ impl SilkClearanceProvider {
         drc.set_items(vec![ref_uuid.clone(), test_uuid.clone()]);
         super::set_violating_rule(&mut drc, &constraint);
         ctx.report_violation(drc);
+        true
     }
 }

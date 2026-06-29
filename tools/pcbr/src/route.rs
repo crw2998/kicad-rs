@@ -2150,7 +2150,7 @@ mod tests {
         // The committed board (wide PWR copper + shoved SIG track) is free of
         // clearance violations under the Power project — the router honored the
         // 0.3 mm class clearance.
-        let clearance = crate::metrics::run_drc_with_project(&board, None, Some(&project))
+        let clearance = crate::metrics::run_drc_with_project(&board, None, Some(&project), false)
             .iter()
             .filter(|v| v.item.settings_key() == "clearance")
             .count();
@@ -2360,7 +2360,7 @@ mod tests {
         );
 
         // DRC-clean of clearance on the 4-layer board.
-        let clearance = crate::metrics::run_drc_with_project(&board, None, None)
+        let clearance = crate::metrics::run_drc_with_project(&board, None, None, false)
             .iter()
             .filter(|v| v.item.settings_key() == "clearance")
             .count();

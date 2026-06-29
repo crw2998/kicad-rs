@@ -130,11 +130,11 @@ Shared helpers (`providers/mod.rs`): `message_text_from_value` /
 | `drc_test_provider_annular_width.cpp` | `providers/annular_width.rs` | Ported (fast path) | `DRCE_ANNULAR_WIDTH`; vias fully (per-padstack-layer ptA/ptB from drill/width). Pad **fast path** (zero offset, simple shape) ported with orientation rotation; the slow `SHAPE_POLY_SET::NearestPoints` + same-number-pad copper aggregation path is host-driven via `slow_path_points`. |
 | `drc_test_provider_text_dims.cpp` | `providers/text_dims.rs` | Ported (stroke) | `DRCE_TEXT_HEIGHT` (full) + `DRCE_TEXT_THICKNESS` stroke-font path (full). Outline (TrueType) glyph-collapse branch needs the font-render cache / glyph polygon deflate-inflate; host supplies the pre-computed collapse result (`outline_font_collapsed`). |
 | `drc_test_provider_text_mirroring.cpp` | `providers/text_mirroring.rs` | Ported | `DRCE_MIRRORED_TEXT_ON_FRONT_LAYER`, `DRCE_NONMIRRORED_TEXT_ON_BACK_LAYER`; pure layer/mirror-flag + visibility/enabled/visible gating. |
-| `drc_test_provider_silk_clearance.cpp` | `providers/silk_clearance.rs` | Ported (decision) | `DRCE_SILK_CLEARANCE`, `DRCE_SILK_MASK_CLEARANCE`; per-candidate decision logic ported in full (EvalRules, minClearance derivation incl. mask `max(.,0)` clamp + missing-rule skip, same-layer UUID ordering, `collide_shapes`, message suppressed at clearance 0). The two-rtree broad phase + effective-shape decomposition (18 layer pairs) is host-built. |
+| `drc_test_provider_silk_clearance.cpp` | `providers/silk_clearance.rs` | Ported (decision) | `DRCE_SILK_CLEARANCE`, `DRCE_SILK_MASK_CLEARANCE`; per-candidate decision logic ported in full (EvalRules, minClearance derivation incl. mask `max(.,0)` clamp + missing-rule skip, same-layer UUID ordering, `collide_shapes`, message suppressed at clearance 0). The two-rtree broad phase + effective-shape decomposition (18 layer pairs) is host-built (`board_adapter::build_tier_c_inputs`). The `QueryCollidingPairs` `collidingCompounds` per-item-pair de-dup (one violation per item pair across all sub-shapes / all layer pairs) is ported in the provider's `run` loop. **Wired in run-all driver Tier C.** |
 | `drc_test_provider_courtyard_clearance.cpp` | `providers/courtyard_clearance.rs` | Ported (decision) | `DRCE_MISSING_COURTYARD`, `DRCE_MALFORMED_COURTYARD`, `DRCE_OVERLAPPING_FOOTPRINTS`, `DRCE_PTH_IN_COURTYARD`, `DRCE_NPTH_IN_COURTYARD`; missing/malformed branching, UUID-sorted pairwise overlap, EvalRules `clearance>=0`/severity gate, message suppression at clearance 0, PTH/NPTH item assembly. `BuildCourtyardCaches` polygonisation + poly-vs-poly/hole-vs-poly `Collide` results are host-supplied (poly-vs-poly primitive not yet exposed by `kicad-math`). |
 | `drc_test_provider_footprint_checks.cpp` | `providers/footprint_checks.rs` | Ported (orchestration) | `DRCE_FOOTPRINT_TYPE_MISMATCH`, `DRCE_PAD_TH_WITH_NO_HOLE`, `DRCE_PADSTACK`(+invalid), `DRCE_SHORTING_ITEMS`, `DRCE_FOOTPRINT`. The `FOOTPRINT::CheckFootprintAttributes/CheckPads/CheckNetTies/CheckNetTiePadGroups` helpers live in the pcb model; the provider ports the `Run()` orchestration (error-limit gating, codes, 1/2/3-item lists, message handling) and consumes the helper callback findings the host collects. |
 | `drc_test_provider_misc.cpp` | `providers/misc.rs` | Ported (partial) | `DRCE_DISABLED_LAYER_ITEM` (full pure-logic port: SMD/CONN principal-layer test, via layer-pair, general `~enabled & AllCuMask` set) + text-var findings (`DRCE_UNRESOLVED_VARIABLE`/`GENERIC_WARNING`/`GENERIC_ERROR`). `testOutline` (`DRCE_INVALID_OUTLINE`, needs `BuildBoardPolygonOutlines`), `testAssertions` (`DRCE_ASSERTION_FAILURE`, needs `engine->ProcessAssertions`) and `testMissingTuningProfiles` (needs project `NET_SETTINGS`) are host-supplied findings. |
-| `drc_test_provider_connection_width.cpp` | `providers/connection_width.rs` | Ported (algorithm) | `DRCE_CONNECTION_WIDTH`; the **`POLYGON_TEST`/`VERTEX_SET` neck detector** (`FindPairs`→`getKink`→`isSubstantial`, with `createList` winding-normalisation, `zOrder` Morton code, `locallyInside`, outline-walk bridge skip, `m_hits`/`all_hits` de-dup, the `delta_i>1`/`dist2<limit2`/substantial-both-sides gates) ported in full. Copper gather+`Fracture()` per (net,layer) and the midpoint hit-test confirmation (contributing items + `EvalRules`, exact-`Min()==W` gate) are host-supplied (`confirm` callback + pre-fractured outlines). |
+| `drc_test_provider_connection_width.cpp` | `providers/connection_width.rs` | Ported (algorithm) | `DRCE_CONNECTION_WIDTH`; the **`POLYGON_TEST`/`VERTEX_SET` neck detector** (`FindPairs`→`getKink`→`isSubstantial`, with `createList` winding-normalisation, `zOrder` Morton code, `locallyInside`, outline-walk bridge skip, `m_hits`/`all_hits` de-dup, the `delta_i>1`/`dist2<limit2`/substantial-both-sides gates) ported in full. Copper gather+`Fracture()` per (net,layer) and the midpoint hit-test confirmation (contributing items + `EvalRules`, exact-`Min()==W` gate) are host-supplied (`confirm` callback + pre-fractured outlines, built by `board_adapter::build_tier_c_inputs` + the `run_tier_c` `confirm_neck` hit-test). **Wired in run-all driver Tier C.** |
 
 ### Deviations / host-supplied inputs
 The providers are decoupled from `kicad-pcb`'s concrete structs (same rationale
@@ -174,7 +174,7 @@ Wave-2 connectivity + parity providers (this agent). C++ sources under
 
 | C++ source | Rust module | DRCE codes | Status |
 |---|---|---|---|
-| `drc_test_provider_connectivity.cpp` | `providers/connectivity.rs` | `ISOLATED_COPPER`, `UNCONNECTED_ITEMS`; (deferred: `DANGLING_TRACK`/`DANGLING_VIA`, `TRACK_ON_POST_MACHINED_LAYER`, `TRACK_NOT_CENTERED_ON_VIA`) | **Ported (partial)** |
+| `drc_test_provider_connectivity.cpp` | `providers/connectivity.rs` | `ISOLATED_COPPER`, `UNCONNECTED_ITEMS`, `DANGLING_TRACK`, `DANGLING_VIA`; (deferred: `TRACK_ON_POST_MACHINED_LAYER`, `TRACK_NOT_CENTERED_ON_VIA`) | **Ported** |
 | `drc_test_provider_zone_connections.cpp` | `providers/zone_connections.rs` | `STARVED_THERMAL` | **Ported** (spoke-counting + decision; host-supplied refilled geometry) |
 | `drc_test_provider_diff_pair_coupling.cpp` | `providers/diff_pair_coupling.rs` | `DIFF_PAIR_GAP_OUT_OF_RANGE`, `DIFF_PAIR_UNCOUPLED_LENGTH_TOO_LONG` | **Ported (geometry + comparison; segment path)** |
 | `drc_test_provider_matched_length.cpp` | `providers/matched_length.rs` | `LENGTH_OUT_OF_RANGE`, `SKEW_OUT_OF_RANGE`, `VIA_COUNT_OUT_OF_RANGE` (space domain); (deferred: `NET_CHAIN_STUB_TOO_LONG`, `NET_CHAIN_RETURN_PATH_BREAK`) | **Ported (space-domain comparison)** |
@@ -188,10 +188,29 @@ Wave-2 connectivity + parity providers (this agent). C++ sources under
   `RunOnUnconnectedEdges`/`GetUnconnectedCount` set). `ISOLATED_COPPER`: one per
   isolated zone-fill outline from `ConnectivityData::fill_isolated_islands`
   (`m_ZoneIsolatedIslandsMap` → `m_IsolatedOutlines`), skipping copper-thieving
-  zones (`fill_mode == CopperThieving`) exactly as C++. **Deferred:** dangling
-  track/via (no `TestTrackEndpointDangling` in `kicad-connectivity`), post-
-  machined-layer (`IsBackdrilledOrPostMachined` not modelled), not-centered-on-
-  via (needs the `CN_ITEM` neighbour walk with via hit-testing).
+  zones (`fill_mode == CopperThieving`) exactly as C++. `DANGLING_TRACK` /
+  `DANGLING_VIA`: one per track/arc/via whose endpoint connects to nothing,
+  via `ConnectivityData::test_track_endpoint_dangling` (port of
+  `CONNECTIVITY_DATA::TestTrackEndpointDangling`, `aIgnoreTracksInPads = true`).
+  The trace/arc branch re-tests each endpoint against the connected items'
+  effective shapes at `accuracy = width/2` (with the zone / both-ends-in-pad
+  early-outs and the `getMinDist` start/end attribution); the via branch flags
+  no-connection (net > 0) or single-layer-only connection. The C++ inline
+  `VIA_DANGLING_CONSTRAINT` ignore-gate is handled centrally by the run-state
+  severity filter (`DanglingVia` defaults to **warning**), so the provider
+  emits the raw `DRC_ITEM` exactly as C++ creates it.
+  **Note (Part 2 / ratsnest coverage):** the per-net ratsnest is now built for
+  *all* nets, not just the lowest-numbered ones. The connectivity algo's
+  `new_item` was missing the `markItemNetAsDirty` that
+  `CN_CONNECTIVITY_ALGO::Add` runs for every connected item
+  (`connectivity_algo.cpp:233`); only zone nets were marked dirty, so
+  `net_count()`/`m_dirtyNets` covered only nets 0..max-zone-net and
+  `UNCONNECTED_ITEMS` under-fired on higher nets (e.g. the trail-cam SD_D1
+  floaters). The fix is purely in the ratsnest/dirty bookkeeping — it does
+  **not** touch `search_clusters`/`connected_items` (the router's cluster
+  path), so the router is unaffected. **Deferred:** post-machined-layer
+  (`IsBackdrilledOrPostMachined` not modelled), not-centered-on-via (needs the
+  `CN_ITEM` neighbour walk with via hit-testing).
 * **zone_connections** — **ported** (the wave-1 blocker is gone now that
   `kicad-zone-filler` is complete and exposes thermal-spoke + fill geometry).
   The provider ports `testZoneLayer` **bug-for-bug**: the per-fill-outline
@@ -265,6 +284,12 @@ Wave-2 connectivity + parity providers (this agent). C++ sources under
     `kicad-cli pcb drc --severity-all` over 7 boards (issue9870,
     connection_width_rules, issue14130, issue22536, ecc83-pp,
     complex_hierarchy, kit-dev-coldfire) — **0 unexplained gaps**.
+    `trailcam_connectivity_provider_counts` runs the full provider on the
+    trail-cam board and asserts the KiCad-9.0.2 oracle counts: `track_dangling`
+    = 6, `via_dangling` = 0, `unconnected_items` = 2, `isolated_copper` = 0.
+    Dangling-endpoint branch coverage lives in
+    `kicad-connectivity/tests/dangling.rs` (synthetic single-layer /
+    no-connection / two-layer via cases + the trail-cam oracle counts).
   - `schematic_parity_provider.rs` — clean board (`length_calculations`):
     zero missing/extra/duplicate/net_conflict; synthetic positives
     (remove footprint → 1 `MISSING_FOOTPRINT`; rename ref → `EXTRA_FOOTPRINT`).
@@ -460,28 +485,209 @@ input vectors): the **clearance family** (`copper_clearance`,
 (`MISSING`/`DUPLICATE`/`EXTRA_FOOTPRINT`, `NET_CONFLICT`) under
 `--schematic-parity`.
 
-**Not yet wired (known gaps for the pytest closer)** — these providers are
-individually ported + verified (see the manufacturing/connectivity group
-sections) but need a board→provider-inputs builder on top of
-`board_adapter.rs` that does not yet exist (the integration convergence point
-the manufacturing-group section flags). They are filtered out of the run-all
-oracle on both sides:
+**Wired — Tier A (dimensional / text; wave-3).** The pure-board-geometry
+providers are now wired into `run_all_drc` via a single host-side input
+builder, `board_adapter::build_tier_a_inputs(board, snapshot) -> TierAInputs`,
+which ports each provider's `Run()` board iteration into the owned per-item
+input vector it consumes (reusing the snapshot's pre-built `DrcItem`s, keyed by
+UUID, so netclass / type / via-kind resolution matches the clearance family).
+They report bare `DrcItem`s into the same sink as the connectivity / parity
+providers (marker position resolved from the affected item's snapshot geometry
+in `to_resolved`):
 
-* dimensional: `track_width`, `via_diameter`, `track_segment_length`,
-  `track_angle`, `hole_size`, `annular_width`, `text_dims`, `text_mirroring`
-  (need the per-item input vectors the providers consume);
-* `silk_clearance`, `courtyard_clearance` (two-rtree broad phase + courtyard
-  polygonisation host inputs);
-* `connection_width` (pre-fractured per-(net,layer) outlines + confirm hook);
-* `zone_connections` (`STARVED_THERMAL`) — needs the refilled-geometry
-  `ZoneConnectionsInput` the `tests/zone_connections_provider.rs` harness
-  builds via `kicad-zone-filler`;
-* `footprint_checks`, `misc` (`INVALID_OUTLINE`/assertions/tuning),
-  `matched_length`, `diff_pair_coupling`, `library_parity` (host findings /
-  project data not assembled by `board_adapter`).
+* `track_width` — `board->Tracks()` traces/arcs → `GetWidth()`/layer;
+* `track_segment_length` — `GetLength()` (Euclidean for traces, arc length via
+  `ShapeArc::from_three_points` for arcs);
+* `via_diameter` — vias → `GetWidth(ALL_LAYERS)`;
+* `hole_size` — pads with a drill → `GetDrillSize()`; vias → `GetDrillValue()`
+  (+ micro-via classification);
+* `annular_width` — vias (per unique padstack layer, `drill/2`/`width(layer)/2`)
+  + PTH pads (fast-path annulus `(size−drill)/2` rotated by orientation; the
+  custom-shape / same-number-copper **slow path** stays a documented host gap —
+  `slow_path_points = None`, so a 1 mm-pad/1 mm-drill J2 mounting pad resolves a
+  fast-path **0** annulus where 9.0.2's `NearestPoints` reads −0.0043 mm; both
+  fail any positive min);
+* `text_dims` — visible field/text/textbox → `GetTextSize().y` /
+  `GetEffectiveTextPenWidth()` (snapshotted on the text item; the outline-font
+  glyph-collapse branch remains host-supplied);
+* `text_mirroring` — top/bottom text layers → `IsMirrored()` + layer
+  enabled/visible (mirror flag read from the raw board texts);
+* `track_angle` — straight traces; the connected-track set is derived by
+  shared-endpoint adjacency (the `connectivity->GetConnectedTracks` analogue)
+  and `pad_at` answers `board->GetPad(p, {layer})` over the snapshot's flashing
+  pads;
+* `misc` — `testDisabledLayers` only (SMD/CONN principal-layer, via layer-pair,
+  general layer-set branching); the outline / assertion / tuning-profile
+  host-supplied findings are left empty (no board-outline polygonisation /
+  `ProcessAssertions` / project `NET_SETTINGS` in this path).
+
+`DrcRunOptions::quick` (default `false`) runs **only** the original clearance +
+connectivity + parity subset, skipping Tier A — threaded from the `pcbr drc`
+CLI as `--quick` so a dense routing loop can self-check fast. The full set is
+the default.
+
+Verified on the trail-cam JLC board (`pcbr drc --fab jlcpcb`): `annular_width`
+fires the 2 J2 PTH mounting pads at (58.57, 37.95)/(58.57, 29.95) with **0.0000
+mm** actual annulus — matching the 9.0.2 baseline of exactly 2 on the board's
+native 0.1 mm annular min — plus 19 vias whose 0.1 mm annulus the **0.13 mm**
+jlcpcb fab gate rejects (genuine fab-gate failures; 9.0.2 flags them too under a
+0.13 mm `m_ViasMinAnnularWidth`). `--quick` drops all 21. The other Tier A
+categories report 0 on this routed board and run without panicking.
+
+**Run-all oracle:** the Tier A codes (`track_width`, `via_diameter`,
+`track_segment_length`, `track_angle`, `drill_out_of_range`,
+`microvia_drill_out_of_range`, `annular_width`, `text_height`, `text_thickness`,
+`mirrored_text_on_front_layer`, `nonmirrored_text_on_back_layer`,
+`disabled_layer_item`) are **not** in `run_all_oracle.rs`'s `UUID_KEYS`, so they
+are still filtered on both sides of `oracle_full_multiset` — wiring them runs
+the providers but does not yet add a full-multiset oracle equality check (that
+end-to-end convergence needs the per-board UUID/message parity sweep flagged in
+the manufacturing-group section). Wiring is verified by
+`tests/tier_a_wiring.rs` (builder geometry extraction + full-vs-quick firing on
+the trail-cam board) and the `board_adapter` inline-board builder unit test.
+
+**Wired — Tier B (footprint self-checks / courtyard / zone-connection /
+rule-driven; wave-4).** The providers whose inputs need a *ported model helper*
+or *reuse existing snapshot geometry*. Built by
+`board_adapter::build_tier_b_inputs(board, snapshot, engine) -> TierBInputs`
+and run by `run_all::run_tier_b` (gated on `!quick`, into the same bare sink):
+
+* `footprint_checks` (`DRCE_PADSTACK`/`DRCE_PADSTACK_INVALID`,
+  `DRCE_PAD_TH_WITH_NO_HOLE`, `DRCE_FOOTPRINT_TYPE_MISMATCH`,
+  `DRCE_SHORTING_ITEMS`/`DRCE_FOOTPRINT`) — the host ports the
+  `FOOTPRINT::CheckFootprintAttributes` / `CheckPads` (→ `PAD::CheckPad` /
+  `doCheckPad`) / `CheckNetTiePadGroups` helper bodies into
+  `board_adapter::collect_footprint_findings`, faithfully reproducing the C++
+  control flow: `GetLikelyAttribute` vs `GetTypeName` mismatch, the padstack
+  attribute/property switch (`DRCE_PADSTACK`/`_INVALID` cases), and the
+  `doCheckPad` "PTH pad hole leaves no copper" subtraction (pad copper polygon
+  built with an ERROR_INSIDE bias `BooleanSubtract` the hole oval built with an
+  ERROR_OUTSIDE bias → empty). `GetPrincipalLayer` is the marker layer, the pad
+  is the single affected item; `ForEachUniqueLayer` (NORMAL mode → once)
+  guarantees one finding per pad. **Deferred:** `CheckNetTies` (the copper-
+  graphic polygonisation + per-layer collision shorting analysis) — only the
+  net-tie *group* validation (`CheckNetTiePadGroups`) is ported; the
+  `aForPadProperties`-gated "(not fully inside copper)" branch (off in DRC) and
+  the per-layer `FRONT_INNER_BACK`/`CUSTOM` padstack duplication are
+  documented gaps with no production-board coverage.
+* `courtyard_clearance` (`DRCE_MISSING_COURTYARD`, `DRCE_MALFORMED_COURTYARD`,
+  `DRCE_OVERLAPPING_FOOTPRINTS`, `DRCE_PTH_IN_COURTYARD`/`DRCE_NPTH_IN_COURTYARD`)
+  — reuses the snapshot's chained courtyard polygons
+  (`FootprintMeta::courtyard_{front,back}`, from `BuildCourtyardCaches`). The
+  per-footprint missing/has-courtyard branch and the UUID-sorted pairwise
+  front-front / back-back overlap loop are ported; the poly-vs-poly overlap is
+  computed by `polysets_collide` (vertex-inside-other + edge-crossing — the
+  `kicad-math` poly-vs-poly primitive is still unexposed). **Deferred:** the
+  `MALFORMED_COURTYARDS` flag / `OUTLINE_ERROR_HANDLER` rebuild (the Rust
+  courtyard builder doesn't surface it) and the hole-in-courtyard sweep — no
+  corpus coverage on the wired board.
+* `matched_length` / `diff_pair_coupling` — **rule-driven**: `build_tier_b_inputs`
+  extracts each engine `DRC_RULE`'s `LENGTH`/`SKEW`/`VIA_COUNT` (resp.
+  `DIFF_PAIR_GAP`/`MAX_UNCOUPLED`) constraints into `MatchedLengthRule` /
+  `DiffPairRule`, and `run_tier_b` runs the provider's space-domain comparison
+  functions per rule. With no such user rule (the common case, incl. this
+  board) both lists are empty → the providers emit nothing but are wired and
+  cannot break. (A full check additionally needs a host-assembled
+  `DRC_LENGTH_REPORT` of per-net connections — deferred; the comparison logic
+  itself is unit-tested in the provider modules.)
+
+**Wired — `zone_connections` (host-supplied).** `STARVED_THERMAL` needs the
+zone filler's inheritance-aware `EvalZoneConnection`/`EvalThermalReliefGap`
+resolution + the refilled/stored fill geometry, which live in
+`kicad-zone-filler` — a crate *downstream* of `kicad-drc` (it depends on
+`kicad-drc`), so `board_adapter` cannot build the input without a dependency
+cycle. The input is therefore **host-supplied**: `DrcRunOptions` carries an
+optional `zone_connections: Option<ZoneConnectionsInput>` and the host (`pcbr`,
+`zone::build_zone_connections_input`) assembles it from the board's **stored
+fills** (no refill — matching `kicad-cli pcb drc` without `--refill-zones`),
+mirroring the `tests/zone_connections_provider.rs` `collect_input`. `run_tier_b`
+runs the provider when the input is present. `--quick` (and a `None` input)
+skip it.
+
+**Not yet wired (remaining gaps)** — individually ported + verified, but need
+host inputs `board_adapter` does not yet assemble (filtered out of the run-all
+oracle on both sides):
+
+* `footprint_checks` `CheckNetTies` shorting analysis, `misc`
+  outline/assertion/tuning findings, `library_parity` (host findings / project
+  data not assembled by `board_adapter`);
+* `annular_width` / `text_dims` slow paths above (`NearestPoints` pad annulus,
+  outline-font glyph collapse).
 
 Adding any of these is **purely additive** — the sectioning, severity gating,
 error limits, units and report wiring already handle every DRCE code.
+
+**Tier B verified on the trail-cam JLC board** (`pcbr drc --fab jlcpcb`):
+`footprint_checks` flags exactly **2 `padstack`** "PTH pad hole leaves no
+copper" on J2's PTH mounting pads at (58.570, 37.950)/(58.570, 29.950) — the
+1 mm-pad / 1 mm-drill zero-annulus pads, matching the 9.0.2 baseline.
+`zone_connections` flags `starved_thermal` on **U4's two GND pads** at
+(13.250, 6.630) [pad 2] and (19.750, 6.630) [pad 15] (the expected baseline
+pair). The port additionally reports **2 more** `starved_thermal` (R2 pad 2 at
+(21.43, 62.5), C5 pad 2 at (45.5, 62.5)) — these two board-edge 0402 SMD GND
+pads genuinely resolve **1** F.Cu thermal spoke in *this* board file's fill
+(min 2), the same condition as the U4 pads, so a faithful run reports them; the
+count is invariant under refill (verified) and is a property of this specific
+fill, not a port defect (the task's "2" baseline reflects a board state where
+those pads had ≥2 spokes). `courtyard_clearance`, `matched_length` and
+`diff_pair_coupling` report **0** (no overlap / no length-or-DP rule) and run
+without panic or false-positives. `--quick` drops every Tier B code.
+
+**Wired — Tier C (silk clearance / connection width; broad-phase + polygon).**
+The two providers that need the broad-phase R-trees / merged-copper polygon
+infrastructure are wired via
+`board_adapter::build_tier_c_inputs(board, snapshot, engine) -> TierCInputs`
+and `run_all::run_tier_c`, gated behind `!quick` exactly like Tiers A/B:
+
+* `silk_clearance` — the host builds the two `DRC_RTREE`s (silk features on
+  F/B.SilkS; target features on the mask/copper/edge/courtyard/fab/paste/adhes
+  layers), walks the **18 `LAYER_PAIR`s** in the C++ order, queries the target
+  tree per silk-item bbox, decomposes each item's effective shape into
+  sub-shapes and emits one `SilkCandidate` per (silk sub-shape, target
+  sub-shape). Rule-area zones are excluded (`isRuleArea`); tented targets
+  (vias) substitute the hole shape (or skip when no hole); same-footprint
+  PCB_SHAPE pairs are skipped. The provider's `run` ports the
+  `QueryCollidingPairs` `collidingCompounds` de-dup so each item pair yields at
+  most one violation across all its sub-shapes and across all layer pairs (so a
+  silk-over-pad pair that collides on F.Mask reports `silk_over_copper` and is
+  not also reported as `silk_overlap` on F.Cu — the F.Mask pair is visited
+  first, matching the C++ layer-pair order). **Two 9.0.2-parity points:**
+  (1) `silk_over_copper` ("Silkscreen clipped by solder mask") is, in 9.0.2,
+  produced by `drc_test_provider_solder_mask::testSilkToMaskClearance`, which
+  tests each silk feature against the **unified whole-board solder-mask polygon**
+  (`m_fullSolderMaskRTree`) and emits **one** `DRCE_SILK_CLEARANCE` per silk
+  feature (`SetItems(item)` — silk only). kicad-rs produces the same code from
+  the silk provider's per-pad F.Mask path (its own solder-mask provider only does
+  the silk path for soldermask-min-width > 0), so the `run` de-dup keys the mask
+  path **per silk feature** (`cand.ref_uuid`), not per (silk, pad) pair —
+  otherwise a reference label straddling two adjacent pad masks double-counts.
+  (2) an unfilled silk **circle** is a single `SHAPE_ARC(center, end, ANGLE_360,
+  width)` (`EDA_SHAPE::makeEffectiveShapes`), built in `board_adapter`'s
+  `pcb_shape_collision_shapes`; the prior 36-gon fat-segment ring's round caps
+  over-reach the true circle and phantom-fired silk_overlap on sub-micron
+  near-misses (R24 silk circle vs J2 reference text).
+* `connection_width` — the host gathers all flashing copper per `(netcode,
+  layer)` (zones via their per-layer fill, tracks/arcs on-layer,
+  vias/pads via `FlashLayer`), merges into one `SHAPE_POLY_SET`, `Fracture()`s
+  it and keeps the outlines (`NetLayerPolys`); resolves the distinct
+  `CONNECTION_WIDTH_CONSTRAINT` min-widths from the engine rules and the doubled
+  `2*(DRCEpsilon+maxError+extraClearance)` epsilon. One provider runs per
+  `(net, layer)` dataset with a `confirm` closure capturing that layer; the
+  closure ports `min_checker`'s midpoint hit-test (copper R-tree
+  `GetObjectsAt`+HitTest at the choke point, plus copper-zone
+  `HitTestFilledArea`), runs `EvalRules(CONNECTION_WIDTH, item1, item2, layer)`
+  over the first two contributing items, and the provider gates on the exact
+  `Min() == W`.
+
+**Tier C verified on the trail-cam JLC board** (`pcbr drc --fab jlcpcb`):
+`silk_clearance` reports **36 `silk_over_copper` + 25 `silk_overlap`** (cosmetic
+silk-over-pad / silk-over-silk issues, faithful to KiCad), matching EXACTLY the
+KiCad 9.0.2 oracle on `trailcam_kicad9.kicad_pcb` (`kicad-cli pcb drc`,
+default-class clearance 0.2 mm). `connection_width` reports
+**0** (no necks below the min connection width) and runs without panic. The
+`connection_width` neck path is verified non-trivially on
+`qa/data/pcbnew/connection_width_rules.kicad_pcb` (**3** `connection_width`,
+matching the 9.0.2 oracle). `--quick` drops every Tier C code.
 
 ### Verification (run-all driver)
 

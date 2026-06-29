@@ -21,19 +21,28 @@
 //!   `&Board`;
 //! * **schematic_parity** (`MISSING`/`EXTRA`/`DUPLICATE_FOOTPRINT`,
 //!   `NET_CONFLICT`), when a schematic netlist is supplied (`--schematic-parity`).
+//! * the **Tier A dimensional / text family** (`track_width`,
+//!   `track_segment_length`, `via_diameter`, `hole_size`, `annular_width`,
+//!   `text_dims`, `text_mirroring`, `track_angle`, `misc::testDisabledLayers`),
+//!   built from pure board geometry by
+//!   [`crate::board_adapter::build_tier_a_inputs`] and run unless
+//!   [`DrcRunOptions::quick`] is set (the full set is the default).
 //!
-//! The remaining providers (the dimensional / silk / courtyard / connection-
-//! width / zone-connection / footprint-self-check families) need host-built
-//! input vectors that `board_adapter` does not yet assemble; they are
-//! documented as known gaps in `COVERAGE.md` ("Run-all driver"). The error
-//! sectioning, severity gating, error limits and report wiring are complete
-//! for every code, so adding those providers is additive.
+//! The remaining providers (the silk / courtyard / connection-width /
+//! zone-connection / footprint-self-check families and the
+//! `annular_width`/`text_dims` slow paths) need host-built inputs that
+//! `board_adapter` does not yet assemble; they are documented as known gaps in
+//! `COVERAGE.md` ("Run-all driver"). The error sectioning, severity gating,
+//! error limits and report wiring are complete for every code, so adding those
+//! providers is additive.
 
 use std::path::Path;
 
 use kicad_pcb::board::Board;
 
-use crate::board_adapter::{prepare_drc, BoardSnapshot, PreparedDrc, ViolationRecord};
+use crate::board_adapter::{
+    build_tier_a_inputs, prepare_drc, BoardSnapshot, PreparedDrc, ViolationRecord,
+};
 use crate::drc_item::DrcCode;
 use crate::drc_rule::Severity;
 use crate::item::KicadT;
@@ -89,6 +98,18 @@ pub struct DrcRunOptions<'a> {
     /// Severity bitmask of the sections to include in the result
     /// (`JOB_RC::m_severity`).
     pub severity_mask: u32,
+    /// When `true`, run **only** the original snapshot-constructible clearance
+    /// subset (+ connectivity / parity), skipping the Tier A dimensional / text
+    /// providers. Lets dense routing loops trade coverage for speed; the full
+    /// set is the default (`false`).
+    pub quick: bool,
+    /// Host-supplied `zone_connections` input (`STARVED_THERMAL`). The provider
+    /// needs the filler's inheritance-aware resolution + refilled fill geometry,
+    /// which lives in `kicad-zone-filler` — a *downstream* crate of `kicad-drc`,
+    /// so the host (`pcbr`) builds the input and passes it in. `None` (or empty)
+    /// → the provider is a no-op. Skipped when `quick`.
+    pub zone_connections:
+        Option<crate::providers::zone_connections::ZoneConnectionsInput>,
 }
 
 /// A located, resolved DRC violation ready for reporting.
@@ -149,6 +170,323 @@ fn is_parity_code(code: DrcCode) -> bool {
     )
 }
 
+/// Build and run the Tier A dimensional / text providers, appending their bare
+/// `DrcItem`s to `sink`. Mirrors the `DRC_ENGINE::RunTests` provider loop for
+/// the manufacturing dimensional checks: each provider gets its host-built
+/// input vector and reports into the shared sink.
+fn run_tier_a(
+    board: &Board,
+    prepared: &PreparedDrc,
+    sink: &mut Vec<crate::drc_item::DrcItem>,
+) {
+    use crate::providers::annular_width::AnnularWidthProvider;
+    use crate::providers::hole_size::HoleSizeProvider;
+    use crate::providers::misc::MiscProvider;
+    use crate::providers::text_dims::TextDimsProvider;
+    use crate::providers::text_mirroring::TextMirroringProvider;
+    use crate::providers::track_angle::TrackAngleProvider;
+    use crate::providers::track_segment_length::TrackSegmentLengthProvider;
+    use crate::providers::track_width::TrackWidthProvider;
+    use crate::providers::via_diameter::ViaDiameterProvider;
+
+    let inputs = build_tier_a_inputs(board, &prepared.snapshot);
+
+    // `track_angle`'s `pad_at` predicate (`board->GetPad(p, {layer})`): is there
+    // a flashing pad at this point on this layer? Resolve over the snapshot's
+    // pads.
+    let snapshot = prepared.snapshot.clone();
+    let pad_at = Box::new(move |p: kicad_math::vector2d::Vector2I, layer: kicad_pcb::layer_ids::PcbLayerId| {
+        snapshot.items.iter().any(|it| {
+            it.kind == crate::item::KicadT::Pad
+                && it.flash_layer(layer)
+                && crate::board_adapter::shapes_collide_point(it.shape(layer), p, 0)
+        })
+    });
+
+    let providers: Vec<Box<dyn DrcTestProvider>> = vec![
+        Box::new(TrackWidthProvider::new(inputs.tracks)),
+        Box::new(TrackSegmentLengthProvider::new(inputs.segments)),
+        Box::new(ViaDiameterProvider::new(inputs.vias_diameter)),
+        Box::new(HoleSizeProvider::new(inputs.pad_holes, inputs.via_holes)),
+        Box::new(AnnularWidthProvider::new(inputs.via_annular, inputs.pad_annular)),
+        Box::new(TextDimsProvider::new(inputs.texts)),
+        Box::new(TextMirroringProvider::new(inputs.text_mirror)),
+        Box::new(TrackAngleProvider::new(inputs.angle_tracks, pad_at)),
+        Box::new(MiscProvider::new(
+            inputs.disabled_layer_items,
+            prepared.snapshot.enabled_layers,
+            Vec::new(),
+            Vec::new(),
+        )),
+    ];
+
+    for provider in &providers {
+        let mut ctx = DrcTestContext::new(&prepared.engine, sink);
+        provider.run(&mut ctx);
+    }
+}
+
+/// Build and run the Tier B providers (footprint self-checks, courtyard
+/// clearance, the rule-driven matched-length / diff-pair checks, and the
+/// host-supplied zone-connections check), appending their bare `DrcItem`s to
+/// `sink`. Mirrors the `DRC_ENGINE::RunTests` provider loop; each provider gets
+/// its host-built input and reports into the shared sink.
+fn run_tier_b(
+    board: &Board,
+    prepared: &PreparedDrc,
+    zone_connections: Option<
+        crate::providers::zone_connections::ZoneConnectionsInput,
+    >,
+    sink: &mut Vec<crate::drc_item::DrcItem>,
+) {
+    use crate::board_adapter::build_tier_b_inputs;
+    use crate::providers::courtyard_clearance::CourtyardClearanceProvider;
+    use crate::providers::footprint_checks::FootprintChecksProvider;
+    use crate::providers::zone_connections::ZoneConnectionsProvider;
+
+    let inputs = build_tier_b_inputs(board, &prepared.snapshot, &prepared.engine);
+
+    let mut providers: Vec<Box<dyn DrcTestProvider>> = vec![
+        Box::new(FootprintChecksProvider::new(inputs.footprint_findings)),
+        Box::new(CourtyardClearanceProvider::new(
+            inputs.courtyards,
+            inputs.courtyard_overlaps,
+            inputs.courtyard_holes,
+        )),
+    ];
+
+    // zone_connections: host-supplied input (filler-built). Empty/None → no-op.
+    if let Some(zc) = zone_connections {
+        providers.push(Box::new(ZoneConnectionsProvider::new(zc)));
+    }
+
+    for provider in &providers {
+        let mut ctx = DrcTestContext::new(&prepared.engine, sink);
+        provider.run(&mut ctx);
+    }
+
+    // matched_length / diff_pair_coupling: rule-driven. Run each per resolved
+    // matched-length / diff-pair rule. On boards with no such rule (this board)
+    // the input lists are empty, so these emit nothing — the point is they are
+    // wired and don't break. The provider modules expose pure comparison
+    // functions (no `DrcTestProvider` wrapper); we run them directly over the
+    // resolved rules and fold their items into the sink.
+    run_matched_length_rules(&inputs.matched_length_rules, sink);
+    run_diff_pair_rules(&inputs.diff_pair_rules, sink);
+}
+
+/// Build and run the Tier C providers (silk clearance + connection width),
+/// appending their bare `DrcItem`s to `sink`. Mirrors the `DRC_ENGINE::RunTests`
+/// provider loop; the host-built broad-phase / fractured-copper inputs come from
+/// [`crate::board_adapter::build_tier_c_inputs`].
+fn run_tier_c(
+    board: &Board,
+    prepared: &PreparedDrc,
+    sink: &mut Vec<crate::drc_item::DrcItem>,
+) {
+    use crate::board_adapter::build_tier_c_inputs;
+    use crate::providers::connection_width::{
+        ConnectionWidthProvider, NeckConfirmation,
+    };
+    use crate::providers::silk_clearance::SilkClearanceProvider;
+
+    let inputs = build_tier_c_inputs(board, &prepared.snapshot, &prepared.engine);
+
+    // --- silk_clearance --------------------------------------------------
+    {
+        let provider = SilkClearanceProvider::new(
+            inputs.silk_candidates,
+            inputs.check_individual_mask_items,
+        );
+        let mut ctx = DrcTestContext::new(&prepared.engine, sink);
+        provider.run(&mut ctx);
+    }
+
+    // --- connection_width ------------------------------------------------
+    // One provider per (net, layer) dataset; the confirm closure captures that
+    // dataset's layer so the midpoint hit-test (contributing copper + EvalRules)
+    // resolves on the right layer (`min_checker` in the C++).
+    let epsilon = inputs.conn_epsilon;
+    let widths = inputs.conn_distinct_min_widths.clone();
+    let engine = &prepared.engine;
+
+    for dataset in inputs.conn_datasets {
+        let layer = dataset.layer;
+        let snap = prepared.snapshot.clone();
+        let layer_name = snap.layer_name(layer);
+
+        let confirm: crate::providers::connection_width::ConfirmFn = Box::new(
+            move |cand: &crate::providers::connection_width::NeckCandidate| -> Option<NeckConfirmation> {
+                confirm_neck(engine, &snap, layer, &layer_name, cand)
+            },
+        );
+
+        let provider =
+            ConnectionWidthProvider::new(vec![dataset.polys], widths.clone(), epsilon, confirm);
+        let mut ctx = DrcTestContext::new(&prepared.engine, sink);
+        provider.run(&mut ctx);
+    }
+}
+
+/// The connection-width midpoint hit-test + `EvalRules` confirmation
+/// (`min_checker` in `drc_test_provider_connection_width.cpp`): find the copper
+/// items contributing at the choke point, run the rules over the first two, and
+/// report the resolved constraint so the provider can gate on `Min() == W`.
+fn confirm_neck(
+    engine: &crate::engine::DrcEngine,
+    snap: &BoardSnapshot,
+    layer: kicad_pcb::layer_ids::PcbLayerId,
+    layer_name: &str,
+    cand: &crate::providers::connection_width::NeckCandidate,
+) -> Option<crate::providers::connection_width::NeckConfirmation> {
+    use crate::providers::connection_width::NeckConfirmation;
+
+    let mut item_uuids: Vec<String> = Vec::new();
+    let mut item_drcs: Vec<crate::item::DrcItem> = Vec::new();
+
+    // m_CopperItemRTreeCache->GetObjectsAt( location, layer, minWidth )
+    // + item->HitTest( location, minWidth ).
+    let cand_ids = snap.copper_tree.query(layer, &point_bbox(cand.location), cand.min_width);
+    for id in cand_ids {
+        let item = snap.item(id);
+        if matches!(item.kind, crate::item::KicadT::Zone) {
+            continue;
+        }
+        if !item.flash_layer(layer) {
+            continue;
+        }
+        if crate::board_adapter::shapes_collide_point(item.shape(layer), cand.location, cand.min_width)
+        {
+            item_uuids.push(item.uuid.clone());
+            item_drcs.push(item.drc.clone());
+        }
+    }
+
+    // Copper zones: HitTestFilledArea at the choke point.
+    if let Some(zone_ids) = snap.copper_zones_by_layer.get(&layer) {
+        for &zid in zone_ids {
+            let zitem = snap.item(zid);
+            let Some(zmeta) = snap.zone_of(zid) else { continue };
+            let Some(fill) = zmeta.fills.get(&layer) else { continue };
+            if crate::board_adapter::collide_shapes_with_polyset(
+                std::slice::from_ref(&point_shape(cand.location)),
+                fill,
+                cand.min_width,
+            )
+            .is_some()
+            {
+                item_uuids.push(zitem.uuid.clone());
+                item_drcs.push(zitem.drc.clone());
+            }
+        }
+    }
+
+    if item_uuids.is_empty() {
+        return None;
+    }
+
+    // EvalRules over the first two contributing items (item1, item2).
+    let item1 = item_drcs.first();
+    let item2 = item_drcs.get(1);
+    let constraint = engine.eval_rules(
+        crate::drc_rule::DrcConstraintType::ConnectionWidth,
+        item1,
+        item2,
+        layer,
+    );
+    let constraint_min = constraint.value().min();
+    let rule = if constraint.parent_rule_name.is_empty() {
+        None
+    } else {
+        Some(constraint.parent_rule_name.clone())
+    };
+
+    Some(NeckConfirmation {
+        item_uuids,
+        constraint_min,
+        constraint_name: constraint.name(),
+        violating_rule: rule,
+        layer_desc: format!("({layer_name})"),
+    })
+}
+
+/// A degenerate bbox at `p` for the copper-tree point query.
+fn point_bbox(p: kicad_math::vector2d::Vector2I) -> kicad_math::box2::Box2I {
+    kicad_math::box2::Box2I::from_pos_size(p, kicad_math::vector2d::Vector2I::new(0, 0))
+}
+
+/// A zero-radius circle at `p` for poly-set point collision.
+fn point_shape(
+    p: kicad_math::vector2d::Vector2I,
+) -> kicad_math::shape_collisions::OwnedShape {
+    kicad_math::shape_collisions::OwnedShape::Circle(
+        kicad_math::shape_circle::ShapeCircle::new(p, 0),
+    )
+}
+
+/// Run the space-domain `matched_length` checks per resolved rule. With no
+/// per-rule length entries assembled (no length report is built on this board)
+/// each call is a no-op; the wiring is exercised by a focused unit test. The
+/// entries vector is empty until a host assembles the `DRC_LENGTH_REPORT`
+/// connections (deferred — see COVERAGE.md), so the checks correctly produce
+/// nothing.
+fn run_matched_length_rules(
+    rules: &[crate::board_adapter::MatchedLengthRule],
+    sink: &mut Vec<crate::drc_item::DrcItem>,
+) {
+    use crate::providers::matched_length::{
+        check_lengths, check_skews, check_via_counts, LengthConstraint, LengthEntry,
+    };
+
+    // No length report is assembled for this board (deferred host input), so
+    // the per-rule entry set is empty and the checks emit nothing.
+    let entries: Vec<LengthEntry> = Vec::new();
+    for rule in rules {
+        if let Some(v) = &rule.length {
+            check_lengths(&LengthConstraint::new(v.clone(), rule.rule_name.clone()), &entries, sink);
+        }
+        if let Some(v) = &rule.skew {
+            check_skews(&LengthConstraint::new(v.clone(), rule.rule_name.clone()), &entries, sink);
+        }
+        if let Some(v) = &rule.via_count {
+            check_via_counts(
+                &LengthConstraint::new(v.clone(), rule.rule_name.clone()),
+                &entries,
+                sink,
+            );
+        }
+    }
+}
+
+/// Run the `diff_pair_coupling` uncoupled-length check per resolved rule. As
+/// with matched-length, no coupled-segment report is assembled here, so the
+/// per-rule check produces nothing; the gap/uncoupled comparison logic is
+/// covered by the provider's own unit tests.
+fn run_diff_pair_rules(
+    rules: &[crate::board_adapter::DiffPairRule],
+    sink: &mut Vec<crate::drc_item::DrcItem>,
+) {
+    use crate::providers::diff_pair_coupling::check_uncoupled;
+
+    for rule in rules {
+        // With no coupled report, lenP=lenN=coupled=0 → uncoupled=0, never
+        // exceeding any non-negative max. The call exercises the wiring.
+        if let Some(max) = rule.max_uncoupled.as_ref().and_then(|v| {
+            if v.has_max() {
+                Some(v.max())
+            } else {
+                None
+            }
+        }) {
+            if let Some(item) =
+                check_uncoupled(Some(max), &rule.rule_name, 0, 0, 0, &[])
+            {
+                sink.push(item);
+            }
+        }
+    }
+}
+
 /// Unified DRC run mirroring `DRC_ENGINE::RunTests` + `JobExportDrc`.
 ///
 /// `project_json` is the parsed `.kicad_pro`; `dru_text` the `.kicad_dru`
@@ -186,6 +524,26 @@ pub fn run_all_drc(
     // `DrcItem`s into `ViolationRecord`s with the resolved board-settings
     // severity (rule_severity = Undefined → board severity).
     let mut bare_sink: Vec<crate::drc_item::DrcItem> = Vec::new();
+
+    // --- Tier A dimensional / text providers (full set only) -------------
+    // These consume per-item input vectors (pure board geometry) built by
+    // `build_tier_a_inputs`; they report bare `DrcItem`s exactly like the
+    // connectivity/parity providers (marker position resolved from the
+    // affected item's snapshot geometry in `to_resolved`).
+    if !options.quick {
+        run_tier_a(board, &prepared, &mut bare_sink);
+        // Tier B: footprint self-checks, courtyard clearance, zone connections
+        // (host-supplied), matched-length / diff-pair (rule-driven no-ops here).
+        run_tier_b(
+            board,
+            &prepared,
+            options.zone_connections.clone(),
+            &mut bare_sink,
+        );
+        // Tier C: silk clearance (two-rtree broad phase) + connection width
+        // (per-(net,layer) fractured copper + midpoint-confirmation).
+        run_tier_c(board, &prepared, &mut bare_sink);
+    }
     {
         let connectivity =
             crate::providers::connectivity::ConnectivityProvider::new(board);
@@ -517,6 +875,8 @@ mod tests {
             check_parity: false,
             board_path: Some(Path::new(path)),
             severity_mask: mask,
+            quick: false,
+            zone_connections: None,
         };
 
         let result = run_all_drc(&board, None, None, &options).expect("run_all_drc");
@@ -534,6 +894,104 @@ mod tests {
             .flat_map(|v| &v.affected)
             .any(|a| !a.description.is_empty());
         assert!(any_desc, "expected at least one affected-item description");
+    }
+
+    /// Tier C `connection_width`: the `connection_width_rules` corpus board
+    /// carries DRU rules (`connection_width min 0.16mm` on the `High_current`
+    /// netclass + `high_current` area) plus the 0.12 mm board-setup minimum.
+    /// KiCad 9.0.2 (`WriteDRCReport`) reports exactly **3** `connection_width`
+    /// violations; the wired Tier C provider (fractured per-(net,layer) copper +
+    /// midpoint hit-test confirmation, exact-`Min()==W` gate) must reproduce that.
+    #[test]
+    fn tier_c_connection_width_rules_oracle() {
+        let base = "/root/workspace/kicad/qa/data/pcbnew/connection_width_rules";
+        let Ok(bytes) = std::fs::read(format!("{base}.kicad_pcb")) else {
+            eprintln!("skip: connection_width_rules board missing");
+            return;
+        };
+        let board =
+            kicad_pcb::pcb_io_kicad_sexpr_parser::parse_board_bytes(&bytes, "cw").unwrap();
+        let project: Option<serde_json::Value> =
+            std::fs::read_to_string(format!("{base}.kicad_pro"))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok());
+        let dru = std::fs::read_to_string(format!("{base}.kicad_dru")).ok();
+
+        let mask = Severity::Error as u32 | Severity::Warning as u32 | Severity::Exclusion as u32;
+        let options = DrcRunOptions {
+            units: DrcUnits::Mm,
+            report_all_track_errors: true,
+            check_parity: false,
+            board_path: Some(Path::new(base)),
+            severity_mask: mask,
+            quick: false,
+            zone_connections: None,
+        };
+        let result =
+            run_all_drc(&board, project.as_ref(), dru.as_deref(), &options).expect("run_all_drc");
+        let cw = result
+            .violations
+            .iter()
+            .filter(|v| v.item.settings_key() == "connection_width")
+            .count();
+        assert_eq!(cw, 3, "connection_width_rules oracle baseline is 3");
+    }
+
+    /// Tier C `silk_clearance`: on the routed trail-cam board the provider must
+    /// fire `silk_over_copper` (mask) + `silk_overlap` (silk-to-silk) at EXACTLY
+    /// the KiCad 9.0.2 counts (36 / 25, via `kicad-cli pcb drc`) and — crucially —
+    /// must NOT fire on the non-silk, non-mask layers (F.Cu / F.Fab / F.CrtYd),
+    /// whose silk-clearance constraint is excluded by the silk rule's layer
+    /// condition.
+    ///
+    /// The two non-trivial parity points this guards:
+    ///   * silk_over_copper is de-duplicated per silk feature (9.0.2's unified
+    ///     solder-mask polygon), so a reference label straddling two adjacent pad
+    ///     masks counts once, not twice (was 42).
+    ///   * an unfilled silk circle is a `SHAPE_ARC(360°)`, not a faceted ring, so
+    ///     the R24 silk circle's sub-micron near-miss with the J2 reference text
+    ///     does not phantom-fire silk_overlap (was 26).
+    /// Skips if the out-of-repo board is absent.
+    #[test]
+    fn tier_c_silk_clearance_trailcam_ballpark() {
+        let base = "/root/workspace/scratch/route-jlc/rvD/trailcam_kicad9";
+        let Ok(bytes) = std::fs::read(format!("{base}.kicad_pcb")) else {
+            eprintln!("skip: trailcam board missing");
+            return;
+        };
+        let board =
+            kicad_pcb::pcb_io_kicad_sexpr_parser::parse_board_bytes(&bytes, "silk").unwrap();
+        let project: Option<serde_json::Value> =
+            std::fs::read_to_string(format!("{base}.kicad_pro"))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok());
+
+        let mask = Severity::Error as u32 | Severity::Warning as u32 | Severity::Exclusion as u32;
+        let options = DrcRunOptions {
+            units: DrcUnits::Mm,
+            report_all_track_errors: true,
+            check_parity: false,
+            board_path: Some(Path::new(base)),
+            severity_mask: mask,
+            quick: false,
+            zone_connections: None,
+        };
+        let result =
+            run_all_drc(&board, project.as_ref(), None, &options).expect("run_all_drc");
+        let over_copper = result
+            .violations
+            .iter()
+            .filter(|v| v.item.settings_key() == "silk_over_copper")
+            .count();
+        let overlap = result
+            .violations
+            .iter()
+            .filter(|v| v.item.settings_key() == "silk_overlap")
+            .count();
+        // Oracle (kicad-cli pcb drc, default-class clearance 0.2 mm): EXACTLY
+        // 36 silk_over_copper + 25 silk_overlap.
+        assert_eq!(over_copper, 36, "silk_over_copper must match KiCad 9.0.2 oracle (36)");
+        assert_eq!(overlap, 25, "silk_overlap must match KiCad 9.0.2 oracle (25)");
     }
 }
 

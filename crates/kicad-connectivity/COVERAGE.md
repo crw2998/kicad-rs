@@ -29,6 +29,15 @@ Port of the KiCad board connectivity + ratsnest engine
   and semantically equivalent to the triangle search.
 - **Effective shapes** (`effective_shape.rs`) are reconstructed locally because
   `kicad-pcb` is data-model-only (no `GetEffectiveShape`). See "partial" below.
+- **Dirty-net marking on build.** `CN_CONNECTIVITY_ALGO::Add` calls
+  `markItemNetAsDirty(aItem)` for **every** connected item it adds
+  (`connectivity_algo.cpp:233`). The Rust `new_item` now mirrors this (it
+  previously marked only zone nets), so `m_dirtyNets` / `net_count()` cover all
+  nets and the per-net ratsnest (`RN_NET`) is built for every net rather than
+  only the lowest-numbered ones. This was the root cause of `UNCONNECTED_ITEMS`
+  under-firing on higher-numbered nets. The change is confined to the
+  ratsnest/dirty bookkeeping; `search_clusters`/`GetConnectedItems` (the
+  router's cluster path) are unchanged.
 
 ## C++ source → Rust mapping
 
@@ -43,7 +52,8 @@ Port of the KiCad board connectivity + ratsnest engine
 | `CN_VISITOR::operator()` | `ConnectivityAlgo::visit_pair` | ported (validity/same-parent/fixed-net/reciprocal-dedup, zone-zone, zone-item, layer-common collide + flashing) |
 | `CN_VISITOR::checkZoneItemConnection` | `check_zone_item` | ported (layer check, ZLO_FORCE_NO_ZONE_CONNECTION, anchor-first, effective-shape fallback, deferred via-net) |
 | `CN_VISITOR::checkZoneZoneConnection` | `check_zone_zone` | ported |
-| `connectivity_data.h/.cpp` `CONNECTIVITY_DATA` | `connectivity_data::ConnectivityData` | ported: Build, GetNetCount, GetRatsnestForNet, GetUnconnectedCount, GetNodeCount, GetConnectedItems (IGNORE_NETS/EXCLUDE_ZONES), IsConnectedOnLayer, net-name map, RecalculateRatsnest, FillIsolatedIslandsMap, resolved_net |
+| `connectivity_data.h/.cpp` `CONNECTIVITY_DATA` | `connectivity_data::ConnectivityData` | ported: Build, GetNetCount, GetRatsnestForNet, GetUnconnectedCount, GetNodeCount, GetConnectedItems (IGNORE_NETS/EXCLUDE_ZONES), IsConnectedOnLayer, net-name map, RecalculateRatsnest, FillIsolatedIslandsMap, resolved_net, **TestTrackEndpointDangling** |
+| `CONNECTIVITY_DATA::TestTrackEndpointDangling` + `getMinDist` | `ConnectivityAlgo::test_track_endpoint_dangling` (+ `test_trace_dangling`/`test_via_dangling`/`get_min_dist`) | ported: trace/arc per-endpoint hit test (`accuracy = width/2`) against connected items' effective shapes, with the zone / both-ends-in-pad early-outs and `getMinDist` start/end attribution; via no-connection (net > 0) / single-layer-only branch |
 | `from_to_cache.h/.cpp` `FROM_TO_CACHE` | `from_to_cache::FromToCache` | ported (Rebuild/buildEndpointList, cacheFromToPaths, uniquePathBetweenNodes BFS, IsOnFromToPath, QueryFromToPath, WildCompareString) |
 | `ratsnest_data.h/.cpp` `RN_NET` | `ratsnest_data::RnNet` | ported (AddCluster, compute, TRIANGULATOR_STATE delaunay + collinear/coincident chains, kruskalMST, disjoint_set, UpdateNet, Clear) |
 | `RN_NET::OptimizeRNEdges` / `NearestBicoloredPair` | — | omitted (UI/dynamic-ratsnest only; see below) |
@@ -77,9 +87,10 @@ Faithful ports of the connectivity-relevant geometry:
 - `RemoveInvalidRefs` / lazy item removal / `Remove` / incremental `Update` —
   the Rust engine rebuilds from an immutable board, so incremental
   invalidation is not needed. `valid`/`dirty` flags are modelled for parity.
-- `TestTrackEndpointDangling`, `GetConnectedItemsAtAnchor`,
-  `GetConnectedTracks/Pads/Vias` convenience queries — straightforward to add
-  on top of the ported `connected` graph; not required by the task scope.
+- `GetConnectedItemsAtAnchor`, `GetConnectedTracks/Pads/Vias` convenience
+  queries — straightforward to add on top of the ported `connected` graph; not
+  required by the task scope. (`TestTrackEndpointDangling` is now **ported** —
+  see below.)
 - The recursive `PAD::FlashLayer` / `IsConnectedOnLayer` resolution for
   `remove_unused_layers` vias on **start/end** layers (see Known gaps).
 

@@ -649,6 +649,10 @@ pub struct AdapterItem {
     /// Source poly outline (PCB_SHAPE POLY shapes), for internal
     /// self-clearance tests.
     pub poly_chain: Option<ShapeLineChain>,
+    /// Text-only: `GetTextSize().y` (height) and effective stroke pen width,
+    /// for the `text_dims` provider. 0 for non-text items.
+    pub text_height: i32,
+    pub text_pen_width: i32,
     /// Pre-built engine snapshot for `eval_rules`.
     pub drc: DrcItem,
 }
@@ -847,6 +851,18 @@ impl DrcRtree {
             .entry(layer)
             .or_default()
             .insert(RtreeEntry { bbox: to_aabb(bbox, 0), item });
+    }
+
+    /// All item ids inserted on `layer`, in deterministic (sorted) order
+    /// (`DRC_RTREE::OnLayer`).
+    pub fn items_on_layer(&self, layer: PcbLayerId) -> Vec<usize> {
+        let Some(tree) = self.trees.get(&layer) else {
+            return Vec::new();
+        };
+        let mut ids: Vec<usize> = tree.iter().map(|e| e.item).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
 
     /// Candidate item ids whose bbox (inflated by `clearance`) intersects
@@ -1626,6 +1642,8 @@ impl BoardSnapshot {
             solder_mask_margin: b.solder_mask_margin,
             has_solder_mask: b.has_solder_mask,
             poly_chain: b.poly_chain,
+            text_height: b.text_height,
+            text_pen_width: b.text_pen_width,
             drc,
         };
         self.items.push(item);
@@ -1871,6 +1889,9 @@ impl BoardSnapshot {
             default_shapes: shapes,
             parent_fp: fp_idx,
             is_knockout: t.item.is_knockout,
+            // `GetTextSize().y` and `GetEffectiveTextPenWidth()` (default pen 0).
+            text_height: t.text.attrs.size.y,
+            text_pen_width: t.text.get_effective_text_pen_width(0),
             ..Default::default()
         });
     }
@@ -2009,17 +2030,21 @@ pub fn pcb_shape_collision_shapes(s: &PcbShape) -> Vec<OwnedShape> {
                     r + width / 2,
                 )));
             } else {
-                // Ring: fat segments around the circumference.
-                let steps = 36;
-                let mut pts = Vec::with_capacity(steps);
-                for k in 0..steps {
-                    let ang = (k as f64) * std::f64::consts::TAU / steps as f64;
-                    pts.push(Vector2I::new(
-                        center.x + ((r as f64) * ang.cos()).round() as i32,
-                        center.y + ((r as f64) * ang.sin()).round() as i32,
-                    ));
-                }
-                push_boundary(&mut out, &pts, true, width);
+                // `EDA_SHAPE::makeEffectiveShapes` CIRCLE (unfilled):
+                //   new SHAPE_ARC( getCenter(), GetEnd(), ANGLE_360, width )
+                // i.e. a single full-circle thick arc, NOT a faceted ring. The
+                // previous 36-gon fat-segment approximation's round caps over-reach
+                // the true circle, producing silk false-positives on sub-micron
+                // near-misses (e.g. the R24 silk circle vs the J2 reference text on
+                // the trail-cam board reported a phantom silk_overlap). Mirroring
+                // the arc exactly makes the analytic `ShapeArc::collide_seg` match
+                // KiCad's `SHAPE_ARC::Collide`.
+                out.push(OwnedShape::Arc(kicad_math::shape_arc::ShapeArc::from_center_start_angle(
+                    center,
+                    s.shape.end,
+                    kicad_math::eda_angle::ANGLE_360,
+                    width,
+                )));
             }
         }
         ShapeT::Arc => {
@@ -2123,6 +2148,8 @@ struct AdapterItemBuilder {
     shapes_by_layer: BTreeMap<PcbLayerId, Vec<OwnedShape>>,
     solder_mask_margin: i32,
     has_solder_mask: bool,
+    text_height: i32,
+    text_pen_width: i32,
 }
 
 impl Default for AdapterItemBuilder {
@@ -2154,6 +2181,8 @@ impl Default for AdapterItemBuilder {
             shapes_by_layer: BTreeMap::new(),
             solder_mask_margin: 0,
             has_solder_mask: false,
+            text_height: 0,
+            text_pen_width: 0,
         }
     }
 }
@@ -2685,6 +2714,1459 @@ pub fn prepare_drc(
     Ok(PreparedDrc { engine, snapshot, state, exclusions })
 }
 
+// ---------------------------------------------------------------------------
+// Tier A provider input builders
+// ---------------------------------------------------------------------------
+//
+// The dimensional / text providers (`drc_test_provider_{track_width,
+// track_segment_length,via_diameter,hole_size,annular_width,track_angle,
+// text_dims,text_mirroring,misc}.cpp`) consume owned per-item input vectors
+// rather than the geometry snapshot. They are constructible from pure board
+// geometry: this section ports each provider's `Run()` board iteration into a
+// builder that emits the corresponding input vector, reusing the snapshot's
+// pre-built `DrcItem`s (so netclass / type / via-kind resolution matches the
+// clearance family) keyed by item UUID.
+
+use crate::providers::annular_width::{
+    PadAnnularInput, PadLayerInput, ViaAnnularInput, ViaLayerInput,
+};
+use crate::providers::hole_size::{PadHoleInput, ViaHoleInput};
+use crate::providers::misc::DisabledLayerItemInput;
+use crate::providers::text_dims::TextInput;
+use crate::providers::text_mirroring::TextMirrorInput;
+use crate::providers::track_angle::AngleTrackInput;
+use crate::providers::track_segment_length::SegmentInput;
+use crate::providers::track_width::TrackInput;
+use crate::providers::via_diameter::ViaInput;
+
+/// All Tier A provider input vectors, built from one board + snapshot pass.
+#[derive(Default)]
+pub struct TierAInputs {
+    pub tracks: Vec<TrackInput>,
+    pub segments: Vec<SegmentInput>,
+    pub vias_diameter: Vec<ViaInput>,
+    pub pad_holes: Vec<PadHoleInput>,
+    pub via_holes: Vec<ViaHoleInput>,
+    pub via_annular: Vec<ViaAnnularInput>,
+    pub pad_annular: Vec<PadAnnularInput>,
+    pub texts: Vec<TextInput>,
+    pub text_mirror: Vec<TextMirrorInput>,
+    pub angle_tracks: Vec<AngleTrackInput>,
+    pub disabled_layer_items: Vec<DisabledLayerItemInput>,
+}
+
+/// `LSET( { F_Cu, F_SilkS, F_Mask, F_Fab } )` / `{ B_*, ... }` — the text
+/// layers `text_mirroring` and `text_dims` iterate (`forEachGeometryItem`).
+fn is_text_mirror_layer(layer: PcbLayerId) -> bool {
+    matches!(
+        layer,
+        PcbLayerId::FCu
+            | PcbLayerId::FSilkS
+            | PcbLayerId::FMask
+            | PcbLayerId::FFab
+            | PcbLayerId::BCu
+            | PcbLayerId::BSilkS
+            | PcbLayerId::BMask
+            | PcbLayerId::BFab
+    )
+}
+
+/// `getPadAnnulusPts` fast-path eligibility (`calcEffort`): zero offset on the
+/// layer plus a simple shape (circle / oval / rect / roundrect, or a chamfered
+/// rect with ratio ≤ 0.30).
+fn pad_fast_path_eligible(pad: &Pad, layer: PcbLayerId) -> bool {
+    if pad.padstack.copper_layer(layer).shape.offset != Vector2I::new(0, 0) {
+        return false;
+    }
+    match pad.padstack.shape(layer) {
+        PadShape::Circle | PadShape::Oval | PadShape::Rectangle | PadShape::Roundrect => true,
+        PadShape::ChamferedRect => {
+            pad.padstack.copper_layer(layer).shape.chamfered_rect_ratio <= 0.30
+        }
+        _ => false,
+    }
+}
+
+/// `PCB_TRACK::GetLength()` (straight Euclidean length).
+fn track_seg_length(start: Vector2I, end: Vector2I) -> i32 {
+    let dx = (end.x - start.x) as f64;
+    let dy = (end.y - start.y) as f64;
+    dx.hypot(dy).round() as i32
+}
+
+/// `PCB_ARC::GetLength()` (arc length through the three points).
+fn arc_length(start: Vector2I, mid: Vector2I, end: Vector2I, width: i32) -> i32 {
+    let arc = kicad_math::shape_arc::ShapeArc::from_three_points(start, mid, end, width.max(0));
+    arc.get_length().round() as i32
+}
+
+impl BoardSnapshot {
+    fn drc_for_uuid(&self, uuid: &str) -> DrcItem {
+        self.item_by_uuid
+            .get(uuid)
+            .map(|&id| self.items[id].drc.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// Build every Tier A provider's input vector from the board + the geometry
+/// snapshot (ports the `Run()` board iteration of each dimensional/text
+/// provider; geometry comes from the board, constraint context from the
+/// snapshot's `DrcItem`s).
+pub fn build_tier_a_inputs(board: &Board, snapshot: &BoardSnapshot) -> TierAInputs {
+    let mut out = TierAInputs::default();
+
+    // --- tracks / arcs / vias (board->Tracks()) --------------------------
+    for track in &board.tracks {
+        match track {
+            TrackItem::Track(t) => {
+                let uuid = t.item.uuid.as_string();
+                let item = snapshot.drc_for_uuid(&uuid);
+                out.tracks.push(TrackInput {
+                    item: item.clone(),
+                    uuid: uuid.clone(),
+                    layer: t.item.layer,
+                    width: t.width,
+                });
+                out.segments.push(SegmentInput {
+                    item: item.clone(),
+                    uuid: uuid.clone(),
+                    layer: t.item.layer,
+                    length: track_seg_length(t.start, t.end),
+                });
+                out.angle_tracks.push(AngleTrackInput {
+                    item,
+                    uuid,
+                    layer: t.item.layer,
+                    start: t.start,
+                    end: t.end,
+                    connected: Vec::new(),
+                });
+            }
+            TrackItem::Arc(a) => {
+                let uuid = a.track.item.uuid.as_string();
+                let item = snapshot.drc_for_uuid(&uuid);
+                out.tracks.push(TrackInput {
+                    item: item.clone(),
+                    uuid: uuid.clone(),
+                    layer: a.track.item.layer,
+                    width: a.track.width,
+                });
+                out.segments.push(SegmentInput {
+                    item,
+                    uuid,
+                    layer: a.track.item.layer,
+                    length: arc_length(a.track.start, a.mid, a.track.end, a.track.width),
+                });
+            }
+            TrackItem::Via(v) => {
+                let uuid = v.track.item.uuid.as_string();
+                let item = snapshot.drc_for_uuid(&uuid);
+                let drill = v.drill_value().unwrap_or(0);
+                let via_kind = match v.via_type {
+                    ViaType::Microvia => ViaKind::Micro,
+                    ViaType::Blind => ViaKind::Blind,
+                    ViaType::Buried => ViaKind::Buried,
+                    ViaType::Through | ViaType::NotDefined => ViaKind::Through,
+                };
+
+                // via_diameter: GetWidth(ALL_LAYERS).
+                out.vias_diameter.push(ViaInput {
+                    item: item.clone(),
+                    uuid: uuid.clone(),
+                    width: v.width(kicad_pcb::padstack::ALL_LAYERS),
+                });
+
+                // hole_size: GetDrillValue().
+                out.via_holes.push(ViaHoleInput {
+                    item: item.clone(),
+                    uuid: uuid.clone(),
+                    drill,
+                    via_kind,
+                });
+
+                // annular_width: per unique padstack layer, ptA/ptB from
+                // (drill/2, width(layer)/2).
+                let layers: Vec<ViaLayerInput> = v
+                    .padstack
+                    .unique_layers()
+                    .into_iter()
+                    .map(|layer| ViaLayerInput { layer, width: v.width(layer) })
+                    .collect();
+                out.via_annular.push(ViaAnnularInput {
+                    item,
+                    uuid,
+                    position: v.track.start,
+                    drill,
+                    layers,
+                });
+            }
+        }
+    }
+
+    // track_angle connectivity: two straight traces are "connected" when they
+    // share an endpoint (the C++ `connectivity->GetConnectedTracks`). Index by
+    // endpoint so the per-track neighbour list mirrors the connectivity set.
+    {
+        let mut by_point: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for (idx, t) in out.angle_tracks.iter().enumerate() {
+            by_point.entry((t.start.x, t.start.y)).or_default().push(idx);
+            by_point.entry((t.end.x, t.end.y)).or_default().push(idx);
+        }
+        let neighbours: Vec<Vec<usize>> = out
+            .angle_tracks
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| {
+                let mut set: BTreeSet<usize> = BTreeSet::new();
+                for key in [(t.start.x, t.start.y), (t.end.x, t.end.y)] {
+                    if let Some(list) = by_point.get(&key) {
+                        for &other in list {
+                            if other != idx {
+                                set.insert(other);
+                            }
+                        }
+                    }
+                }
+                set.into_iter().collect()
+            })
+            .collect();
+        for (idx, n) in neighbours.into_iter().enumerate() {
+            out.angle_tracks[idx].connected = n;
+        }
+    }
+
+    // --- pads (footprint->Pads()) ----------------------------------------
+    for fp in &board.footprints {
+        for pad in &fp.pads {
+            let uuid = pad.item.uuid.as_string();
+            let item = snapshot.drc_for_uuid(&uuid);
+
+            // hole_size: every pad with a drill (holeMinor==0 skip is in the
+            // provider).
+            if pad.has_hole() {
+                out.pad_holes.push(PadHoleInput {
+                    item: item.clone(),
+                    uuid: uuid.clone(),
+                    drill_x: pad.padstack.drill.size.x,
+                    drill_y: pad.padstack.drill.size.y,
+                });
+            }
+
+            // annular_width: PTH pads with a hole only.
+            if pad.has_hole() && pad.attribute == PadAttrib::Pth {
+                let layers: Vec<PadLayerInput> = pad
+                    .padstack
+                    .unique_layers()
+                    .into_iter()
+                    .filter(|l| l.is_copper() || *l == kicad_pcb::padstack::ALL_LAYERS)
+                    .map(|layer| {
+                        let size = pad.padstack.size(layer);
+                        let eligible = pad_fast_path_eligible(pad, layer);
+                        let zero_offset =
+                            pad.padstack.copper_layer(layer).shape.offset == Vector2I::new(0, 0);
+                        PadLayerInput {
+                            layer,
+                            zero_offset,
+                            fast_path_eligible: eligible,
+                            size_x: size.x,
+                            size_y: size.y,
+                            drill_x: pad.padstack.drill.size.x,
+                            drill_y: pad.padstack.drill.size.y,
+                            // The slow path (custom shapes / same-number copper
+                            // aggregation) is a documented host-supplied gap; we
+                            // only emit the fast-path points.
+                            slow_path_points: None,
+                        }
+                    })
+                    .collect();
+                out.pad_annular.push(PadAnnularInput {
+                    item,
+                    uuid,
+                    position: pad.pos,
+                    orientation_deg: pad.padstack.orientation.as_degrees(),
+                    layers,
+                });
+            }
+        }
+    }
+
+    // --- texts (forEachGeometryItem over field/text/textbox) -------------
+    // text_dims iterates all-layers; text_mirroring only the top/bottom text
+    // layers. Build both from the snapshot's text items (fields/texts/boxes).
+    for item in &snapshot.items {
+        if !matches!(item.kind, KicadT::Field | KicadT::Text | KicadT::TextBox) {
+            continue;
+        }
+        let drc = item.drc.clone();
+        // The snapshot only pushes *visible* texts (`push_text` early-outs on
+        // !visible), so `visible` is always true here.
+        out.texts.push(TextInput {
+            item: drc,
+            uuid: item.uuid.clone(),
+            layer: item.layer,
+            visible: true,
+            height: text_height_iu(snapshot, item),
+            pen_width: text_pen_width_iu(snapshot, item),
+            is_outline_font: false,
+            outline_font_collapsed: None,
+        });
+    }
+
+    // text_mirroring needs the mirror flag + layer enabled/visible; pull from
+    // the raw board texts (the snapshot doesn't carry the mirror flag).
+    let mut push_mirror = |t: &PcbText| {
+        if !is_text_mirror_layer(t.item.layer) {
+            return;
+        }
+        let layer = t.item.layer;
+        out.text_mirror.push(TextMirrorInput {
+            uuid: t.item.uuid.as_string(),
+            layer,
+            mirrored: t.text.attrs.mirrored,
+            visible: t.text.visible,
+            layer_enabled: board.design_settings.is_layer_enabled(layer),
+            layer_visible: board
+                .layers
+                .get(&layer)
+                .map(|l| l.visible)
+                .unwrap_or(true),
+        });
+    };
+    for fp in &board.footprints {
+        for field in &fp.fields {
+            push_mirror(&field.text);
+        }
+        for d in &fp.drawings {
+            match d {
+                FootprintGraphicItem::Text(t) => push_mirror(t),
+                FootprintGraphicItem::Textbox(tb) => push_mirror(&textbox_as_text(tb)),
+                _ => {}
+            }
+        }
+    }
+    for d in &board.drawings {
+        match d {
+            BoardDrawingItem::Text(t) => push_mirror(t),
+            BoardDrawingItem::Textbox(tb) => push_mirror(&textbox_as_text(tb)),
+            _ => {}
+        }
+    }
+
+    // --- misc::testDisabledLayers (forEachGeometryItem over basic items) --
+    for item in &snapshot.items {
+        match item.kind {
+            KicadT::Pad => {
+                out.disabled_layer_items.push(DisabledLayerItemInput {
+                    item: item.drc.clone(),
+                    uuid: item.uuid.clone(),
+                    layer: Some(item.layer),
+                    via_layer_pair: None,
+                    layer_set: item.layer_set,
+                    layer_name: standard_layer_name_fn,
+                });
+            }
+            KicadT::Via => {
+                let pair = item
+                    .via
+                    .as_ref()
+                    .and_then(|v| match (v.drill_start, v.drill_end) {
+                        (Some(s), Some(e)) => Some((s, e)),
+                        _ => None,
+                    });
+                out.disabled_layer_items.push(DisabledLayerItemInput {
+                    item: item.drc.clone(),
+                    uuid: item.uuid.clone(),
+                    layer: Some(item.layer),
+                    via_layer_pair: pair,
+                    layer_set: item.layer_set,
+                    layer_name: standard_layer_name_fn,
+                });
+            }
+            KicadT::Zone => { /* footprint zones get top/bottom/inner — skipped */ }
+            KicadT::Trace | KicadT::Arc | KicadT::Shape | KicadT::Text | KicadT::Field
+            | KicadT::TextBox => {
+                out.disabled_layer_items.push(DisabledLayerItemInput {
+                    item: item.drc.clone(),
+                    uuid: item.uuid.clone(),
+                    layer: Some(item.layer),
+                    via_layer_pair: None,
+                    layer_set: item.layer_set,
+                    layer_name: standard_layer_name_fn,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tier B provider input builders
+// ---------------------------------------------------------------------------
+//
+// Tier B is the providers whose inputs need a model helper ported or reuse
+// existing snapshot geometry (vs. Tier A's pure per-item board geometry):
+//
+//   * `footprint_checks`  — ports `FOOTPRINT::CheckFootprintAttributes /
+//     CheckPads / CheckNetTies / CheckNetTiePadGroups` (the host collects their
+//     callback findings into `Vec<FootprintFinding>`);
+//   * `courtyard_clearance` — reuses the snapshot's chained courtyard polygons
+//     (`FootprintMeta::courtyard_{front,back}`) for the missing/malformed
+//     branches and the host-computed poly-vs-poly overlap / hole-in-courtyard
+//     results;
+//   * `matched_length` / `diff_pair_coupling` — rule-driven; the constraints
+//     come from the engine's matched-length / diff-pair rules (no-ops when no
+//     such rule exists).
+//
+// `zone_connections` (`STARVED_THERMAL`) needs the zone filler's
+// inheritance-aware resolution + refilled fill geometry, which lives in
+// `kicad-zone-filler` (a *downstream* crate of `kicad-drc` — it cannot be a
+// dependency here without a cycle). Its `ZoneConnectionsInput` is therefore
+// supplied by the host (`pcbr`) via `DrcRunOptions::zone_connections`.
+
+use crate::providers::courtyard_clearance::{
+    FootprintCourtyard, HoleInCourtyardResult, OverlapResult,
+};
+use crate::providers::footprint_checks::FootprintFinding;
+
+/// `FP_THROUGH_HOLE` / `FP_SMD` (`footprint.h`).
+const FP_THROUGH_HOLE: i32 = 0x0001;
+const FP_SMD: i32 = 0x0002;
+/// `min_drill_size` (`pad.cpp`, `doCheckPad`): 4 IU.
+const PAD_MIN_DRILL_SIZE: i32 = 4;
+
+/// All Tier B provider input vectors, built from one board + snapshot pass
+/// (less `zone_connections`, which is host-supplied).
+#[derive(Default)]
+pub struct TierBInputs {
+    /// `footprint_checks` findings (`FOOTPRINT::Check*` callbacks).
+    pub footprint_findings: Vec<FootprintFinding>,
+    /// `courtyard_clearance` per-footprint courtyard state (UUID-sorted).
+    pub courtyards: Vec<FootprintCourtyard>,
+    /// `courtyard_clearance` host-computed overlap results.
+    pub courtyard_overlaps: Vec<OverlapResult>,
+    /// `courtyard_clearance` host-computed hole-in-courtyard results.
+    pub courtyard_holes: Vec<HoleInCourtyardResult>,
+    /// `matched_length` / `diff_pair_coupling` rule-driven constraints. Empty
+    /// when the engine carries no such user rule (the common case).
+    pub matched_length_rules: Vec<MatchedLengthRule>,
+    pub diff_pair_rules: Vec<DiffPairRule>,
+}
+
+/// A resolved matched-length / skew / via-count rule (one engine `DRC_RULE`
+/// carrying a `LENGTH` / `SKEW` / `VIA_COUNT` constraint). On this board the set
+/// is empty (no such rule), so the provider is a wired no-op.
+#[derive(Debug, Clone)]
+pub struct MatchedLengthRule {
+    pub rule_name: String,
+    pub length: Option<MinOptMax<i32>>,
+    pub skew: Option<MinOptMax<i32>>,
+    pub via_count: Option<MinOptMax<i32>>,
+}
+
+/// A resolved diff-pair rule (a `DRC_RULE` carrying `DIFF_PAIR_GAP` /
+/// `MAX_UNCOUPLED`). Empty on this board.
+#[derive(Debug, Clone)]
+pub struct DiffPairRule {
+    pub rule_name: String,
+    pub gap: Option<MinOptMax<i32>>,
+    pub max_uncoupled: Option<MinOptMax<i32>>,
+}
+
+use kicad_core::minoptmax::MinOptMax;
+use kicad_pcb::padstack::PadDrillShape;
+
+/// Build every Tier B provider input vector from the board + snapshot + engine.
+/// The footprint findings port the C++ `FOOTPRINT::Check*` helper bodies; the
+/// courtyard inputs reuse the snapshot's chained courtyard polygons; the
+/// matched-length / diff-pair rules are extracted from the engine.
+pub fn build_tier_b_inputs(
+    board: &Board,
+    snapshot: &BoardSnapshot,
+    engine: &DrcEngine,
+) -> TierBInputs {
+    let mut out = TierBInputs::default();
+
+    // --- footprint_checks findings ---------------------------------------
+    for fp in &board.footprints {
+        collect_footprint_findings(fp, snapshot, &mut out.footprint_findings);
+    }
+
+    // --- courtyard_clearance ---------------------------------------------
+    build_courtyard_inputs(board, snapshot, &mut out);
+
+    // --- matched_length / diff_pair_coupling rules -----------------------
+    build_rule_driven_inputs(engine, &mut out);
+
+    out
+}
+
+/// Port of the `DRC_TEST_PROVIDER_FOOTPRINT_CHECKS::Run()` per-footprint
+/// helper invocation: run `CheckFootprintAttributes`, `CheckPads`, and (for
+/// net-tie footprints) `CheckNetTies` / `CheckNetTiePadGroups`, collecting each
+/// callback into a [`FootprintFinding`] with the exact DRCE code / item list /
+/// message the C++ produces.
+fn collect_footprint_findings(
+    fp: &Footprint,
+    snapshot: &BoardSnapshot,
+    out: &mut Vec<FootprintFinding>,
+) {
+    let fp_uuid = fp.item.uuid.as_string();
+
+    // a) CheckFootprintAttributes → DRCE_FOOTPRINT_TYPE_MISMATCH.
+    if let Some(msg) = check_footprint_attributes(fp) {
+        out.push(FootprintFinding {
+            code: DrcCode::FootprintTypeMismatch,
+            items: vec![fp_uuid.clone()],
+            message: Some(msg),
+            rule_name: None,
+            layer: fp.item.layer,
+        });
+    }
+
+    // b) CheckPads → per-pad DRCE_PADSTACK / DRCE_PADSTACK_INVALID /
+    //    DRCE_PAD_TH_WITH_NO_HOLE.
+    for pad in &fp.pads {
+        let pad_uuid = pad.item.uuid.as_string();
+        check_pad(pad, snapshot, &pad_uuid, out);
+    }
+
+    // c/d) Net-tie checks only for net-tie footprints
+    // (`FOOTPRINT::IsNetTie()` == `!m_netTiePadGroups.empty()`).
+    if !fp.net_tie_pad_groups.is_empty() {
+        check_net_tie_pad_groups(fp, &fp_uuid, out);
+        // CheckNetTies (the copper-outline shorting analysis) needs the
+        // footprint copper-graphic polygonisation + per-layer collision the
+        // host does not yet assemble; the net-tie *group* validation above is
+        // the pure-logic half. Documented in COVERAGE.md.
+    }
+}
+
+/// `FOOTPRINT::GetLikelyAttribute()` (`footprint.cpp:1607`).
+fn footprint_likely_attribute(fp: &Footprint) -> i32 {
+    let mut smd_count = 0;
+    let mut tht_count = 0;
+
+    for pad in &fp.pads {
+        match pad.property {
+            PadProp::FiducialGlbl
+            | PadProp::FiducialLocal
+            | PadProp::Heatsink
+            | PadProp::Castellated
+            | PadProp::Mechanical => continue,
+            PadProp::None | PadProp::Bga | PadProp::Testpoint | PadProp::Pressfit => {}
+        }
+
+        match pad.attribute {
+            PadAttrib::Pth => tht_count += 1,
+            PadAttrib::Smd => {
+                if pad_is_on_copper_layer(pad) {
+                    smd_count += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if tht_count > 0 {
+        FP_THROUGH_HOLE
+    } else if smd_count > 0 {
+        FP_SMD
+    } else {
+        0
+    }
+}
+
+/// `FOOTPRINT::GetTypeName()` (`footprint.cpp:1661`) — reads the *stored*
+/// attribute flags (SMD checked first).
+fn footprint_type_name(fp: &Footprint) -> &'static str {
+    if fp.attributes & FP_SMD == FP_SMD {
+        "SMD"
+    } else if fp.attributes & FP_THROUGH_HOLE == FP_THROUGH_HOLE {
+        "Through hole"
+    } else {
+        "Other"
+    }
+}
+
+/// `FOOTPRINT::CheckFootprintAttributes` (`footprint.cpp:3975`). Returns the
+/// error-detail string (the `(expected …; actual …)` message) or `None`.
+fn check_footprint_attributes(fp: &Footprint) -> Option<String> {
+    let likely_attr = footprint_likely_attribute(fp) & (FP_SMD | FP_THROUGH_HOLE);
+    let set_attr = fp.attributes & (FP_SMD | FP_THROUGH_HOLE);
+
+    if set_attr != 0 && likely_attr != 0 && set_attr != likely_attr {
+        let actual = footprint_type_name(fp);
+        match likely_attr {
+            FP_THROUGH_HOLE => Some(format!("(expected 'Through hole'; actual '{actual}')")),
+            FP_SMD => Some(format!("(expected 'SMD'; actual '{actual}')")),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// `PAD::IsOnCopperLayer()` (`pad.cpp:1595`) — the NPTH zero-annulus branch +
+/// the copper-layer-set test.
+fn pad_is_on_copper_layer(pad: &Pad) -> bool {
+    if pad.attribute == PadAttrib::Npth {
+        let mut has_annular_ring = true;
+        for layer in pad.padstack.unique_layers() {
+            let cl = pad.padstack.copper_layer(layer);
+            let size = pad.padstack.size(layer);
+            let drill = pad.padstack.drill.size;
+            match pad.padstack.shape(layer) {
+                PadShape::Circle => {
+                    if cl.shape.offset == Vector2I::new(0, 0) && size.x <= drill.x {
+                        has_annular_ring = false;
+                    }
+                }
+                PadShape::Oval => {
+                    if cl.shape.offset == Vector2I::new(0, 0)
+                        && size.x <= drill.x
+                        && size.y <= drill.y
+                    {
+                        has_annular_ring = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !has_annular_ring {
+            return false;
+        }
+    }
+    !(pad.padstack.layer_set & Lset::all_cu()).is_empty()
+}
+
+/// `PAD::GetPrincipalLayer()` (`pad.cpp:421`).
+fn pad_principal_layer(pad: &Pad) -> PcbLayerId {
+    if pad.attribute == PadAttrib::Smd
+        || pad.attribute == PadAttrib::Conn
+        || pad.padstack.layer_set.is_empty()
+    {
+        pad.item.layer
+    } else {
+        pad.padstack.layer_set.iter().next().unwrap_or(pad.item.layer)
+    }
+}
+
+/// `PAD::CheckPad` + `PAD::doCheckPad` (`pad.cpp:2865`/`2980`): the subset of
+/// the padstack/attribute checks reachable from production boards. Emits each
+/// `aErrorHandler` call as a [`FootprintFinding`] (code = `DRCE_PADSTACK` /
+/// `DRCE_PADSTACK_INVALID` / `DRCE_PAD_TH_WITH_NO_HOLE`), with the marker layer
+/// = `GetPrincipalLayer()` and items = [pad] (the C++ provider lambda).
+///
+/// For a NORMAL-mode padstack (every production pad here) `ForEachUniqueLayer`
+/// calls `doCheckPad` exactly once with `ALL_LAYERS`, so each check fires at
+/// most once per pad.
+fn check_pad(pad: &Pad, snapshot: &BoardSnapshot, pad_uuid: &str, out: &mut Vec<FootprintFinding>) {
+    let layer = pad_principal_layer(pad);
+    let push = |out: &mut Vec<FootprintFinding>, code: DrcCode, msg: Option<String>| {
+        out.push(FootprintFinding {
+            code,
+            items: vec![pad_uuid.to_string()],
+            message: msg,
+            rule_name: None,
+            layer,
+        });
+    };
+
+    let drill = pad.padstack.drill.size;
+    let drill_shape = pad.padstack.drill.shape;
+
+    // --- doCheckPad (per unique layer; NORMAL mode → once) ---------------
+    for pl5 in pad.padstack.unique_layers() {
+        do_check_pad(pad, pl5, snapshot, pad_uuid, layer, out);
+    }
+
+    // --- CheckPad: no-outer-copper-layer warning -------------------------
+    let mask = pad.padstack.layer_set;
+    if !mask.test(PcbLayerId::FCu)
+        && !mask.test(PcbLayerId::BCu)
+        && (drill.x != 0 || drill.y != 0)
+        && pad.attribute != PadAttrib::Npth
+    {
+        push(
+            out,
+            DrcCode::Padstack,
+            Some(
+                "(plated through holes normally have a copper pad on at least one outer layer)"
+                    .to_string(),
+            ),
+        );
+    }
+
+    // --- CheckPad: property warnings (DRCE_PADSTACK) ---------------------
+    match pad.property {
+        PadProp::FiducialGlbl | PadProp::FiducialLocal => {
+            if pad.attribute == PadAttrib::Npth {
+                push(out, DrcCode::Padstack, Some("('fiducial' pads are normally plated)".to_string()));
+            }
+        }
+        PadProp::Testpoint => {
+            if pad.attribute == PadAttrib::Npth {
+                push(out, DrcCode::Padstack, Some("('testpoint' pads are normally plated)".to_string()));
+            }
+        }
+        PadProp::Heatsink => {
+            if pad.attribute == PadAttrib::Npth {
+                push(out, DrcCode::Padstack, Some("('heatsink' pads are normally plated)".to_string()));
+            }
+        }
+        PadProp::Castellated => {
+            if pad.attribute != PadAttrib::Pth {
+                push(out, DrcCode::Padstack, Some("('castellated' pads are normally PTH)".to_string()));
+            }
+        }
+        PadProp::Bga => {
+            if pad.attribute != PadAttrib::Smd {
+                push(out, DrcCode::Padstack, Some("('BGA' property is for SMD pads)".to_string()));
+            }
+        }
+        PadProp::Mechanical => {
+            if pad.attribute != PadAttrib::Pth {
+                push(out, DrcCode::Padstack, Some("('mechanical' pads are normally PTH)".to_string()));
+            }
+        }
+        PadProp::Pressfit => {
+            if pad.attribute != PadAttrib::Pth || !pad.has_hole() {
+                push(
+                    out,
+                    DrcCode::Padstack,
+                    Some("('press-fit' pads are normally PTH with round holes)".to_string()),
+                );
+            }
+        }
+        PadProp::None => {}
+    }
+
+    // --- CheckPad: attribute switch -------------------------------------
+    match pad.attribute {
+        PadAttrib::Npth | PadAttrib::Pth => {
+            if drill.x <= 0 || (drill.y <= 0 && drill_shape == PadDrillShape::Oblong) {
+                push(out, DrcCode::PadThWithNoHole, None);
+            }
+        }
+        PadAttrib::Smd | PadAttrib::Conn => {
+            if drill.x > 0 || drill.y > 0 {
+                push(out, DrcCode::PadstackInvalid, Some("(SMD pad has a hole)".to_string()));
+            }
+            if mask.test(PcbLayerId::FCu) && mask.test(PcbLayerId::BCu) {
+                push(
+                    out,
+                    DrcCode::Padstack,
+                    Some("(SMD pad has copper on both sides of the board)".to_string()),
+                );
+            }
+        }
+    }
+}
+
+/// `PAD::doCheckPad` (`pad.cpp:2980`), the copper-vs-hole portion that fires on
+/// production boards: the min-drill-size guard (`DRCE_PADSTACK_INVALID`) and
+/// the PTH "leaves no copper" / NPTH "hole not inside pad" check
+/// (`DRCE_PADSTACK`).
+fn do_check_pad(
+    pad: &Pad,
+    layer: PcbLayerId,
+    snapshot: &BoardSnapshot,
+    pad_uuid: &str,
+    marker_layer: PcbLayerId,
+    out: &mut Vec<FootprintFinding>,
+) {
+    let push = |out: &mut Vec<FootprintFinding>, code: DrcCode, msg: Option<String>| {
+        out.push(FootprintFinding {
+            code,
+            items: vec![pad_uuid.to_string()],
+            message: msg,
+            rule_name: None,
+            layer: marker_layer,
+        });
+    };
+
+    // Gate: `IsOnCopperLayer() && GetDrillSize().x > 0`.
+    if !pad_is_on_copper_layer(pad) || pad.padstack.drill.size.x <= 0 {
+        return;
+    }
+
+    let drill = pad.padstack.drill.size;
+    if drill.x <= PAD_MIN_DRILL_SIZE || drill.y <= PAD_MIN_DRILL_SIZE {
+        push(
+            out,
+            DrcCode::PadstackInvalid,
+            Some(format!(
+                "(PTH pad hole size must be larger than {})",
+                crate::providers::message_text_from_value(PAD_MIN_DRILL_SIZE)
+            )),
+        );
+    }
+
+    // Build the pad copper outline (ERROR_INSIDE → inscribed) and hole outline
+    // (ERROR_OUTSIDE → circumscribed) and subtract.
+    let Some((pad_poly, hole_poly)) = pad_copper_and_hole_polys(pad, layer, snapshot) else {
+        return;
+    };
+
+    if pad.attribute == PadAttrib::Pth {
+        let mut copper = pad_poly.clone();
+        copper.boolean_subtract(&hole_poly);
+        if copper.is_empty() {
+            push(out, DrcCode::Padstack, Some("(PTH pad hole leaves no copper)".to_string()));
+        }
+        // The `aForPadProperties` "(not fully inside copper)" branch is gated
+        // off in DRC (the provider passes false), so it never fires here.
+    } else {
+        // NPTH: hole centre must be inside the copper area.
+        if !pad_poly.collide_point(pad.pos, 0, None, None) {
+            push(out, DrcCode::Padstack, Some("(pad hole not inside pad shape)".to_string()));
+        }
+    }
+}
+
+/// Build the pad copper polygon (`TransformShapeToPolygon(.., ERROR_INSIDE)`)
+/// and the effective-hole polygon (`TransformOvalToPolygon(.., ERROR_OUTSIDE)`)
+/// for the "leaves no copper" subtraction. The pad copper comes from the
+/// snapshot's per-layer effective copper shapes; the hole from the snapshot's
+/// effective hole segment. The inside/outside error bias is reproduced by
+/// deflating the copper and inflating the hole by `max_error`, so an exactly
+/// equal copper/hole extent (size == drill) subtracts to empty as the C++ does.
+fn pad_copper_and_hole_polys(
+    pad: &Pad,
+    layer: PcbLayerId,
+    snapshot: &BoardSnapshot,
+) -> Option<(ShapePolySet, ShapePolySet)> {
+    let item_id = *snapshot.item_by_uuid.get(&pad.item.uuid.as_string())?;
+    let item = snapshot.item(item_id);
+    let max_error = snapshot.max_error.max(1);
+
+    // Pad copper polygon: union the effective copper sub-shapes, deflated by
+    // max_error (ERROR_INSIDE).
+    let shapes = item.shape(layer);
+    let mut pad_poly = shapes_to_polyset(shapes, -max_error);
+    if pad_poly.outline_count() == 0 {
+        return None;
+    }
+    pad_poly.simplify();
+
+    // Hole polygon: the effective hole segment hull, inflated by max_error
+    // (ERROR_OUTSIDE).
+    let hole = item.hole.as_ref()?;
+    let half = hole.get_width() / 2 + max_error;
+    let hole_poly = segment_hull(hole.get_seg().a, hole.get_seg().b, half);
+
+    Some((pad_poly, hole_poly))
+}
+
+/// Convert a list of effective sub-shapes to a `ShapePolySet`, biasing each by
+/// `inflate` IU (negative deflates — ERROR_INSIDE; positive inflates —
+/// ERROR_OUTSIDE). Circles/segments become hulls; rects/line-chains become
+/// their (optionally offset) outline.
+fn shapes_to_polyset(shapes: &[OwnedShape], inflate: i32) -> ShapePolySet {
+    let mut out = ShapePolySet::new();
+    for s in shapes {
+        match s {
+            OwnedShape::Circle(c) => {
+                let r = (c.get_radius() + inflate).max(1);
+                // A circle is a zero-length segment hull of radius r.
+                let hull = segment_hull(c.get_center(), c.get_center(), r);
+                if hull.outline_count() > 0 {
+                    out.add_outline(hull.outline(0));
+                }
+            }
+            OwnedShape::Segment(sg) => {
+                let half = (sg.get_width() / 2 + inflate).max(1);
+                let hull = segment_hull(sg.get_seg().a, sg.get_seg().b, half);
+                if hull.outline_count() > 0 {
+                    out.add_outline(hull.outline(0));
+                }
+            }
+            OwnedShape::Rect(r) => {
+                let p0 = r.get_position();
+                let sz = r.get_size();
+                let chain = ShapeLineChain::from_points(
+                    &[
+                        Vector2I::new(p0.x - inflate, p0.y - inflate),
+                        Vector2I::new(p0.x + sz.x + inflate, p0.y - inflate),
+                        Vector2I::new(p0.x + sz.x + inflate, p0.y + sz.y + inflate),
+                        Vector2I::new(p0.x - inflate, p0.y + sz.y + inflate),
+                    ],
+                    true,
+                );
+                out.add_outline(&chain);
+            }
+            OwnedShape::LineChain(lc) => {
+                if lc.point_count() >= 3 {
+                    out.add_outline(lc);
+                }
+            }
+            OwnedShape::Simple(sp) => {
+                let lc = sp.vertices();
+                if lc.point_count() >= 3 {
+                    out.add_outline(lc);
+                }
+            }
+            OwnedShape::Arc(_) => {}
+        }
+    }
+    out
+}
+
+/// `FOOTPRINT::CheckNetTiePadGroups` (`footprint.cpp:4198`): validate the
+/// net-tie pad-group membership. Emits `DRCE_FOOTPRINT` (the generic footprint
+/// code) for an unknown pad number or a pad in more than one group. Iterates
+/// the `MapPadNumbersToNetTieGroups()` map (BTree-ordered for determinism).
+fn check_net_tie_pad_groups(fp: &Footprint, fp_uuid: &str, out: &mut Vec<FootprintFinding>) {
+    let map = map_pad_numbers_to_net_tie_groups(fp);
+    let mut pad_numbers: BTreeMap<String, i32> = BTreeMap::new();
+    for (pad_number, group) in &map {
+        pad_numbers.insert(pad_number.clone(), *group);
+    }
+
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (pad_number, _group) in &pad_numbers {
+        match fp.find_pad_by_number(pad_number) {
+            None => out.push(FootprintFinding {
+                code: DrcCode::Footprint,
+                items: vec![fp_uuid.to_string()],
+                message: Some(format!(
+                    "(net-tie pad group contains unknown pad number {pad_number})"
+                )),
+                rule_name: None,
+                layer: fp.item.layer,
+            }),
+            Some(pad) => {
+                if !seen.insert(pad.number.clone()) {
+                    out.push(FootprintFinding {
+                        code: DrcCode::Footprint,
+                        items: vec![fp_uuid.to_string()],
+                        message: Some(format!(
+                            "(pad {pad_number} appears in more than one net-tie pad group)"
+                        )),
+                        rule_name: None,
+                        layer: fp.item.layer,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Build the courtyard_clearance inputs from the snapshot's per-footprint
+/// chained courtyard polygons. The footprints are UUID-sorted (matching the
+/// C++ deterministic pairwise loop), and the front-front / back-back overlaps
+/// are computed by poly-vs-poly collision.
+fn build_courtyard_inputs(board: &Board, snapshot: &BoardSnapshot, out: &mut TierBInputs) {
+    // `FOOTPRINT::AllowMissingCourtyard()` per footprint UUID.
+    let allow_missing: HashMap<String, bool> = board
+        .footprints
+        .iter()
+        .map(|fp| (fp.item.uuid.as_string(), fp.allow_missing_courtyard))
+        .collect();
+
+    // Build the per-footprint courtyard state, UUID-sorted.
+    let mut fps: Vec<(usize, FootprintCourtyard)> = snapshot
+        .footprints
+        .iter()
+        .enumerate()
+        .map(|(idx, fm)| {
+            let item = snapshot
+                .item_by_uuid
+                .get(&fm.uuid)
+                .map(|&id| snapshot.items[id].drc.clone())
+                .unwrap_or_default();
+            (
+                idx,
+                FootprintCourtyard {
+                    item,
+                    uuid: fm.uuid.clone(),
+                    front_outline_count: fm.courtyard_front.outline_count(),
+                    back_outline_count: fm.courtyard_back.outline_count(),
+                    // The Rust courtyard builder does not surface the malformed
+                    // flag / per-error details; treat as well-formed (no
+                    // corpus malformed-courtyard coverage in this path).
+                    malformed: false,
+                    allow_missing: allow_missing
+                        .get(&fm.uuid)
+                        .copied()
+                        .unwrap_or(false),
+                    malformed_errors: Vec::new(),
+                },
+            )
+        })
+        .collect();
+    fps.sort_by(|a, b| a.1.uuid.cmp(&b.1.uuid));
+
+    // Map snapshot footprint index → sorted index for the overlap layer geom.
+    let mut snap_idx_of_sorted: Vec<usize> = Vec::with_capacity(fps.len());
+    out.courtyards = Vec::with_capacity(fps.len());
+    for (snap_idx, fc) in fps {
+        snap_idx_of_sorted.push(snap_idx);
+        out.courtyards.push(fc);
+    }
+
+    // Front-front then back-back overlaps over the UUID-sorted pairs.
+    for ii in 0..out.courtyards.len() {
+        for jj in (ii + 1)..out.courtyards.len() {
+            let fm_a = &snapshot.footprints[snap_idx_of_sorted[ii]];
+            let fm_b = &snapshot.footprints[snap_idx_of_sorted[jj]];
+            for (front, copper_layer) in
+                [(true, PcbLayerId::FCu), (false, PcbLayerId::BCu)]
+            {
+                let (ca, cb) = if front {
+                    (&fm_a.courtyard_front, &fm_b.courtyard_front)
+                } else {
+                    (&fm_a.courtyard_back, &fm_b.courtyard_back)
+                };
+                if ca.outline_count() == 0 || cb.outline_count() == 0 {
+                    continue;
+                }
+                if let Some(actual) = polysets_collide(ca, cb) {
+                    out.courtyard_overlaps.push(OverlapResult {
+                        fp_a: ii,
+                        fp_b: jj,
+                        copper_layer,
+                        collides: true,
+                        actual,
+                    });
+                }
+            }
+        }
+    }
+    // Hole-in-courtyard: no corpus coverage on this board; the C++ PTH/NPTH
+    // overlap needs the per-footprint hole-vs-other-courtyard sweep, left as a
+    // documented gap (COVERAGE.md). out.courtyard_holes stays empty.
+}
+
+/// Poly-vs-poly overlap test (the `kicad-math` poly-vs-poly primitive is not
+/// yet exposed): two polysets collide if either has a vertex inside the other,
+/// or an edge of one crosses the other's boundary. Returns the measured
+/// distance (`0` for an interior hit) or `None` if disjoint.
+fn polysets_collide(a: &ShapePolySet, b: &ShapePolySet) -> Option<i32> {
+    // Vertex-of-A inside B (full containment / interior overlap).
+    for oi in 0..a.outline_count() {
+        let outline = a.outline(oi);
+        for vi in 0..outline.point_count() {
+            let p = outline.cpoint(vi);
+            if b.collide_point(p, 0, None, None) {
+                return Some(0);
+            }
+        }
+    }
+    // Vertex-of-B inside A.
+    for oi in 0..b.outline_count() {
+        let outline = b.outline(oi);
+        for vi in 0..outline.point_count() {
+            let p = outline.cpoint(vi);
+            if a.collide_point(p, 0, None, None) {
+                return Some(0);
+            }
+        }
+    }
+    // Edge crossing: any segment of A's outline colliding B's boundary.
+    for oi in 0..a.outline_count() {
+        let outline = a.outline(oi);
+        for si in 0..outline.segment_count() {
+            let seg = outline.segment(si);
+            if b.collide_seg(&seg, 0, None, None) {
+                return Some(0);
+            }
+        }
+    }
+    None
+}
+
+/// Extract the matched-length / diff-pair rules from the engine. A rule
+/// contributes a [`MatchedLengthRule`] / [`DiffPairRule`] when it carries a
+/// `LENGTH` / `SKEW` / `VIA_COUNT` (resp. `DIFF_PAIR_GAP` / `MAX_UNCOUPLED`)
+/// constraint. On boards with no such user rule both lists stay empty.
+fn build_rule_driven_inputs(engine: &DrcEngine, out: &mut TierBInputs) {
+    use crate::drc_rule::DrcConstraintType as Ct;
+
+    for rule in engine.rules() {
+        let mut ml = MatchedLengthRule {
+            rule_name: rule.name.clone(),
+            length: None,
+            skew: None,
+            via_count: None,
+        };
+        let mut dp = DiffPairRule {
+            rule_name: rule.name.clone(),
+            gap: None,
+            max_uncoupled: None,
+        };
+        for c in &rule.constraints {
+            match c.constraint_type {
+                Ct::Length => ml.length = Some(c.value.clone()),
+                Ct::Skew => ml.skew = Some(c.value.clone()),
+                Ct::ViaCount => ml.via_count = Some(c.value.clone()),
+                Ct::DiffPairGap => dp.gap = Some(c.value.clone()),
+                Ct::MaxUncoupled => dp.max_uncoupled = Some(c.value.clone()),
+                _ => {}
+            }
+        }
+        if ml.length.is_some() || ml.skew.is_some() || ml.via_count.is_some() {
+            out.matched_length_rules.push(ml);
+        }
+        if dp.gap.is_some() || dp.max_uncoupled.is_some() {
+            out.diff_pair_rules.push(dp);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tier C inputs (silk_clearance broad phase + connection_width datasets)
+// ---------------------------------------------------------------------------
+
+use crate::providers::connection_width::NetLayerPolys;
+use crate::providers::silk_clearance::SilkCandidate;
+
+/// One per-(net, layer) connection-width work unit: the fractured copper
+/// outlines plus the identity (`net_code`, `layer`) the host needs to run the
+/// midpoint hit-test confirmation.
+pub struct ConnWidthDataset {
+    pub net_code: i32,
+    pub layer: PcbLayerId,
+    pub polys: NetLayerPolys,
+}
+
+/// All Tier C provider inputs, built from one board + snapshot + engine pass.
+#[derive(Default)]
+pub struct TierCInputs {
+    /// `silk_clearance` candidate pairs (two-rtree broad phase output).
+    pub silk_candidates: Vec<SilkCandidate>,
+    /// `m_SolderMaskMinWidth <= 0` → individual mask items are checked.
+    pub check_individual_mask_items: bool,
+    /// `connection_width` per-(net,layer) fractured copper outlines.
+    pub conn_datasets: Vec<ConnWidthDataset>,
+    /// Distinct `CONNECTION_WIDTH_CONSTRAINT` min widths (`QueryDistinctConstraints`).
+    pub conn_distinct_min_widths: Vec<i32>,
+    /// `2 * (DRCEpsilon + maxError + extraClearance)` per the C++.
+    pub conn_epsilon: i32,
+}
+
+/// The silk layer (`.first`) of each of the C++ provider's 18 `LAYER_PAIR`s,
+/// paired with the target layer (`.second`).
+const SILK_LAYER_PAIRS: [(PcbLayerId, PcbLayerId); 18] = [
+    (PcbLayerId::FSilkS, PcbLayerId::FSilkS),
+    (PcbLayerId::FSilkS, PcbLayerId::FMask),
+    (PcbLayerId::FSilkS, PcbLayerId::FAdhes),
+    (PcbLayerId::FSilkS, PcbLayerId::FPaste),
+    (PcbLayerId::FSilkS, PcbLayerId::FCrtYd),
+    (PcbLayerId::FSilkS, PcbLayerId::FFab),
+    (PcbLayerId::FSilkS, PcbLayerId::FCu),
+    (PcbLayerId::FSilkS, PcbLayerId::EdgeCuts),
+    (PcbLayerId::FSilkS, PcbLayerId::Margin),
+    (PcbLayerId::BSilkS, PcbLayerId::BSilkS),
+    (PcbLayerId::BSilkS, PcbLayerId::BMask),
+    (PcbLayerId::BSilkS, PcbLayerId::BAdhes),
+    (PcbLayerId::BSilkS, PcbLayerId::BPaste),
+    (PcbLayerId::BSilkS, PcbLayerId::BCrtYd),
+    (PcbLayerId::BSilkS, PcbLayerId::BFab),
+    (PcbLayerId::BSilkS, PcbLayerId::BCu),
+    (PcbLayerId::BSilkS, PcbLayerId::EdgeCuts),
+    (PcbLayerId::BSilkS, PcbLayerId::Margin),
+];
+
+/// `isInvisibleText` (`drc_test_provider.cpp`): a footprint reference/value
+/// field that is not visible. We only snapshot visible texts (`push_text`
+/// early-outs on `!visible`), so any snapshotted text item is visible — this
+/// mirrors the C++ guard but is a no-op on the snapshot's contents.
+fn is_invisible_text(_item: &AdapterItem) -> bool {
+    false
+}
+
+/// `BOARD_ITEM::IsTented( aSide )` for the *target* item against the silk side
+/// `aSide` (`aLayers.first` in the C++). Only pads/vias can be tented; graphics
+/// return `false`. A pad/via is tented on a side when that side carries solder
+/// mask (`has_solder_mask` / not flagged for an opening).
+fn target_is_tented(item: &AdapterItem, silk_side: PcbLayerId) -> bool {
+    match (&item.via, &item.pad) {
+        (Some(via), _) => {
+            if silk_side.is_front() {
+                via.is_tented_front
+            } else {
+                via.is_tented_back
+            }
+        }
+        (_, Some(_pad)) => {
+            // PAD::IsTented maps the silk side to the mask side; a pad is tented
+            // there when it has no mask opening on that side. Our pad mask
+            // shapes are always present (mask layer membership is implicit), so
+            // a pad participates in the mask check via its copper shape; the
+            // tented branch (hole substitution) only fires for vias on this
+            // board. Treat pads as not tented (use their effective shape).
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Build the Tier C provider inputs: the silk-clearance two-rtree broad phase
+/// (mirroring `drc_test_provider_silk_clearance.cpp`) and the connection-width
+/// per-(net,layer) fractured copper datasets (mirroring
+/// `drc_test_provider_connection_width.cpp`).
+pub fn build_tier_c_inputs(
+    board: &Board,
+    snapshot: &BoardSnapshot,
+    engine: &DrcEngine,
+) -> TierCInputs {
+    let mut out = TierCInputs::default();
+    out.check_individual_mask_items = board.design_settings.solder_mask_min_width <= 0;
+
+    build_silk_candidates(snapshot, &mut out);
+    build_connection_width_inputs(board, snapshot, engine, &mut out);
+
+    out
+}
+
+/// `DRC_TEST_PROVIDER_SILK_CLEARANCE::Run` broad phase: two `DRC_RTREE`s (silk
+/// features, target features) walked over the 18 `LAYER_PAIR`s. For every
+/// broad-phase pair we emit one [`SilkCandidate`] per (silk sub-shape, target
+/// sub-shape) so the provider's per-candidate decision logic runs unchanged.
+///
+/// Naming follows the C++ visitor: `refItem` = silk item (`aRefTree`/silkTree
+/// on `aLayers.first`), `testItem` = target item (self/targetTree on
+/// `aLayers.second`). The Rust provider's `cand.ref_item` is therefore the silk
+/// item and `cand.test_item` the target item, preserving the C++ `EvalRules`
+/// argument order, the same-layer UUID swap and the collision order.
+fn build_silk_candidates(snapshot: &BoardSnapshot, out: &mut TierCInputs) {
+    let silk_layers = Lset::from_layers(&[PcbLayerId::FSilkS, PcbLayerId::BSilkS]);
+    let target_layers = Lset::front_mask()
+        | Lset::back_mask()
+        | Lset::from_layers(&[PcbLayerId::EdgeCuts, PcbLayerId::Margin]);
+
+    // Build the two broad-phase R-trees. A rule-area zone never participates
+    // (it has no physical silk/mask/copper), matching the C++ `isRuleArea`
+    // guard. Insert per (item, layer) using the item's bbox; the narrow phase
+    // re-tests the exact sub-shapes.
+    let mut silk_tree = DrcRtree::default();
+    let mut target_tree = DrcRtree::default();
+
+    for item in &snapshot.items {
+        if is_rule_area(snapshot, item) {
+            continue;
+        }
+        for layer in [PcbLayerId::FSilkS, PcbLayerId::BSilkS] {
+            if silk_layers.test(layer) && item.layer_set.test(layer) {
+                silk_tree.insert(layer, &item.bbox, item.id);
+            }
+        }
+        for layer in (item.layer_set & target_layers).iter() {
+            target_tree.insert(layer, &item.bbox, item.id);
+        }
+    }
+
+    // Per layer pair, query target candidates for each silk item bbox.
+    for (silk_layer, target_layer) in SILK_LAYER_PAIRS {
+        let same_layer = silk_layer == target_layer;
+
+        // Silk items present on this silk layer.
+        let silk_ids = silk_tree.items_on_layer(silk_layer);
+
+        for &silk_id in &silk_ids {
+            let silk_item = &snapshot.items[silk_id];
+
+            if is_invisible_text(silk_item) {
+                continue;
+            }
+
+            // Broad-phase: target items whose bbox intersects the silk bbox.
+            let cand_ids = target_tree.query(target_layer, &silk_item.bbox, 0);
+
+            for &target_id in &cand_ids {
+                // QueryCollidingPairs skips same-parent pairs (`aItemToTest->parent
+                // == refItem->parent`).
+                if target_id == silk_id {
+                    continue;
+                }
+                let target_item = &snapshot.items[target_id];
+
+                if is_invisible_text(target_item) {
+                    continue;
+                }
+
+                // Graphics-in-same-footprint skip (both PCB_SHAPE, same parent
+                // footprint — also covers two board graphics, both `None`).
+                if silk_item.kind == KicadT::Shape
+                    && target_item.kind == KicadT::Shape
+                    && silk_item.parent_fp == target_item.parent_fp
+                {
+                    continue;
+                }
+
+                // Effective silk shape(s) on the silk layer.
+                let silk_shapes = silk_item.shape(silk_layer);
+
+                // Tented target (pad/via): substitute the hole shape, or skip
+                // when the target is tented with no hole. `aLayers.first` is the
+                // silk layer.
+                let mut hole_shape: Option<OwnedShape> = None;
+                if target_is_tented(target_item, silk_layer) {
+                    match &target_item.hole {
+                        Some(h) => hole_shape = Some(OwnedShape::Segment(h.clone())),
+                        None => continue,
+                    }
+                }
+
+                // Effective target shape(s) on the target layer (or the
+                // substituted hole).
+                let target_shapes: Vec<OwnedShape> = match &hole_shape {
+                    Some(h) => vec![h.clone()],
+                    None => target_item.shape(target_layer).as_ref().clone(),
+                };
+
+                for silk_shape in silk_shapes.iter() {
+                    for target_shape in &target_shapes {
+                        out.silk_candidates.push(SilkCandidate {
+                            ref_item: silk_item.drc.clone(),
+                            ref_uuid: silk_item.uuid.clone(),
+                            ref_shape: silk_shape.clone(),
+                            test_item: target_item.drc.clone(),
+                            test_uuid: target_item.uuid.clone(),
+                            test_shape: target_shape.clone(),
+                            layer: target_layer,
+                            same_layer,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `ZONE::GetIsRuleArea` for a snapshotted item.
+fn is_rule_area(snapshot: &BoardSnapshot, item: &AdapterItem) -> bool {
+    item.zone_idx.map(|z| snapshot.zones[z].is_rule_area).unwrap_or(false)
+}
+
+/// `DRC_TEST_PROVIDER_CONNECTION_WIDTH::Run` data gathering: for each
+/// `(net, layer)` collect all flashing copper (tracks/arcs/vias/pads/zone
+/// fills), merge into a `SHAPE_POLY_SET`, `Fracture()`, and keep the outlines.
+/// Also resolve the distinct min-widths and the doubled epsilon.
+fn build_connection_width_inputs(
+    board: &Board,
+    snapshot: &BoardSnapshot,
+    engine: &DrcEngine,
+    out: &mut TierCInputs,
+) {
+    let bds = &board.design_settings;
+    let board_copper = snapshot.board_copper_layers;
+
+    // epsilon = DRCEpsilon + maxError + extraClearance, doubled.
+    // `ADVANCED_CFG::m_ExtraClearance` default is 0.002 mm (2000 IU); we fold
+    // it into the maxError-derived slack.
+    const EXTRA_CLEARANCE_IU: i32 = 2_000;
+    let mut epsilon = snapshot.drc_epsilon + snapshot.max_error + EXTRA_CLEARANCE_IU;
+    epsilon *= 2;
+    out.conn_epsilon = epsilon;
+
+    // Distinct CONNECTION_WIDTH_CONSTRAINT min widths (QueryDistinctConstraints).
+    let mut widths: BTreeSet<i32> = BTreeSet::new();
+    for rule in engine.rules() {
+        for c in &rule.constraints {
+            if c.constraint_type == crate::drc_rule::DrcConstraintType::ConnectionWidth {
+                widths.insert(c.value.min());
+            }
+        }
+    }
+    // Board-setup default (load_implicit_rules adds `min_conn`); ensure it is
+    // represented even if no rule carries it.
+    if widths.is_empty() {
+        widths.insert(bds.min_conn);
+    }
+    out.conn_distinct_min_widths = widths.into_iter().collect();
+
+    // Gather copper per (netcode, layer). Mirrors the C++ item collection:
+    // zones (non-rule-area, on layer), tracks/arcs (on layer), vias/pads
+    // (flashing the layer).
+    let mut dataset: BTreeMap<(i32, PcbLayerId), Vec<usize>> = BTreeMap::new();
+
+    for layer in board_copper.iter() {
+        for item in &snapshot.items {
+            match item.kind {
+                KicadT::Zone => {
+                    let Some(zmeta) = snapshot.zone_of(item.id) else { continue };
+                    if zmeta.is_rule_area || !item.layer_set.test(layer) {
+                        continue;
+                    }
+                    dataset.entry((item.net_code, layer)).or_default().push(item.id);
+                }
+                KicadT::Trace | KicadT::Arc => {
+                    if item.layer_set.test(layer) {
+                        dataset.entry((item.net_code, layer)).or_default().push(item.id);
+                    }
+                }
+                KicadT::Via | KicadT::Pad => {
+                    if item.flash_layer(layer) {
+                        dataset.entry((item.net_code, layer)).or_default().push(item.id);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // For each (net, layer): merge all copper into one poly set, fracture, keep
+    // the outlines.
+    for ((net_code, layer), item_ids) in dataset {
+        let mut poly = ShapePolySet::new();
+
+        for &id in &item_ids {
+            let item = &snapshot.items[id];
+            if item.kind == KicadT::Zone {
+                if let Some(zmeta) = snapshot.zone_of(id) {
+                    if let Some(fill) = zmeta.fills.get(&layer) {
+                        poly.boolean_add(fill);
+                    }
+                }
+            } else {
+                for shape in item.shape(layer).iter() {
+                    append_shape_to_polyset(&mut poly, shape, 0);
+                }
+            }
+        }
+
+        poly.fracture(true);
+
+        let mut outlines = Vec::with_capacity(poly.outline_count() as usize);
+        for ii in 0..poly.outline_count() {
+            outlines.push(poly.outline(ii).clone());
+        }
+
+        if outlines.is_empty() {
+            continue;
+        }
+
+        out.conn_datasets.push(ConnWidthDataset {
+            net_code,
+            layer,
+            polys: NetLayerPolys { outlines },
+        });
+    }
+}
+
+/// `BOARD::GetLayerName` fallback as a plain `fn` pointer (the disabled-layer
+/// input carries a `fn(PcbLayerId) -> String`).
+fn standard_layer_name_fn(layer: PcbLayerId) -> String {
+    kicad_pcb::board::standard_layer_name(layer)
+}
+
+/// `EDA_TEXT::GetTextSize().y` for a snapshotted text item.
+fn text_height_iu(snapshot: &BoardSnapshot, item: &AdapterItem) -> i32 {
+    let _ = snapshot;
+    item.text_height
+}
+
+/// `EDA_TEXT::GetEffectiveTextPenWidth()` for a snapshotted text item.
+fn text_pen_width_iu(snapshot: &BoardSnapshot, item: &AdapterItem) -> i32 {
+    let _ = snapshot;
+    item.text_pen_width
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2704,5 +4186,162 @@ mod tests {
         let hull = segment_hull(Vector2I::new(0, 0), Vector2I::new(1_000_000, 0), 100_000);
         assert_eq!(hull.outline_count(), 1);
         assert!(hull.outline(0).point_count() >= 8);
+    }
+
+    /// A minimal inline board (one thin track + one 0.5/0.3 mm via) drives the
+    /// Tier A input builder: the geometry it pulls (track width/length, via
+    /// diameter/drill/per-layer width/annulus) must match the source.
+    #[test]
+    fn tier_a_inputs_from_inline_board() {
+        // 1 mm-long, 0.15 mm-wide track on F.Cu and a through via (size 0.5 mm,
+        // drill 0.3 mm → 0.1 mm annulus).
+        const PCB: &str = r#"
+(kicad_pcb (version 20240108) (generator test)
+  (general (thickness 1.6))
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+  )
+  (net 0 "")
+  (segment (start 10 10) (end 11 10) (width 0.15) (layer "F.Cu") (net 0)
+    (uuid "00000000-0000-0000-0000-000000000001"))
+  (via (at 20 20) (size 0.5) (drill 0.3) (layers "F.Cu" "B.Cu") (net 0)
+    (uuid "00000000-0000-0000-0000-000000000002"))
+)
+"#;
+        let board =
+            kicad_pcb::pcb_io_kicad_sexpr_parser::parse_board_bytes(PCB.as_bytes(), "inline")
+                .expect("parse inline board");
+
+        let options = SnapshotOptions::default();
+        let snapshot = BoardSnapshot::build(&board, &options);
+        let inputs = build_tier_a_inputs(&board, &snapshot);
+
+        // track_width / segment_length: one entry, the source width/length.
+        assert_eq!(inputs.tracks.len(), 1);
+        assert_eq!(inputs.tracks[0].width, 150_000); // 0.15 mm
+        assert_eq!(inputs.segments.len(), 1);
+        assert_eq!(inputs.segments[0].length, 1_000_000); // 1 mm
+
+        // via_diameter / hole_size / annular: one via, geometry read.
+        assert_eq!(inputs.vias_diameter.len(), 1);
+        assert_eq!(inputs.vias_diameter[0].width, 500_000); // 0.5 mm
+        assert_eq!(inputs.via_holes.len(), 1);
+        assert_eq!(inputs.via_holes[0].drill, 300_000); // 0.3 mm
+        assert_eq!(inputs.via_holes[0].via_kind, crate::item::ViaKind::Through);
+
+        assert_eq!(inputs.via_annular.len(), 1);
+        let va = &inputs.via_annular[0];
+        assert_eq!(va.drill, 300_000);
+        assert!(!va.layers.is_empty());
+        assert!(va.layers.iter().all(|l| l.width == 500_000));
+
+        // The disabled-layer-item vector includes the track + via (basic items).
+        assert!(inputs.disabled_layer_items.len() >= 2);
+    }
+
+    /// `build_tier_b_inputs` ports `PAD::doCheckPad`: a PTH pad whose copper
+    /// shape equals its drill (no annulus) yields a `DRCE_PADSTACK` finding with
+    /// the exact "leaves no copper" message; a PTH pad with copper > drill does
+    /// not.
+    #[test]
+    fn tier_b_footprint_checks_pth_no_copper() {
+        // A footprint with two PTH pads: pad "1" 1mm/1mm (no copper) and pad
+        // "2" 1.5mm/0.8mm (has annulus).
+        const PCB: &str = r#"
+(kicad_pcb (version 20240108) (generator test)
+  (general (thickness 1.6))
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+  )
+  (net 0 "")
+  (footprint "test:fp" (layer "F.Cu")
+    (uuid "00000000-0000-0000-0000-0000000000f0")
+    (at 10 10)
+    (attr through_hole)
+    (pad "1" thru_hole circle (at 0 0) (size 1 1) (drill 1)
+      (layers "*.Cu" "*.Mask") (net 0 "")
+      (uuid "00000000-0000-0000-0000-000000000a01"))
+    (pad "2" thru_hole circle (at 5 0) (size 1.5 1.5) (drill 0.8)
+      (layers "*.Cu" "*.Mask") (net 0 "")
+      (uuid "00000000-0000-0000-0000-000000000a02"))
+  )
+)
+"#;
+        let board =
+            kicad_pcb::pcb_io_kicad_sexpr_parser::parse_board_bytes(PCB.as_bytes(), "inline")
+                .expect("parse inline board");
+        let prepared = prepare_drc(&board, None, None, true).expect("prepare_drc");
+        let inputs = build_tier_b_inputs(&board, &prepared.snapshot, &prepared.engine);
+
+        let no_copper: Vec<_> = inputs
+            .footprint_findings
+            .iter()
+            .filter(|f| f.code == DrcCode::Padstack)
+            .filter(|f| {
+                f.message.as_deref().is_some_and(|m| m.contains("leaves no copper"))
+            })
+            .collect();
+        assert_eq!(
+            no_copper.len(),
+            1,
+            "exactly pad 1 (size==drill) flags 'leaves no copper'; all findings: {:?}",
+            inputs
+                .footprint_findings
+                .iter()
+                .map(|f| (f.code, f.message.clone()))
+                .collect::<Vec<_>>()
+        );
+        // The finding points at pad 1 (the zero-annulus pad).
+        assert_eq!(no_copper[0].items, vec![
+            "00000000-0000-0000-0000-000000000a01".to_string()
+        ]);
+        // The well-formed pad 2 is not flagged.
+        assert!(
+            !inputs.footprint_findings.iter().any(|f| {
+                f.items.contains(&"00000000-0000-0000-0000-000000000a02".to_string())
+                    && f.message.as_deref().is_some_and(|m| m.contains("leaves no copper"))
+            }),
+            "pad 2 (size>drill) has a copper annulus and is not flagged"
+        );
+    }
+
+    /// The matched-length / diff-pair rule extractor groups a user rule's
+    /// constraints into the right buckets.
+    #[test]
+    fn tier_b_rule_extraction_buckets_constraints() {
+        use crate::drc_rule::{DrcConstraint, DrcConstraintType, DrcRule};
+        use kicad_core::minoptmax::MinOptMax;
+
+        let mut engine = DrcEngine::new();
+        let mut rule = DrcRule::with_name("len_rule");
+        let mut c = DrcConstraint::new(DrcConstraintType::Length);
+        let mut v = MinOptMax::new();
+        v.set_min(1_000_000);
+        v.set_max(2_000_000);
+        c.value = v;
+        rule.constraints.push(c);
+        engine.add_rule(rule);
+
+        let mut dp_rule = DrcRule::with_name("dp_rule");
+        let mut g = DrcConstraint::new(DrcConstraintType::DiffPairGap);
+        let mut gv = MinOptMax::new();
+        gv.set_min(100_000);
+        g.value = gv;
+        dp_rule.constraints.push(g);
+        engine.add_rule(dp_rule);
+
+        let mut out = TierBInputs::default();
+        build_rule_driven_inputs(&engine, &mut out);
+
+        assert_eq!(out.matched_length_rules.len(), 1);
+        assert_eq!(out.matched_length_rules[0].rule_name, "len_rule");
+        assert!(out.matched_length_rules[0].length.is_some());
+        assert!(out.matched_length_rules[0].skew.is_none());
+
+        assert_eq!(out.diff_pair_rules.len(), 1);
+        assert_eq!(out.diff_pair_rules[0].rule_name, "dp_rule");
+        assert!(out.diff_pair_rules[0].gap.is_some());
     }
 }

@@ -82,6 +82,38 @@ fn issue9870_isolated_and_unconnected() {
     assert_eq!(unconn, 3, "unconnected items count");
 }
 
+/// End-to-end provider check on the real trail-cam board. KiCad 9.0.2 (with the
+/// default netclass clearance bumped to 0.2 mm, as the project does) reports
+/// `track_dangling = 6`, `via_dangling = 0`, `unconnected_items = 2`,
+/// `isolated_copper = 0`. This exercises the full connectivity provider:
+/// the ported `TestTrackEndpointDangling` (part 1) and the all-nets ratsnest
+/// (part 2).
+#[test]
+fn trailcam_connectivity_provider_counts() {
+    let path = "/root/workspace/scratch/route-jlc/rvD/trailcam.kicad_pcb";
+    if !Path::new(path).exists() {
+        eprintln!("skip: trail-cam board missing");
+        return;
+    }
+    let violations = run_provider(path);
+    assert_eq!(
+        count(&violations, DrcCode::DanglingTrack),
+        6,
+        "track_dangling"
+    );
+    assert_eq!(count(&violations, DrcCode::DanglingVia), 0, "via_dangling");
+    assert_eq!(
+        count(&violations, DrcCode::UnconnectedItems),
+        2,
+        "unconnected_items"
+    );
+    assert_eq!(
+        count(&violations, DrcCode::IsolatedCopper),
+        0,
+        "isolated_copper"
+    );
+}
+
 /// Oracle multiset comparison for ISOLATED_COPPER + UNCONNECTED_ITEMS across a
 /// set of corpus boards. Ignored by default (needs kicad-cli + temp files).
 #[test]
