@@ -35,6 +35,16 @@ use crate::zone::Zone;
 /// "Knockout flag on table cells".
 pub const SEXPR_BOARD_FILE_VERSION: i32 = 20260603;
 
+/// The first board file version that defaults zone fills to the modern
+/// (non-stroked) representation, so KiCad stopped writing
+/// `(filled_areas_thickness no)`. A reader of an OLDER file treats a non-rule
+/// zone's filled polygons as a `min_thickness`-wide stroke and re-inflates the
+/// pour by `min_thickness / 2` unless the token is present
+/// (`pcb_io_kicad_sexpr_parser/zone.rs`: `is_stroked_fill`). The writer must
+/// therefore emit the token when — and only when — it targets a version below
+/// this one (a downgraded save for KiCad <= 9).
+pub const FILLED_AREAS_THICKNESS_DROPPED_VERSION: i32 = 20250210;
+
 /// `DEFAULT_CHAINING_EPSILON_MM` (`board.h:88`).
 pub const DEFAULT_CHAINING_EPSILON_MM: f64 = 0.01;
 

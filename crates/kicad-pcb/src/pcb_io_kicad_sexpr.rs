@@ -27,7 +27,10 @@ use kicad_math::vector2d::Vector2I;
 use kicad_sexpr::richio::OutputFormatter;
 use kicad_sexpr::{format_double_2_str, StringFormatter};
 
-use crate::board::{Board, BoardDrawingItem, TrackItem, SEXPR_BOARD_FILE_VERSION};
+use crate::board::{
+    Board, BoardDrawingItem, TrackItem, FILLED_AREAS_THICKNESS_DROPPED_VERSION,
+    SEXPR_BOARD_FILE_VERSION,
+};
 use crate::board_design_settings::BoardDesignSettings;
 use crate::footprint::{
     Footprint, FootprintGraphicItem, FootprintStackup, FP_BOARD_ONLY, FP_DNP, FP_EXCLUDE_FROM_BOM,
@@ -180,6 +183,11 @@ pub struct PcbIoKicadSexpr<'b> {
     board: Option<&'b Board>,
     /// `m_ctl`.
     ctl: i32,
+    /// The board file format version this writer targets. Defaults to the
+    /// native [`SEXPR_BOARD_FILE_VERSION`]; a downgraded save (for an older
+    /// KiCad) lowers it, which gates version-sensitive tokens such as
+    /// `(filled_areas_thickness no)` (see `format_zone`).
+    target_version: i32,
 }
 
 impl<'b> PcbIoKicadSexpr<'b> {
@@ -189,6 +197,7 @@ impl<'b> PcbIoKicadSexpr<'b> {
             out: StringFormatter::new(),
             board: None,
             ctl,
+            target_version: SEXPR_BOARD_FILE_VERSION,
         }
     }
 
@@ -2813,6 +2822,22 @@ impl<'b> PcbIoKicadSexpr<'b> {
 
         self.print(&format!("(min_thickness {})", fmt_iu(zone.zone_min_thickness)));
 
+        // `(filled_areas_thickness no)` — the filled polygons are the EXACT
+        // copper outline, not a skeleton to be stroked by `min_thickness`.
+        // KiCad's parser (`pcb_io_kicad_sexpr_parser/zone.rs`: `is_stroked_fill`)
+        // treats a non-rule zone as the legacy stroked fill — re-inflating the
+        // pour by `min_thickness / 2`, silently eating half the clearance — for
+        // any file whose version predates `FILLED_AREAS_THICKNESS_DROPPED`
+        // UNLESS this token is present. KiCad wrote it for every non-rule zone
+        // through V9 and only dropped it once the non-stroked default was keyed
+        // off the file version (V10). We mirror that: emit it iff we are writing
+        // a pre-V10 version (a downgraded save targeting KiCad <= 9), and omit it
+        // for our native V10 stamp where the version default already means
+        // non-stroked. See `STROKED_FILL_LAST_VERSION` in the parser.
+        if !zone.is_rule_area && self.target_version < FILLED_AREAS_THICKNESS_DROPPED_VERSION {
+            self.print("(filled_areas_thickness no)");
+        }
+
         if zone.is_rule_area {
             // Keepout settings.
             let allowed = |not_allowed: bool| if not_allowed { "not_allowed" } else { "allowed" };
@@ -3129,12 +3154,25 @@ pub mod cmp;
 /// `PCB_IO_KICAD_SEXPR::FormatBoardToFormatter` (`pcb_io_kicad_sexpr.cpp:323`)
 /// — the raw (unprettified) token stream.
 pub fn format_board_to_string(board: &Board) -> String {
+    format_board_to_string_as_version(board, SEXPR_BOARD_FILE_VERSION)
+}
+
+/// Like [`format_board_to_string`] but stamps `target_version` as the board
+/// file format version and gates version-sensitive serialization on it. Use a
+/// pre-V10 version (e.g. `20241229` for KiCad 9) to emit a downgraded board:
+/// the `(version ...)` header is lowered and non-rule zones regain their
+/// `(filled_areas_thickness no)` token, so an older KiCad reads the pour at its
+/// true clearance instead of re-inflating it. Note this only translates the
+/// *fill* representation; a fully KiCad-9-loadable board also needs the rest of
+/// the format down-conversion (net table, layer ids, setup tokens).
+pub fn format_board_to_string_as_version(board: &Board, target_version: i32) -> String {
     let mut io = PcbIoKicadSexpr::new(CTL_FOR_BOARD);
     io.board = Some(board);
+    io.target_version = target_version;
 
     io.print(&format!(
         "(kicad_pcb (version {}) (generator \"pcbnew\") (generator_version {})",
-        SEXPR_BOARD_FILE_VERSION,
+        target_version,
         quoted(GENERATOR_VERSION)
     ));
 
@@ -3150,6 +3188,15 @@ pub fn format_board_to_string(board: &Board) -> String {
 /// (`PRETTIFIED_FILE_OUTPUTFORMATTER` with `FORMAT_MODE::NORMAL`).
 pub fn save_board_to_string(board: &Board) -> String {
     prettify(&format_board_to_string(board), FormatMode::Normal)
+}
+
+/// [`save_board_to_string`] targeting a specific board file format version
+/// (see [`format_board_to_string_as_version`]).
+pub fn save_board_to_string_as_version(board: &Board, target_version: i32) -> String {
+    prettify(
+        &format_board_to_string_as_version(board, target_version),
+        FormatMode::Normal,
+    )
 }
 
 /// `PCB_IO_KICAD_SEXPR::Format( FOOTPRINT )` with explicit control flags —

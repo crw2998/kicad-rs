@@ -39,7 +39,8 @@ impl PcbIoKicadSexprParser<'_> {
 
         // This hasn't been supported since V6 or so, but we only stopped
         // writing out the token in V10.
-        let mut is_stroked_fill = self.required_version < 20250210;
+        let mut is_stroked_fill =
+            self.required_version < crate::board::FILLED_AREAS_THICKNESS_DROPPED_VERSION;
 
         let mut zone = Zone {
             priority: 0,

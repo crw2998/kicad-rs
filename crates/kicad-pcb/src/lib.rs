@@ -47,8 +47,8 @@ pub mod zones;
 pub use layer_ids::{LayerType, PcbLayerId};
 pub use lset::Lset;
 pub use pcb_io_kicad_sexpr::{
-    format_board_to_string, format_footprint_to_string, save_board_to_string,
-    save_footprint_to_string,
+    format_board_to_string, format_board_to_string_as_version, format_footprint_to_string,
+    save_board_to_string, save_board_to_string_as_version, save_footprint_to_string,
 };
 pub use pcb_io_kicad_sexpr_parser::{
     parse_board_bytes, parse_footprint_bytes, ParsedItem, PcbIoKicadSexprParser,
