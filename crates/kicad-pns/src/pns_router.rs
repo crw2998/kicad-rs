@@ -489,6 +489,14 @@ impl Router {
             return false;
         };
 
+        // `ROUTER::StartRouting` pushes the router's current sizes into the
+        // placer (`m_placer->UpdateSizes( m_sizes )`) *before* `m_placer->Start`.
+        // Without this the placer keeps its own `SizesSettings::default()`
+        // track width (0.155 mm) and lays geometry at the wrong width, ignoring
+        // any `router.sizes().track_width` the caller configured.
+        let sizes = self.sizes.clone();
+        placer.update_sizes(&sizes);
+
         let ok = placer.start(&mut self.world, p, item);
         self.placer = Some(placer);
 
