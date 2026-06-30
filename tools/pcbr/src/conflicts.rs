@@ -123,6 +123,11 @@ pub fn conflicts(board_path: &str, limit: Option<usize>, as_json: bool) {
         "no .kicad_pro project — board-default netclass rules in effect"
     };
 
+    // §3.3 — a check mints no tag; record the measured conflict count into the
+    // CURRENT (HEAD) tag's sidecar and report that tag. `conflicts == 0` is the
+    // verified-clean signal that protects a tag from the cap (§3.6).
+    let current = crate::state_tag::annotate(board_path, json!({ "conflicts": count }));
+
     if as_json {
         let arr: Vec<Value> = items
             .iter()
@@ -155,7 +160,10 @@ pub fn conflicts(board_path: &str, limit: Option<usize>, as_json: bool) {
                 })
             })
             .collect();
-        let doc = json!({ "count": count, "rules": rules, "items": arr });
+        let mut doc = json!({ "count": count, "rules": rules, "items": arr });
+        if let Some(t) = &current {
+            doc["tag"] = json!(t);
+        }
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
         println!("conflicts: {count} inter-net copper conflict(s) ({rules})");
@@ -166,6 +174,9 @@ pub fn conflicts(board_path: &str, limit: Option<usize>, as_json: bool) {
             for a in &v.affected {
                 println!("      @ ({:.3}, {:.3})  {}", a.pos.0, a.pos.1, a.description);
             }
+        }
+        if let Some(t) = &current {
+            println!("current: {t}");
         }
     }
 }

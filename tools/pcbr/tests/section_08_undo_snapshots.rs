@@ -65,24 +65,35 @@ fn rip_connection_removes_only_that_connection() {
     );
 }
 
-/// §8.6 — there is no `undo --count N` / `undo --to <snapshot>`; multi-step undo
-/// needs a manual shell loop. Today `undo --count` errors with `unknown flag`.
-/// Correct: `undo --count N` (or `--to`) should walk back N snapshots.
+/// §8.6 (UPDATED for state-tagging) — `undo --count N` walks back N steps along
+/// the parent chain of result tags in one call. Under the new model the FIRST
+/// write seeds a baseline tag for the pre-mutation board, so two rips + an
+/// `undo --count 2` lands the board back on the ORIGINAL (pre-rip) state — and,
+/// because each tag is exact bytes, it reproduces it byte-for-byte.
 #[test]
-#[ignore = "pcbr bug §8.6: no `undo --count N` / `undo --to` (multi-undo needs a shell loop)"]
-fn undo_supports_count() {
+fn undo_count_walks_back_to_baseline() {
     let b = Board::fixture("routed");
-    // Make a couple of snapshotting mutations so there is history to walk back.
-    let _ = pcbr_board(&b, "rip", &["--net", "SD_CMD"]);
-    let _ = pcbr_board(&b, "rip", &["--net", "SD_CLK"]);
+    let original = b.text();
+
+    // Two tag-minting mutations so there is a chain to walk back.
+    let r1 = pcbr_board(&b, "rip", &["--net", "SD_CMD", "--json"]);
+    assert!(r1.ok(), "first rip should succeed: {}", r1.out());
+    assert!(r1.json()["tag"].is_string(), "rip mints a tag: {}", r1.stdout);
+    let r2 = pcbr_board(&b, "rip", &["--net", "SD_CLK", "--json"]);
+    assert!(r2.ok(), "second rip should succeed: {}", r2.out());
+    assert_ne!(b.text(), original, "two rips must have changed the board");
 
     let r = pcbr_board(&b, "undo", &["--count", "2"]);
     assert!(
         r.ok(),
-        "`undo --count 2` should walk back two snapshots, not error with 'unknown flag'; \
-         got exit {} / {}",
+        "`undo --count 2` should walk back two tag steps, not error; got exit {} / {}",
         r.status,
         r.out()
+    );
+    assert_eq!(
+        b.text(),
+        original,
+        "undo --count 2 must restore the EXACT pre-rip board (deterministic, exact bytes)"
     );
 }
 
@@ -112,6 +123,177 @@ fn remove_single_via_is_supported() {
         unvia.out().trim(),
         remove_via.out().trim()
     );
+}
+
+// ---------------------------------------------------------------------------
+// State tagging & restore (STATE_TAGGING_PLAN). These assert the NEW semantics,
+// so they run by default (not `#[ignore]`d). Tag NAMES are random, so every
+// assertion keys on STRUCTURE / round-trip, never a specific name.
+// ---------------------------------------------------------------------------
+
+/// The `.history/<tag>.kicad_pcb` snapshot path for a board copy.
+fn snap_exists(b: &Board, tag: &str) -> bool {
+    b.path
+        .with_file_name(format!("{}.history", BOARD))
+        .join(format!("{tag}.kicad_pcb"))
+        .exists()
+}
+
+/// Core promise: every write mints exactly one tag, `checkpoint` pins it, and
+/// `restore <name>` after several bad writes reproduces the EXACT board bytes
+/// AND its measured metrics (deterministic — no re-fill).
+#[test]
+fn checkpoint_then_restore_reproduces_exact_bytes_and_metrics() {
+    let b = Board::fixture("routed");
+
+    // A "good" write + fill, then pin it. (fill now mints a tag too.)
+    let good = pcbr_board(&b, "rip", &["--net", "SD_CMD", "--json"]);
+    assert!(good.ok(), "rip should succeed: {}", good.out());
+    assert!(good.json()["tag"].is_string(), "rip mints a tag: {}", good.stdout);
+    assert!(
+        good.json()["parent"].is_string(),
+        "the first write's parent = the seeded baseline tag"
+    );
+
+    let fill = pcbr_board(&b, "fill", &["--json"]);
+    assert!(fill.ok(), "fill should succeed: {}", fill.out());
+    assert!(fill.json()["tag"].is_string(), "fill mints a tag (no §8.1 special case): {}", fill.stdout);
+
+    // checkpoint pins the CURRENT head (the fill tag); capture that pinned tag.
+    let cp = pcbr_board(&b, "checkpoint", &["good", "--json"]);
+    assert!(cp.ok(), "checkpoint should succeed: {}", cp.out());
+    let good_tag = cp.json()["tag"].as_str().expect("checkpoint reports its tag").to_string();
+    assert_eq!(fill.json()["tag"].as_str(), Some(good_tag.as_str()), "checkpoint pins HEAD = the fill tag");
+
+    // The known-good board bytes + metrics at the checkpoint.
+    let good_bytes = b.text();
+    let good_conflicts = conflicts_count(&b);
+
+    // Several BAD writes that change the board.
+    let _ = pcbr_board(&b, "rip", &["--net", "SD_CLK"]);
+    let _ = pcbr_board(&b, "rip", &["--net", "CAM_D4"]);
+    let _ = pcbr_board(&b, "via", &["--at", "12,12", "--net", "GND"]);
+    assert_ne!(b.text(), good_bytes, "the bad writes must have changed the board");
+
+    // Restore by the CHECKPOINT NAME.
+    let r = pcbr_board(&b, "restore", &["good", "--json"]);
+    assert!(r.ok(), "restore good should succeed: {}", r.out());
+    assert_eq!(
+        r.json()["tag"].as_str(),
+        Some(good_tag.as_str()),
+        "restore good resolves to the checkpointed tag"
+    );
+
+    // EXACT bytes + EXACT metrics reproduced.
+    assert_eq!(b.text(), good_bytes, "restore must reproduce the checkpoint's exact bytes");
+    assert_eq!(
+        conflicts_count(&b),
+        good_conflicts,
+        "restore reproduces the checkpoint's measured numbers (deterministic, no re-fill)"
+    );
+}
+
+/// `restore <tag>` (the raw random tag, not just the alias) round-trips, and
+/// `undo` then returns to the bad state's parent — confirming HEAD moved.
+#[test]
+fn restore_by_raw_tag_round_trips() {
+    let b = Board::fixture("routed");
+    let a = pcbr_board(&b, "rip", &["--net", "SD_CMD", "--json"]);
+    let tag_a = a.json()["tag"].as_str().unwrap().to_string();
+    let bytes_a = b.text();
+
+    let _ = pcbr_board(&b, "rip", &["--net", "SD_CLK"]);
+    assert_ne!(b.text(), bytes_a);
+
+    let r = pcbr_board(&b, "restore", &[&tag_a, "--json"]);
+    assert!(r.ok(), "restore <raw tag> should succeed: {}", r.out());
+    assert_eq!(r.json()["tag"].as_str(), Some(tag_a.as_str()));
+    assert_eq!(b.text(), bytes_a, "restore <tag> reproduces that tag's exact bytes");
+}
+
+/// `tags`/`history --json` lists newest-first with the annotated metrics, marks
+/// HEAD, and shows the checkpoint alias.
+#[test]
+fn history_lists_tags_with_metrics() {
+    let b = Board::fixture("routed");
+    let _ = pcbr_board(&b, "rip", &["--net", "SD_CMD", "--json"]);
+    let fill = pcbr_board(&b, "fill", &["--json"]);
+    let head_tag = fill.json()["tag"].as_str().unwrap().to_string();
+
+    // A check mints NO new tag; it annotates the CURRENT (HEAD = fill) tag's
+    // metrics and reports that tag.
+    let st = pcbr_board(&b, "status", &["--json"]);
+    assert_eq!(
+        st.json()["tag"].as_str(),
+        Some(head_tag.as_str()),
+        "status reports + annotates the current (HEAD) tag, minting none"
+    );
+    let _ = pcbr_board(&b, "conflicts", &["--json"]);
+    let _ = pcbr_board(&b, "checkpoint", &["m1"]);
+
+    let h = pcbr_board(&b, "history", &["--json"]);
+    assert!(h.ok(), "history --json should succeed: {}", h.out());
+    let doc = h.json();
+    let tags = doc["tags"].as_array().expect("tags array");
+    assert!(tags.len() >= 2, "history has the baseline + the writes: {}", h.stdout);
+
+    // Newest-first: the head row is first and flagged.
+    let newest = &tags[0];
+    assert_eq!(newest["head"].as_bool(), Some(true), "newest row is HEAD");
+    assert_eq!(doc["head"].as_str(), newest["tag"].as_str());
+    assert_eq!(doc["head"].as_str(), Some(head_tag.as_str()));
+
+    // The HEAD (fill) tag carries the metrics the checks measured against it.
+    let head_row = tags
+        .iter()
+        .find(|r| r["tag"].as_str() == Some(head_tag.as_str()))
+        .expect("the head tag is in history");
+    assert!(head_row["routed"].as_i64().is_some(), "status annotated routed: {head_row}");
+    assert!(head_row["conflicts"].as_i64().is_some(), "conflicts annotated: {head_row}");
+
+    // The checkpoint alias is surfaced on its pinned tag.
+    assert!(
+        tags.iter().any(|r| r["checkpoint"].as_str() == Some("m1")),
+        "the checkpoint alias 'm1' is listed: {}",
+        h.stdout
+    );
+}
+
+/// The cap evicts the oldest AUTO tags but never a checkpointed (pinned) one.
+#[test]
+fn cap_evicts_auto_but_keeps_pinned() {
+    // Small synthetic board → fast repeated writes.
+    let b = Board::fixture("power_route");
+
+    // First via, pinned by a checkpoint.
+    let v1 = pcbr_board(&b, "via", &["--at", "5,5", "--net", "PWR", "--json"]);
+    assert!(v1.ok(), "via 1 should succeed: {}", v1.out());
+    let pinned = v1.json()["tag"].as_str().unwrap().to_string();
+    let _ = pcbr_board(&b, "checkpoint", &["keep"]);
+
+    // Second via — an AUTO tag near the start of the chain.
+    let v2 = pcbr_board(&b, "via", &["--at", "6,5", "--net", "PWR", "--json"]);
+    let early_auto = v2.json()["tag"].as_str().unwrap().to_string();
+
+    // Enough further writes to push the chain (baseline + vias) past the cap (~60).
+    for i in 0..64 {
+        let at = format!("{},{}", 7 + (i % 20), 5 + (i / 20));
+        let _ = pcbr_board(&b, "via", &["--at", &at, "--net", "PWR"]);
+    }
+
+    // The pinned (checkpointed) tag survives the cap; an early auto tag is gone.
+    assert!(
+        snap_exists(&b, &pinned),
+        "the checkpointed tag '{pinned}' must NOT be evicted by the cap"
+    );
+    assert!(
+        !snap_exists(&b, &early_auto),
+        "an early UNPINNED auto tag '{early_auto}' should have been evicted by the cap"
+    );
+
+    // And it is still restorable by name.
+    let r = pcbr_board(&b, "restore", &["keep"]);
+    assert!(r.ok(), "the pinned checkpoint stays restorable: {}", r.out());
 }
 
 /// Count the segment/arc/via copper items that reference net `name` in the board.

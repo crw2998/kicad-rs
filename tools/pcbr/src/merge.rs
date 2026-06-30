@@ -24,7 +24,8 @@ use serde_json::{json, Value};
 use crate::conflicts::count_conflicts;
 use crate::load::load;
 use crate::netindex::NetIndex;
-use crate::route::{set_track_net, snapshot, track_net, write_board};
+use crate::route::{set_track_net, track_net, write_board};
+use crate::state_tag;
 
 /// The set of net NAMES the add-board actually routed: every name carried by at
 /// least one track on `add` (mapped code→name via add's own `net_info`). Net 0
@@ -139,12 +140,14 @@ pub fn merge(base_path: &str, add_path: &str, nets: Option<&str>, out: Option<&s
     let project = crate::netclass::load_sibling_project(base_path);
     let new_conflicts = count_conflicts(&base, project.as_ref());
 
-    // Persist: `--out` writes a fresh file; in-place snapshots the base first.
+    // Persist: `--out` writes a fresh file; in-place seeds a baseline + mints a tag.
     let dest = out.unwrap_or(base_path);
-    if out.is_none() {
-        snapshot(base_path, "merge");
+    let in_place = out.is_none();
+    if in_place {
+        state_tag::seed_baseline(base_path);
     }
     write_board(&base, dest);
+    let minted = in_place.then(|| state_tag::mint(base_path, "merge", &format!("{} track(s)", applied)));
 
     let result = MergeResult {
         applied,
@@ -153,18 +156,21 @@ pub fn merge(base_path: &str, add_path: &str, nets: Option<&str>, out: Option<&s
         nets: merged,
         new_conflicts,
     };
-    report(&result, as_json);
+    report(&result, as_json, minted.as_ref());
 }
 
-fn report(r: &MergeResult, as_json: bool) {
+fn report(r: &MergeResult, as_json: bool, minted: Option<&state_tag::Minted>) {
     if as_json {
-        let doc: Value = json!({
+        let mut doc: Value = json!({
             "applied": r.applied,
             "removed": r.removed,
             "skipped": r.skipped,
             "nets": r.nets,
             "new_conflicts": r.new_conflicts,
         });
+        if let Some(m) = minted {
+            state_tag::put(&mut doc, m);
+        }
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
         println!(
@@ -175,6 +181,9 @@ fn report(r: &MergeResult, as_json: bool) {
             r.nets.join(","),
             r.new_conflicts,
         );
+        if let Some(m) = minted {
+            println!("{}", state_tag::line(m));
+        }
     }
 }
 

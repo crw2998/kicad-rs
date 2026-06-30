@@ -25,7 +25,8 @@ use serde_json::json;
 
 use crate::geom::Rect;
 use crate::load::{die, iu_mm, load};
-use crate::route::{snapshot, track_net, write_board};
+use crate::route::{track_net, write_board};
+use crate::state_tag;
 
 /// Set a track item's `locked` flag (the field that serializes as
 /// `(locked yes)` and that the PNS sync reads to mark the world item
@@ -146,10 +147,13 @@ pub fn freeze(
     };
 
     let dest = out.unwrap_or(board_path);
-    if out.is_none() {
-        snapshot(board_path, "freeze");
+    let in_place = out.is_none();
+    if in_place {
+        state_tag::seed_baseline(board_path);
     }
     write_board(&board, dest);
+    let op = if thaw { "thaw" } else { "freeze" };
+    let minted = in_place.then(|| state_tag::mint(board_path, op, &format!("{frozen} track(s)")));
 
     // §3.1 — the verb must match the EFFECT: `--thaw` reports thaw/unlock, not
     // "locked" (the contradicting freeze verb confused the agents), and the JSON
@@ -165,6 +169,9 @@ pub fn freeze(
         } else {
             doc["nets"] = json!(net_labels);
         }
+        if let Some(m) = &minted {
+            state_tag::put(&mut doc, m);
+        }
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
         let scope = if region.is_some() {
@@ -175,6 +182,9 @@ pub fn freeze(
         let word = if frozen == 1 { "track" } else { "tracks" };
         let verb = if thaw { "thawed" } else { "locked" };
         println!("freeze: {verb} {frozen} {word} ({scope})");
+        if let Some(m) = &minted {
+            println!("{}", state_tag::line(m));
+        }
     }
 }
 

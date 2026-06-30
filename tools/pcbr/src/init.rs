@@ -33,9 +33,10 @@ use kicad_pcb::PcbLayerId;
 
 use serde_json::json;
 
-use crate::load::die;
+use crate::load::{die, iu_mm};
 use crate::netlist::{load_netlist, Netlist};
 use crate::route::{mm_to_iu, write_board};
+use crate::state_tag;
 use crate::util::kicad_cli;
 
 const DEFAULT_FP_DIR: &str = "/usr/share/kicad/footprints";
@@ -223,19 +224,24 @@ struct InitReport {
 
 /// Seed the board's default routing dimension from a fab profile so a fresh
 /// board routes fab-legal by default. Sets `custom_track_width` to the profile's
-/// minimum track width and `custom_via_size` to a via that simultaneously
-/// satisfies the via-diameter, drill, and annular-ring minimums — the via
-/// diameter is widened to `max(via_min, hole_min + 2*annular_min)` so the
-/// annular ring is never starved (the illustrative JLCPCB via_min alone is too
-/// small to host a hole_min drill at annular_min). Both are also pushed onto the
-/// width/via lists so the saved board records them.
+/// minimum track width and `custom_via_size` to the profile's operational via
+/// (`via_size`/`via_drill`, e.g. JLCPCB 0.6/0.3) — the board's "current via
+/// size", which `resolve_via_size` reads as the fallback when a net has no class
+/// via. Both are also pushed onto the width/via lists.
+///
+/// NOTE: these `BoardDesignSettings` fields are NOT serialized into the
+/// `.kicad_pcb` (KiCad keeps via sizing in the project, not the board), so this
+/// seed only governs the in-memory board built here. The DURABLE seed that
+/// survives save/reload is the sibling `.kicad_pro` Default net class written by
+/// `netclass::seed_default_class_via` (see `init`).
 fn seed_fab_dimensions(board: &mut Board, profile: &crate::fab_profiles::FabProfile) {
     use kicad_pcb::board_design_settings::ViaDimension;
 
     let track = profile.track_min_width;
-    let drill = profile.hole_min;
-    let diameter = profile.via_min.max(profile.hole_min + 2 * profile.annular_min);
-    let via = ViaDimension { diameter, drill };
+    let via = ViaDimension {
+        diameter: profile.via_size,
+        drill: profile.via_drill,
+    };
 
     let bds = &mut board.design_settings;
     bds.custom_track_width = track;
@@ -435,10 +441,31 @@ pub fn init(
     let (board, report) = build_board(&netlist, fp_dir, w_mm, h_mm, fab, layers);
     let copper_layers = board.copper_layer_count();
 
+    // `init` creates the board fresh; seed_baseline no-ops when `out` doesn't yet
+    // exist (or seeds the prior board when re-initializing over one). The minted
+    // tag names the freshly-built board — the start of its tag history.
+    state_tag::seed_baseline(out);
     write_board(&board, out);
 
+    // Durable fab via seed (§3.1). KiCad keeps via sizing in the project's
+    // NET_SETTINGS, not the `.kicad_pcb` — so the in-memory `custom_via_size`
+    // seeded by `seed_fab_dimensions` would be lost on the next load. Persist the
+    // operational via as the sibling `.kicad_pro` Default net class so every later
+    // `route`/`via`/stitch resolves a fab-legal via by construction, with no
+    // manual edit and across checkpoint restores.
+    if let Some(name) = fab {
+        let profile = crate::fab_profiles::FabProfile::from_name(name);
+        crate::netclass::seed_default_class_via(
+            out,
+            iu_mm(profile.via_size),
+            iu_mm(profile.via_drill),
+        );
+    }
+
+    let minted = state_tag::mint(out, "init", &format!("{} component(s)", report.components));
+
     if as_json {
-        let doc = json!({
+        let mut doc = json!({
             "out": out,
             "netlist": net_path,
             "fab": fab,
@@ -451,6 +478,7 @@ pub fn init(
             "pads": report.pads_assigned,
             "nodes_unmatched": report.nodes_unmatched,
         });
+        state_tag::put(&mut doc, &minted);
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
         let fab_note = fab.map(|f| format!(" [fab: {f}]")).unwrap_or_default();
@@ -458,6 +486,7 @@ pub fn init(
             "init{fab_note}: {} component(s), {} resolved, {} net(s), {} pad(s) assigned, {copper_layers} copper layer(s) -> {out}",
             report.components, report.resolved, report.nets, report.pads_assigned
         );
+        println!("{}", state_tag::line(&minted));
         if !report.unresolved.is_empty() {
             println!("  UNRESOLVED footprints ({}):", report.unresolved.len());
             for u in &report.unresolved {
@@ -513,10 +542,13 @@ mod tests {
         assert!(bds.custom_track_width >= bds.track_min_width);
         assert!(bds.track_width_list.contains(&127_000));
 
-        // Default via is fab-legal on all three axes simultaneously.
+        // Default via is the profile's operational via (0.6/0.3) and fab-legal on
+        // all three floors simultaneously.
         let via = bds.custom_via_size;
+        assert_eq!(via.diameter, profile.via_size, "via == profile operational");
+        assert_eq!(via.drill, profile.via_drill);
         assert!(via.diameter >= bds.vias_min_size, "via diameter >= min");
-        assert_eq!(via.drill, bds.min_through_drill, "drill == hole_min");
+        assert!(via.drill >= bds.min_through_drill, "drill >= hole_min");
         let annular = (via.diameter - via.drill) / 2;
         assert!(
             annular >= bds.vias_min_annular_width,

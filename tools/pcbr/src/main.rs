@@ -48,6 +48,7 @@ mod netcheck;
 mod netindex;
 mod netclass;
 mod netlist;
+mod pad_edit;
 mod partition;
 mod place;
 mod query;
@@ -55,8 +56,10 @@ mod relayer;
 mod render;
 mod route;
 mod score;
+mod state_tag;
 mod suggest;
 mod util;
+mod vias;
 mod zone;
 
 use std::process::Command;
@@ -134,6 +137,7 @@ usage:
                   dense routing loop can self-check fast; full set is the default.
   pcbr route    --board B --from R.1 --to C.2 [--layer F.Cu] [--width W_mm]
                 [--waypoints \"x,y;x,y\"] [--via-at \"x,y\"] [--via2-at \"x,y\"]
+                [--via-size D_mm] [--via-drill d_mm]
                 [--suggest] [--dry-run] [--out FILE] [--json]
                   Route from-pad to to-pad with PNS shove. On a completing
                   route, commits copper + writes the board (snapshots first);
@@ -153,6 +157,9 @@ usage:
                   suggested_waypoints. With --out FILE.png|svg it also writes
                   an overlay image of the proposed corridor. Explicit
                   --waypoints win, but suggest still prints its proposal.
+                  Via size is declarative: the routed net's class via (the fab
+                  seed) else the board-current via; --via-size/--via-drill (mm)
+                  override for this route.
   pcbr autoroute --board B [--max-len MM] [--nets N1,N2] [--layer F.Cu]
                 [--width W_mm] [--region x0,y0,x1,y1] [--progress] [--out FILE]
                 [--json]
@@ -175,15 +182,18 @@ usage:
                   edges) is the default and only order. --region (mm) further
                   restricts it to connections wholly inside the tile. Same report
                   shape as autoroute. Snapshots before an in-place write.
-  pcbr via      --board B --at X,Y --net NAME|CODE [--json]
+  pcbr via      --board B --at X,Y --net NAME|CODE [--via-size D_mm]
+                [--via-drill d_mm] [--json]
                   Drop ONE through via at (X,Y) mm carrying net NAME. A
                   deterministic STITCH primitive: `route` lays nothing between two
                   pads already on the same net (e.g. two GND pads under a filled
                   pour), so it can't tie an ISLANDED GND pad down to the B.Cu plane
                   — this always commits the via. Place it ON the islanded pad (or
                   over two pours) and run `fill`: the through via bridges
-                  F.Cu<->B.Cu, joining the island to the plane. Uses the board's
-                  default via size/drill. Snapshots before the in-place write.
+                  F.Cu<->B.Cu, joining the island to the plane. Via size is
+                  declarative (same authority as `route`): the net's class via (the
+                  fab seed) else the board-current via; --via-size/--via-drill (mm)
+                  override. Snapshots before the in-place write.
   pcbr rip      --board B (--net NAME|CODE | --connection R.1-C.2) [--out FILE]
                 [--json]
                   Remove all tracks on a net. --connection rips the WHOLE net
@@ -195,10 +205,42 @@ usage:
                   never deleted). Dedup a co-located via or delete a stray one
                   WITHOUT `rip --net`'s whole-net wipe. Snapshots; run `fill`
                   after to re-pour.
+  pcbr edit-vias --board B (--to-netclass | --via-size D_mm [--via-drill d_mm])
+                [--net NAME|CODE] [--layer L] [--undersized] [--fab PROFILE]
+                [--out FILE] [--json]
+                  Batch-resize vias — the Global-Edit-Tracks-&-Vias port (via
+                  half). --to-netclass sets each via to its net-class via (the fab
+                  seed); --via-size sets a specified size (an omitted --via-drill
+                  keeps each via's drill). Filter by --net, --layer (the via's top
+                  layer), and --undersized (only vias whose annular ring is below
+                  the --fab profile's min, else the board's): the safe, targeted
+                  fix for sub-fab vias (no blind sed). Reports {changed, by_size};
+                  snapshots before the in-place write.
   pcbr undo     --board B [--count N] [--json]
-                  Restore the board from its history snapshots. --count N walks
-                  back N snapshots in one call (default 1); restoring past the
-                  oldest snapshot stops there and reports how many steps it took.
+                  Restore the PARENT of the current tag (the previous write's
+                  result) — convenience for `restore <parent-of-current>`.
+                  --count N walks back N steps along the parent chain in one call
+                  (default 1); stops at the oldest reachable tag. Prefer
+                  `restore <tag>` to jump to a known-good state by name.
+  pcbr restore  --board B <tag|checkpoint> [--json]
+                  Restore that tagged state's EXACT bytes (deterministic — no
+                  re-fill needed; the snapshot already carries its fill state) and
+                  make it the current tag. New writes continue from there. Names
+                  come from `pcbr tags`; a checkpoint alias also resolves.
+  pcbr tags     --board B [--json]
+  pcbr history  --board B [--prune] [--json]
+                  List the tag history newest-first: tag, op, parent, the measured
+                  routed/conflicts/drc metrics, pinned?/checkpoint, and timestamp.
+                  Every mutating command mints exactly ONE result tag (a random
+                  <adjective>-<noun>-<NN> name) capturing the exact board bytes
+                  AFTER the write; read-only checks (drc/conflicts/status/netcheck)
+                  mint no tag but annotate the CURRENT tag's metrics. --prune GCs
+                  unpinned tags that are neither HEAD nor a HEAD ancestor.
+  pcbr checkpoint --board B <name> [--json]
+                  Pin the current tag as a named milestone (like the old
+                  `_allsignals.bak`): `restore <name>` returns to it and the cap
+                  never evicts it. Checkpointed + the last few verified-clean
+                  (conflicts==0) tags are always kept; auto tags cap at ~60.
   pcbr fill     --board B [--region x0,y0,x1,y1] [--out FILE] [--json]
                   Refill copper zones (the zone-filler). Routing lays copper
                   only; run this afterwards so the pours knock copper out around
@@ -225,6 +267,22 @@ usage:
                   Add a rectangular copper pour on the net+layer (board
                   Edge.Cuts bbox for --full-board, else the --area rect). The
                   pour starts unfilled; run `fill` to pour copper. Snapshots.
+  pcbr set-zone-connect --board B --ref <FP.pad>
+                --mode inherited|none|thermal|solid|tht-thermal
+                [--net NAME|CODE] [--out FILE] [--json]
+                  Set a pad's LOCAL zone-connection override (the Pad Properties
+                  \"Connection to copper zones\" field), serialized as
+                  (zone_connect N): inherited=-1 (REMOVES the override, falls back
+                  to the footprint/zone default), none=0 (isolate), thermal=1
+                  (relief spokes), solid=2 (FULL — pad flooded by copper), tht-
+                  thermal=3. The targeted remedy for a `drc` starved_thermal a pad
+                  can't spoke: `--mode solid` floods it. CAVEAT: solid removes
+                  thermal relief (electrically fine for a GND pour, but harder to
+                  hand-solder/rework); `none` only if the pad truly shouldn't
+                  connect; widening a spoke won't fix a spoke-COUNT shortage. --ref
+                  is one pad (U4.2) or a `*` glob (U4.*, U4, *.1) for the batch
+                  \"Push Pad Properties\" form; --net scopes the batch to one net.
+                  Snapshots; run `pcbr fill` afterwards to realise the change.
   pcbr gerbers  --board B --out DIR [--drill] [--json]
                   Plot gerbers (and, with --drill, drill files) into DIR via
                   kicad-cli-rs, then list the files produced.
@@ -491,8 +549,12 @@ fn main() {
         "via" => cmd_via(rest),
         "rip" => cmd_rip(rest),
         "undo" => cmd_undo(rest),
+        "restore" => cmd_restore(rest),
+        "tags" | "history" => cmd_history(rest),
+        "checkpoint" => cmd_checkpoint(rest),
         "fill" => cmd_fill(rest),
         "zone" => cmd_zone(rest),
+        "set-zone-connect" => cmd_set_zone_connect(rest),
         "gerbers" => cmd_gerbers(rest),
         "render-gerber" => cmd_render_gerber(rest),
         "score" => cmd_score(rest),
@@ -508,6 +570,7 @@ fn main() {
         "dump" => cmd_dump(rest),
         "zones" => cmd_zones(rest),
         "remove-via" | "unvia" => cmd_remove_via(rest),
+        "edit-vias" => cmd_edit_vias(rest),
         "-h" | "--help" | "help" => println!("{USAGE}"),
         other => {
             eprintln!("pcbr: unknown command '{other}'\n\n{USAGE}");
@@ -686,7 +749,7 @@ fn cmd_status(rest: &[String]) {
     // Net classes live in the sibling `.kicad_pro` (project-scoped); load it so
     // the rolled-up DRC error count honors per-class clearances.
     let project = netclass::load_sibling_project(board_path);
-    metrics::status(&board, region, args.get("fab"), project.as_ref(), args.has("json"));
+    metrics::status(&board, board_path, region, args.get("fab"), project.as_ref(), args.has("json"));
 }
 
 fn cmd_ratsnest(rest: &[String]) {
@@ -740,6 +803,7 @@ fn cmd_drc(rest: &[String]) {
     // Tier A dimensional/text checks) so dense routing loops can self-check fast.
     metrics::drc(
         &board,
+        board_path,
         region,
         args.get("fab"),
         project.as_ref(),
@@ -752,7 +816,10 @@ fn cmd_drc(rest: &[String]) {
 fn cmd_route(rest: &[String]) {
     let args = Args::parse(
         rest,
-        &["board", "from", "to", "layer", "width", "waypoints", "via-at", "via2-at", "out"],
+        &[
+            "board", "from", "to", "layer", "width", "waypoints", "via-at", "via2-at",
+            "via-size", "via-drill", "out",
+        ],
         &["dry-run", "suggest", "json"],
     );
     let board_path = args.req("board");
@@ -761,6 +828,12 @@ fn cmd_route(rest: &[String]) {
     let width = args
         .get("width")
         .map(|w| w.parse::<f64>().unwrap_or_else(|_| die("bad --width number")));
+    let via_size_mm = args
+        .get("via-size")
+        .map(|v| v.parse::<f64>().unwrap_or_else(|_| die("bad --via-size number (mm)")));
+    let via_drill_mm = args
+        .get("via-drill")
+        .map(|v| v.parse::<f64>().unwrap_or_else(|_| die("bad --via-drill number (mm)")));
     // §1.6 — honour ALL `--waypoints` flags (in order), not just the last: a
     // repeated flag concatenates into one `"x,y;x,y;…"` list, identical to the
     // combined single string.
@@ -774,6 +847,8 @@ fn cmd_route(rest: &[String]) {
         waypoints: waypoints.as_deref(),
         via_at: args.get("via-at"),
         via2_at: args.get("via2-at"),
+        via_size_mm,
+        via_drill_mm,
         dry_run: args.has("dry-run"),
         out: args.get("out"),
         as_json: args.has("json"),
@@ -840,7 +915,11 @@ fn cmd_route_net(rest: &[String]) {
 fn cmd_via(rest: &[String]) {
     // §8.7/§12 — `via --at X,Y --remove` removes the single via at that point
     // (the inverse of placement), so `--net` is optional in the remove path.
-    let args = Args::parse(rest, &["board", "at", "net"], &["json", "remove"]);
+    let args = Args::parse(
+        rest,
+        &["board", "at", "net", "via-size", "via-drill"],
+        &["json", "remove"],
+    );
     if args.has("remove") {
         route::remove_via(
             args.req("board"),
@@ -870,10 +949,18 @@ fn cmd_via(rest: &[String]) {
             ));
         }
     }
+    let via_size_mm = args
+        .get("via-size")
+        .map(|v| v.parse::<f64>().unwrap_or_else(|_| die("bad --via-size number (mm)")));
+    let via_drill_mm = args
+        .get("via-drill")
+        .map(|v| v.parse::<f64>().unwrap_or_else(|_| die("bad --via-drill number (mm)")));
     route::place_via(
         board_path,
         at,
         args.req("net"),
+        via_size_mm,
+        via_drill_mm,
         args.has("json"),
     );
 }
@@ -948,14 +1035,109 @@ fn cmd_rip(rest: &[String]) {
 }
 
 fn cmd_undo(rest: &[String]) {
-    // §8.6 — `undo --count N` walks back N snapshots in one call (multi-undo no
-    // longer needs a shell loop). Default 1 (the historic single-step undo).
+    // `undo` = restore the PARENT of the current tag (the result of the previous
+    // write). `--count N` walks back N steps along the parent chain in one call
+    // (multi-undo, kept for back-compat); default 1. Restoring past the oldest
+    // reachable tag stops there.
     let args = Args::parse(rest, &["board", "count"], &["json"]);
+    let board = args.req("board");
+    let as_json = args.has("json");
     let count = args
         .get("count")
         .map(|c| c.parse::<usize>().unwrap_or_else(|_| die("--count wants a positive integer")))
         .unwrap_or(1);
-    route::undo(args.req("board"), count, args.has("json"));
+    match state_tag::undo(board, count) {
+        Some(m) => {
+            if as_json {
+                let doc = serde_json::json!({
+                    "restored": board, "tag": m.tag, "parent": m.parent,
+                });
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+            } else {
+                println!("undo: restored {board} to {}", m.tag);
+                println!("{}", state_tag::line(&m));
+            }
+        }
+        None => {
+            if as_json {
+                println!("{}", serde_json::json!({ "restored": null, "reason": "nothing to undo" }));
+            } else {
+                eprintln!("undo: nothing to undo (already at the oldest tagged state)");
+            }
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `pcbr restore <tag|checkpoint> --board B [--json]` — restore that state's
+/// EXACT bytes (deterministic) and move HEAD there.
+fn cmd_restore(rest: &[String]) {
+    let (board, spec, as_json) = parse_positional(rest, "restore");
+    let spec = spec.unwrap_or_else(|| die("restore needs a <tag> or checkpoint name"));
+    let m = state_tag::restore(board, &spec);
+    if as_json {
+        let doc = serde_json::json!({
+            "restored": board, "tag": m.tag, "parent": m.parent,
+        });
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+    } else {
+        println!("restore: {board} -> {}", m.tag);
+        println!("{}", state_tag::line(&m));
+    }
+}
+
+/// `pcbr tags` / `pcbr history [--prune] --board B [--json]` — list newest-first.
+fn cmd_history(rest: &[String]) {
+    let args = Args::parse(rest, &["board"], &["json", "prune"]);
+    state_tag::list(args.req("board"), args.has("json"), args.has("prune"));
+}
+
+/// `pcbr checkpoint <name> --board B [--json]` — pin the current tag as a
+/// named milestone (restorable by that name; never evicted).
+fn cmd_checkpoint(rest: &[String]) {
+    let (board, name, as_json) = parse_positional(rest, "checkpoint");
+    let name = name.unwrap_or_else(|| die("checkpoint needs a <name>"));
+    let m = state_tag::checkpoint(board, &name);
+    if as_json {
+        let doc = serde_json::json!({
+            "checkpoint": name, "tag": m.tag, "parent": m.parent,
+        });
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+    } else {
+        println!("checkpoint: '{name}' pinned to {} (restore with `pcbr restore {name}`)", m.tag);
+    }
+}
+
+/// Parse the `<positional> --board B [--json]` shape shared by `restore` /
+/// `checkpoint` (the tag/name is a bare token, not a `--flag`). Tolerates either
+/// order (`restore good --board B` or `--board B restore good`).
+fn parse_positional<'a>(rest: &'a [String], cmd: &str) -> (&'a str, Option<String>, bool) {
+    let mut board: Option<&str> = None;
+    let mut positional: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--board" => {
+                board = Some(rest.get(i + 1).unwrap_or_else(|| die("--board needs a value")));
+                i += 2;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            other if other.starts_with("--") => die(&format!("{cmd}: unknown flag {other}")),
+            other => {
+                if positional.is_some() {
+                    die(&format!("{cmd}: unexpected extra argument '{other}'"));
+                }
+                positional = Some(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let board = board.unwrap_or_else(|| die(&format!("{cmd}: missing required --board")));
+    (board, positional, as_json)
 }
 
 fn cmd_fill(rest: &[String]) {
@@ -979,6 +1161,18 @@ fn cmd_zone(rest: &[String]) {
         args.req("layer"),
         args.has("full-board"),
         area,
+        args.get("out"),
+        args.has("json"),
+    );
+}
+
+fn cmd_set_zone_connect(rest: &[String]) {
+    let args = Args::parse(rest, &["board", "ref", "mode", "net", "out"], &["json"]);
+    pad_edit::set_zone_connect(
+        args.req("board"),
+        args.req("ref"),
+        args.req("mode"),
+        args.get("net"),
         args.get("out"),
         args.has("json"),
     );
@@ -1146,4 +1340,33 @@ fn cmd_remove_via(rest: &[String]) {
         args.get("net"),
         args.has("json"),
     );
+}
+
+/// `edit-vias` — the Global-Edit-Tracks-&-Vias port (via half): batch-resize the
+/// filtered vias to net-class or a specified size. The KiCad-faithful remediation
+/// for existing sub-fab copper (replaces the blind `sed`).
+fn cmd_edit_vias(rest: &[String]) {
+    let args = Args::parse(
+        rest,
+        &["board", "via-size", "via-drill", "net", "layer", "fab", "out"],
+        &["to-netclass", "undersized", "json"],
+    );
+    let via_size_mm = args
+        .get("via-size")
+        .map(|v| v.parse::<f64>().unwrap_or_else(|_| die("bad --via-size number (mm)")));
+    let via_drill_mm = args
+        .get("via-drill")
+        .map(|v| v.parse::<f64>().unwrap_or_else(|_| die("bad --via-drill number (mm)")));
+    vias::edit_vias(vias::EditViasCmd {
+        board_path: args.req("board"),
+        to_netclass: args.has("to-netclass"),
+        via_size_mm,
+        via_drill_mm,
+        net: args.get("net"),
+        layer: args.get("layer"),
+        undersized: args.has("undersized"),
+        fab: args.get("fab"),
+        out: args.get("out"),
+        as_json: args.has("json"),
+    });
 }

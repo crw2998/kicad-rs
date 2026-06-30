@@ -36,6 +36,7 @@ fn via_count(board: &Board) -> usize {
 #[allow(clippy::too_many_arguments)]
 pub fn status(
     board: &Board,
+    board_path: &str,
     region: Option<Rect>,
     fab: Option<&str>,
     project: Option<&Value>,
@@ -99,6 +100,18 @@ pub fn status(
     }
     let by_net = Value::Object(by_net);
 
+    // §3.3 — a read-only check mints NO tag; it annotates the CURRENT (HEAD)
+    // tag's sidecar with the metrics it measured, and reports that tag.
+    let current = crate::state_tag::annotate(
+        board_path,
+        json!({
+            "routed": routed,
+            "connections": connections,
+            "unconnected": unconnected,
+            "drc_errors": drc_errors,
+        }),
+    );
+
     if as_json {
         let mut doc = json!({
             "connections": connections,
@@ -114,6 +127,9 @@ pub fn status(
         if let Some(Rect { x0, y0, x1, y1 }) = region {
             doc["region"] = json!([x0, y0, x1, y1]);
         }
+        if let Some(t) = &current {
+            doc["tag"] = json!(t);
+        }
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
         let scope = if region.is_some() { " (region)" } else { "" };
@@ -122,6 +138,9 @@ pub fn status(
              {len:.2} mm track, {vias} vias, {drc_errors} DRC errors",
             len = len
         );
+        if let Some(t) = &current {
+            println!("current: {t}");
+        }
     }
 }
 
@@ -504,6 +523,7 @@ fn detail_cap(limit: Option<usize>) -> usize {
 #[allow(clippy::too_many_arguments)]
 pub fn drc(
     board: &Board,
+    board_path: &str,
     region: Option<Rect>,
     fab: Option<&str>,
     project: Option<&Value>,
@@ -534,6 +554,13 @@ pub fn drc(
     let unrouted = ratsnest(board).len();
     let cap = detail_cap(limit);
     let shown = violations.iter().take(cap);
+
+    // §3.3 — annotate the CURRENT (HEAD) tag with the measured DRC breakdown
+    // (a check mints no tag); report that tag alongside the result.
+    let current = crate::state_tag::annotate(
+        board_path,
+        json!({ "drc_errors": errors, "drc_warnings": warnings, "unrouted": unrouted }),
+    );
 
     if as_json {
         let arr: Vec<Value> = shown
@@ -568,6 +595,9 @@ pub fn drc(
         if let Some(name) = fab {
             doc["fab"] = json!(name);
         }
+        if let Some(t) = &current {
+            doc["tag"] = json!(t);
+        }
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
         let scope = if region.is_some() { " (region)" } else { "" };
@@ -595,6 +625,9 @@ pub fn drc(
                 .map(|a| format!(" @ ({:.3}, {:.3})", a.pos.0, a.pos.1))
                 .unwrap_or_default();
             println!("  [{:?}] {} — {}{loc}", v.severity, v.item.settings_key(), msg);
+        }
+        if let Some(t) = &current {
+            println!("current: {t}");
         }
     }
 }

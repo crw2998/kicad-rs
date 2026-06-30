@@ -21,7 +21,8 @@ use serde_json::json;
 
 use crate::geom::Rect;
 use crate::load::{die, load};
-use crate::route::{mm_to_iu, snapshot, write_board};
+use crate::route::{mm_to_iu, write_board};
+use crate::state_tag;
 
 /// F.Cu / B.Cu name → layer id (the only outer copper layers we pour on).
 fn copper_layer(name: &str) -> PcbLayerId {
@@ -117,13 +118,16 @@ pub fn zone(
     board.zones.push(z);
 
     let dest = out.unwrap_or(board_path);
-    if out.is_none() {
-        snapshot(board_path, "zone");
+    let in_place = out.is_none();
+    if in_place {
+        state_tag::seed_baseline(board_path);
     }
     write_board(&board, dest);
+    let minted = in_place
+        .then(|| state_tag::mint(board_path, "zone", &format!("net={net_name} layer={layer_name}")));
 
     if as_json {
-        let doc = json!({
+        let mut doc = json!({
             "net": net_code,
             "net_name": net_name,
             "layer": layer_name,
@@ -131,6 +135,9 @@ pub fn zone(
             "zones_total": board.zones.len(),
             "out": dest,
         });
+        if let Some(m) = &minted {
+            state_tag::put(&mut doc, m);
+        }
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
         println!(
@@ -138,6 +145,9 @@ pub fn zone(
              over ({:.2},{:.2})-({:.2},{:.2}) mm; run `pcbr fill` to pour copper. wrote {dest}",
             rect.x0, rect.y0, rect.x1, rect.y1
         );
+        if let Some(m) = &minted {
+            println!("{}", state_tag::line(m));
+        }
     }
 }
 

@@ -121,6 +121,12 @@ pub fn netcheck(board_path: &str, net_path: &str, as_json: bool) {
     let nets = netlist_mem.len();
     let pads: usize = netlist_mem.values().map(|v| v.len()).sum();
 
+    // §3.3 — annotate the CURRENT (HEAD) tag with this check's outcome.
+    let current = crate::state_tag::annotate(
+        board_path,
+        json!({ "netcheck_ok": ok, "netcheck_mismatches": mismatches.len() }),
+    );
+
     if as_json {
         let mismatch_json: Vec<_> = mismatches
             .iter()
@@ -132,7 +138,7 @@ pub fn netcheck(board_path: &str, net_path: &str, as_json: bool) {
                 })
             })
             .collect();
-        let doc = json!({
+        let mut doc = json!({
             "ok": ok,
             "board": board_path,
             "netlist": net_path,
@@ -142,6 +148,9 @@ pub fn netcheck(board_path: &str, net_path: &str, as_json: bool) {
             "board_pads": board_mem.values().map(|v| v.len()).sum::<usize>(),
             "mismatches": mismatch_json,
         });
+        if let Some(t) = &current {
+            doc["tag"] = json!(t);
+        }
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else if ok {
         println!(

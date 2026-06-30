@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 use crate::geom::Rect;
 use crate::load::{die, iu_mm, load};
 use crate::route::write_board;
+use crate::state_tag;
 
 /// Refill every copper zone on the board in place (`prepare_drc` rule engine +
 /// snapshot, then `ZoneFiller::fill` over all zones). Mirrors `kicad-wasm`'s
@@ -84,20 +85,32 @@ pub fn fill(board_path: &str, region: Option<Rect>, out: Option<&str>, as_json: 
     let project = crate::netclass::load_sibling_project(board_path);
     let filled = refill_zones(&mut board, project.as_ref(), region);
 
-    // `fill` does NOT snapshot: a re-pour is deterministic (re-derivable from the
-    // tracks + zones), so there is nothing to "undo" about it — and snapshotting it
-    // tangled `undo`, which would then restore the pre-FILL state (post-route)
-    // instead of the pre-ROUTE state the agent actually wanted to revert. So `undo`
-    // now targets the last STRUCTURAL change (route/rip/via), with fill transparent. [undo nit]
+    // `fill` now mints a result tag like any other write (the old §8.1 "fill
+    // doesn't snapshot" special case is retired): each tag captures EXACT bytes,
+    // so a restored fill reproduces its measured numbers deterministically — no
+    // re-fill needed, no ±320 KB pour oscillation across snapshots. [STATE_TAGGING_PLAN §3.5]
     let dest = out.unwrap_or(board_path);
+    let in_place = out.is_none();
+    if in_place {
+        state_tag::seed_baseline(board_path);
+    }
     write_board(&board, dest);
+    let minted = in_place.then(|| state_tag::mint(board_path, "fill", &format!("{filled} zone(s)")));
 
     if as_json {
-        let doc = json!({ "zones_filled": filled, "out": dest });
+        let mut doc = json!({ "zones_filled": filled, "out": dest });
+        if let Some(m) = &minted {
+            state_tag::put(&mut doc, m);
+        }
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
-    } else if filled == 0 {
-        println!("fill: board has no zones (nothing to fill); wrote {dest}");
     } else {
-        println!("fill: refilled {filled} zone(s); wrote {dest}");
+        if filled == 0 {
+            println!("fill: board has no zones (nothing to fill); wrote {dest}");
+        } else {
+            println!("fill: refilled {filled} zone(s); wrote {dest}");
+        }
+        if let Some(m) = &minted {
+            println!("{}", state_tag::line(m));
+        }
     }
 }

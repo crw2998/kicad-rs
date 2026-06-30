@@ -35,7 +35,8 @@ use serde_json::{json, Value};
 use crate::connect::ratsnest;
 use crate::geom::Rect;
 use crate::load::{die, iu_mm, load};
-use crate::route::{mm_to_iu, snapshot, write_board};
+use crate::route::{mm_to_iu, write_board};
+use crate::state_tag;
 
 // ---------------------------------------------------------------------------
 // The point visitor — the heart of a correct footprint move.
@@ -329,15 +330,20 @@ pub fn place(
         .map(|s| apply_place(&mut board, s, lock, side_bottom))
         .collect();
 
-    // Persist (snapshot the existing board first for in-place writes).
+    // Persist (seed a baseline first for in-place writes, then mint a tag).
     let dest = out.unwrap_or(board_path);
-    if out.is_none() {
-        snapshot(board_path, "place");
+    let in_place = out.is_none();
+    if in_place {
+        state_tag::seed_baseline(board_path);
     }
     write_board(&board, dest);
+    let minted = in_place.then(|| state_tag::mint(board_path, "place", &format!("{} fp(s)", moved.len())));
 
     if as_json {
-        let doc = json!({ "moved": moved, "count": moved.len(), "out": dest });
+        let mut doc = json!({ "moved": moved, "count": moved.len(), "out": dest });
+        if let Some(m) = &minted {
+            state_tag::put(&mut doc, m);
+        }
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
         for m in &moved {
@@ -350,6 +356,9 @@ pub fn place(
             );
         }
         println!("place: moved {} footprint(s) -> {dest}", moved.len());
+        if let Some(m) = &minted {
+            println!("{}", state_tag::line(m));
+        }
     }
 }
 
@@ -471,12 +480,14 @@ pub fn autoplace(board_path: &str, strategy: &str, seed: Option<u64>, out: Optio
         .collect();
     let json_text = serde_json::to_string_pretty(&json_doc).unwrap();
 
-    // Apply in-memory and write the resulting board too (snapshot in-place).
+    // Apply in-memory and write the resulting board too (always in place; `out`
+    // is the placement-JSON sidecar, never a board redirect). Seed + mint a tag.
     for s in &specs {
         apply_place(&mut board, s, false, None);
     }
-    snapshot(board_path, "autoplace");
+    state_tag::seed_baseline(board_path);
     write_board(&board, board_path);
+    let minted = state_tag::mint(board_path, "autoplace", &format!("{n} fp(s)"));
 
     if let Some(path) = out {
         std::fs::write(path, &json_text)
@@ -495,6 +506,7 @@ pub fn autoplace(board_path: &str, strategy: &str, seed: Option<u64>, out: Optio
             out.map(|p| format!(" -> {p}")).unwrap_or_default(),
         );
         println!("autoplace: applied to {board_path}");
+        println!("{}", state_tag::line(&minted));
     }
 }
 

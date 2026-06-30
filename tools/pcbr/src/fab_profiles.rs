@@ -33,6 +33,16 @@ pub(crate) struct FabProfile {
     pub hole_min: i32,
     /// Minimum (non-micro) via diameter (`m_ViasMinSize`).
     pub via_min: i32,
+    /// The profile's recommended *operational* (default) via diameter — the via
+    /// `init --fab` seeds as the board's "current via size" so every
+    /// `route`/`via`/stitch lays a fab-legal via by construction. This is NOT a
+    /// minimum: it is the value `GetCurrentViaSize()` returns in KiCad (sourced
+    /// from the project's via list / default net class), chosen comfortably above
+    /// the `via_min`/`annular_min`/`hole_min` floors so the ring is never starved.
+    pub via_size: i32,
+    /// The operational via drill seeded alongside `via_size` (KiCad
+    /// `GetCurrentViaDrill()`).
+    pub via_drill: i32,
 }
 
 impl FabProfile {
@@ -48,6 +58,12 @@ impl FabProfile {
             annular_min: mm_to_iu(0.13),
             hole_min: mm_to_iu(0.2),
             via_min: mm_to_iu(0.45),
+            // 0.6/0.3 — JLCPCB's standard via: 0.15 mm annular ring (> 0.13 min),
+            // 0.6 mm pad (> 0.45 min), 0.3 mm drill (> 0.2 min). This is the via
+            // the rvE route hand-edited every 0.5 mm via UP to; seeding it makes
+            // that `sed` treadmill unnecessary.
+            via_size: mm_to_iu(0.6),
+            via_drill: mm_to_iu(0.3),
         }
     }
 
@@ -64,6 +80,10 @@ impl FabProfile {
             annular_min: mm_to_iu(0.1),
             hole_min: mm_to_iu(0.3),
             via_min: mm_to_iu(0.5),
+            // The KiCad board-default via (0.5/0.3) — so `--fab standard` keeps the
+            // operational via exactly at the board default (a true no-op).
+            via_size: mm_to_iu(0.5),
+            via_drill: mm_to_iu(0.3),
         }
     }
 
@@ -103,6 +123,15 @@ mod tests {
         assert_eq!(p.annular_min, 130_000);
         assert_eq!(p.hole_min, 200_000);
         assert_eq!(p.via_min, 450_000);
+        // Operational via 0.6/0.3 — fab-legal on all three floors simultaneously.
+        assert_eq!(p.via_size, 600_000);
+        assert_eq!(p.via_drill, 300_000);
+        assert!(p.via_size >= p.via_min, "operational via >= via_min");
+        assert!(p.via_drill >= p.hole_min, "operational drill >= hole_min");
+        assert!(
+            (p.via_size - p.via_drill) / 2 >= p.annular_min,
+            "operational via annular ring >= annular_min"
+        );
     }
 
     #[test]

@@ -12,11 +12,10 @@
 //! file into `<board>.history/NNNN-<cmd>.kicad_pcb` before writing, so `undo`
 //! can restore the previous state.
 
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use kicad_core::base_units::PCB_IU_SCALE;
-use kicad_drc::board_adapter::{prepare_drc, resolve_netclasses};
+use kicad_drc::board_adapter::{prepare_drc, resolve_netclasses, ResolvedNetclasses};
 use kicad_math::vector2d::Vector2I;
 use kicad_pcb::board::{Board, TrackItem};
 use kicad_pcb::pcb_io_kicad_sexpr::save_board_to_string;
@@ -34,6 +33,7 @@ use kicad_pns::{make_via, BoardRouterIface, ItemId, NetHandle, Router, RouterMod
 use serde_json::{json, Value};
 
 use crate::load::{die, find_pad, iu_mm, load, split_ref_pin};
+use crate::state_tag;
 use crate::suggest;
 
 // ---------------------------------------------------------------------------
@@ -309,16 +309,15 @@ pub(crate) struct ClassSizes {
     pub(crate) via_drill: Option<i32>,
 }
 
-fn class_sizes_for_net(board: &Board, project: Option<&Value>, net_code: i32) -> ClassSizes {
-    let Some(doc) = project else {
-        return ClassSizes::default();
-    };
-    // Code→name via the shared index (was an inline `net_info` scan). [review A4]
-    let net_name = crate::netindex::NetIndex::build(board).code_name(net_code);
-    if net_name.is_empty() {
-        return ClassSizes::default();
-    }
-
+/// Build the project's resolved netclasses for this board's nets (sizes in IU),
+/// or `None` when there is no project. Shared by [`class_sizes_for_net`] and the
+/// Default-class lookup in [`resolve_via_size`] so the net's own class and the
+/// Default class are read from the SAME resolution the DRC/clearance path uses.
+fn resolve_board_netclasses(
+    board: &Board,
+    project: Option<&Value>,
+) -> Option<ResolvedNetclasses> {
+    let doc = project?;
     // Build NetSettings from the project doc (same path as kicad-drc::prepare_drc).
     let mut net_settings = kicad_settings::net_settings::NetSettings::new("net_settings");
     let mut parent = kicad_settings::json_settings::JsonSettings::new(
@@ -330,14 +329,12 @@ fn class_sizes_for_net(board: &Board, project: Option<&Value>, net_code: i32) ->
     net_settings.load_from_parent(&parent);
 
     let net_names: Vec<String> = board.net_info.iter().map(|n| n.net_name.clone()).collect();
-    let resolved = resolve_netclasses(&net_settings, &net_names);
+    Some(resolve_netclasses(&net_settings, &net_names))
+}
 
-    let effective = resolved
-        .by_net
-        .get(&net_name)
-        .cloned()
-        .unwrap_or_else(|| "Default".to_string());
-    match resolved.infos.iter().find(|i| i.name == effective) {
+/// The IU sizes of a resolved class by name (all-`None` when the class is absent).
+fn class_sizes_named(resolved: &ResolvedNetclasses, name: &str) -> ClassSizes {
+    match resolved.infos.iter().find(|i| i.name == name) {
         Some(info) => ClassSizes {
             track_width: info.track_width,
             via_diameter: info.via_diameter,
@@ -347,113 +344,135 @@ fn class_sizes_for_net(board: &Board, project: Option<&Value>, net_code: i32) ->
     }
 }
 
-/// Apply a net's class sizes onto `sizes`: the class `track_width` overrides the
-/// width (so committed copper is the class width), and the class via geometry
-/// overrides the via diameter/drill when present. Any field the class does not
-/// set is left untouched (keeps the CLI/board value).
+/// The effective class name for a board net code (the net's own assignment, else
+/// `Default`), or `None` when the code resolves to no net name.
+fn effective_class_for_net(
+    board: &Board,
+    resolved: &ResolvedNetclasses,
+    net_code: i32,
+) -> Option<String> {
+    // Code→name via the shared index (was an inline `net_info` scan). [review A4]
+    let net_name = crate::netindex::NetIndex::build(board).code_name(net_code);
+    if net_name.is_empty() {
+        return None;
+    }
+    Some(
+        resolved
+            .by_net
+            .get(&net_name)
+            .cloned()
+            .unwrap_or_else(|| "Default".to_string()),
+    )
+}
+
+fn class_sizes_for_net(board: &Board, project: Option<&Value>, net_code: i32) -> ClassSizes {
+    let Some(resolved) = resolve_board_netclasses(board, project) else {
+        return ClassSizes::default();
+    };
+    match effective_class_for_net(board, &resolved, net_code) {
+        Some(effective) => class_sizes_named(&resolved, &effective),
+        None => ClassSizes::default(),
+    }
+}
+
+/// Apply a net's class `track_width` onto `sizes` (so committed copper is the
+/// class width); a field the class does not set is left untouched (keeps the
+/// CLI/board value). Via geometry is NOT applied here — it is owned solely by
+/// [`resolve_via_size`], the single via-sizing authority (see §3.1).
 fn apply_class_sizes(sizes: &mut SizesSettings, cs: &ClassSizes) {
     if let Some(w) = cs.track_width {
         sizes.track_width = w;
     }
-    if let Some(d) = cs.via_diameter {
-        sizes.via_diameter = d;
-    }
-    if let Some(dr) = cs.via_drill {
-        sizes.via_drill = dr;
-    }
 }
 
-// ---------------------------------------------------------------------------
-// Snapshots + undo.
-// ---------------------------------------------------------------------------
-
-/// `<board>.history/` — where pre-mutation snapshots live.
-fn history_dir(board_path: &str) -> PathBuf {
-    PathBuf::from(format!("{board_path}.history"))
+/// The board's "current via size"/drill — `BOARD_DESIGN_SETTINGS::GetCurrentVia
+/// Size()`/`GetCurrentViaDrill()`. pcbr's operational via lives in
+/// `custom_via_size` (seeded fab-legal in-memory by `init --fab`); when unset it
+/// falls back to the KiCad board default 0.5/0.3 mm. (The board file does not
+/// serialize via sizing — the durable seed is the sibling project's net class,
+/// resolved via the net-class branch of `resolve_via_size`.)
+fn board_current_via(board: &Board) -> (i32, i32) {
+    let dim = board.design_settings.custom_via_size;
+    let diameter = if dim.diameter > 0 { dim.diameter } else { mm_to_iu(0.6) };
+    let drill = if dim.drill > 0 { dim.drill } else { mm_to_iu(0.25) };
+    (diameter, drill)
 }
 
-/// Snapshot the current board file into `<board>.history/NNNN-<cmd>.kicad_pcb`
-/// (zero-padded, incrementing). Done BEFORE any mutating write so `undo` can
-/// restore. No-op-safe if the board file does not yet exist on disk.
-/// Keep at most this many `.history` snapshots. Each is a full board copy, so an
-/// unbounded history fills the disk on a long routing session (one observed run
-/// hit 469 snapshots / 187 MB). `undo` pops the latest, so this only bounds how far
-/// back you can undo — 30 steps is ample. [history cap]
-const MAX_SNAPSHOTS: usize = 30;
+/// The single via-sizing authority, shared by BOTH `route` and the standalone
+/// `via` command — the declarative resolution KiCad performs in
+/// `PNS_KICAD_IFACE::ComputeSizes` (`pns_kicad_iface.cpp:1199`) +
+/// `PCB_EDIT_FRAME::SetTrackSegmentWidth`:
+///
+/// * a per-op **override** (`--via-size`/`--via-drill`, the equivalent of KiCad's
+///   "current via size" pick for one operation) wins outright;
+/// * else the net's **own net-class via** if its class defines one
+///   (`UseNetClassVia` branch);
+/// * else the **Default** class's via if it defines one — KiCad's `NETCLASS` via
+///   inheritance: a class that does not override the via inherits the Default
+///   class's via (this is where the durable fab seed lands, since `init --fab`
+///   writes the Default class via into the sibling `.kicad_pro`, so EVERY net —
+///   including Power-class nets like GND that set no via of their own — resolves
+///   a fab-legal via);
+/// * else the board's **current via size** (`GetCurrentViaSize`/`Drill`).
+///
+/// This retires the old `SizesSettings`-vs-`custom_via_size` divergence (route
+/// read one field, `via` another, and `via` ignored net class entirely): a via's
+/// size now comes from the same place no matter which command laid it.
+pub(crate) fn resolve_via_size(
+    board: &Board,
+    project: Option<&Value>,
+    net_code: i32,
+    override_diameter: Option<i32>,
+    override_drill: Option<i32>,
+) -> (i32, i32) {
+    let (mut diameter, mut drill) = board_current_via(board);
 
-pub(crate) fn snapshot(board_path: &str, cmd: &str) {
-    let dir = history_dir(board_path);
-    std::fs::create_dir_all(&dir)
-        .unwrap_or_else(|e| die(&format!("create {}: {e}", dir.display())));
-    let n = next_snapshot_index(&dir);
-    let name = format!("{n:04}-{cmd}.kicad_pcb");
-    let dest = dir.join(&name);
-    std::fs::copy(board_path, &dest).unwrap_or_else(|e| {
-        die(&format!(
-            "snapshot {board_path} -> {}: {e}",
-            dest.display()
-        ))
-    });
-    prune_snapshots(&dir, MAX_SNAPSHOTS);
-}
+    // Net-class via resolution against the project's resolved netclasses, applied
+    // low-to-high precedence: Default-class via first (the inherited fallback),
+    // then the net's OWN class via (overrides per axis). A class that sets only
+    // the diameter (or only the drill) overrides just that axis.
+    if let Some(resolved) = resolve_board_netclasses(board, project) {
+        // Default-class via inheritance — covers every net whose own class does
+        // not set a via (e.g. a Power class with `via_diameter = None`).
+        let default_class = class_sizes_named(&resolved, "Default");
+        if let Some(d) = default_class.via_diameter {
+            diameter = d;
+        }
+        if let Some(dr) = default_class.via_drill {
+            drill = dr;
+        }
 
-/// Delete the oldest (lowest-index) snapshots in `dir` so at most `keep` remain.
-/// Indices are monotonic (never reused), so the newest `keep` are kept and the
-/// `undo` chain stays intact up to the cap. [history cap]
-fn prune_snapshots(dir: &Path, keep: usize) {
-    let mut snaps: Vec<(u32, PathBuf)> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            parse_snapshot_index(&e.file_name().to_string_lossy()).map(|n| (n, e.path()))
-        })
-        .collect();
-    if snaps.len() <= keep {
-        return;
-    }
-    snaps.sort_by_key(|(n, _)| *n);
-    for (_, p) in &snaps[..snaps.len() - keep] {
-        let _ = std::fs::remove_file(p);
-    }
-}
-
-/// The next NNNN for a new snapshot = highest existing index + 1.
-fn next_snapshot_index(dir: &Path) -> u32 {
-    let mut max = None;
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for ent in rd.flatten() {
-            if let Some(n) = parse_snapshot_index(&ent.file_name().to_string_lossy()) {
-                max = Some(max.map_or(n, |m: u32| m.max(n)));
+        // The net's own class via (the UseNetClassVia branch), if it sets one.
+        if let Some(effective) = effective_class_for_net(board, &resolved, net_code) {
+            let class = class_sizes_named(&resolved, &effective);
+            if let Some(d) = class.via_diameter {
+                diameter = d;
+            }
+            if let Some(dr) = class.via_drill {
+                drill = dr;
             }
         }
     }
-    max.map_or(0, |m| m + 1)
+
+    // Per-op override (KiCad's "current via size" pick for one operation).
+    if let Some(d) = override_diameter {
+        diameter = d;
+    }
+    if let Some(dr) = override_drill {
+        drill = dr;
+    }
+    (diameter, drill)
 }
 
-/// The latest snapshot path (highest NNNN) in the history dir, if any.
-fn latest_snapshot(dir: &Path) -> Option<PathBuf> {
-    let mut best: Option<(u32, PathBuf)> = None;
-    let rd = std::fs::read_dir(dir).ok()?;
-    for ent in rd.flatten() {
-        let fname = ent.file_name().to_string_lossy().to_string();
-        if let Some(n) = parse_snapshot_index(&fname) {
-            if best.as_ref().is_none_or(|(m, _)| n >= *m) {
-                best = Some((n, ent.path()));
-            }
-        }
-    }
-    best.map(|(_, p)| p)
-}
-
-/// `0007-route.kicad_pcb` → Some(7). Only `.kicad_pcb` snapshots count.
-fn parse_snapshot_index(fname: &str) -> Option<u32> {
-    if !fname.ends_with(".kicad_pcb") {
-        return None;
-    }
-    let head = fname.split('-').next()?;
-    head.parse::<u32>().ok()
-}
+// ---------------------------------------------------------------------------
+// Board write
+// ---------------------------------------------------------------------------
+//
+// State history (per-write result tags + checkpoint/restore) lives in
+// `crate::state_tag`: a write calls `state_tag::seed_baseline` BEFORE its
+// in-place write and `state_tag::mint` AFTER, capturing the EXACT post-write
+// bytes as a randomly-named tag. (This replaced the old count-based
+// pre-mutation snapshots; see STATE_TAGGING_PLAN.md.)
 
 /// Write the board to `path` (the `save_board_to_string` text form).
 pub(crate) fn write_board(board: &Board, path: &str) {
@@ -687,6 +706,10 @@ pub(crate) struct RouteRequest<'a> {
     /// crossing pin BOTH dip vias clear — e.g. a camera bus whose FFC escape AND
     /// whose landing on the destination pad row are each fine-pitch.
     pub(crate) via2_at: Option<(f64, f64)>,
+    /// `--via-size`/`--via-drill` (IU): a per-op via override. `None` defers to the
+    /// declarative size (`resolve_via_size`: net-class via, else board-current).
+    pub(crate) via_size_iu: Option<i32>,
+    pub(crate) via_drill_iu: Option<i32>,
     pub(crate) project: Option<&'a Value>,
     /// TRUE for the single `route` command (classify by an exact per-route
     /// connectivity rebuild); FALSE for the batch (`autoroute`/`route-net`) path,
@@ -750,8 +773,13 @@ impl RouteCtx {
         } else if class.track_width.is_none() {
             sizes.track_width = DEFAULT_WIDTH_IU;
         }
-        let via_diameter = sizes.via_diameter;
-        let via_drill = sizes.via_drill;
+        // Via geometry comes from the single declarative authority (net-class via,
+        // else board-current, with the per-op `--via-size`/`--via-drill` override),
+        // so a route lays the SAME via the standalone `via` command would. [§3.1]
+        let (via_diameter, via_drill) =
+            resolve_via_size(board, req.project, net_code, req.via_size_iu, req.via_drill_iu);
+        sizes.via_diameter = via_diameter;
+        sizes.via_drill = via_drill;
 
         let router = make_router(bw, iface, &sizes);
         // Baseline: world root items BEFORE routing. (`install_placer` only sets
@@ -1205,10 +1233,19 @@ fn via_near_target(from: Vector2I, to: Vector2I) -> Vector2I {
 /// two pads already on the same net (e.g. two GND pads under a filled pour), so it
 /// can't tie an ISLANDED GND pad down to the B.Cu ground plane — this ALWAYS
 /// commits the via. Place it ON an islanded pad (or over two pours), then `fill`:
-/// the through via bridges F.Cu↔B.Cu, joining the island to the plane. Uses the
-/// board's default via size/drill (fab-seeded), falling back to 0.6/0.3 mm.
-/// Snapshots before the in-place write.
-pub fn place_via(board_path: &str, at: &str, net: &str, as_json: bool) {
+/// the through via bridges F.Cu↔B.Cu, joining the island to the plane. The via
+/// size comes from the single declarative authority [`resolve_via_size`]
+/// (net-class via, else board-current), so a stitch matches what `route` lays —
+/// fab-legal by construction after `init --fab`. `--via-size`/`--via-drill` (mm)
+/// override for this one via. Snapshots before the in-place write.
+pub fn place_via(
+    board_path: &str,
+    at: &str,
+    net: &str,
+    via_size_mm: Option<f64>,
+    via_drill_mm: Option<f64>,
+    as_json: bool,
+) {
     use kicad_core::kiid::Kiid;
     use kicad_pcb::pcb_track::PcbVia;
 
@@ -1224,13 +1261,22 @@ pub fn place_via(board_path: &str, at: &str, net: &str, as_json: bool) {
         .map(|n| n.net_code)
         .or_else(|| net.parse::<i32>().ok())
         .unwrap_or_else(|| die(&format!("via: unknown net '{net}' (give a net NAME or numeric code)")));
-    let dim = board.design_settings.custom_via_size;
-    let diameter = if dim.diameter > 0 { dim.diameter } else { mm_to_iu(0.6) };
-    let drill = if dim.drill > 0 { dim.drill } else { mm_to_iu(0.3) };
+    // Same declarative resolution `route` uses: the stitched net's class via (the
+    // durable fab seed) if set, else the board-current via, with the per-op
+    // override winning. Reads the sibling project so a GND stitch on a fab board
+    // lands a fab-legal hole.
+    let project = crate::netclass::load_sibling_project(board_path);
+    let (diameter, drill) = resolve_via_size(
+        &board,
+        project.as_ref(),
+        code,
+        via_size_mm.map(mm_to_iu),
+        via_drill_mm.map(mm_to_iu),
+    );
 
     let pt = Vector2I::new(mm_to_iu(x), mm_to_iu(y));
     // `PcbVia::default()` is already a THROUGH via (F.Cu→B.Cu drill); stamp the
-    // location, net, fresh uuid, and a real (fab-default) diameter/drill onto it.
+    // location, net, fresh uuid, and the resolved diameter/drill onto it.
     let mut via = PcbVia::default();
     via.track.start = pt;
     via.track.end = pt;
@@ -1242,20 +1288,23 @@ pub fn place_via(board_path: &str, at: &str, net: &str, as_json: bool) {
     via.padstack.drill.size = Vector2I::new(drill, drill);
     via.padstack.copper_layer_mut(PcbLayerId::FCu).shape.size = Vector2I::new(diameter, diameter);
 
-    snapshot(board_path, "via");
+    state_tag::seed_baseline(board_path);
     board.tracks.push(TrackItem::Via(Box::new(via)));
     write_board(&board, board_path);
+    let minted = state_tag::mint(board_path, "via", &format!("net={net} at={x:.3},{y:.3}"));
 
     if as_json {
-        let doc = json!({
+        let mut doc = json!({
             "net": net, "code": code, "at": [x, y],
             "diameter_mm": iu_mm(diameter), "drill_mm": iu_mm(drill),
         });
+        state_tag::put(&mut doc, &minted);
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
         println!(
             "via: through via on net '{net}' at ({x:.3}, {y:.3}) — run `pcbr fill` to tie it into the pours"
         );
+        println!("{}", state_tag::line(&minted));
     }
 }
 
@@ -1310,23 +1359,26 @@ pub fn remove_via(board_path: &str, at: &str, net: Option<&str>, as_json: bool) 
     };
     let removed_net = crate::netindex::NetIndex::build(&board).code_name(removed_code);
 
-    snapshot(board_path, "remove-via");
+    state_tag::seed_baseline(board_path);
     board.tracks.remove(idx_rm);
     write_board(&board, board_path);
+    let minted = state_tag::mint(board_path, "remove-via", &format!("net={removed_net} at={x:.3},{y:.3}"));
 
     if as_json {
-        let doc = json!({
+        let mut doc = json!({
             "removed": 1,
             "at": [x, y],
             "net": removed_net,
             "code": removed_code,
             "dist_mm": dist,
         });
+        state_tag::put(&mut doc, &minted);
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
         println!(
             "remove-via: removed 1 via on net '{removed_net}' near ({x:.3}, {y:.3}) ({dist:.3} mm away) — run `pcbr fill` to re-pour"
         );
+        println!("{}", state_tag::line(&minted));
     }
 }
 
@@ -1485,6 +1537,10 @@ pub struct RouteCmd<'a> {
     /// same-layer B.Cu/inner dip (the [via-at dip] path), where the route drops a
     /// via near `from`, runs on the dip layer, and lands a second via near `to`.
     pub via2_at: Option<&'a str>,
+    /// `--via-size`/`--via-drill` (mm): per-op via override. `None` uses the
+    /// declarative size (net-class via, else board-current).
+    pub via_size_mm: Option<f64>,
+    pub via_drill_mm: Option<f64>,
     pub dry_run: bool,
     pub out: Option<&'a str>,
     pub as_json: bool,
@@ -1501,6 +1557,8 @@ pub fn route(cmd: RouteCmd) {
         waypoints,
         via_at,
         via2_at,
+        via_size_mm,
+        via_drill_mm,
         dry_run,
         out,
         as_json,
@@ -1519,6 +1577,8 @@ pub fn route(cmd: RouteCmd) {
     let explicit_wps = waypoints.map(parse_waypoints).unwrap_or_default();
     let via_at_mm = via_at.map(parse_via_at);
     let via2_at_mm = via2_at.map(parse_via_at);
+    let via_size_iu = via_size_mm.map(mm_to_iu);
+    let via_drill_iu = via_drill_mm.map(mm_to_iu);
 
     let mut board = load(board_path);
     // Net classes are project-scoped — load the sibling `.kicad_pro` so the
@@ -1561,6 +1621,8 @@ pub fn route(cmd: RouteCmd) {
         waypoints: &wps,
         via_at: via_at_mm,
         via2_at: via2_at_mm,
+        via_size_iu,
+        via_drill_iu,
         project: project.as_ref(),
         // The single `route` command keeps the exact per-route connectivity
         // classification (a cluster-correct status for the one connection). [review C4]
@@ -1593,6 +1655,8 @@ pub fn route(cmd: RouteCmd) {
             waypoints: &rev_wps,
             via_at: via2_at_mm,
             via2_at: via_at_mm,
+            via_size_iu,
+            via_drill_iu,
             project: project.as_ref(),
             verify_connectivity: true,
         };
@@ -1613,8 +1677,8 @@ pub fn route(cmd: RouteCmd) {
     }
 
     if !result.completed {
-        // Do not write anything; report and exit non-zero.
-        report_route(&result, &report_layer, dry_run, as_json, suggest, &suggested);
+        // Do not write anything; report and exit non-zero (no tag — no write).
+        report_route(&result, &report_layer, dry_run, as_json, suggest, &suggested, None);
         std::process::exit(1);
     }
 
@@ -1627,14 +1691,21 @@ pub fn route(cmd: RouteCmd) {
             .map(|p| p.ends_with(".png") || p.ends_with(".svg"))
             .unwrap_or(false);
 
+    // The result tag minted for an in-place write (None for a dry-run or a board
+    // `--out` to a separate file — those don't change `board_path`).
+    let mut minted: Option<state_tag::Minted> = None;
     if !dry_run {
-        // Persist. In-place writes (or an image `--out`) snapshot first; a board
-        // `--out` writes a fresh file (no snapshot of a possibly-absent target).
+        // Persist. In-place writes (or an image `--out`) seed a baseline first and
+        // mint a result tag after; a board `--out` writes a fresh file untagged.
+        let in_place = out.is_none() || img_out;
         let dest = if img_out { board_path } else { out.unwrap_or(board_path) };
-        if out.is_none() || img_out {
-            snapshot(board_path, "route");
+        if in_place {
+            state_tag::seed_baseline(board_path);
         }
         write_board(&board, dest);
+        if in_place {
+            minted = Some(state_tag::mint(board_path, "route", &format!("{from_spec}->{to_spec}")));
+        }
     }
 
     // `--suggest --out FILE.png|svg`: render the board with the proposed
@@ -1643,7 +1714,7 @@ pub fn route(cmd: RouteCmd) {
         render_suggestion(&board, &suggested, out.unwrap());
     }
 
-    report_route(&result, &report_layer, dry_run, as_json, suggest, &suggested);
+    report_route(&result, &report_layer, dry_run, as_json, suggest, &suggested, minted.as_ref());
 }
 
 /// The from-pad's board net code (the connection's net), for the suggest
@@ -1691,6 +1762,7 @@ fn report_route(
     as_json: bool,
     suggest: bool,
     suggested: &[(f64, f64)],
+    minted: Option<&state_tag::Minted>,
 ) {
     // Did this command actually WRITE the copper it computed? A `--dry-run` never
     // does, and a non-completing route exits without persisting — in BOTH cases the
@@ -1732,6 +1804,9 @@ fn report_route(
                     .collect(),
             );
         }
+        if let Some(m) = minted {
+            state_tag::put(&mut doc, m);
+        }
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
         if suggest {
@@ -1758,6 +1833,9 @@ fn report_route(
                 r.segments,
                 r.vias,
             );
+        }
+        if let Some(m) = minted {
+            println!("{}", state_tag::line(m));
         }
     }
 }
@@ -1807,20 +1885,29 @@ pub fn rip(
     let removed = rip_net(&mut board, net_code);
 
     let dest = out.unwrap_or(board_path);
-    if out.is_none() {
-        snapshot(board_path, "rip");
+    let in_place = out.is_none();
+    if in_place {
+        state_tag::seed_baseline(board_path);
     }
     write_board(&board, dest);
+    let minted = in_place
+        .then(|| state_tag::mint(board_path, "rip", &format!("net={net_label}")));
 
     if as_json {
-        let doc: Value = json!({
+        let mut doc: Value = json!({
             "net": net_code,
             "net_label": net_label,
             "removed": removed,
         });
+        if let Some(m) = &minted {
+            state_tag::put(&mut doc, m);
+        }
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
         println!("rip: removed {removed} track item(s) on net {net_code} [{net_label}]");
+        if let Some(m) = &minted {
+            println!("{}", state_tag::line(m));
+        }
     }
 }
 
@@ -1888,68 +1975,36 @@ pub fn rip_connection(
     }
 
     let dest = out.unwrap_or(board_path);
-    if out.is_none() {
-        snapshot(board_path, "rip");
+    let in_place = out.is_none();
+    if in_place {
+        state_tag::seed_baseline(board_path);
     }
     write_board(&board, dest);
+    let minted = in_place
+        .then(|| state_tag::mint(board_path, "rip", &format!("connection={from_name}-{to_name}")));
 
     if as_json {
-        let doc: Value = json!({
+        let mut doc: Value = json!({
             "connection": format!("{from_name}-{to_name}"),
             "net_label": net_label,
             "removed": removed,
         });
-        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
-    } else if removed == 0 {
-        println!(
-            "rip: no copper on the {from}-{to} connection (the pads are already \
-             unconnected, or the path is ambiguous); removed 0 items [{net_label}]"
-        );
-    } else {
-        println!("rip: removed {removed} track item(s) on connection {from}-{to} [{net_label}]");
-    }
-}
-
-// ---------------------------------------------------------------------------
-// undo
-// ---------------------------------------------------------------------------
-
-/// Restore the board from its history, walking back `count` snapshots (§8.6).
-/// Each step pops the latest snapshot, restores it, and deletes it; the LAST
-/// restore is the one the board lands on. `count == 1` is the historic
-/// single-step undo. Restoring more steps than exist stops at the oldest
-/// snapshot (and reports how many it actually walked back) rather than erroring
-/// — the agent asked to "go back as far as you can".
-pub fn undo(board_path: &str, count: usize, as_json: bool) {
-    let count = count.max(1);
-    let dir = history_dir(board_path);
-    let mut restored: Option<String> = None;
-    let mut steps = 0usize;
-    for _ in 0..count {
-        let Some(snap) = latest_snapshot(&dir) else { break };
-        std::fs::copy(&snap, board_path).unwrap_or_else(|e| {
-            die(&format!("restore {} -> {board_path}: {e}", snap.display()))
-        });
-        std::fs::remove_file(&snap)
-            .unwrap_or_else(|e| die(&format!("remove snapshot {}: {e}", snap.display())));
-        restored = snap.file_name().map(|s| s.to_string_lossy().to_string());
-        steps += 1;
-    }
-    if steps == 0 {
-        die(&format!(
-            "no snapshots to undo in {} (nothing to restore)",
-            dir.display()
-        ));
-    }
-
-    if as_json {
-        let doc = json!({ "restored_from": restored, "steps": steps, "board": board_path });
+        if let Some(m) = &minted {
+            state_tag::put(&mut doc, m);
+        }
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
-        println!(
-            "undo: walked back {steps} snapshot(s); restored {board_path} from {}",
-            restored.unwrap_or_default()
-        );
+        if removed == 0 {
+            println!(
+                "rip: no copper on the {from}-{to} connection (the pads are already \
+                 unconnected, or the path is ambiguous); removed 0 items [{net_label}]"
+            );
+        } else {
+            println!("rip: removed {removed} track item(s) on connection {from}-{to} [{net_label}]");
+        }
+        if let Some(m) = &minted {
+            println!("{}", state_tag::line(m));
+        }
     }
 }
 
@@ -1959,6 +2014,106 @@ mod tests {
     use kicad_connectivity::{BoardItemRef, ConnectivityData};
 
     const REAL_BOARD: &str = "/root/workspace/kicad/qa/data/pcbnew/issue16182.kicad_pcb";
+
+    /// The single declarative via-sizing authority (§3.1): board-current when no
+    /// class via, the net-class via (the durable fab seed) when set, and the
+    /// per-op override on top — the same resolution `route` and `via` both use.
+    #[test]
+    fn resolve_via_size_is_declarative() {
+        use crate::fab_profiles::FabProfile;
+        use kicad_pcb::netinfo::NetinfoItem;
+
+        // 1) No project, fresh board → board-current (KiCad default 0.5/0.3).
+        let board = Board::default();
+        assert_eq!(
+            resolve_via_size(&board, None, 0, None, None),
+            (mm_to_iu(0.5), mm_to_iu(0.3))
+        );
+
+        // 2) Sibling project Default class via 0.6/0.3 (what `init --fab` seeds) →
+        //    the net-class via, fab-legal by construction (annular 0.15 >= 0.13).
+        let dir = std::env::temp_dir().join(format!("pcbr_rvs_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bp = dir.join("b.kicad_pcb");
+        std::fs::write(&bp, "(kicad_pcb)").unwrap();
+        crate::netclass::seed_default_class_via(bp.to_str().unwrap(), 0.6, 0.3);
+        let project = crate::netclass::load_sibling_project(bp.to_str().unwrap());
+
+        let mut b = Board::default();
+        b.net_info.append_net(NetinfoItem::new("GND", 1));
+        let (d, dr) = resolve_via_size(&b, project.as_ref(), 1, None, None);
+        assert_eq!((d, dr), (mm_to_iu(0.6), mm_to_iu(0.3)));
+        assert!(
+            (d - dr) / 2 >= FabProfile::jlcpcb().annular_min,
+            "resolved via is fab-legal (no 0.5 mm / 0.10 mm-annular via)"
+        );
+
+        // 3) The per-op override (`--via-size`/`--via-drill`) wins over the class.
+        let over = resolve_via_size(&b, project.as_ref(), 1, Some(mm_to_iu(0.8)), Some(mm_to_iu(0.4)));
+        assert_eq!(over, (mm_to_iu(0.8), mm_to_iu(0.4)));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// KiCad's `NETCLASS` via inheritance: a net assigned to a class that sets NO
+    /// via of its own (e.g. a `Power` class with `via_diameter = None`, like GND on
+    /// the trail-cam board) inherits the **Default** class's via — it must NOT fall
+    /// through to the 0.5/0.3 board-current default and produce a sub-fab via. This
+    /// is the regression guard for Bug 2.
+    #[test]
+    fn resolve_via_size_inherits_default_class_via_for_no_via_class() {
+        use kicad_pcb::netinfo::NetinfoItem;
+        use serde_json::json;
+
+        // Default class via 0.6/0.3; a sibling `Power` class with NO via override;
+        // GND assigned to `Power` (the trail-cam shape exactly).
+        let project = json!({
+            "meta": { "version": 5 },
+            "net_settings": {
+                "meta": { "version": 5 },
+                "classes": [
+                    { "name": "Default", "priority": 2147483647,
+                      "clearance": 0.2, "track_width": 0.2,
+                      "via_diameter": 0.6, "via_drill": 0.3 },
+                    { "name": "Power", "priority": 0, "track_width": 0.4 }
+                ],
+                "netclass_assignments": { "GND": ["Power"] },
+                "netclass_patterns": []
+            }
+        });
+
+        let mut b = Board::default();
+        b.net_info.append_net(NetinfoItem::new("GND", 1));
+
+        // GND -> Power (via = None) -> inherits Default's 0.6/0.3, NOT 0.5/0.3.
+        let (d, dr) = resolve_via_size(&b, Some(&project), 1, None, None);
+        assert_eq!(
+            (d, dr),
+            (mm_to_iu(0.6), mm_to_iu(0.3)),
+            "Power-class net inherits the Default class via (not the 0.5 board default)"
+        );
+
+        // A class that DOES set its own via still overrides the inherited Default.
+        let project2 = json!({
+            "meta": { "version": 5 },
+            "net_settings": {
+                "meta": { "version": 5 },
+                "classes": [
+                    { "name": "Default", "priority": 2147483647,
+                      "via_diameter": 0.6, "via_drill": 0.3 },
+                    { "name": "Fat", "priority": 0, "via_diameter": 0.8, "via_drill": 0.4 }
+                ],
+                "netclass_assignments": { "GND": ["Fat"] },
+                "netclass_patterns": []
+            }
+        });
+        let (d2, dr2) = resolve_via_size(&b, Some(&project2), 1, None, None);
+        assert_eq!(
+            (d2, dr2),
+            (mm_to_iu(0.8), mm_to_iu(0.4)),
+            "a class with its own via overrides the inherited Default via"
+        );
+    }
 
     fn pad_ix(b: &Board, r: &str, p: &str) -> (usize, usize) {
         let f = b.footprints.iter().position(|x| x.reference() == r).unwrap();
@@ -1986,6 +2141,8 @@ mod tests {
             waypoints,
             via_at,
             via2_at: None,
+            via_size_iu: None,
+            via_drill_iu: None,
             project,
             verify_connectivity: true,
         }
@@ -2275,13 +2432,6 @@ mod tests {
     fn waypoints_parse() {
         assert_eq!(parse_waypoints("1.5,2;3,4.25"), vec![(1.5, 2.0), (3.0, 4.25)]);
         assert!(parse_waypoints("").is_empty());
-    }
-
-    #[test]
-    fn snapshot_index_parsing() {
-        assert_eq!(parse_snapshot_index("0007-route.kicad_pcb"), Some(7));
-        assert_eq!(parse_snapshot_index("0012-rip.kicad_pcb"), Some(12));
-        assert_eq!(parse_snapshot_index("notes.txt"), None);
     }
 
     // ---- B3: N-layer support (inner-layer routing) ----
@@ -2608,6 +2758,8 @@ mod tests {
             waypoints: &[],
             via_at: Some((v1x, v1y)),
             via2_at: Some((v2x, v2y)),
+            via_size_iu: None,
+            via_drill_iu: None,
             project: None,
             verify_connectivity: true,
         };

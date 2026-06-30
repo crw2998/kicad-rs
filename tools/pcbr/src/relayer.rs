@@ -32,7 +32,8 @@ use kicad_pcb::PcbLayerId;
 use serde_json::json;
 
 use crate::load::{die, load};
-use crate::route::{snapshot, write_board};
+use crate::route::write_board;
+use crate::state_tag;
 
 /// Build and install the board's default physical stackup for `count` copper
 /// layers and mark the board as carrying a `(stackup)` section, so a saved
@@ -149,16 +150,24 @@ pub fn relayer(board_path: &str, layers: i32, out: Option<&str>, as_json: bool) 
     let to = board.copper_layer_count();
 
     let dest = out.unwrap_or(board_path);
-    if out.is_none() {
-        snapshot(board_path, "relayer");
+    let in_place = out.is_none();
+    if in_place {
+        state_tag::seed_baseline(board_path);
     }
     write_board(&board, dest);
+    let minted = in_place.then(|| state_tag::mint(board_path, "relayer", &format!("{from}->{to} layers")));
 
     if as_json {
-        let doc = json!({ "ok": true, "from": from, "to": to, "out": dest });
+        let mut doc = json!({ "ok": true, "from": from, "to": to, "out": dest });
+        if let Some(m) = &minted {
+            state_tag::put(&mut doc, m);
+        }
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
         println!("relayer: copper layers {from} -> {to}; wrote {dest}");
+        if let Some(m) = &minted {
+            println!("{}", state_tag::line(m));
+        }
     }
 }
 

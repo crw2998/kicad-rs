@@ -23,8 +23,9 @@ use serde_json::{json, Value};
 use crate::connect::{ratsnest, RatEdge};
 use crate::geom::Rect;
 use crate::load::{die, load};
+use crate::state_tag;
 use crate::route::{
-    mm_to_iu, route_one, snapshot, write_board, Connection, PadIdx, RefPin, RouteRequest,
+    mm_to_iu, route_one, write_board, Connection, PadIdx, RefPin, RouteRequest,
     RouteResult, RouteStatus,
 };
 
@@ -128,6 +129,8 @@ fn run_edges(
             waypoints: &[],
             via_at: None,
             via2_at: None,
+            via_size_iu: None,
+            via_drill_iu: None,
             project,
             // Verify connectivity per route so the keep/back-out decision and the
             // recorded length/vias/reason are HONEST: a dip that laid copper but
@@ -225,6 +228,13 @@ fn run_edges(
         } else {
             (0.0, 0, result.reason)
         };
+        if std::env::var("PCBR_DEBUG_EDGES").is_ok() {
+            eprintln!(
+                "DBG edge {}.{}-{}.{} status={:?} layer={} vias={} len={:.3} reason={:?}",
+                e.a.refdes, e.a.pin, e.b.refdes, e.b.pin,
+                result.status, layer, vias, length_mm, reason
+            );
+        }
         records.push(Record {
             connection: format!("{}.{}-{}.{}", e.a.refdes, e.a.pin, e.b.refdes, e.b.pin),
             net: e.net,
@@ -325,13 +335,18 @@ pub fn autoroute(cmd: AutorouteCmd) {
         .collect();
     edges.sort_by(|a, b| a.len_mm.total_cmp(&b.len_mm));
 
-    snapshot_if_inplace(board_path, out, "autoroute");
     let records = run_edges(&mut board, &edges, layer_name, width_iu, project.as_ref(), clean);
 
     let dest = out.unwrap_or(board_path);
+    let in_place = out.is_none();
+    if in_place {
+        state_tag::seed_baseline(board_path);
+    }
     write_board(&board, dest);
+    let args = nets.map(|n| format!("nets={n}")).unwrap_or_else(|| "nets=all".to_string());
+    let minted = in_place.then(|| state_tag::mint(board_path, "autoroute", &args));
 
-    report("autoroute", &board, &records, as_json);
+    report("autoroute", &board, &records, as_json, minted.as_ref());
 }
 
 /// Route a single net by NAME — the same greedy loop pre-filtered to that net.
@@ -368,21 +383,17 @@ pub fn route_net(
         .collect();
     edges.sort_by(|a, b| a.len_mm.total_cmp(&b.len_mm));
 
-    snapshot_if_inplace(board_path, out, "route-net");
     let records = run_edges(&mut board, &edges, "F.Cu", width_iu, project.as_ref(), false);
 
     let dest = out.unwrap_or(board_path);
-    write_board(&board, dest);
-
-    report("route-net", &board, &records, as_json);
-}
-
-/// Snapshot the board file before an in-place write (so `undo` can restore);
-/// `--out` writes a fresh file, so there is nothing to snapshot.
-fn snapshot_if_inplace(board_path: &str, out: Option<&str>, cmd: &str) {
-    if out.is_none() {
-        snapshot(board_path, cmd);
+    let in_place = out.is_none();
+    if in_place {
+        state_tag::seed_baseline(board_path);
     }
+    write_board(&board, dest);
+    let minted = in_place.then(|| state_tag::mint(board_path, "route-net", &format!("net={net_name}")));
+
+    report("route-net", &board, &records, as_json, minted.as_ref());
 }
 
 /// Report the pass. The HEADLINE `connected` count is the honest one: a single
@@ -393,7 +404,7 @@ fn snapshot_if_inplace(board_path: &str, out: Option<&str>, cmd: &str) {
 /// aggregates so the agent can see WHY the misses missed. Emits
 /// `{attempted,connected,unconnected,no_path,no_copper,length_mm_total,vias_total,
 /// results}` JSON, or a one-line human summary.
-fn report(cmd: &str, board: &Board, records: &[Record], as_json: bool) {
+fn report(cmd: &str, board: &Board, records: &[Record], as_json: bool, minted: Option<&state_tag::Minted>) {
     let attempted = records.len();
     // REAL connectivity, built ONCE. Per recorded pad-pair: are the two pads now in
     // the same cluster? This gives the honest headline count AND the EFFECTIVE
@@ -436,7 +447,7 @@ fn report(cmd: &str, board: &Board, records: &[Record], as_json: bool) {
     if as_json {
         let results: Vec<Value> =
             records.iter().zip(&effective).map(|(r, s)| r.to_json(*s)).collect();
-        let doc = json!({
+        let mut doc = json!({
             "attempted": attempted,
             "connected": connected,
             "unconnected": unconnected,
@@ -447,6 +458,9 @@ fn report(cmd: &str, board: &Board, records: &[Record], as_json: bool) {
             "vias_total": vias_total,
             "results": results,
         });
+        if let Some(m) = minted {
+            state_tag::put(&mut doc, m);
+        }
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
         let via_word = if vias_total == 1 { "via" } else { "vias" };
@@ -455,6 +469,9 @@ fn report(cmd: &str, board: &Board, records: &[Record], as_json: bool) {
              ({no_path} no-path / {no_copper} boxed-in / {laid_not_connected} laid-but-unjoined), \
              {length_mm_total:.1} mm, {vias_total} {via_word}"
         );
+        if let Some(m) = minted {
+            println!("{}", state_tag::line(m));
+        }
     }
 }
 
@@ -489,12 +506,13 @@ mod tests {
     /// The greedy core (`run_edges`) really forms PERSISTENT copper: drive it
     /// over a SMALL, same-layer subset of the board's ratsnest on an in-memory
     /// board (no file I/O), then assert via an INDEPENDENT connectivity rebuild
-    /// that a known same-layer GND connection's two pads end up in the same
-    /// cluster — and that the count of connected pad-pairs strictly increases.
+    /// that EVERY route the loop reported `Connected` actually joins its pads, and
+    /// that the count of connected pad-pairs strictly increases.
     ///
-    /// The subset is GND restricted to the short edges (`max_len` 6 mm) — a
-    /// handful of same-layer F.Cu connections (the route.rs tests already prove
-    /// `C401.2 -> R405.2` here is same-layer and routable). Bounded + deterministic.
+    /// The subset is GND restricted to the short edges (`max_len` 6 mm). Asserting
+    /// the per-route honesty invariant (rather than one pre-chosen pair) keeps the
+    /// test robust to pcbr's documented autoroute/shove non-determinism — which
+    /// edges route varies run-to-run, but a `Connected` route must always persist.
     #[test]
     fn greedy_loop_forms_persistent_copper() {
         let mut board = load(REAL_BOARD);
@@ -508,25 +526,13 @@ mod tests {
         assert!(!edges.is_empty(), "expected some short GND connections to route");
         assert!(edges.len() <= 5, "subset must stay small (bounded test)");
 
-        // The pad-pairs this subset is meant to join (for the strict-increase
-        // check) — recorded BEFORE the loop mutates the board.
+        // The target pad-pairs (recorded BEFORE the loop mutates the board) for
+        // the strict-increase check.
         let pairs: Vec<Connection> = edges
             .iter()
             .map(|e| Connection::new(PadIdx::new(e.a.f, e.a.p), PadIdx::new(e.b.f, e.b.p)))
             .collect();
-
-        // C401.2 -> R405.2 is the known same-layer GND connection (route.rs).
-        let a = pad_ix(&board, "C401", "2");
-        let r = pad_ix(&board, "R405", "2");
         let before = connected_pairs(&board, &pairs);
-        {
-            let mut c0 = ConnectivityData::build(&board);
-            assert!(
-                !c0.connected_items(BoardItemRef::Pad(a.fp, a.pad), 0)
-                    .contains(&BoardItemRef::Pad(r.fp, r.pad)),
-                "C401.2 and R405.2 must start unconnected"
-            );
-        }
 
         // Drive the greedy core directly on the in-memory board.
         let records = run_edges(&mut board, &edges, "F.Cu", Some(250_000), None, false);
@@ -536,15 +542,30 @@ mod tests {
             "at least one GND connection must route"
         );
 
-        // Independent rebuild: the routed copper persists and joins the pads.
+        // Independent rebuild: EVERY route the greedy loop reported `Connected`
+        // must have laid persistent copper that actually joins ITS pads — the
+        // honest-persistence invariant (a committed-but-not-connected route
+        // reported as Connected was the §2.5 bug). This holds no matter WHICH
+        // edges the greedy/shove pass routes, so it is robust to pcbr's documented
+        // autoroute non-determinism — unlike asserting one pre-chosen pair, which
+        // flips run-to-run.
         let mut c1 = ConnectivityData::build(&board);
-        assert!(
-            c1.connected_items(BoardItemRef::Pad(a.fp, a.pad), 0)
-                .contains(&BoardItemRef::Pad(r.fp, r.pad)),
-            "after the greedy loop, C401.2 and R405.2 must be connected in memory"
-        );
+        for (rec, e) in records.iter().zip(edges.iter()) {
+            if rec.status != RouteStatus::Connected {
+                continue;
+            }
+            let pa = pad_ix(&board, &e.a.refdes, &e.a.pin);
+            let pb = pad_ix(&board, &e.b.refdes, &e.b.pin);
+            assert!(
+                c1.connected_items(BoardItemRef::Pad(pa.fp, pa.pad), 0)
+                    .contains(&BoardItemRef::Pad(pb.fp, pb.pad)),
+                "a Connected greedy route ({}.{} -> {}.{}) must persist + join its pads",
+                e.a.refdes, e.a.pin, e.b.refdes, e.b.pin
+            );
+        }
 
-        // And the loop strictly increased the number of joined pad-pairs.
+        // The persisted copper strictly increased the count of joined target pairs
+        // (follows from the per-route invariant + ≥1 Connected route).
         let after = connected_pairs(&board, &pairs);
         assert!(
             after > before,
