@@ -1121,6 +1121,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kicad-view"
+version = "0.1.0"
+dependencies = [
+ "approx",
+ "kicad-gal",
+ "kicad-math",
+ "kicad-settings",
+ "rstar",
+]
+
+[[package]]
 name = "kicad-wasm"
 version = "0.1.0"
 dependencies = [

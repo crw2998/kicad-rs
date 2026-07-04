@@ -1,0 +1,15 @@
+[package]
+name = "kicad-view"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Port of KiCad's VIEW system (KIGFX::VIEW / VIEW_ITEM / VIEW_GROUP / VIEW_OVERLAY) plus the PAINTER + RENDER_SETTINGS base classes and the zoom-to-fit viewport math"
+
+[dependencies]
+kicad-math = { workspace = true }
+kicad-gal = { workspace = true }
+kicad-settings = { workspace = true }
+rstar = { workspace = true }
+
+[dev-dependencies]
+approx = { workspace = true }

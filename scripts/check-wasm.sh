@@ -49,6 +49,7 @@ CRATES=(
     kicad-vfs
     kicad-wasm
     kicad-gal
+    kicad-view
 )
 
 if ! rustup target list --installed 2>/dev/null | grep -qx "$TARGET"; then
