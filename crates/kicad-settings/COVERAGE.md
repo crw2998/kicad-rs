@@ -14,6 +14,10 @@ C++ source of truth: `/root/workspace/kicad` (master). Status legend:
 | `common/project/net_settings.cpp` — `NET_SETTINGS` | `net_settings.rs` | partial | Ported: netclasses (`classes`, default + named, `readNetClass`/`saveNetclass` key set), `net_colors`, `net_chain_classes`, `netclass_assignments`, `netclass_patterns`, full 0→5 migration chain (incl. overbar conversion). Omitted: `ERC`/aliases helpers, runtime netclass resolution, bus-member pattern expansion (`ForEachBusMember`); patterns are kept verbatim. |
 | `common/project/board_project_settings.cpp` — `PARAM_LAYER_PRESET::MigrateToV9Layers`, `MigrateToNamedRenderLayers` | `board_project_settings.rs` | ported | Pure-JSON migrations only; the param classes themselves are omitted (see PROJECT_FILE row). |
 | `common/layer_id.cpp` — `BoardLayerFromLegacyId` | `layer_ids.rs` | ported | Plus the GAL render-layer offset → visibility-layer-name table from `common/settings/layer_settings_utils.cpp` (`VisibilityLayerFromRenderLayer` ∘ `VisibilityLayerToString`). |
+| `include/layer_ids.h` — layer-ID numbering | `layer_ids.rs` | partial | Full `PCB_LAYER_ID` set (constants + `in_cu`/`user_layer` generators), `NETNAMES_LAYER_ID`, `GAL_LAYER_ID` (all color-bearing enumerators + virtual-layer block boundaries), `SCH_LAYER_ID` (all), `GERBVIEW_LAYER_ID`, `LAYER_3D_ID` (color-bearing subset + `LAYER_3D_USER_N`), `IsCopperLayer`, and a C++-identifier → id resolver (`layer_id_by_cpp_name`) used by the oracle tests. Derived with the same enum arithmetic as the header; absolute values pinned by a tripwire test. Omitted: `LSET`/`LSEQ`/`GAL_SET` machinery, `LayerName`, flip/mirror helpers (kicad-pcb territory). |
+| `common/settings/color_settings.cpp`, `include/settings/color_settings.h` — `COLOR_SETTINGS`, `COLOR_MAP_PARAM` | `color_settings.rs` | ported | Full `CLR()` key table (47 `schematic.*`, 7 + 64 `gerbview.*`, 119 `board.*`, 9 + 45 `3d_viewer.*` = 291 color params) with defaults from `s_defaultTheme` (3d user layers via `Map3DLayerToPCBLayer`), `GetColor` (UNSPECIFIED when absent), `SetColor`, `GetDefaultColor` incl. `s_copperColors`/`s_userColors` modulo fallbacks (unsigned-conversion parity for negative layers), `GetName`/`SetName`, `m_overrideSchItemColors`, migrations 0→6 (0→1 degraded — see deviations), `CreateBuiltinColorSettings`. `gerbview.layers` serializes as a JSON *array* through the ported nlohmann json_pointer semantics, matching C++. Omitted: copy ctor / `initFromOther` (theme-editor temporaries), `MigrateFromLegacy` (returns false in C++ anyway). |
+| `common/settings/builtin_color_themes.h` — `s_defaultTheme`, `s_classicTheme`, `s_copperColors`, `s_userColors` | `builtin_color_themes.rs` | ported | All 247 default + 242 classic entries (non-`__WXMAC__` branch), plus the `colorRefs()` named-color table (35 `EDA_COLOR_T` colors; the BGR initializer order of `StructColors` is accounted for) from `common/gal/color4d.cpp`, which the classic theme is written in. Regular runs (gerbview draw-layer cycles, classic copper/user cycles) are generated; everything is oracle-checked entry-by-entry against the C++ header at test time. |
+| `common/settings/settings_manager.cpp` — `registerBuiltinColorSettings`, `loadAllColorSettings` (user-dir slice), `JSON_DIR_TRAVERSER` | `color_settings.rs` (`load_color_settings_dir`) | partial | Builtins registered first, `<name>.json` discovery with file-stem settings key, display name from `meta.name`, first-registration-wins, defaults kept on parse failure, recursive-traversal quirk preserved (nested stems still load from the flat `<dir>/<stem>.json` path, as C++ does). Omitted: PCM/3rd-party + system theme dirs registered by absolute path with `SetReadOnly` (no such themes exist on this machine), `GetColorSettings` display-name lookup/fallback chain, `SaveColorSettings`, `GetColorSettingsPath` directory creation. |
 | `common/gal/color4d.cpp` — `COLOR4D` string forms | `color4d.rs` | partial | Ported: `SetFromWxString` (wxColour `rgb()`/`rgba()`/hex), `SetFromHexString`, `ToCSSString`, `ToHexString`, `ToColour` rounding, JSON to/from. Omitted: color math (Invert/Brighten/HSV/HSL — GAL), named-color database, `m_text` CSS-custom-color passthrough. |
 | `common/string_utils.cpp` — `ConvertToNewOverbarNotation` | `string_utils.rs` | ported | Incl. the bail-out on already-converted `~{` input. |
 | `qa/tests/common/test_color4d.cpp` | `color4d.rs` tests | partial | Ported `BasicOps`, `ToWx`, `FromWx`; the remaining cases test unported GAL color math. |
@@ -42,11 +46,25 @@ C++ source of truth: `/root/workspace/kicad` (master). Status legend:
    documents, not bytes.
 8. **`wxString::ToLong` UB** in COMMON_SETTINGS 3→4 (uninitialized output on parse
    failure) is replaced by 0.
+9. **COLOR_SETTINGS `migrateSchema0to1`** (split of `fpedit` colors into a separate
+   "<name>_footprints" theme file) needs a `SETTINGS_MANAGER`; C++ returns false when
+   run unmanaged. Our migrator succeeds when there is no `fpedit` section (the C++
+   managed "nothing to do" path) and fails when there is one (matching the unmanaged
+   C++ outcome). No discoverable theme file needs it: the stock-theme oracle asserts
+   every theme on this machine has `meta.version` ≥ 1 (all are version 5).
+10. **Builtin color themes**: `m_writeFile = false` has no equivalent (no save
+    suppression flag; callers simply never save builtins), and the theme data uses
+    the non-`__WXMAC__` branch of the header. Colors schema version is 6, following
+    the master checkout; the *installed* KiCad 9.0.2 writes version-5 themes, which
+    migrate 5→6 on load (seeding `board.drc_highlighted` with PUREMAGENTA — its
+    default value, so no observable color change).
+11. **Theme discovery** (`load_color_settings_dir`) sorts the directory walk for
+    determinism; wxDir traversal order is unspecified.
 
 ## Verification
 
-- 51 unit tests (`cargo test -p kicad-settings`): 30 lib + 12 param-framework + 6
-  corpus/spot-check + 3 nested/migration integration cases inside the lib tests.
+- 64 tests (`cargo test -p kicad-settings`): 41 lib + 12 param-framework + 6
+  corpus/spot-check + 5 color-theme oracle.
 - Corpus: 289 `.kicad_pro` files under `qa/data` + `demos` all load; 287 have a
   readable schema version (2 corpus files genuinely lack `meta.version`); 156 are
   migrated (v1/v2 → v3). Each file passes save → reload → save idempotence and
@@ -57,4 +75,23 @@ C++ source of truth: `/root/workspace/kicad` (master). Status legend:
   (sheets, netclasses), `issue5854.kicad_pro` (v1→v3 layer-preset migration, expected
   v9 ids and render-layer names computed by hand), `fill_bad.kicad_pro`
   (text variables), `issue18142.kicad_pro` (pinned libraries).
-- `cargo clippy -p kicad-settings --all-targets -- -D warnings` passes.
+- Color-theme oracles (`tests/color_settings_oracle.rs`):
+  - **Builtin scrape**: `builtin_color_themes.h` (path via `KICAD_SRC`, default
+    `/root/workspace/kicad`) is parsed at test time — 247/247 `s_defaultTheme`,
+    242/242 `s_classicTheme`, 7 `s_copperColors`, 4 `s_userColors` entries with
+    **0 mismatches** (exact f64 equality), plus all 291 registered param defaults
+    and the 35-entry `colorRefs()` named-color table from `common/gal/color4d.cpp`.
+  - **Stock themes**: KiCad 9.0.2 as installed ships **no** stock theme JSONs
+    (`/usr/share/kicad/colors` does not exist; builtins are compiled in; extra
+    themes come from the PCM), so the corpus is the gui-parity rig's theme files —
+    1/1 parsed (`harness/gui-parity/themes/sentinel.json`, meta.version 5, migrates
+    5→6). Every color string in the file round-trips byte-equal through
+    `Color4d::to_css_string`, and `GetColor` for all 291 keys equals the file value
+    or the registered default.
+  - **M0 capture theme**: `harness/gui-parity/config-template/9.0/pcbnew.json` pins
+    `appearance.color_theme` = `_builtin_default` and its `colors/` dir is empty, so
+    the reference captures used the builtin **"KiCad Default"** theme (the `*-cls`
+    scenarios override to `_builtin_classic`; the rig-internal `sentinel` scenario
+    installs `themes/sentinel.json` for crop measurement only).
+- `cargo clippy -p kicad-settings --all-targets -- -D warnings` passes;
+  `cargo check -p kicad-settings --target wasm32-unknown-unknown` passes.

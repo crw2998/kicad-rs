@@ -429,6 +429,13 @@ impl JsonSettings {
         self.params.push(param);
     }
 
+    /// Remove every registered parameter, disabling `Load`/`Store`.  Mirrors the
+    /// `m_params.clear()` done for the built-in classic color theme
+    /// (`COLOR_SETTINGS::CreateBuiltinColorSettings`).
+    pub fn clear_params(&mut self) {
+        self.params.clear();
+    }
+
     pub fn internals(&self) -> &JsonSettingsInternals {
         &self.internals
     }
