@@ -22,11 +22,11 @@ use crate::state::GalState;
 /// Errors reported by GAL backends.
 #[derive(Debug, thiserror::Error)]
 pub enum GalError {
-    /// Outline (TTF) glyph rendering is not ported yet: `kicad-font` has no
-    /// outline font loader, so `OUTLINE_GLYPH` never reaches the GAL in this
-    /// workspace. `CAIRO_GAL_BASE::DrawGlyph` (cairo_gal.cpp:1961-2004)
-    /// triangulates outline glyphs; port that once outline fonts exist.
-    #[error("outline glyphs are not supported (outline fonts are unported)")]
+    /// Outline (TTF) glyph rendering is unsupported by a backend. The
+    /// raster backend implements outline glyphs (the cairo_gal.cpp
+    /// 1961-2004 triangulation path); backends without that support return
+    /// this error.
+    #[error("outline glyphs are not supported by this backend")]
     OutlineGlyphsUnsupported,
 
     /// A pixmap of the requested size could not be allocated.
@@ -154,8 +154,10 @@ pub trait Gal {
         filter_value: f64,
     );
 
-    /// `DrawGlyph( const KIFONT::GLYPH&, int, int )` — stroke glyphs only;
-    /// outline glyphs return [`GalError::OutlineGlyphsUnsupported`].
+    /// `DrawGlyph( const KIFONT::GLYPH&, int, int )` — stroke glyphs draw
+    /// as polylines; outline glyphs draw their cached triangulation
+    /// (backends without outline support return
+    /// [`GalError::OutlineGlyphsUnsupported`]).
     fn draw_glyph(&mut self, glyph: &Glyph, nth: usize, total: usize) -> Result<(), GalError>;
 
     /// `DrawGlyphs( ... )` — the Cairo override (cairo_gal.h:140-144) which,

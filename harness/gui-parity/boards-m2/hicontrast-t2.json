@@ -1,0 +1,15 @@
+{
+  "_doc": "m2-hicontrast-t2 boards (generated)",
+  "boards": [
+    {
+      "name": "StickHub",
+      "path": "/usr/share/kicad/demos/stickhub/StickHub.kicad_pcb",
+      "why": "modern SMD board with filled copper zones on both layers"
+    },
+    {
+      "name": "kit-dev-coldfire-xilinx_5213",
+      "path": "/usr/share/kicad/demos/kit-dev-coldfire-xilinx_5213/kit-dev-coldfire-xilinx_5213.kicad_pcb",
+      "why": "4 copper layers, 154 texts, large dense dev board (2.8 MB); m2-layers inner views"
+    }
+  ]
+}

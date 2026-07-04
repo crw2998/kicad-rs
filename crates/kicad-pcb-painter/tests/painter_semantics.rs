@@ -62,8 +62,10 @@ fn zone_fill_layer_predicate() {
 }
 
 fn smd_pad(shape: PadShape, w: i32, h: i32) -> Pad {
-    let mut pad = Pad::default();
-    pad.attribute = kicad_pcb::padstack::PadAttrib::Smd;
+    let mut pad = Pad {
+        attribute: kicad_pcb::padstack::PadAttrib::Smd,
+        ..Pad::default()
+    };
     pad.padstack.layer_set = Lset::from_layers(&[PcbLayerId::FCu]);
     pad.padstack.drill.size = Vector2I::new(0, 0);
     {

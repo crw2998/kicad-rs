@@ -1,10 +1,11 @@
 //! `KIGFX::PCB_PAINTER` (`pcbnew/pcb_painter.cpp`, 9.0.2 — the rendering
 //! oracle; master deltas noted inline).
 //!
-//! Netname / pad-number rendering (the `IsNetnameLayer` branches) is gated
-//! exactly like the C++ but the text emission itself is deferred to M2:
-//! every M1 parity scenario runs with net names and pad numbers disabled,
-//! and `Gal::bitmap_text` is a documented no-op stub in kicad-gal.
+//! Netname / pad-number rendering (the `IsNetnameLayer` branches) is fully
+//! ported (M2): track/segment labels via `renderNetNameForSegment`, via
+//! netname + layer-span labels, pad numbers + netnames. All of it rasterizes
+//! through [`gal_bitmap_text`] — see its docs for what `GAL::BitmapText`
+//! actually is on the Cairo canvas.
 
 use kicad_font::{FontMetrics, TextAttributes};
 use kicad_gal::Gal;
@@ -64,10 +65,19 @@ fn v2d(v: Vector2I) -> Vector2D {
     Vector2D::new(f64::from(v.x), f64::from(v.y))
 }
 
-/// `GAL::BitmapText` — the base-class implementation
-/// (graphics_abstraction_layer.cpp, 9.0.2): stroke-font layout at 0.95×
-/// glyph height and 0.74× line width. The Cairo GAL inherits it; kicad-gal
-/// keeps `Gal::bitmap_text` a stub, so the painter carries the port.
+/// `GAL::BitmapText` — what netname/pad-number labels actually are on the
+/// Cairo canvas. `CAIRO_GAL` does **not** override `BitmapText` (no
+/// override in cairo_gal.{h,cpp}); only `OPENGL_GAL` does (MSDF texture
+/// font). The base-class implementation that Cairo therefore uses
+/// (`common/gal/graphics_abstraction_layer.cpp:298` master, `:270` 9.0.2)
+/// is `KIFONT::FONT::GetFont()` — the **newstroke stroke font**, laid out
+/// through `FONT::Draw` — with two metric compensations: glyph height
+/// × 0.95 and stroke width = `GetLineWidth() * 0.74` (both truncating
+/// VECTOR2I/int casts). The Cairo references the T1 tier compares against
+/// show exactly these stroked glyphs. kicad-gal keeps `Gal::bitmap_text` a
+/// documented default stub (the GL backend will override it in M3); the
+/// painter carries the port because the stroke-font layout lives in
+/// kicad-font and every caller is in this crate.
 fn gal_bitmap_text(gal: &mut dyn Gal, text: &str, position: Vector2I, angle: EdaAngle) {
     if text.is_empty() {
         return;
@@ -139,6 +149,59 @@ impl PcbPainter {
     // PCB_TRACK
     // ------------------------------------------------------------------
 
+    /// `PCB_PAINTER::renderNetNameForSegment` (pcb_painter.cpp:817-877,
+    /// 9.0.2): the netname label(s) along a track/segment — repeated along
+    /// long segments, clipped to the viewport, rotated with the segment.
+    fn render_net_name_for_segment(
+        &self,
+        seg_a: Vector2I,
+        seg_b: Vector2I,
+        seg_width: i32,
+        color: Color4d,
+        netname: &str,
+        gal: &mut dyn Gal,
+    ) {
+        // When drawing netnames, clip the track to the viewport.
+        let screen_size = gal.get_screen_pixel_size();
+        let matrix = gal.get_screen_world_matrix();
+
+        let mut viewport = kicad_math::Box2D::default();
+        viewport.set_origin(matrix * Vector2D::new(0.0, 0.0));
+        viewport.set_end(
+            matrix * Vector2D::new(f64::from(screen_size.x), f64::from(screen_size.y)),
+        );
+        viewport.normalize();
+
+        let Some(plan) = net_name_label_plan(seg_a, seg_b, seg_width, &viewport, netname)
+        else {
+            return;
+        };
+
+        gal.set_is_stroke(true);
+        gal.set_is_fill(false);
+        gal.set_stroke_color(color);
+        gal.set_line_width(plan.pen_width as f32);
+        {
+            let attrs = &mut gal.state_mut().attributes;
+            attrs.bold = false;
+            attrs.italic = false;
+            attrs.underlined = false;
+            attrs.mirrored = false;
+            // SetGlyphSize( VECTOR2D( textSize * 0.55, ... ) ) — the GAL
+            // setter takes VECTOR2I (truncating cast).
+            attrs.size = Vector2I::new(
+                (plan.text_size * 0.55) as i32,
+                (plan.text_size * 0.55) as i32,
+            );
+            attrs.halign = kicad_font::GrTextHAlign::Center;
+            attrs.valign = kicad_font::GrTextVAlign::Center;
+        }
+
+        for position in &plan.positions {
+            gal_bitmap_text(gal, netname, *position, plan.orientation);
+        }
+    }
+
     fn draw_track(&self, item: &PcbItem, track: &PcbTrack, layer: i32, gal: &mut dyn Gal) {
         let start = v2d(track.start);
         let end = v2d(track.end);
@@ -146,8 +209,26 @@ impl PcbPainter {
         let color = self.color(item, layer);
 
         if is_netname_layer(layer) {
-            // Netname rendering seam (M2): display gate ported, emission
-            // deferred (`renderNetNameForSegment` ends in BitmapText).
+            // if( !pcbconfig() || pcbconfig()->m_Display.m_NetNames < 2 )
+            if self.display.net_names_mode < 2 {
+                return;
+            }
+
+            // NETINFO_LIST::UNCONNECTED == 0.
+            if track.connected.net_code <= 0 {
+                return;
+            }
+
+            let netname =
+                pad_display_netname_by_code(&item.ctx.board, track.connected.net_code);
+            self.render_net_name_for_segment(
+                track.start,
+                track.end,
+                track.width,
+                color,
+                &netname,
+                gal,
+            );
             return;
         } else if is_copper_layer(layer)
             || is_solder_mask_layer(layer)
@@ -261,13 +342,18 @@ impl PcbPainter {
                 && (layer_top != PcbLayerId::FCu || layer_bottom != PcbLayerId::BCu));
 
         if is_netname_layer(layer) {
-            // Netname / layer-span labels (draw( PCB_VIA* ), 9.0.2). Net
-            // names are off in M1; the layer-span text still shows for
-            // blind/buried/micro vias when the LOD lets it through.
+            // Netname / layer-span labels (draw( PCB_VIA* ), 9.0.2). Vias
+            // show the netname for any non-zero m_NetNames mode; the
+            // layer-span text shows for blind/buried/micro vias regardless.
             let position = center;
 
-            let show_nets = self.display.net_names_mode != 0
-                && via.track.connected.net_code > 0;
+            // showNets = m_Display.m_NetNames != 0 && !aVia->GetNetname().empty()
+            let full_netname_empty = board
+                .net_info
+                .net_by_code(via.track.connected.net_code)
+                .map(|n| n.net_name.is_empty())
+                .unwrap_or(true);
+            let show_nets = self.display.net_names_mode != 0 && !full_netname_empty;
             let show_layers = via.via_type != ViaType::Through;
 
             if !show_nets && !show_layers {
@@ -481,9 +567,9 @@ impl PcbPainter {
 
         if is_netname_layer(layer) {
             // Netname / pad-number labels (pcb_painter.cpp draw( PAD* ),
-            // 9.0.2). Pad numbers and net names proper are hidden in every
-            // M1 scenario, but the no-connect "x" / free-pad "*" markers
-            // are NOT gated by those options and show in the references.
+            // 9.0.2). Pads show the netname for m_NetNames modes 1 and 3;
+            // the no-connect "x" / free-pad "*" markers are NOT gated by
+            // those options.
             let mut netname = String::new();
             let mut pad_number = String::new();
 
@@ -587,13 +673,15 @@ impl PcbPainter {
             gal.set_is_fill(false);
 
             let mut textpos = Vector2I::new(0, 0);
-            let mut y_offset_numpad = 0.0;
-            let mut y_offset_netname = 0.0;
+            // int Y_offset_numpad / Y_offset_netname — the C++ truncates
+            // the offsets to int here.
+            let mut y_offset_numpad: i32 = 0;
+            let mut y_offset_netname: i32 = 0;
 
             if !netname.is_empty() && !pad_number.is_empty() {
                 size /= 2.5;
-                y_offset_netname = size / 1.4;
-                y_offset_numpad = size / 1.7;
+                y_offset_netname = (size / 1.4) as i32;
+                y_offset_numpad = (size / 1.7) as i32;
             }
 
             const XSCALE_FOR_STROKED_FONT: f64 = 0.9;
@@ -612,7 +700,7 @@ impl PcbPainter {
                 }
 
                 let namesize = Vector2D::new(tsize * XSCALE_FOR_STROKED_FONT, tsize);
-                textpos.y = f64::min(tsize * 1.4, y_offset_netname) as i32;
+                textpos.y = f64::min(tsize * 1.4, f64::from(y_offset_netname)) as i32;
 
                 gal.state_mut().attributes.size =
                     Vector2I::new(namesize.x as i32, namesize.y as i32);
@@ -629,7 +717,7 @@ impl PcbPainter {
                 tsize *= 0.85;
                 tsize = tsize.min(size);
                 let numsize = Vector2D::new(tsize * XSCALE_FOR_STROKED_FONT, tsize);
-                textpos.y = -(y_offset_numpad as i32);
+                textpos.y = -y_offset_numpad;
 
                 gal.state_mut().attributes.size =
                     Vector2I::new(numsize.x as i32, numsize.y as i32);
@@ -985,7 +1073,35 @@ impl PcbPainter {
         }
 
         if is_netname_layer(layer) {
-            // M2 seam.
+            // Net names are shown only in the board editor (m_frameType ==
+            // FRAME_PCB_EDITOR — always true for this stack).
+            if self.display.net_names_mode < 2 {
+                return;
+            }
+
+            if shape.connected.net_code <= 0 {
+                return;
+            }
+
+            let netname =
+                pad_display_netname_by_code(&item.ctx.board, shape.connected.net_code);
+
+            if netname.is_empty() {
+                return;
+            }
+
+            if es.shape == ShapeT::Segment {
+                self.render_net_name_for_segment(
+                    es.start,
+                    es.end,
+                    es.stroke.width,
+                    color,
+                    &netname,
+                    gal,
+                );
+            }
+
+            // (Other shape types: "TODO: Maybe use some of the pad code?")
             return;
         }
 
@@ -1700,6 +1816,98 @@ impl PcbPainter {
 
         gal.restore();
     }
+}
+
+/// The placement plan of one `renderNetNameForSegment` call: everything the
+/// C++ derives before touching the GAL (pcb_painter.cpp:817-877, 9.0.2),
+/// exposed as pure data for unit tests.
+#[derive(Debug, Clone)]
+pub struct NetLabelPlan {
+    /// The label rotation (`textOrientation`).
+    pub orientation: EdaAngle,
+    /// `textSize` = the segment width; the glyph size the GAL receives is
+    /// `textSize * 0.55` (truncated to int per axis).
+    pub text_size: f64,
+    /// `penWidth` = `textSize / 12`.
+    pub pen_width: f64,
+    /// The repeated label positions, already filtered to the viewport
+    /// (`viewport.Contains( textPosition )`).
+    pub positions: Vec<Vector2I>,
+}
+
+/// The pure math of `renderNetNameForSegment` (9.0.2): `None` when the
+/// segment is too short for the name; otherwise the (viewport-filtered)
+/// label positions along the segment.
+pub fn net_name_label_plan(
+    seg_a: Vector2I,
+    seg_b: Vector2I,
+    seg_width: i32,
+    viewport: &kicad_math::Box2D,
+    netname: &str,
+) -> Option<NetLabelPlan> {
+    // int num_char = aNetName.size();
+    let num_char = netname.chars().count() as i64;
+
+    // Check if the track is long enough to have a netname displayed.
+    let seg_minlength = i64::from(seg_width) * num_char;
+    let seg = kicad_math::Seg::new(seg_a, seg_b);
+
+    if seg.squared_length() < seg_minlength * seg_minlength {
+        return None;
+    }
+
+    let text_size = f64::from(seg_width);
+    let pen_width = text_size / 12.0;
+    let orientation;
+    let mut num_names: i32 = 1;
+
+    let start = seg_a;
+    let end = seg_b;
+    let seg_v = Vector2D::new(f64::from(end.x - start.x), f64::from(end.y - start.y));
+    // SEG::Length() = (B-A).EuclideanNorm() (KiROUND'd hypot).
+    let seg_len = f64::from(seg.length());
+
+    if end.y == start.y {
+        // horizontal
+        orientation = kicad_math::eda_angle::ANGLE_HORIZONTAL;
+        num_names = num_names.max(kiround(seg_len / viewport.get_width()));
+    } else if end.x == start.x {
+        // vertical
+        orientation = kicad_math::eda_angle::ANGLE_VERTICAL;
+        num_names = num_names.max(kiround(seg_len / viewport.get_height()));
+    } else {
+        orientation = (-EdaAngle::from_vector2d(seg_v)).normalize90();
+
+        let min_size = viewport.get_width().min(viewport.get_height());
+        num_names =
+            num_names.max(kiround(seg_len / (std::f64::consts::SQRT_2 * min_size)));
+    }
+
+    let divisions = num_names + 1;
+    let mut positions = Vec::new();
+
+    for ii in 1..divisions {
+        let t = f64::from(ii) / f64::from(divisions);
+        // VECTOR2I textPosition = start + segV * t (truncating cast).
+        let text_position = Vector2I::new(
+            (f64::from(start.x) + seg_v.x * t) as i32,
+            (f64::from(start.y) + seg_v.y * t) as i32,
+        );
+
+        if viewport.contains(Vector2D::new(
+            f64::from(text_position.x),
+            f64::from(text_position.y),
+        )) {
+            positions.push(text_position);
+        }
+    }
+
+    Some(NetLabelPlan {
+        orientation,
+        text_size,
+        pen_width,
+        positions,
+    })
 }
 
 /// `(aShape->GetEnd() - aShape->GetStart()).Perpendicular().Resize( t/2 )`.

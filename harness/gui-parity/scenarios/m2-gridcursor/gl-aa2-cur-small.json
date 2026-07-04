@@ -1,0 +1,38 @@
+{
+  "description": "[m2-gridcursor gl aa2] small-cross crosshair at fixed canvas point",
+  "hotkeys": [
+    "Home"
+  ],
+  "kicad_common": {
+    "graphics": {
+      "opengl_antialiasing_mode": 2,
+      "cairo_antialiasing_mode": 2
+    }
+  },
+  "mouse_end": [
+    678,
+    620
+  ],
+  "name": "gl-aa2-cur-small",
+  "pcbnew": {
+    "graphics": {
+      "canvas_type": 1
+    },
+    "pcb_display": {
+      "net_names_mode": 0,
+      "pad_numbers": false,
+      "ratsnest_global": false,
+      "show_page_borders": false
+    },
+    "window": {
+      "cursor": {
+        "always_show_cursor": true,
+        "fullscreen_cursor": false
+      }
+    }
+  },
+  "visible_items_remove": [
+    "drawing_sheet",
+    "ratsnest"
+  ]
+}

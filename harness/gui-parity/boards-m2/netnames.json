@@ -1,0 +1,35 @@
+{
+  "_doc": "m2-netnames (t1) boards (generated)",
+  "boards": [
+    {
+      "name": "test_pads_inside_pads",
+      "path": "/usr/share/kicad/demos/test_pads_inside_pads/test_pads_inside_pads.kicad_pcb",
+      "why": "NEW(m2): tiny 2-net pads-in-pads stress board; netnames/pad numbers clearly inside LOD at fit zoom -- m2-netnames anchor"
+    },
+    {
+      "name": "unconnected-netnames",
+      "path": "boards/unconnected-netnames.kicad_pcb",
+      "why": "NEW(m2): tiny qa board built around unconnected nets -- ratsnest + track/via netname labels readable at fit zoom; LOCAL COPY, version 20240108->20241229 (infobar trap; .kicad_pro copied too). Source: /root/workspace/kicad/qa/data/pcbnew/unconnected-netnames/unconnected-netnames.kicad_pcb"
+    },
+    {
+      "name": "multinetclasses_drc",
+      "path": "boards/multinetclasses_drc.kicad_pcb",
+      "why": "NEW(m2): qa board whose .kicad_pro carries multi-netclass net assignments (CLASS1/CLASS2, one net in two classes); tiny 4-resistor board with unconnected nets -- netnames visible at fit, netclass-color + ratsnest material; LOCAL COPY, version 20240706->20241229 (infobar trap; .kicad_pro copied too). Source: /root/workspace/kicad/qa/data/pcbnew/multinetclasses_drc.kicad_pcb"
+    },
+    {
+      "name": "ecc83-pp",
+      "path": "/usr/share/kicad/demos/ecc83/ecc83-pp.kicad_pcb",
+      "why": "small sparse THT tube-amp board -- low-density extreme; netnames readable at fit zoom"
+    },
+    {
+      "name": "custom_pads_test",
+      "path": "/usr/share/kicad/demos/custom_pads_test/custom_pads_test.kicad_pcb",
+      "why": "exotic custom pad shapes (primitives, polygons)"
+    },
+    {
+      "name": "trailcam_jlc",
+      "path": "boards/trailcam_jlc.kicad_pcb",
+      "why": "kicad-rs/pcbr-authored 2-layer board with GND pour; regenerate with boards/downgrade-board.py from tools/trailcam-gen/route-demo/jlc/routed/trailcam_routed.kicad_pcb"
+    }
+  ]
+}

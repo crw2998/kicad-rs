@@ -1,0 +1,50 @@
+{
+  "description": "[m2-netcolors gl aa2] per-net colors (net_settings.net_colors), mode ALL",
+  "hotkeys": [
+    "Home"
+  ],
+  "kicad_common": {
+    "graphics": {
+      "opengl_antialiasing_mode": 2,
+      "cairo_antialiasing_mode": 2
+    }
+  },
+  "name": "gl-aa2-nc-all-net",
+  "pcbnew": {
+    "graphics": {
+      "canvas_type": 1
+    },
+    "pcb_display": {
+      "net_names_mode": 0,
+      "pad_numbers": false,
+      "ratsnest_global": false,
+      "show_page_borders": false
+    }
+  },
+  "prl": {
+    "board": {
+      "net_color_mode": 2
+    }
+  },
+  "pro": {
+    "net_settings": {
+      "net_colors": {
+        "GND": "rgb(255, 38, 38)",
+        "VCC": "rgb(38, 115, 255)",
+        "+3V3": "rgb(38, 115, 255)",
+        "+5V": "rgb(38, 115, 255)",
+        "+12V": "rgb(255, 153, 0)",
+        "-12V": "rgb(255, 0, 255)",
+        "CAM_PCLK": "rgb(0, 255, 234)",
+        "/NET1": "rgb(0, 255, 106)",
+        "Net-(R1-Pad2)": "rgb(0, 255, 106)",
+        "Net-(D18-1)": "rgb(0, 255, 106)",
+        "Net-(P3-P1)": "rgb(0, 255, 106)"
+      }
+    }
+  },
+  "visible_items_remove": [
+    "drawing_sheet",
+    "ratsnest"
+  ]
+}

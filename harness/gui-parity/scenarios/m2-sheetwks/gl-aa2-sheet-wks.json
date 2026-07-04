@@ -1,0 +1,31 @@
+{
+  "copy_wks": true,
+  "description": "[m2-sheetwks gl aa2] custom .kicad_wks drawing sheet, fit + 3x zoom-out",
+  "hotkeys": [
+    "Home",
+    "F2",
+    "F2",
+    "F2"
+  ],
+  "kicad_common": {
+    "graphics": {
+      "opengl_antialiasing_mode": 2,
+      "cairo_antialiasing_mode": 2
+    }
+  },
+  "name": "gl-aa2-sheet-wks",
+  "pcbnew": {
+    "graphics": {
+      "canvas_type": 1
+    },
+    "pcb_display": {
+      "net_names_mode": 0,
+      "pad_numbers": false,
+      "ratsnest_global": false,
+      "show_page_borders": true
+    }
+  },
+  "visible_items_remove": [
+    "ratsnest"
+  ]
+}

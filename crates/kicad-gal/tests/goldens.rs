@@ -332,6 +332,57 @@ fn golden_glyphs() {
     assert_golden(&gal, "glyphs");
 }
 
+/// Outline glyphs draw their cached triangulation as filled paths
+/// (cairo_gal.cpp:1961-2004) and restore fill=off/stroke=on afterwards.
+/// Structural assertions instead of a golden: the triangle set comes from
+/// the Rust tessellator (i_triangle), which covers the same area as the
+/// C++ tessellation without matching it triangle-for-triangle.
+#[test]
+fn outline_glyph_fills_polygon_and_restores_state() {
+    use kicad_font::{Glyph, OutlineGlyph};
+
+    let mut gal = unit_gal();
+    gal.begin_drawing();
+
+    gal.set_is_fill(false);
+    gal.set_is_stroke(true);
+    gal.set_stroke_color(Color4d::new(1.0, 1.0, 1.0, 1.0));
+    gal.set_fill_color(Color4d::new(1.0, 1.0, 1.0, 1.0));
+    gal.set_line_width(1.0);
+
+    // A 40x40 square with a 16x16 hole (like a glyph counter).
+    let mut poly = ShapePolySet::new();
+    let mut outline = ShapeLineChain::new();
+    for p in [(30, 30), (70, 30), (70, 70), (30, 70)] {
+        outline.append(Vector2I::new(p.0, p.1));
+    }
+    outline.set_closed(true);
+    poly.add_outline(&outline);
+    let mut hole = ShapeLineChain::new();
+    for p in [(42, 42), (58, 42), (58, 58), (42, 58)] {
+        hole.append(Vector2I::new(p.0, p.1));
+    }
+    hole.set_closed(true);
+    poly.add_hole(&hole, -1);
+
+    let glyphs = [Glyph::Outline(Box::new(OutlineGlyph::new(poly)))];
+    gal.draw_glyphs(&glyphs).unwrap();
+
+    gal.end_drawing();
+
+    let pm = gal.screen_pixmap();
+    let px = |x: u32, y: u32| pm.pixel(x, y).unwrap();
+    // Ring is filled...
+    assert_eq!(px(35, 50).red(), 255, "ring must be filled");
+    assert_eq!(px(50, 35).red(), 255, "ring must be filled");
+    // ...the hole and the outside are not.
+    assert_eq!(px(50, 50).red(), 0, "hole must stay empty");
+    assert_eq!(px(20, 20).red(), 0, "outside must stay empty");
+    // State restored: fill off, stroke on (cairo_gal.cpp:1997-2002).
+    assert!(!gal.state().is_fill_enabled);
+    assert!(gal.state().is_stroke_enabled);
+}
+
 #[test]
 fn golden_rectangle_and_cursor() {
     let mut gal = unit_gal();

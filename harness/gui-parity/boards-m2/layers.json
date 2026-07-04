@@ -1,0 +1,25 @@
+{
+  "_doc": "m2-layers (t1) boards (generated)",
+  "boards": [
+    {
+      "name": "kit-dev-coldfire-xilinx_5213",
+      "path": "/usr/share/kicad/demos/kit-dev-coldfire-xilinx_5213/kit-dev-coldfire-xilinx_5213.kicad_pcb",
+      "why": "4 copper layers, 154 texts, large dense dev board (2.8 MB); m2-layers inner views"
+    },
+    {
+      "name": "tinytapeout-demo",
+      "path": "/usr/share/kicad/demos/tiny_tapeout/tinytapeout-demo.kicad_pcb",
+      "why": "4 copper layers, 124 knockout texts, 6 dimensions, 27 arcs, 388 texts, 9 netclasses -- most feature-diverse demo (4.5 MB)"
+    },
+    {
+      "name": "padstacks_complex",
+      "path": "boards/padstacks_complex.kicad_pcb",
+      "why": "NEW(m2): qa 8-copper-layer board with per-layer padstack shape overrides -- inner-layer views (m2-layers) show different pad geometry per layer; LOCAL COPY, version 20240922->20241229 (same infobar trap; .kicad_pro copied too). Source: /root/workspace/kicad/qa/data/pcbnew/padstacks_complex.kicad_pcb"
+    },
+    {
+      "name": "RoyalBlue54L-Feather-dejavu",
+      "path": "boards/RoyalBlue54L-Feather-dejavu.kicad_pcb",
+      "why": "8 copper layers, 269 zones, 19 arcs -- deepest layer stack (3.5 MB). Font-patched copy (Ubuntu Sans -> DejaVu Sans), see boards-nf.json"
+    }
+  ]
+}

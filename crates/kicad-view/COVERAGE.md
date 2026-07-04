@@ -166,6 +166,10 @@ Rust port:
 8. `VIEW_GROUP::updateDrawList()` virtual → `ViewGroup::items()`; Rust
    selections should compose a `ViewGroup` (or implement their own
    `ViewItem`) rather than subclass.
+9. Diagnostic trace: `KICAD_VIEW_TRACE=1` logs every `View::add` (bbox +
+   filtered layers) to stderr — used to compare the R-tree *inputs* against
+   pcbnew's (the per-layer draw order is R-tree-structure-sensitive, and
+   the trees only match when every inserted bbox matches).
 
 ## Zoom-fit: traced call chain (details + file:line in `src/zoom_fit.rs`)
 
@@ -217,9 +221,9 @@ the viewport centre by half a pixel relative to `SetCenter`'s argument.
 
 ## Verification
 
-- `cargo test -p kicad-view -j1 -- --test-threads=1`: **48 passed**
+- `cargo test -p kicad-view -j1 -- --test-threads=1`: **50 passed**
   (19 view_core + 6 viewport_math + 6 zoom_fit_math + 6 render_smoke +
-  11 render_settings), 0 failed.
+  11 render_settings + 2 lib), 0 failed.
 - `cargo clippy -p kicad-view --all-targets -- -D warnings`: clean.
 - `cargo check -p kicad-view --target wasm32-unknown-unknown`: clean;
   crate added to `scripts/check-wasm.sh`.

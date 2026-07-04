@@ -1,0 +1,15 @@
+{
+  "_doc": "m2-zonemodes-t2 boards (generated)",
+  "boards": [
+    {
+      "name": "flat_hierarchy",
+      "path": "/usr/share/kicad/demos/flat_hierarchy/flat_hierarchy.kicad_pcb",
+      "why": "2-layer with 177 zone fills -- stress filled-polygon coverage; m2-zonemodes"
+    },
+    {
+      "name": "bad_triangulation_case",
+      "path": "boards/bad_triangulation_case.kicad_pcb",
+      "why": "NEW(m2): qa zone-fill triangulation stress case (59 zones with degenerate geometry) -- m2-zonemodes SHOW_TRIANGULATION anchor; no .kicad_pro; LOCAL COPY, version 20240225->20241229 (infobar trap). Source: /root/workspace/kicad/qa/data/pcbnew/bad_triangulation_case.kicad_pcb"
+    }
+  ]
+}

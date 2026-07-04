@@ -1,0 +1,33 @@
+{
+  "description": "[m2-zonemodes ca aa2] zone fills with fracture borders",
+  "hotkeys": [
+    "Home"
+  ],
+  "kicad_common": {
+    "graphics": {
+      "opengl_antialiasing_mode": 2,
+      "cairo_antialiasing_mode": 2
+    }
+  },
+  "name": "ca-aa2-zd-fracture",
+  "pcbnew": {
+    "graphics": {
+      "canvas_type": 2
+    },
+    "pcb_display": {
+      "net_names_mode": 0,
+      "pad_numbers": false,
+      "ratsnest_global": false,
+      "show_page_borders": false
+    }
+  },
+  "prl": {
+    "board": {
+      "zone_display_mode": 2
+    }
+  },
+  "visible_items_remove": [
+    "drawing_sheet",
+    "ratsnest"
+  ]
+}

@@ -301,6 +301,19 @@ impl View {
         let mut layers = item.view_get_layers();
         layers.retain(|layer| valid_layer(*layer));
 
+        // Diagnostic insertion trace (`KICAD_VIEW_TRACE=1`), for parity
+        // debugging against pcbnew's VIEW inputs.
+        if std::env::var_os("KICAD_VIEW_TRACE").is_some() {
+            eprintln!(
+                "VIEWTRACE add bbox=({},{},{},{}) layers={:?}",
+                bbox.get_x(),
+                bbox.get_y(),
+                bbox.get_right(),
+                bbox.get_bottom(),
+                layers
+            );
+        }
+
         let handle = self.alloc_slot(ItemEntry {
             item,
             flags: Cell::new(visibility_flags::VISIBLE),

@@ -1,0 +1,24 @@
+{
+  "description": "[m2-core ca aa0] F.Cu only, active F.Cu, default display",
+  "hotkeys": [
+    "Home"
+  ],
+  "kicad_common": {
+    "graphics": {
+      "opengl_antialiasing_mode": 0,
+      "cairo_antialiasing_mode": 0
+    }
+  },
+  "name": "ca-aa0-fcu",
+  "pcbnew": {
+    "graphics": {
+      "canvas_type": 2
+    }
+  },
+  "prl": {
+    "board": {
+      "visible_layers": "00000000_00000000_00000000_00000001",
+      "active_layer": 0
+    }
+  }
+}

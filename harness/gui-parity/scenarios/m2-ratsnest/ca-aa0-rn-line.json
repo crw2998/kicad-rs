@@ -1,0 +1,28 @@
+{
+  "description": "[m2-ratsnest ca aa0] straight-line ratsnest",
+  "hotkeys": [
+    "Home"
+  ],
+  "kicad_common": {
+    "graphics": {
+      "opengl_antialiasing_mode": 0,
+      "cairo_antialiasing_mode": 0
+    }
+  },
+  "name": "ca-aa0-rn-line",
+  "pcbnew": {
+    "graphics": {
+      "canvas_type": 2
+    },
+    "pcb_display": {
+      "net_names_mode": 0,
+      "pad_numbers": false,
+      "ratsnest_global": true,
+      "show_page_borders": false,
+      "ratsnest_curved": false
+    }
+  },
+  "visible_items_remove": [
+    "drawing_sheet"
+  ]
+}

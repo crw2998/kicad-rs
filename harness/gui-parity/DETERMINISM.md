@@ -46,3 +46,44 @@ Regenerate: `python3 run-set.py --scenarios scenarios/smoke --out tmp/det-check 
 | gl-aa2-fcu | StickHub | `265dfb757e67318a` | `265dfb757e67318a` | True |
 | gl-aa2-fit | pic_programmer | `cffff5817c1e99b4` | `cffff5817c1e99b4` | True |
 | gl-aa2-grid | custom_pads_test | `9f59880404189ec7` | `9f59880404189ec7` | True |
+
+
+# M2 determinism spot-check
+
+Date: 2026-07-04. 16 randomly-chosen cells (`det-check-m2.py --n 16 --seed 42`)
+from the 197-cell M2 matrix (`m2-matrix.json`), re-captured **cold** (fresh Xvfb +
+fresh pcbnew + pristine config per capture) and compared by sha256 of the cropped
+canvas PNG. Coverage is forced for every capture path added in M2: crosshair park
+(`mouse_end`), flip via `user_hotkeys` F9, sheet Home+3xF2 zoom-out (both the
+builtin and the custom-wks sheet, incl. the GL backend), and `.kicad_pro`
+net/netclass-color deltas.
+
+**Result: 16/16 byte-identical.**
+
+(1) The in-run cold rerun of this cell aborted transiently (no PNG produced, no
+hash mismatch); an immediate identical re-invocation captured byte-identical to
+the ref (hash shown).
+
+Note: the per-key pointer-wiggle protocol (see README gotchas) was REQUIRED for
+this result -- with the wiggle only at hotkey-sequence start, `gl-aa2-sheet-wks`
+showed a pan-only mismatch across cold runs (stale zoom anchor over the racy GL
+pre-fit viewport). Regenerate: `python3 det-check-m2.py --n 16 --seed 42`.
+
+| family | scenario | board | run-1 sha256 (refs) | run-2 sha256 (cold rerun) | identical |
+|---|---|---|---|---|---|
+| m2-gridcursor | ca-aa0-cur-full | custom_pads_test | `3e8e0f673f9c8880` | `3e8e0f673f9c8880` | True |
+| m2-flip | ca-aa0-fb-fit | trailcam_jlc | `04d686406467e2b5` | `04d686406467e2b5` | True |
+| m2-sheet | ca-aa0-sheet-def | interf_u | `bd9d4eff089ba8b9` | `bd9d4eff089ba8b9` | True |
+| m2-netcolors | ca-aa0-nc-all-class | interf_u | `7d41caa272060f2b` | `7d41caa272060f2b` | True |
+| m2-sheetwks | gl-aa2-sheet-wks | interf_u | `0e812658b556f285` | `0e812658b556f285` | True |
+| m2-core | ca-aa0-fcu | trailcam_dataflow | `d3e103755c6a37a9` | `d3e103755c6a37a9` | True |
+| m2-core | ca-aa0-fcu | complex_hierarchy | `bcb66761994b4d60` | `bcb66761994b4d60` | True |
+| m2-layers | gl-aa2-ly-hc-hide-in1 | kit-dev-coldfire-xilinx_5213 | `57afc9f63186aefa` | `57afc9f63186aefa` | True |
+| m2-core | gl-aa2-fit | trailcam_partial | `25138af87eacad59` | `25138af87eacad59` | True |
+| m2-layers | ca-aa0-ly-in2 | tinytapeout-demo | `fc33712c0668fb94` | `fc33712c0668fb94` | True |
+| m2-layers | ca-aa0-ly-hc-hide-in1 | tinytapeout-demo | `ce92c0f651e7594a` | `ce92c0f651e7594a` | True |
+| m2-ratsnest | ca-aa2-rn-line | trailcam_partial | `e1657e4383d1e5d2` | `e1657e4383d1e5d2` | True |
+| m2-core | gl-aa2-fit | bad_triangulation_case | `a932086a1a6b6687` | `a932086a1a6b6687` | True |
+| m2-gridcursor | ca-aa2-gr-lines | interf_u | `b88af4679b222633` | `b88af4679b222633` | True (1) |
+| m2-hicontrast | ca-aa0-hc-dim-bcu | One-Air-Max | `4e5022ff1ec0356e` | `4e5022ff1ec0356e` | True |
+| m2-core | ca-aa0-fit | microwave | `d265ed25da65fb41` | `d265ed25da65fb41` | True |

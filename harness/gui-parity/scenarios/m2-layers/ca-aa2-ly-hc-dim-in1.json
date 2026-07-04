@@ -1,0 +1,34 @@
+{
+  "description": "[m2-layers ca aa2] all visible, active In1.Cu, high-contrast dimmed",
+  "hotkeys": [
+    "Home"
+  ],
+  "kicad_common": {
+    "graphics": {
+      "opengl_antialiasing_mode": 2,
+      "cairo_antialiasing_mode": 2
+    }
+  },
+  "name": "ca-aa2-ly-hc-dim-in1",
+  "pcbnew": {
+    "graphics": {
+      "canvas_type": 2
+    },
+    "pcb_display": {
+      "net_names_mode": 0,
+      "pad_numbers": false,
+      "ratsnest_global": false,
+      "show_page_borders": false
+    }
+  },
+  "prl": {
+    "board": {
+      "active_layer": 4,
+      "high_contrast_mode": 1
+    }
+  },
+  "visible_items_remove": [
+    "drawing_sheet",
+    "ratsnest"
+  ]
+}

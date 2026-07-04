@@ -1,0 +1,20 @@
+{
+  "_doc": "m2-netcolors-t2 boards (generated)",
+  "boards": [
+    {
+      "name": "trailcam_jlc",
+      "path": "boards/trailcam_jlc.kicad_pcb",
+      "why": "kicad-rs/pcbr-authored 2-layer board with GND pour; regenerate with boards/downgrade-board.py from tools/trailcam-gen/route-demo/jlc/routed/trailcam_routed.kicad_pcb"
+    },
+    {
+      "name": "StickHub",
+      "path": "/usr/share/kicad/demos/stickhub/StickHub.kicad_pcb",
+      "why": "modern SMD board with filled copper zones on both layers"
+    },
+    {
+      "name": "multichannel_mixer-unrouted",
+      "path": "boards/multichannel_mixer-unrouted.kicad_pcb",
+      "why": "NEW(m2): fully UNROUTED variant of the mixer (140 stub segments only, format 20241030) -- dense many-net ratsnest; no .kicad_pro sibling (stem differs) -> default project; LOCAL COPY with (version 20241030)->(version 20241229): formats < 20241229 pop an 'older version of KiCad' infobar INTO the canvas (rig trap, see README). Source: /root/workspace/kicad/demos/multichannel/multichannel_mixer-unrouted.kicad_pcb"
+    }
+  ]
+}

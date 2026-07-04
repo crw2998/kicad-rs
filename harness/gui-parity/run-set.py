@@ -36,6 +36,7 @@ def main():
     ap.add_argument("--scenarios", required=True, help="directory of scenario .json files")
     ap.add_argument("--boards", default=os.path.join(RIG_ROOT, "boards.json"))
     ap.add_argument("--out", required=True)
+    ap.add_argument("--filter", help="fnmatch glob on scenario file stem (e.g. 'ca-aa0-*')")
     ap.add_argument("--sample", type=int, help="run only N evenly spaced pairs")
     ap.add_argument("--verify-against", help="refs dir to hash-compare against")
     ap.add_argument("--det-report", help="write determinism markdown table here")
@@ -44,6 +45,10 @@ def main():
     args = ap.parse_args()
 
     scenarios = sorted(glob.glob(os.path.join(args.scenarios, "*.json")))
+    if args.filter:
+        import fnmatch
+        scenarios = [s for s in scenarios if fnmatch.fnmatch(
+            os.path.splitext(os.path.basename(s))[0], args.filter)]
     boards = json.load(open(args.boards))["boards"]
     if not scenarios or not boards:
         sys.exit("no scenarios or boards")

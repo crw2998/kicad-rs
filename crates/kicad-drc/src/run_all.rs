@@ -443,14 +443,14 @@ fn run_matched_length_rules(
     let entries: Vec<LengthEntry> = Vec::new();
     for rule in rules {
         if let Some(v) = &rule.length {
-            check_lengths(&LengthConstraint::new(v.clone(), rule.rule_name.clone()), &entries, sink);
+            check_lengths(&LengthConstraint::new(*v, rule.rule_name.clone()), &entries, sink);
         }
         if let Some(v) = &rule.skew {
-            check_skews(&LengthConstraint::new(v.clone(), rule.rule_name.clone()), &entries, sink);
+            check_skews(&LengthConstraint::new(*v, rule.rule_name.clone()), &entries, sink);
         }
         if let Some(v) = &rule.via_count {
             check_via_counts(
-                &LengthConstraint::new(v.clone(), rule.rule_name.clone()),
+                &LengthConstraint::new(*v, rule.rule_name.clone()),
                 &entries,
                 sink,
             );

@@ -1,0 +1,49 @@
+{
+  "description": "[m2-netcolors ca aa2] per-net colors, mode RATSNEST (colors only on ratsnest lines)",
+  "hotkeys": [
+    "Home"
+  ],
+  "kicad_common": {
+    "graphics": {
+      "opengl_antialiasing_mode": 2,
+      "cairo_antialiasing_mode": 2
+    }
+  },
+  "name": "ca-aa2-nc-rats",
+  "pcbnew": {
+    "graphics": {
+      "canvas_type": 2
+    },
+    "pcb_display": {
+      "net_names_mode": 0,
+      "pad_numbers": false,
+      "ratsnest_global": true,
+      "show_page_borders": false
+    }
+  },
+  "prl": {
+    "board": {
+      "net_color_mode": 1
+    }
+  },
+  "pro": {
+    "net_settings": {
+      "net_colors": {
+        "GND": "rgb(255, 38, 38)",
+        "VCC": "rgb(38, 115, 255)",
+        "+3V3": "rgb(38, 115, 255)",
+        "+5V": "rgb(38, 115, 255)",
+        "+12V": "rgb(255, 153, 0)",
+        "-12V": "rgb(255, 0, 255)",
+        "CAM_PCLK": "rgb(0, 255, 234)",
+        "/NET1": "rgb(0, 255, 106)",
+        "Net-(R1-Pad2)": "rgb(0, 255, 106)",
+        "Net-(D18-1)": "rgb(0, 255, 106)",
+        "Net-(P3-P1)": "rgb(0, 255, 106)"
+      }
+    }
+  },
+  "visible_items_remove": [
+    "drawing_sheet"
+  ]
+}

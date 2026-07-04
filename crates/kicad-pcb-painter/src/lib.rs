@@ -14,6 +14,7 @@ pub mod display_options;
 pub mod draw_panel;
 pub mod gal_layers;
 pub mod items;
+pub mod net_colors;
 pub mod pad_shapes;
 pub mod painter;
 pub mod render_settings;

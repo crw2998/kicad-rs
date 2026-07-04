@@ -1,0 +1,15 @@
+{
+  "_doc": "m2-sheet-t2 boards (generated)",
+  "boards": [
+    {
+      "name": "interf_u",
+      "path": "/usr/share/kicad/demos/interf_u/interf_u.kicad_pcb",
+      "why": "classic 2-layer THT-era demo; ships a custom drawing sheet (pagelayout_logo.kicad_wks) used by m2-sheet/sheet-wks"
+    },
+    {
+      "name": "tinytapeout-demo",
+      "path": "/usr/share/kicad/demos/tiny_tapeout/tinytapeout-demo.kicad_pcb",
+      "why": "4 copper layers, 124 knockout texts, 6 dimensions, 27 arcs, 388 texts, 9 netclasses -- most feature-diverse demo (4.5 MB)"
+    }
+  ]
+}

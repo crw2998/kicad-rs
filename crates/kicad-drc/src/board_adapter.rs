@@ -3261,11 +3261,10 @@ fn footprint_likely_attribute(fp: &Footprint) -> i32 {
 
         match pad.attribute {
             PadAttrib::Pth => tht_count += 1,
-            PadAttrib::Smd => {
-                if pad_is_on_copper_layer(pad) {
+            PadAttrib::Smd
+                if pad_is_on_copper_layer(pad) => {
                     smd_count += 1;
                 }
-            }
             _ => {}
         }
     }
@@ -3324,14 +3323,13 @@ fn pad_is_on_copper_layer(pad: &Pad) -> bool {
                         has_annular_ring = false;
                     }
                 }
-                PadShape::Oval => {
+                PadShape::Oval
                     if cl.shape.offset == Vector2I::new(0, 0)
                         && size.x <= drill.x
                         && size.y <= drill.y
-                    {
+                    => {
                         has_annular_ring = false;
                     }
-                }
                 _ => {}
             }
         }
@@ -3627,7 +3625,7 @@ fn check_net_tie_pad_groups(fp: &Footprint, fp_uuid: &str, out: &mut Vec<Footpri
     }
 
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    for (pad_number, _group) in &pad_numbers {
+    for pad_number in pad_numbers.keys() {
         match fp.find_pad_by_number(pad_number) {
             None => out.push(FootprintFinding {
                 code: DrcCode::Footprint,
@@ -3800,11 +3798,11 @@ fn build_rule_driven_inputs(engine: &DrcEngine, out: &mut TierBInputs) {
         };
         for c in &rule.constraints {
             match c.constraint_type {
-                Ct::Length => ml.length = Some(c.value.clone()),
-                Ct::Skew => ml.skew = Some(c.value.clone()),
-                Ct::ViaCount => ml.via_count = Some(c.value.clone()),
-                Ct::DiffPairGap => dp.gap = Some(c.value.clone()),
-                Ct::MaxUncoupled => dp.max_uncoupled = Some(c.value.clone()),
+                Ct::Length => ml.length = Some(c.value),
+                Ct::Skew => ml.skew = Some(c.value),
+                Ct::ViaCount => ml.via_count = Some(c.value),
+                Ct::DiffPairGap => dp.gap = Some(c.value),
+                Ct::MaxUncoupled => dp.max_uncoupled = Some(c.value),
                 _ => {}
             }
         }
@@ -3914,8 +3912,10 @@ pub fn build_tier_c_inputs(
     snapshot: &BoardSnapshot,
     engine: &DrcEngine,
 ) -> TierCInputs {
-    let mut out = TierCInputs::default();
-    out.check_individual_mask_items = board.design_settings.solder_mask_min_width <= 0;
+    let mut out = TierCInputs {
+        check_individual_mask_items: board.design_settings.solder_mask_min_width <= 0,
+        ..Default::default()
+    };
 
     build_silk_candidates(snapshot, &mut out);
     build_connection_width_inputs(board, snapshot, engine, &mut out);
@@ -4100,11 +4100,10 @@ fn build_connection_width_inputs(
                         dataset.entry((item.net_code, layer)).or_default().push(item.id);
                     }
                 }
-                KicadT::Via | KicadT::Pad => {
-                    if item.flash_layer(layer) {
+                KicadT::Via | KicadT::Pad
+                    if item.flash_layer(layer) => {
                         dataset.entry((item.net_code, layer)).or_default().push(item.id);
                     }
-                }
                 _ => {}
             }
         }

@@ -129,6 +129,11 @@ struct Scenario {
     pcbnew: Value,
     /// merged prl document
     prl: Value,
+    /// scenario "pro" delta — deep-merged into the board's .kicad_pro
+    /// (capture.py build_project does the same to the temp project; this is
+    /// where 9.0.2 stores net colors: net_settings.net_colors,
+    /// net_settings.classes[].pcb_color, netclass_patterns).
+    pro: Option<Value>,
     /// AA mode for the raster backend (cairo_antialiasing_mode).
     aa_mode: GalAntialiasingMode,
     /// resolved color theme
@@ -232,6 +237,7 @@ impl Scenario {
         Ok(Scenario {
             pcbnew,
             prl,
+            pro: scenario.get("pro").cloned(),
             aa_mode,
             theme,
         })
@@ -451,14 +457,27 @@ fn render_board(board_path: &Path, scenario: &Scenario, size: (u32, u32)) -> Res
         .map_err(|e| format!("{}: {e}", board_path.display()))?;
 
     // The rig copies the board's .kicad_pro next to it; the project file
-    // carries the netclass clearances GetOwnClearance resolves.
+    // carries the netclass clearances GetOwnClearance resolves and the
+    // net_settings net/netclass colors. A scenario "pro" delta is merged on
+    // top exactly like capture.py's build_project (created minimal if the
+    // board ships no project file).
     let project_json = {
         let pro = board_path.with_extension("kicad_pro");
-        if pro.exists() {
+        let mut doc = if pro.exists() {
             Some(load_json(&pro)?)
         } else {
             None
+        };
+
+        if let Some(delta) = &scenario.pro {
+            let mut base = doc.take().unwrap_or_else(|| serde_json::json!({
+                "meta": { "version": 3 }
+            }));
+            deep_merge(&mut base, delta);
+            doc = Some(base);
         }
+
+        doc
     };
 
     let ctx = BoardCtx::new(
@@ -527,6 +546,14 @@ fn render_board(board_path: &Path, scenario: &Scenario, size: (u32, u32)) -> Res
 
     let active_layer = scenario.active_layer();
     painter.settings.base.set_active_layer(active_layer);
+
+    // PCB_EDIT_FRAME::LoadProjectSettings: the net color map + the
+    // netclass PCB-color fallback (net_settings from the .kicad_pro).
+    kicad_pcb_painter::net_colors::load_project_net_colors(
+        &mut painter.settings,
+        &ctx.board,
+        project_json.as_ref(),
+    );
 
     let background = painter.settings.background_color();
     if std::env::var("PCBUI_DEBUG").is_ok() {

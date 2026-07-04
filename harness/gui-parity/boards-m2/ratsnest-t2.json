@@ -1,0 +1,15 @@
+{
+  "_doc": "m2-ratsnest-t2 boards (generated)",
+  "boards": [
+    {
+      "name": "multichannel_mixer-unrouted",
+      "path": "boards/multichannel_mixer-unrouted.kicad_pcb",
+      "why": "NEW(m2): fully UNROUTED variant of the mixer (140 stub segments only, format 20241030) -- dense many-net ratsnest; no .kicad_pro sibling (stem differs) -> default project; LOCAL COPY with (version 20241030)->(version 20241229): formats < 20241229 pop an 'older version of KiCad' infobar INTO the canvas (rig trap, see README). Source: /root/workspace/kicad/demos/multichannel/multichannel_mixer-unrouted.kicad_pcb"
+    },
+    {
+      "name": "trailcam_partial",
+      "path": "boards/trailcam_partial.kicad_pcb",
+      "why": "NEW(m2): PARTIALLY-ROUTED pcbr fixture (203 segments, rest open) -- mixed routed-copper + ratsnest; regenerate with boards/downgrade-board.py from tools/pcbr/tests/fixtures/partial.kicad_pcb"
+    }
+  ]
+}

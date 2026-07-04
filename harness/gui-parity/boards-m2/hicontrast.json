@@ -1,0 +1,30 @@
+{
+  "_doc": "m2-hicontrast (t1) boards (generated)",
+  "boards": [
+    {
+      "name": "StickHub",
+      "path": "/usr/share/kicad/demos/stickhub/StickHub.kicad_pcb",
+      "why": "modern SMD board with filled copper zones on both layers"
+    },
+    {
+      "name": "trailcam_jlc",
+      "path": "boards/trailcam_jlc.kicad_pcb",
+      "why": "kicad-rs/pcbr-authored 2-layer board with GND pour; regenerate with boards/downgrade-board.py from tools/trailcam-gen/route-demo/jlc/routed/trailcam_routed.kicad_pcb"
+    },
+    {
+      "name": "interf_u",
+      "path": "/usr/share/kicad/demos/interf_u/interf_u.kicad_pcb",
+      "why": "classic 2-layer THT-era demo; ships a custom drawing sheet (pagelayout_logo.kicad_wks) used by m2-sheet/sheet-wks"
+    },
+    {
+      "name": "kit-dev-coldfire-xilinx_5213",
+      "path": "/usr/share/kicad/demos/kit-dev-coldfire-xilinx_5213/kit-dev-coldfire-xilinx_5213.kicad_pcb",
+      "why": "4 copper layers, 154 texts, large dense dev board (2.8 MB); m2-layers inner views"
+    },
+    {
+      "name": "One-Air-Max",
+      "path": "/root/workspace/kicad/demos/openair-max/One-Air-Max.kicad_pcb",
+      "why": "4 copper layers, 37 zones, 36 arcs, 227 texts -- modern dense SMD board"
+    }
+  ]
+}

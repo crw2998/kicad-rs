@@ -1,0 +1,34 @@
+{
+  "description": "[m2-netnames gl aa2] netnames+pad numbers, F.Cu-only view (track+pad+via labels on one layer)",
+  "hotkeys": [
+    "Home"
+  ],
+  "kicad_common": {
+    "graphics": {
+      "opengl_antialiasing_mode": 2,
+      "cairo_antialiasing_mode": 2
+    }
+  },
+  "name": "gl-aa2-nn-fcu",
+  "pcbnew": {
+    "graphics": {
+      "canvas_type": 1
+    },
+    "pcb_display": {
+      "ratsnest_global": false,
+      "show_page_borders": false,
+      "net_names_mode": 3,
+      "pad_numbers": true
+    }
+  },
+  "prl": {
+    "board": {
+      "visible_layers": "00000000_00000000_00000000_00000001",
+      "active_layer": 0
+    }
+  },
+  "visible_items_remove": [
+    "drawing_sheet",
+    "ratsnest"
+  ]
+}

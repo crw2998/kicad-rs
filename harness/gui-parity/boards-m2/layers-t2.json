@@ -1,0 +1,15 @@
+{
+  "_doc": "m2-layers-t2 boards (generated)",
+  "boards": [
+    {
+      "name": "kit-dev-coldfire-xilinx_5213",
+      "path": "/usr/share/kicad/demos/kit-dev-coldfire-xilinx_5213/kit-dev-coldfire-xilinx_5213.kicad_pcb",
+      "why": "4 copper layers, 154 texts, large dense dev board (2.8 MB); m2-layers inner views"
+    },
+    {
+      "name": "padstacks_complex",
+      "path": "boards/padstacks_complex.kicad_pcb",
+      "why": "NEW(m2): qa 8-copper-layer board with per-layer padstack shape overrides -- inner-layer views (m2-layers) show different pad geometry per layer; LOCAL COPY, version 20240922->20241229 (same infobar trap; .kicad_pro copied too). Source: /root/workspace/kicad/qa/data/pcbnew/padstacks_complex.kicad_pcb"
+    }
+  ]
+}

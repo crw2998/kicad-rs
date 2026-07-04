@@ -171,18 +171,31 @@ class Session:
             time.sleep(0.5)
         raise CaptureError(f"timed out waiting for window title '{stem}{TITLE_SUFFIX}'")
 
-    def assert_no_dialogs(self, stem):
+    def assert_no_dialogs(self, stem, retry_s=12):
         """Fail loudly if pcbnew popped any window besides the main frame.
 
         (Load warnings, missing-lib prompts etc. render INSIDE the screenshot and would
         poison the reference otherwise -- seen with a legacy-zone-fill warning dialog.)
+        Transient windows ('Loading PCB' progress on multi-MB boards can outlive the
+        title flip, esp. on the slower GL canvas) get retry_s seconds to close before
+        this fails; real dialogs stay up and still fail.
         """
-        r = run(["xdotool", "search", "--name", "."], env=self.env())
-        ok = {stem + TITLE_SUFFIX, "pcbnew", ""}
-        for wid in r.stdout.decode().split():
-            name = run(["xdotool", "getwindowname", wid], env=self.env()).stdout.decode().strip()
-            if name not in ok:
-                raise CaptureError(f"unexpected window '{name}' -- dialog popped during load")
+        deadline = time.time() + retry_s
+        while True:
+            r = run(["xdotool", "search", "--name", "."], env=self.env())
+            ok = {stem + TITLE_SUFFIX, "pcbnew", ""}
+            bad = None
+            for wid in r.stdout.decode().split():
+                name = run(["xdotool", "getwindowname", wid], env=self.env()).stdout.decode().strip()
+                if name not in ok:
+                    bad = name
+                    break
+            if bad is None:
+                return
+            if time.time() >= deadline:
+                raise CaptureError(f"unexpected window '{bad}' -- dialog popped during load")
+            log(f"transient window '{bad}' still up; retrying")
+            time.sleep(1.0)
 
     def xdo(self, *args):
         r = run(["xdotool", *args], env=self.env())
@@ -235,6 +248,15 @@ def build_config(session, scenario):
                 shutil.copy(src, os.path.join(dst, "colors", os.path.basename(src)))
             cfg.setdefault("appearance", {})["color_theme"] = stem
         json.dump(cfg, open(path, "w"), indent=2, sort_keys=True)
+
+    # M2: scenario "user_hotkeys" {action-name: key} -> user.hotkeys in the config dir
+    # (format verified against common/hotkeys_basic.cpp Read/WriteHotKeyConfig:
+    #  "<action>\t<primary>\t<secondary>\n"). Used for actions with no default
+    # hotkey, e.g. pcbnew.Control.flipBoard (F9 verified conflict-free in 9.0.2).
+    if scenario.get("user_hotkeys"):
+        with open(os.path.join(dst, "user.hotkeys"), "w") as f:
+            for action, key in sorted(scenario["user_hotkeys"].items()):
+                f.write(f"{action}\t{key}\t\n")
     return dst
 
 
@@ -244,9 +266,41 @@ def build_project(session, board_path, scenario):
     stem = os.path.splitext(os.path.basename(board_path))[0]
     dst_board = os.path.join(session.proj_dir, stem + ".kicad_pcb")
     shutil.copy(board_path, dst_board)
+
+    # Guard (M2 trap): pcbnew 9.0.2 shows an "older version of KiCad" INFOBAR for any
+    # board with format version < 20241229. It is part of the main frame (no extra
+    # window -> assert_no_dialogs misses it), renders INTO the crop rect and shrinks
+    # the canvas viewport, silently poisoning the ref. Fail loudly instead; make a
+    # version-bumped local copy (see boards-m2.json entries) for such boards.
+    m = re.search(rb"\(version (\d+)\)", open(dst_board, "rb").read(65536))
+    if m and int(m.group(1)) < 20241229:
+        raise CaptureError(
+            f"board format version {m.group(1).decode()} < 20241229: pcbnew shows a "
+            "conversion infobar inside the canvas. Use a version-bumped copy.")
+
     pro = os.path.splitext(board_path)[0] + ".kicad_pro"
+    dst_pro = os.path.join(session.proj_dir, stem + ".kicad_pro")
     if os.path.exists(pro):
-        shutil.copy(pro, os.path.join(session.proj_dir, stem + ".kicad_pro"))
+        shutil.copy(pro, dst_pro)
+
+    # M2: scenario "pro" delta -> deep-merged into the temp .kicad_pro (created
+    # minimal if the board ships none). This is where 9.0.2 stores net colors:
+    # net_settings.classes[].pcb_color, net_settings.net_colors{net: color},
+    # net_settings.netclass_patterns (verified common/project/net_settings.cpp).
+    if scenario.get("pro"):
+        pcfg = json.load(open(dst_pro)) if os.path.exists(dst_pro) else {"meta": {"version": 3}}
+        deep_merge(pcfg, scenario["pro"])
+        json.dump(pcfg, open(dst_pro, "w"), indent=2)
+
+    # M2: scenario "copy_wks" -> also copy the project's custom drawing sheet
+    # (.kicad_wks referenced by pcbnew.page_layout_descr_file, relative to the
+    # project dir). Default rig behavior deliberately omits it (silent fallback
+    # to the built-in sheet); sheet scenarios opt in.
+    if scenario.get("copy_wks"):
+        src_dir = os.path.dirname(os.path.abspath(board_path))
+        for fn in os.listdir(src_dir):
+            if fn.endswith(".kicad_wks"):
+                shutil.copy(os.path.join(src_dir, fn), os.path.join(session.proj_dir, fn))
 
     prl = json.load(open(os.path.join(RIG_ROOT, "config-template", "prl-template.json")))
     prl["meta"]["filename"] = stem + ".kicad_prl"
@@ -346,10 +400,26 @@ def capture(board_path, scenario, out_dir, rig, args):
             session.xdo("mousemove", "--sync", str(cx), str(cy))
             time.sleep(0.3)
             for key in hotkeys:
+                # Deterministic wiggle BEFORE every key: the GAL cursor's world
+                # position only refreshes on motion events, and a lone warp-in can
+                # fail to register at all (observed: F2 then anchors its zoom on
+                # world (0,0)). Worse, a position registered before a fit (Home)
+                # goes STALE, and on the GL canvas the pre-Home viewport itself is
+                # racy -- seen as a pan-only determinism mismatch on
+                # gl-aa2-sheet-wks. Re-registering the cursor against the CURRENT
+                # viewport right before each key makes zoom-at-cursor hotkeys
+                # (F1/F2) anchor on the view center deterministically.
+                session.xdo("mousemove", "--sync", str(cx - 2), str(cy - 2))
+                time.sleep(0.15)
+                session.xdo("mousemove", "--sync", str(cx), str(cy))
+                time.sleep(0.25)
                 session.xdo("key", "--clearmodifiers", key)
                 time.sleep(0.4)
 
-        px, py = rig["mouse_park"]
+        # M2: cursor scenarios park the pointer INSIDE the canvas at a fixed
+        # coordinate ("mouse_end", absolute screen px) so the crosshair renders
+        # deterministically; default remains the chrome park outside the canvas.
+        px, py = scenario.get("mouse_end", rig["mouse_park"])
         session.xdo("mousemove", "--sync", str(px), str(py))
         time.sleep(0.3)
 

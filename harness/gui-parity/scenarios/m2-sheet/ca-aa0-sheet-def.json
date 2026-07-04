@@ -1,0 +1,30 @@
+{
+  "description": "[m2-sheet ca aa0] builtin default drawing sheet visible, fit + 3x zoom-out",
+  "hotkeys": [
+    "Home",
+    "F2",
+    "F2",
+    "F2"
+  ],
+  "kicad_common": {
+    "graphics": {
+      "opengl_antialiasing_mode": 0,
+      "cairo_antialiasing_mode": 0
+    }
+  },
+  "name": "ca-aa0-sheet-def",
+  "pcbnew": {
+    "graphics": {
+      "canvas_type": 2
+    },
+    "pcb_display": {
+      "net_names_mode": 0,
+      "pad_numbers": false,
+      "ratsnest_global": false,
+      "show_page_borders": true
+    }
+  },
+  "visible_items_remove": [
+    "ratsnest"
+  ]
+}

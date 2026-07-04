@@ -1,0 +1,32 @@
+{
+  "description": "[m2-flip ca aa2] flipped board view, zoom-to-fit",
+  "hotkeys": [
+    "F9",
+    "Home"
+  ],
+  "kicad_common": {
+    "graphics": {
+      "opengl_antialiasing_mode": 2,
+      "cairo_antialiasing_mode": 2
+    }
+  },
+  "name": "ca-aa2-fb-fit",
+  "pcbnew": {
+    "graphics": {
+      "canvas_type": 2
+    },
+    "pcb_display": {
+      "net_names_mode": 0,
+      "pad_numbers": false,
+      "ratsnest_global": false,
+      "show_page_borders": false
+    }
+  },
+  "user_hotkeys": {
+    "pcbnew.Control.flipBoard": "F9"
+  },
+  "visible_items_remove": [
+    "drawing_sheet",
+    "ratsnest"
+  ]
+}

@@ -340,6 +340,14 @@ pub enum ResolvedItem<'a> {
 pub struct PcbItem {
     pub ctx: Rc<BoardCtx>,
     pub item_ref: ItemRef,
+    /// `EDA_ITEM::IsSelected()` (`m_flags & SELECTED`). Selection lives on
+    /// the C++ items; here it is plain settable state so the `GetColor`
+    /// selection branches are complete for M4 (no live session renders a
+    /// selection in M2 — not rig-testable yet, unit-tested only).
+    pub selected: std::cell::Cell<bool>,
+    /// `EDA_ITEM::IsBrightened()` (`m_flags & BRIGHTENED`) — the selection
+    /// disambiguation ("clarify") state. Same M4 seam as `selected`.
+    pub brightened: std::cell::Cell<bool>,
 }
 
 /// `LSET::test` over a raw i32 layer id (out-of-range ids test false).
@@ -384,7 +392,22 @@ fn resolve_fp_drawing(item: &FootprintGraphicItem) -> ResolvedItem<'_> {
 
 impl PcbItem {
     pub fn new(ctx: Rc<BoardCtx>, item_ref: ItemRef) -> Rc<PcbItem> {
-        Rc::new(PcbItem { ctx, item_ref })
+        Rc::new(PcbItem {
+            ctx,
+            item_ref,
+            selected: std::cell::Cell::new(false),
+            brightened: std::cell::Cell::new(false),
+        })
+    }
+
+    /// `EDA_ITEM::IsSelected()`.
+    pub fn is_selected(&self) -> bool {
+        self.selected.get()
+    }
+
+    /// `EDA_ITEM::IsBrightened()`.
+    pub fn is_brightened(&self) -> bool {
+        self.brightened.get()
     }
 
     /// Borrow the underlying item.
@@ -716,12 +739,19 @@ impl PcbItem {
                 return LOD_HIDE;
             }
 
+            // SEG::ecoord nameSize = GetDisplayNetname().size() * GetWidth()
+            // (GetDisplayNetname = the *unescaped* short netname,
+            // netinfo.h:148).
             let netname_len = self
                 .ctx
                 .board
                 .net_info
                 .net_by_code(track.connected.net_code)
-                .map(|n| n.short_netname().chars().count() as i64)
+                .map(|n| {
+                    kicad_pcb_plot::text_resolver::unescape_string(n.short_netname())
+                        .chars()
+                        .count() as i64
+                })
                 .unwrap_or(0);
             let name_size = netname_len * i64::from(track.width);
             let d = track.end - track.start;
@@ -731,10 +761,19 @@ impl PcbItem {
                 return LOD_HIDE;
             }
 
-            // The C++ additionally clips the segment to the viewport and
-            // hides the name when the visible part is empty; the painter
-            // never draws netnames in M1 (net_names_mode gate), so the
-            // clip is deferred to the netname milestone.
+            // BOX2I clipBox = BOX2ISafe( aView->GetViewport() );
+            // ClipLine( &clipBox, ... ); hide when the visible part is empty.
+            let clip_box = kicad_math::box2::box2i_safe(&view.get_viewport());
+            let (mut x1, mut y1) = (track.start.x, track.start.y);
+            let (mut x2, mut y2) = (track.end.x, track.end.y);
+            kicad_math::geometry_utils::clip_line(&clip_box, &mut x1, &mut y1, &mut x2, &mut y2);
+
+            let cd_x = i64::from(x2 - x1);
+            let cd_y = i64::from(y2 - y1);
+            if cd_x * cd_x + cd_y * cd_y == 0 {
+                return LOD_HIDE;
+            }
+
             return kicad_view::view_item::lod_scale_for_threshold(
                 view,
                 track.width,

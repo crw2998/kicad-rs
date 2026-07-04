@@ -1,0 +1,10 @@
+{
+  "_doc": "m2-sheetwks (t1) boards (generated)",
+  "boards": [
+    {
+      "name": "interf_u",
+      "path": "/usr/share/kicad/demos/interf_u/interf_u.kicad_pcb",
+      "why": "classic 2-layer THT-era demo; ships a custom drawing sheet (pagelayout_logo.kicad_wks) used by m2-sheet/sheet-wks"
+    }
+  ]
+}

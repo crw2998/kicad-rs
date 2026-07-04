@@ -17,6 +17,9 @@ parity tier compares against. C++ = KiCad master at `/root/workspace/kicad`.
 | `common/gal/cairo/cairo_gal.cpp` + `include/gal/cairo/cairo_gal.h` (rest) | `src/raster/mod.rs` (`RasterGal`) | ported primitive-by-primitive |
 | `common/gal/cairo/cairo_compositor.cpp` | `src/raster/compositor.rs` | ported |
 | cairo `src/cairo-arc.c`, `src/cairo-matrix.c` (the cairo internals the GAL's output depends on) | `src/raster/path.rs`, `src/raster/cairo_matrix.rs` | ported (arc→Bézier flattening incl. the empirical error table; affine ops with cairo's prepend ordering) |
+| cairo `src/cairo-mono-scan-converter.c` + `src/cairo-spline.c` (AA-off rasterization) | `src/raster/mono_fill.rs` | ported (24.8 fixed point, y+127/256 sampling, span-merge quirk) |
+| cairo `src/cairo-tor-scan-converter.c` (AA-on rasterization — `CAIRO_ANTIALIAS_GOOD`, the glitter-paths analytic coverage converter) | `src/raster/tor_fill.rs` | ported (GRID 256×15 sampling, full/sub-row stepping, int16 cell accumulators, `GRID_AREA_TO_ALPHA` incl. the u8 truncation) |
+| cairo `src/cairo-path-stroke-polygon.c` (stroke outline) | `src/raster/cairo_stroke.rs` | ported (feeds both scan converters) |
 | `common/gal/opengl/*` (OpenGL GAL) | — | deliberately N/A for M1; the `Gal` trait is kept backend-agnostic for the M3 WebGL2 port (groups→VBO ranges, targets→FBOs; documented in `src/lib.rs`) |
 | `qa/tests/common/test_gal_xor_mode.cpp` | `tests/diff_mode.rs` | ported (3 cases, driven through `Start/EndDiffLayer`) |
 
@@ -60,8 +63,16 @@ parity tier compares against. C++ = KiCad master at `/root/workspace/kicad`.
   DOTS forcing odd rounding + stroke-enable. Cursor: wx pen semantics
   (final point excluded, alpha premultiplied to opaque RGB, forced-cursor
   dimming ×0.5).
-- AA modes: `AA_NONE → CAIRO_ANTIALIAS_NONE` = tiny-skia AA off;
-  `AA_FAST`/`AA_HIGHQUALITY` (`FAST`/`GOOD`) = AA on.
+- AA modes: `AA_NONE → CAIRO_ANTIALIAS_NONE` = the ported cairo **mono**
+  scan converter; `AA_FAST`/`AA_HIGHQUALITY` (`FAST`/`GOOD`) = the ported
+  cairo **tor** analytic-coverage scan converter (`tor_fill.rs`). Both are
+  fed the same fixed-point flattened geometry (fills: implicit-close
+  contours; strokes: the cairo polygon-stroker outline) and composited
+  with pixman's integer math: opaque OVER = the LERP fast path
+  (`_fill_xrgb32_lerp_opaque_spans`), translucent OVER = `IN`+`OVER`
+  (`_inplace_spans` → `pixman_image_composite32` with an a8 mask).
+  tiny-skia rasterization remains only for non-SourceOver blends
+  (diff/negative modes).
 
 ## Pixel-convention knobs (`raster::PixelConventions`, public fields)
 
@@ -78,10 +89,15 @@ parity tier compares against. C++ = KiCad master at `/root/workspace/kicad`.
 - **`BitmapText`** — default no-op (`Gal::bitmap_text`). Base-class impl
   (stroke-font layout at 0.95× height / 0.74× stroke width) only feeds
   netname labels, hidden in all M1 scenarios.
-- **Outline glyphs** — `draw_glyph(Glyph::Outline)` returns
-  `GalError::OutlineGlyphsUnsupported`; outline fonts are unported in
-  `kicad-font` so no caller can produce one. The C++ triangulation fallback
-  (cairo_gal.cpp:1961-2004) is the reference for a future port.
+- ~~Outline glyphs~~ — **implemented** (M2): `draw_glyph(Glyph::Outline)`
+  ports the C++ triangulation fallback (cairo_gal.cpp:1961-2004): the
+  glyph's `SHAPE_POLY_SET` triangulation drawn triangle-by-triangle as
+  filled paths, fill/stroke state switched at `nth == 0` / restored at
+  `nth == total-1`. NOTE: kicad-math's `CacheTriangulation` tessellates
+  with `i_triangle`, not KiCad's tessellator — same covered area, different
+  interior triangle edges (visible only as AA seam noise inside glyphs).
+  Upstream (kicad-font outline font loading / render_cache plumbing) is
+  still unported, so pcb text does not reach this path yet.
 - **`DrawBitmap`** — not ported (needs `BITMAP_BASE`; no board-image support
   in M1 scenarios).
 
@@ -117,14 +133,26 @@ parity tier compares against. C++ = KiCad master at `/root/workspace/kicad`.
 7. `GAL_SCOPED_ATTRS` / `GAL_CONTEXT_LOCKER` / `GAL_DRAWING_CONTEXT` RAII
    wrappers and the wx window plumbing (paint/mouse events, native cursors)
    are not ported (out of scope; locking is single-threaded here).
-8. Rasterizer differences vs pixman (edge coverage rounding, stroker
-   flattening of round caps/joins) are within the T1 1-px edge budget by
-   design; tune via `PixelConventions` against real captures.
+8. **Rectilinear fast paths are not special-cased.** Real cairo routes
+   rectilinear fills/strokes (axis-aligned rectangles, butt-capped 1-px
+   axis-aligned lines) through `composite_boxes` and the *rectangular*
+   scan converter (`cairo-rectangular-scan-converter.c`), whose vertical
+   coverage is exact 1/256ths; our AA-on port sends everything through the
+   tor converter, whose vertical coverage quantizes to 15 subsample rows
+   (e.g. an exact half-pixel horizontal edge is alpha 119/136 instead of
+   128). Only fractional-y box edges differ; pixel-snapped geometry
+   (`roundp`) mostly lands on integer/half boundaries where the y-halves
+   are the only divergence. Measured impact is inside every M1 keystone T2
+   envelope; revisit if a future tier tightens the AA gate.
+9. Diagnostic traces: `KICAD_GAL_TRACE=1` logs `sync_line_width`,
+   `set_line_width` and circle/segment/poly draws to stderr (used to debug
+   draw-order/width-parity divergences against pcbnew).
 
 ## Verification
 
-- `cargo test -p kicad-gal -j1 -- --test-threads=1`: **40 passed** (11 unit
-  + 3 diff-mode qa port + 12 goldens + 6 groups/targets + 8 transform math).
+- `cargo test -p kicad-gal -j1 -- --test-threads=1`: **49 passed** (11 unit
+  + 3 mono-fill + 5 tor-fill + 3 diff-mode qa port + 13 goldens/outline
+  + 6 groups/targets + 8 transform math).
 - Golden PNGs (128×128, AA off) under `tests/goldens/`; regenerate with
   `tests/regen-goldens.sh` (exact byte comparison; scalar tiny-skia pipeline,
   `simd` feature disabled for determinism).

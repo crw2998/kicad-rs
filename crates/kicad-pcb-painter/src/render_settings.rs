@@ -61,8 +61,18 @@ pub struct PcbRenderSettings {
     pub force_show_fields_when_fp_selected: bool,
 
     /// Net color overrides (netcode → color), only honored in
-    /// `NetColorMode::All`.
+    /// `NetColorMode::All`. C++: `m_netColors` (`GetNetColorMap()`), filled
+    /// from the project's `net_settings.net_colors` by
+    /// `PCB_EDIT_FRAME::LoadProjectSettings` (pcbnew_config.cpp:95-105).
     pub net_colors: BTreeMap<i32, Color4d>,
+    /// The netclass fallback of the `NET_COLOR_MODE::ALL` branch: what
+    /// `conItem->GetEffectiveNetClass()->GetPcbColor()` resolves to per
+    /// netcode (only nets whose effective netclass `HasPcbColor()` appear).
+    /// C++ resolves through live NETCLASS objects; here the resolution
+    /// (net_settings netclass label/pattern assignment + composite
+    /// aggregation, net_settings.cpp:649-915) is precomputed — see
+    /// `net_colors::netclass_color_map`.
+    pub netclass_pcb_colors: BTreeMap<i32, Color4d>,
     /// Nets whose ratsnest is hidden.
     pub hidden_nets: BTreeSet<i32>,
 }
@@ -98,6 +108,7 @@ impl PcbRenderSettings {
             force_pad_sketch_mode_on: false,
             force_show_fields_when_fp_selected: true,
             net_colors: BTreeMap::new(),
+            netclass_pcb_colors: BTreeMap::new(),
             hidden_nets: BTreeSet::new(),
         };
         s.base.update();
@@ -305,13 +316,66 @@ impl PcbRenderSettings {
             return color;
         };
 
-        // Selection disambiguation / normal selection / net-color
-        // overrides / single-net highlight: all keyed on selection and
-        // highlight state, absent in a headless frame. The highlight
-        // darken-everything-else branch still applies when highlighting is
-        // enabled programmatically:
-        if self.base.highlight_enabled && self.net_color_mode != NetColorMode::All {
-            let net_code = net_code_of(pcb_item);
+        // Selection disambiguation.
+        if pcb_item.is_brightened() {
+            return with_alpha(
+                brightened(color, f64::from(self.base.select_factor)),
+                0.8,
+            );
+        }
+
+        // Normal selection. (Tables select with a background wash — the C++
+        // passes nullptr for PCB_TABLE_T/PCB_TABLECELL_T so borders keep the
+        // un-selected color; table cells here draw through the table item.)
+        if pcb_item.is_selected() && !matches!(pcb_item.resolve(), ResolvedItem::Table(_)) {
+            color = self
+                .base
+                .layer_colors_sel
+                .get(&layer)
+                .copied()
+                .unwrap_or_else(|| brightened(color, 0.8));
+        }
+
+        // Some graphic objects are BOARD_CONNECTED_ITEM, but they are seen
+        // here as actually board connected objects only if on a copper layer.
+        let con_net_code = net_code_of(pcb_item);
+        let net_code = con_net_code.unwrap_or(-1);
+
+        let highlighted =
+            self.base.highlight_enabled && self.base.highlight_netcodes.contains(&net_code);
+        let selected = pcb_item.is_selected();
+
+        // Apply net color overrides.
+        if con_net_code.is_some()
+            && self.net_color_mode == NetColorMode::All
+            && is_copper_layer(layer)
+        {
+            // COLOR4D netColor = COLOR4D::UNSPECIFIED, then m_netColors,
+            // then the effective netclass's PCB color, then the layer color.
+            let mut net_color = self
+                .net_colors
+                .get(&net_code)
+                .or_else(|| self.netclass_pcb_colors.get(&net_code))
+                .copied()
+                .unwrap_or(color);
+
+            if selected {
+                // Selection brightening overrides highlighting.
+                net_color = brightened(net_color, f64::from(self.base.select_factor));
+            } else if self.base.highlight_enabled {
+                // Highlight brightens objects on all layers and darkens
+                // everything else for contrast.
+                if highlighted {
+                    net_color = brightened(net_color, f64::from(self.base.highlight_factor));
+                } else {
+                    net_color =
+                        darkened(net_color, 1.0 - f64::from(self.base.highlight_factor));
+                }
+            }
+
+            color = net_color;
+        } else if !selected && self.base.highlight_enabled {
+            // Single net highlight mode.
             if self.base.highlight_netcodes.contains(&net_code) {
                 color = self
                     .base
@@ -330,10 +394,10 @@ impl PcbRenderSettings {
         }
 
         // High-contrast dimming.
-        let highlighted = self.base.highlight_enabled
-            && self.base.highlight_netcodes.contains(&net_code_of(pcb_item));
-
-        if self.base.hi_contrast_enabled && !self.base.high_contrast_layers.is_empty() && !highlighted
+        if self.base.hi_contrast_enabled
+            && !self.base.high_contrast_layers.is_empty()
+            && !highlighted
+            && !selected
         {
             let is_active = self.base.high_contrast_layers.contains(&layer);
             // The per-item isActive/hide adjustments (pads/vias/holes not
@@ -399,17 +463,23 @@ impl PcbRenderSettings {
     }
 }
 
-fn net_code_of(item: &PcbItem) -> i32 {
-    // BOARD_CONNECTED_ITEM::GetNetCode for items that are connected AND on
-    // a copper layer (pcb_painter.cpp:360-367).
+fn net_code_of(item: &PcbItem) -> Option<i32> {
+    // `aItem->IsConnected() && aItem->IsOnCopperLayer()` — the `conItem`
+    // guard of pcb_painter.cpp GetColor (9.0.2:305-311): `Some(netcode)`
+    // only for connected items on a copper layer.
     match item.resolve() {
-        ResolvedItem::Track(t) => t.connected.net_code,
-        ResolvedItem::TrackArc(a) => a.track.connected.net_code,
-        ResolvedItem::Via(v) => v.track.connected.net_code,
-        ResolvedItem::Pad(p) => p.connected.net_code,
-        ResolvedItem::Zone(z) if z.is_on_copper_layer() => z.connected.net_code,
-        ResolvedItem::Shape(s) if s.item.layer.is_copper() => s.connected.net_code,
-        _ => -1,
+        ResolvedItem::Track(t) => Some(t.connected.net_code),
+        ResolvedItem::TrackArc(a) => Some(a.track.connected.net_code),
+        ResolvedItem::Via(v) => Some(v.track.connected.net_code),
+        // PAD::IsOnCopperLayer: GetLayerSet() & AllCuMask != 0.
+        ResolvedItem::Pad(p)
+            if !(p.padstack.layer_set & kicad_pcb::lset::Lset::all_cu()).is_empty() =>
+        {
+            Some(p.connected.net_code)
+        }
+        ResolvedItem::Zone(z) if z.is_on_copper_layer() => Some(z.connected.net_code),
+        ResolvedItem::Shape(s) if s.item.layer.is_copper() => Some(s.connected.net_code),
+        _ => None,
     }
 }
 

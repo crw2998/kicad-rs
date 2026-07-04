@@ -28,6 +28,7 @@ pub mod compositor;
 mod cairo_stroke;
 mod mono_fill;
 pub mod path;
+mod tor_fill;
 
 use std::collections::BTreeMap;
 
@@ -199,6 +200,9 @@ pub struct RasterGal {
     group_counter: i32,
     /// `m_currentGroup`
     current_group: i32,
+
+    /// Diagnostic draw trace (`KICAD_GAL_TRACE=1`), for parity debugging.
+    trace: bool,
 }
 
 /// Cairo solid pattern → pixman 8-bit premultiplied source:
@@ -277,6 +281,7 @@ impl RasterGal {
             groups: BTreeMap::new(),
             group_counter: 0,
             current_group: 0,
+            trace: std::env::var_os("KICAD_GAL_TRACE").is_some(),
         };
 
         // First options notification (updates grid style etc. from options).
@@ -422,6 +427,14 @@ impl RasterGal {
         }
 
         self.line_width_in_pixels = w;
+
+        if self.trace {
+            eprintln!(
+                "GALTRACE sync force={} width={} state_w={} unclamped={:.4} w={} odd={} depth={}",
+                force_width, width, self.state.line_width, unclamped, w,
+                self.line_width_is_odd, self.state.layer_depth
+            );
+        }
     }
 
     // ------------------------------------------------------------------
@@ -436,11 +449,16 @@ impl RasterGal {
     }
 
     fn fill_device_path(&mut self, path: &tiny_skia::Path, color: Color4d) {
-        // Cairo-exact AA-off fills (see mono_fill): geometry rasterized by
-        // the ported cairo mono scan converter, colors composited with
+        // Cairo-exact fills (see mono_fill / tor_fill): geometry rasterized
+        // by the ported cairo scan converters (ANTIALIAS_NONE -> mono,
+        // ANTIALIAS_GOOD -> tor analytic coverage), colors composited with
         // pixman's integer OVER.
-        if !self.compositor.antialias() && self.blend == BlendMode::SourceOver {
-            self.fill_path_exact_mono(path, color);
+        if self.blend == BlendMode::SourceOver {
+            if !self.compositor.antialias() {
+                self.fill_path_exact_mono(path, color);
+            } else {
+                self.fill_path_exact_tor(path, color);
+            }
             return;
         }
 
@@ -455,11 +473,12 @@ impl RasterGal {
     }
 
     fn stroke_device_path(&mut self, path: &tiny_skia::Path, color: Color4d, width: f64) {
-        // Cairo-exact AA-off strokes: flatten the path with the cairo
-        // tolerance, build the stroke outline with the ported cairo
-        // polygon stroker (pen-based round caps/joins, cairo miter logic),
-        // then rasterize with the mono scan converter.
-        if !self.compositor.antialias() && self.blend == BlendMode::SourceOver {
+        // Cairo-exact strokes: flatten the path with the cairo tolerance,
+        // build the stroke outline with the ported cairo polygon stroker
+        // (pen-based round caps/joins, cairo miter logic), then rasterize
+        // with the ported cairo scan converter for the current AA mode
+        // (ANTIALIAS_NONE -> mono, ANTIALIAS_GOOD -> tor).
+        if self.blend == BlendMode::SourceOver {
             let tolerance = self.conventions.arc_tolerance_px;
 
             // Feed the path structure (lines + cubics) to the cairo stroker:
@@ -544,13 +563,13 @@ impl RasterGal {
 
             let surface = self.current_surface_mut();
             let clip = (surface.width() as i32, surface.height() as i32);
-            let spans = mono_fill::fill_edges_mono(&fixed_contours, clip);
-            self.composite_spans_exact(&spans, color);
-            return;
-        }
-
-        if self.exact_over_applicable(color) {
-            self.paint_path_exact(path, color, Some(width));
+            if !self.compositor.antialias() {
+                let spans = mono_fill::fill_edges_mono(&fixed_contours, clip);
+                self.composite_spans_exact(&spans, color);
+            } else {
+                let rows = tor_fill::fill_edges_tor(&fixed_contours, clip);
+                self.composite_coverage_rows(&rows, color);
+            }
             return;
         }
 
@@ -571,21 +590,6 @@ impl RasterGal {
             .stroke_path(path, &paint, &stroke, Transform::identity(), None);
     }
 
-    /// NOTE(kicad parity): pixman composites `OVER` in 8-bit premultiplied
-    /// integer arithmetic (`DIV_UN8`), while tiny-skia blends in f32 and
-    /// rounds once at the end. The two disagree by ±1 LSB on some inputs —
-    /// most visibly where translucent layers stack (locked-item shadows,
-    /// mask flashes over zone fills), which the T1 strict tier counts. In
-    /// the AA-off (T1) mode translucent SourceOver paints therefore run
-    /// through an exact pixman-semantics compositor: tiny-skia rasterizes
-    /// the coverage mask (identical geometry), the blend itself is integer.
-    fn exact_over_applicable(&self, color: Color4d) -> bool {
-        !self.compositor.antialias()
-            && self.blend == BlendMode::SourceOver
-            && color.a < 1.0
-            && color.a > 0.0
-    }
-
     /// Cairo-exact AA-off fill: mono-scan-converter spans + pixman OVER.
     fn fill_path_exact_mono(&mut self, path: &tiny_skia::Path, color: Color4d) {
         if color.a <= 0.0 {
@@ -598,6 +602,103 @@ impl RasterGal {
 
         let spans = mono_fill::fill_path_mono(path, tolerance, (sw, sh));
         self.composite_spans_exact(&spans, color);
+    }
+
+    /// Cairo-exact AA-on fill: tor analytic coverage + pixman `IN`+`OVER`.
+    fn fill_path_exact_tor(&mut self, path: &tiny_skia::Path, color: Color4d) {
+        if color.a <= 0.0 {
+            return;
+        }
+
+        let tolerance = self.conventions.arc_tolerance_px;
+        let surface = self.current_surface_mut();
+        let (sw, sh) = (surface.width() as i32, surface.height() as i32);
+
+        // Cairo implicitly closes open subpaths when filling
+        // (`_cairo_path_fixed_fill_to_polygon`).
+        let contours: Vec<(Vec<(mono_fill::Fixed, mono_fill::Fixed)>, i32)> =
+            mono_fill::path_to_contours_open(path, tolerance)
+                .into_iter()
+                .map(|(mut pts, _closed)| {
+                    if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+                        if first != last {
+                            pts.push(first);
+                        }
+                    }
+                    (pts, 1)
+                })
+                .collect();
+
+        let rows = tor_fill::fill_edges_tor(&contours, (sw, sh));
+        self.composite_coverage_rows(&rows, color);
+    }
+
+    /// pixman coverage compositing of tor rows: the cairo image-surface
+    /// span renderer for solid sources. Opaque OVER reduces to the LERP
+    /// fast path (`_fill_xrgb32_lerp_opaque_spans`); translucent OVER is
+    /// pixman `in_over` (`_inplace_spans` -> `pixman_image_composite32`
+    /// with an a8 mask): s' = MUL(s, cov), d = s' + MUL(d, ~s'.a) — all in
+    /// pixman's rounding 8-bit multiply.
+    fn composite_coverage_rows(&mut self, rows: &[tor_fill::CoverageRow], color: Color4d) {
+        #[inline]
+        fn mul8(a: u32, b: u32) -> u32 {
+            let t = a * b + 0x80;
+            (t + (t >> 8)) >> 8
+        }
+
+        if rows.is_empty() || color.a <= 0.0 {
+            return;
+        }
+
+        let (sr, sg, sb, sa) = cairo_solid_source(color);
+
+        let surface = self.current_surface_mut();
+        let stride = surface.width() as usize * 4;
+        let data = surface.data_mut();
+
+        for row in rows {
+            for k in 0..row.spans.len().saturating_sub(1) {
+                let (x0, cov) = row.spans[k];
+                let x1 = row.spans[k + 1].0;
+                if cov == 0 || x1 <= x0 {
+                    continue;
+                }
+                let cov = u32::from(cov);
+
+                // IN: source multiplied by coverage (all four channels).
+                let (mr, mg, mb, ma) = if cov == 255 {
+                    (sr, sg, sb, sa)
+                } else {
+                    (mul8(sr, cov), mul8(sg, cov), mul8(sb, cov), mul8(sa, cov))
+                };
+                let inv = 255 - ma;
+
+                for y in row.y..row.y + row.height {
+                    let base = y as usize * stride;
+                    if ma == 255 {
+                        for x in x0..x1 {
+                            let o = base + x as usize * 4;
+                            data[o] = mr as u8;
+                            data[o + 1] = mg as u8;
+                            data[o + 2] = mb as u8;
+                            data[o + 3] = 255;
+                        }
+                    } else {
+                        for x in x0..x1 {
+                            let o = base + x as usize * 4;
+                            let dr = u32::from(data[o]);
+                            let dg = u32::from(data[o + 1]);
+                            let db = u32::from(data[o + 2]);
+                            let da = u32::from(data[o + 3]);
+                            data[o] = (mr + mul8(dr, inv)).min(255) as u8;
+                            data[o + 1] = (mg + mul8(dg, inv)).min(255) as u8;
+                            data[o + 2] = (mb + mul8(db, inv)).min(255) as u8;
+                            data[o + 3] = (ma + mul8(da, inv)).min(255) as u8;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// pixman OVER (or SOURCE for opaque colors) of mono spans.
@@ -642,95 +743,6 @@ impl RasterGal {
                     data[o + 2] = (sb + div_un8(db, inv_sa)).min(255) as u8;
                     data[o + 3] = (sa + div_un8(da, inv_sa)).min(255) as u8;
                 }
-            }
-        }
-    }
-
-    /// Rasterize `path` (fill, or stroke of `stroke_width`) as an AA-off
-    /// coverage mask and composite `color` OVER the current surface with
-    /// pixman's 8-bit premultiplied math.
-    fn paint_path_exact(&mut self, path: &tiny_skia::Path, color: Color4d, stroke_width: Option<f64>) {
-        // pixman `DIV_UN8`.
-        #[inline]
-        fn div_un8(a: u32, b: u32) -> u32 {
-            let t = a * b + 0x80;
-            (t + (t >> 8)) >> 8
-        }
-
-        let bounds = path.bounds();
-        let miter_limit = self.conventions.miter_limit as f32;
-        let stroke_cap = self.stroke_cap;
-        let stroke_join = self.stroke_join;
-        let surface = self.current_surface_mut();
-        let (sw, sh) = (surface.width() as i32, surface.height() as i32);
-
-        let pad = stroke_width.unwrap_or(0.0).ceil() as i32 + 2;
-        let x0 = (bounds.left().floor() as i32 - pad).max(0);
-        let y0 = (bounds.top().floor() as i32 - pad).max(0);
-        let x1 = (bounds.right().ceil() as i32 + pad).min(sw);
-        let y1 = (bounds.bottom().ceil() as i32 + pad).min(sh);
-
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
-
-        let (mw, mh) = ((x1 - x0) as u32, (y1 - y0) as u32);
-        let Some(mut mask) = Pixmap::new(mw, mh) else { return };
-
-        let mask_paint = Paint {
-            shader: Shader::SolidColor(tiny_skia::Color::WHITE),
-            blend_mode: BlendMode::Source,
-            anti_alias: false,
-            force_hq_pipeline: false,
-        };
-        let transform = Transform::from_translate(-(x0 as f32), -(y0 as f32));
-
-        match stroke_width {
-            None => {
-                mask.fill_path(path, &mask_paint, FillRule::Winding, transform, None);
-            }
-            Some(w) => {
-                let stroke = Stroke {
-                    width: w as f32,
-                    miter_limit,
-                    line_cap: stroke_cap,
-                    line_join: stroke_join,
-                    dash: None,
-                };
-                mask.stroke_path(path, &mask_paint, &stroke, transform, None);
-            }
-        }
-
-        let (sr, sg, sb, sa) = cairo_solid_source(color);
-        let inv_sa = 255 - sa;
-
-        let mask_data = mask.data();
-        let stride = sw as usize * 4;
-        let data = surface.data_mut();
-
-        for my in 0..mh as usize {
-            let row = (y0 as usize + my) * stride;
-            let mrow = my * mw as usize * 4;
-
-            for mx in 0..mw as usize {
-                // Coverage is binary with AA off; any nonzero channel is
-                // covered (the mask color is opaque white).
-                if mask_data[mrow + mx * 4 + 3] == 0 {
-                    continue;
-                }
-
-                let o = row + (x0 as usize + mx) * 4;
-
-                // tiny-skia pixmaps are premultiplied RGBA8.
-                let dr = u32::from(data[o]);
-                let dg = u32::from(data[o + 1]);
-                let db = u32::from(data[o + 2]);
-                let da = u32::from(data[o + 3]);
-
-                data[o] = (sr + div_un8(dr, inv_sa)).min(255) as u8;
-                data[o + 1] = (sg + div_un8(dg, inv_sa)).min(255) as u8;
-                data[o + 2] = (sb + div_un8(db, inv_sa)).min(255) as u8;
-                data[o + 3] = (sa + div_un8(da, inv_sa)).min(255) as u8;
             }
         }
     }
@@ -820,6 +832,12 @@ impl RasterGal {
 
     /// `DrawSegment` (cairo_gal.cpp:258-323).
     fn draw_segment_impl(&mut self, start: Vector2D, end: Vector2D, width: f64) {
+        if self.trace {
+            eprintln!(
+                "GALTRACE segment world=({},{})-({},{}) w={} depth={}",
+                start.x, start.y, end.x, end.y, width, self.state.layer_depth
+            );
+        }
         if self.state.is_fill_enabled {
             // A filled segment is a round-capped stroke of `width`, painted
             // with the FILL color (cairo strokes the line directly).
@@ -895,6 +913,15 @@ impl RasterGal {
 
         let c = self.roundp_v(self.xform_p(center));
         let r = self.roundp_scalar(self.xform_scalar(radius));
+
+        if self.trace {
+            eprintln!(
+                "GALTRACE circle world=({},{}) r={} dev=({},{}) rdev={} odd={} fill={} stroke={} depth={}",
+                center.x, center.y, radius, c.x, c.y, r, self.line_width_is_odd,
+                self.state.is_fill_enabled, self.state.is_stroke_enabled,
+                self.state.layer_depth
+            );
+        }
 
         // NOTE(kicad parity): the C++ sets the context line width to
         // min(2r, m_lineWidthInPixels) here, but flushPath() resets it to
@@ -1107,6 +1134,13 @@ impl RasterGal {
     fn draw_poly_impl(&mut self, points: &[Vector2D]) {
         if points.len() <= 1 {
             return;
+        }
+
+        if self.trace {
+            eprintln!(
+                "GALTRACE poly n={} first=({},{}) depth={}",
+                points.len(), points[0].x, points[0].y, self.state.layer_depth
+            );
         }
 
         self.sync_line_width(false, 0.0);
@@ -1412,8 +1446,8 @@ impl Gal for RasterGal {
         self.draw_curve_impl(start, control_a, control_b, end);
     }
 
-    /// `DrawGlyph` (cairo_gal.cpp:1952-2004) — stroke glyphs only.
-    fn draw_glyph(&mut self, glyph: &Glyph, _nth: usize, _total: usize) -> Result<(), GalError> {
+    /// `DrawGlyph` (cairo_gal.cpp:1952-2004).
+    fn draw_glyph(&mut self, glyph: &Glyph, nth: usize, total: usize) -> Result<(), GalError> {
         match glyph {
             Glyph::Stroke(stroke_glyph) => {
                 for point_list in stroke_glyph.strokes() {
@@ -1425,8 +1459,65 @@ impl Gal for RasterGal {
                 }
                 Ok(())
             }
-            // Outline fonts are unported; see GalError docs.
-            Glyph::Outline(_) => Err(GalError::OutlineGlyphsUnsupported),
+            Glyph::Outline(outline) => {
+                // cairo_gal.cpp:1961-2004: the glyph's cached triangulation
+                // is drawn triangle-by-triangle as filled paths (a "stopgap"
+                // per the C++ comment). NOTE(kicad parity): the triangle set
+                // comes from SHAPE_POLY_SET::CacheTriangulation, whose Rust
+                // port tessellates with `i_triangle` — same covered area,
+                // different triangle interiors than the C++ tessellator
+                // (only visible as AA seams inside glyphs).
+                if nth == 0 {
+                    // The C++ closes/flushes any pending path (ours draws
+                    // immediately, so there is none) and switches to fill.
+                    self.set_is_fill(true);
+                    self.set_is_stroke(false);
+                }
+
+                let mut poly = outline.poly.clone();
+                poly.cache_triangulation(false);
+
+                for i in 0..poly.triangulated_poly_count() {
+                    let tp = poly.triangulated_polygon(i);
+                    for t in 0..tp.get_triangle_count() {
+                        let (a, b, c) = tp.get_triangle(t);
+                        let tri = [
+                            Vector2D::new(f64::from(a.x), f64::from(a.y)),
+                            Vector2D::new(f64::from(b.x), f64::from(b.y)),
+                            Vector2D::new(f64::from(c.x), f64::from(c.y)),
+                        ];
+
+                        if self.is_grouping {
+                            // Closed chains repeat the first point (the
+                            // drawPoly convention).
+                            let mut pts = tri.to_vec();
+                            pts.push(tri[0]);
+                            self.record(GroupCommand::Primitive(Primitive::Poly(pts)));
+                            continue;
+                        }
+
+                        self.sync_line_width(false, 0.0);
+                        let p0 = self.roundp_v(self.xform_p(tri[0]));
+                        let p1 = self.roundp_v(self.xform_p(tri[1]));
+                        let p2 = self.roundp_v(self.xform_p(tri[2]));
+
+                        let mut dp = DevicePath::new();
+                        dp.move_to(p0.x, p0.y);
+                        dp.line_to(p1.x, p1.y);
+                        dp.line_to(p2.x, p2.y);
+                        dp.close();
+                        // The C++ sets CAIRO_FILL_RULE_EVEN_ODD; for a
+                        // single triangle even-odd and winding agree.
+                        self.flush_path(dp);
+                    }
+                }
+
+                if nth + 1 == total {
+                    self.set_is_fill(false);
+                    self.set_is_stroke(true);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1499,6 +1590,9 @@ impl Gal for RasterGal {
 
     /// `SetLineWidth` (cairo_gal.cpp:750-766).
     fn set_line_width(&mut self, line_width: f32) {
+        if self.trace {
+            eprintln!("GALTRACE set_line_width {line_width}");
+        }
         self.state.line_width = line_width;
         if self.is_grouping {
             self.record(GroupCommand::SetLineWidth(line_width));

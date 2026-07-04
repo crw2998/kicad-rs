@@ -1,0 +1,150 @@
+{
+  "_doc": "m2-core (t1) boards (generated)",
+  "boards": [
+    {
+      "name": "interf_u",
+      "path": "/usr/share/kicad/demos/interf_u/interf_u.kicad_pcb",
+      "why": "classic 2-layer THT-era demo; ships a custom drawing sheet (pagelayout_logo.kicad_wks) used by m2-sheet/sheet-wks"
+    },
+    {
+      "name": "custom_pads_test",
+      "path": "/usr/share/kicad/demos/custom_pads_test/custom_pads_test.kicad_pcb",
+      "why": "exotic custom pad shapes (primitives, polygons)"
+    },
+    {
+      "name": "pic_programmer",
+      "path": "/usr/share/kicad/demos/pic_programmer/pic_programmer.kicad_pcb",
+      "why": "mid-size board, silkscreen text variety, zones"
+    },
+    {
+      "name": "StickHub",
+      "path": "/usr/share/kicad/demos/stickhub/StickHub.kicad_pcb",
+      "why": "modern SMD board with filled copper zones on both layers"
+    },
+    {
+      "name": "trailcam_jlc",
+      "path": "boards/trailcam_jlc.kicad_pcb",
+      "why": "kicad-rs/pcbr-authored 2-layer board with GND pour; regenerate with boards/downgrade-board.py from tools/trailcam-gen/route-demo/jlc/routed/trailcam_routed.kicad_pcb"
+    },
+    {
+      "name": "flat_hierarchy",
+      "path": "/usr/share/kicad/demos/flat_hierarchy/flat_hierarchy.kicad_pcb",
+      "why": "2-layer with 177 zone fills -- stress filled-polygon coverage; m2-zonemodes"
+    },
+    {
+      "name": "complex_hierarchy",
+      "path": "/usr/share/kicad/demos/complex_hierarchy/complex_hierarchy.kicad_pcb",
+      "why": "166 zones, denser sibling of flat_hierarchy"
+    },
+    {
+      "name": "ecc83-pp",
+      "path": "/usr/share/kicad/demos/ecc83/ecc83-pp.kicad_pcb",
+      "why": "small sparse THT tube-amp board -- low-density extreme; netnames readable at fit zoom"
+    },
+    {
+      "name": "microwave",
+      "path": "/usr/share/kicad/demos/microwave/microwave.kicad_pcb",
+      "why": "microwave/RF polygon structures (gr_poly stubs, unusual geometry), tiny file, no nets"
+    },
+    {
+      "name": "carte_test",
+      "path": "/usr/share/kicad/demos/test_xil_95108/carte_test.kicad_pcb",
+      "why": "mid-size 2-layer with 62 silkscreen texts and a copper zone"
+    },
+    {
+      "name": "kit-dev-coldfire-xilinx_5213",
+      "path": "/usr/share/kicad/demos/kit-dev-coldfire-xilinx_5213/kit-dev-coldfire-xilinx_5213.kicad_pcb",
+      "why": "4 copper layers, 154 texts, large dense dev board (2.8 MB); m2-layers inner views"
+    },
+    {
+      "name": "tinytapeout-demo",
+      "path": "/usr/share/kicad/demos/tiny_tapeout/tinytapeout-demo.kicad_pcb",
+      "why": "4 copper layers, 124 knockout texts, 6 dimensions, 27 arcs, 388 texts, 9 netclasses -- most feature-diverse demo (4.5 MB)"
+    },
+    {
+      "name": "RoyalBlue54L-NFC-Antenna",
+      "path": "/root/workspace/kicad/demos/royalblue54L_feather/nfc_antenna/RoyalBlue54L-NFC-Antenna/RoyalBlue54L-NFC-Antenna.kicad_pcb",
+      "why": "58 track arcs (NFC spiral antenna) + a dimension item -- arc rendering stress"
+    },
+    {
+      "name": "RoyalBlue54L-Feather-dejavu",
+      "path": "boards/RoyalBlue54L-Feather-dejavu.kicad_pcb",
+      "why": "8 copper layers, 269 zones, 19 arcs -- deepest layer stack (3.5 MB). Font-patched copy (Ubuntu Sans -> DejaVu Sans), see boards-nf.json"
+    },
+    {
+      "name": "One-Air-Max",
+      "path": "/root/workspace/kicad/demos/openair-max/One-Air-Max.kicad_pcb",
+      "why": "4 copper layers, 37 zones, 36 arcs, 227 texts -- modern dense SMD board"
+    },
+    {
+      "name": "multichannel_mixer",
+      "path": "/root/workspace/kicad/demos/multichannel/multichannel_mixer.kicad_pcb",
+      "why": "routed multichannel analog board, 6 zones, repeated channel blocks (2 MB)"
+    },
+    {
+      "name": "trailcam_blocks",
+      "path": "boards/trailcam_blocks.kicad_pcb",
+      "why": "second pcbr-authored variant (blocks autoroute demo, 7 zones); regenerate with boards/downgrade-board.py from tools/trailcam-gen/route-demo/blocks/routed.kicad_pcb"
+    },
+    {
+      "name": "test_pads_inside_pads",
+      "path": "/usr/share/kicad/demos/test_pads_inside_pads/test_pads_inside_pads.kicad_pcb",
+      "why": "NEW(m2): tiny 2-net pads-in-pads stress board; netnames/pad numbers clearly inside LOD at fit zoom -- m2-netnames anchor"
+    },
+    {
+      "name": "sonde xilinx",
+      "path": "/usr/share/kicad/demos/sonde xilinx/sonde xilinx.kicad_pcb",
+      "why": "NEW(m2): 2-layer demo with a SPACE in the filename/stem (path-handling coverage), mirrored back-silk text"
+    },
+    {
+      "name": "multichannel_mixer-unrouted",
+      "path": "boards/multichannel_mixer-unrouted.kicad_pcb",
+      "why": "NEW(m2): fully UNROUTED variant of the mixer (140 stub segments only, format 20241030) -- dense many-net ratsnest; no .kicad_pro sibling (stem differs) -> default project; LOCAL COPY with (version 20241030)->(version 20241229): formats < 20241229 pop an 'older version of KiCad' infobar INTO the canvas (rig trap, see README). Source: /root/workspace/kicad/demos/multichannel/multichannel_mixer-unrouted.kicad_pcb"
+    },
+    {
+      "name": "stonehenge",
+      "path": "/root/workspace/kicad/qa/data/pcbnew/stonehenge.kicad_pcb",
+      "why": "NEW(m2): qa perf board named in gui-plan M3 budget; 2-layer art board, 64 vias, 106 texts, 4 zones; no .kicad_pro"
+    },
+    {
+      "name": "multinetclasses_drc",
+      "path": "boards/multinetclasses_drc.kicad_pcb",
+      "why": "NEW(m2): qa board whose .kicad_pro carries multi-netclass net assignments (CLASS1/CLASS2, one net in two classes); tiny 4-resistor board with unconnected nets -- netnames visible at fit, netclass-color + ratsnest material; LOCAL COPY, version 20240706->20241229 (infobar trap; .kicad_pro copied too). Source: /root/workspace/kicad/qa/data/pcbnew/multinetclasses_drc.kicad_pcb"
+    },
+    {
+      "name": "bad_triangulation_case",
+      "path": "boards/bad_triangulation_case.kicad_pcb",
+      "why": "NEW(m2): qa zone-fill triangulation stress case (59 zones with degenerate geometry) -- m2-zonemodes SHOW_TRIANGULATION anchor; no .kicad_pro; LOCAL COPY, version 20240225->20241229 (infobar trap). Source: /root/workspace/kicad/qa/data/pcbnew/bad_triangulation_case.kicad_pcb"
+    },
+    {
+      "name": "issue23515",
+      "path": "/root/workspace/kicad/qa/data/pcbnew/issue23515/issue23515.kicad_pcb",
+      "why": "NEW(m2): qa board with 294 zones + 293 vias (1.2 MB) -- zone-display-mode stress at scale"
+    },
+    {
+      "name": "unconnected-netnames",
+      "path": "boards/unconnected-netnames.kicad_pcb",
+      "why": "NEW(m2): tiny qa board built around unconnected nets -- ratsnest + track/via netname labels readable at fit zoom; LOCAL COPY, version 20240108->20241229 (infobar trap; .kicad_pro copied too). Source: /root/workspace/kicad/qa/data/pcbnew/unconnected-netnames/unconnected-netnames.kicad_pcb"
+    },
+    {
+      "name": "padstacks_complex",
+      "path": "boards/padstacks_complex.kicad_pcb",
+      "why": "NEW(m2): qa 8-copper-layer board with per-layer padstack shape overrides -- inner-layer views (m2-layers) show different pad geometry per layer; LOCAL COPY, version 20240922->20241229 (same infobar trap; .kicad_pro copied too). Source: /root/workspace/kicad/qa/data/pcbnew/padstacks_complex.kicad_pcb"
+    },
+    {
+      "name": "trailcam_partial",
+      "path": "boards/trailcam_partial.kicad_pcb",
+      "why": "NEW(m2): PARTIALLY-ROUTED pcbr fixture (203 segments, rest open) -- mixed routed-copper + ratsnest; regenerate with boards/downgrade-board.py from tools/pcbr/tests/fixtures/partial.kicad_pcb"
+    },
+    {
+      "name": "trailcam_base",
+      "path": "boards/trailcam_base.kicad_pcb",
+      "why": "NEW(m2): fully UNROUTED trailcam placement (0 segments, 19 unfilled zones) -- pure-ratsnest extreme; regenerate with boards/downgrade-board.py from tools/trailcam-gen/route-demo/base/base.kicad_pcb"
+    },
+    {
+      "name": "trailcam_dataflow",
+      "path": "boards/trailcam_dataflow.kicad_pcb",
+      "why": "NEW(m2): third pcbr-authored routed variant (dataflow placement, 294 segments); regenerate with boards/downgrade-board.py from tools/trailcam-gen/route-demo/dataflow/routed.kicad_pcb"
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "_doc": "m2-ratsnest (t1) boards (generated)",
+  "boards": [
+    {
+      "name": "multichannel_mixer-unrouted",
+      "path": "boards/multichannel_mixer-unrouted.kicad_pcb",
+      "why": "NEW(m2): fully UNROUTED variant of the mixer (140 stub segments only, format 20241030) -- dense many-net ratsnest; no .kicad_pro sibling (stem differs) -> default project; LOCAL COPY with (version 20241030)->(version 20241229): formats < 20241229 pop an 'older version of KiCad' infobar INTO the canvas (rig trap, see README). Source: /root/workspace/kicad/demos/multichannel/multichannel_mixer-unrouted.kicad_pcb"
+    },
+    {
+      "name": "trailcam_partial",
+      "path": "boards/trailcam_partial.kicad_pcb",
+      "why": "NEW(m2): PARTIALLY-ROUTED pcbr fixture (203 segments, rest open) -- mixed routed-copper + ratsnest; regenerate with boards/downgrade-board.py from tools/pcbr/tests/fixtures/partial.kicad_pcb"
+    },
+    {
+      "name": "trailcam_base",
+      "path": "boards/trailcam_base.kicad_pcb",
+      "why": "NEW(m2): fully UNROUTED trailcam placement (0 segments, 19 unfilled zones) -- pure-ratsnest extreme; regenerate with boards/downgrade-board.py from tools/trailcam-gen/route-demo/base/base.kicad_pcb"
+    },
+    {
+      "name": "unconnected-netnames",
+      "path": "boards/unconnected-netnames.kicad_pcb",
+      "why": "NEW(m2): tiny qa board built around unconnected nets -- ratsnest + track/via netname labels readable at fit zoom; LOCAL COPY, version 20240108->20241229 (infobar trap; .kicad_pro copied too). Source: /root/workspace/kicad/qa/data/pcbnew/unconnected-netnames/unconnected-netnames.kicad_pcb"
+    },
+    {
+      "name": "multinetclasses_drc",
+      "path": "boards/multinetclasses_drc.kicad_pcb",
+      "why": "NEW(m2): qa board whose .kicad_pro carries multi-netclass net assignments (CLASS1/CLASS2, one net in two classes); tiny 4-resistor board with unconnected nets -- netnames visible at fit, netclass-color + ratsnest material; LOCAL COPY, version 20240706->20241229 (infobar trap; .kicad_pro copied too). Source: /root/workspace/kicad/qa/data/pcbnew/multinetclasses_drc.kicad_pcb"
+    }
+  ]
+}

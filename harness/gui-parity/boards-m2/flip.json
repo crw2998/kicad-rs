@@ -1,0 +1,25 @@
+{
+  "_doc": "m2-flip (t1) boards (generated)",
+  "boards": [
+    {
+      "name": "trailcam_jlc",
+      "path": "boards/trailcam_jlc.kicad_pcb",
+      "why": "kicad-rs/pcbr-authored 2-layer board with GND pour; regenerate with boards/downgrade-board.py from tools/trailcam-gen/route-demo/jlc/routed/trailcam_routed.kicad_pcb"
+    },
+    {
+      "name": "StickHub",
+      "path": "/usr/share/kicad/demos/stickhub/StickHub.kicad_pcb",
+      "why": "modern SMD board with filled copper zones on both layers"
+    },
+    {
+      "name": "tinytapeout-demo",
+      "path": "/usr/share/kicad/demos/tiny_tapeout/tinytapeout-demo.kicad_pcb",
+      "why": "4 copper layers, 124 knockout texts, 6 dimensions, 27 arcs, 388 texts, 9 netclasses -- most feature-diverse demo (4.5 MB)"
+    },
+    {
+      "name": "interf_u",
+      "path": "/usr/share/kicad/demos/interf_u/interf_u.kicad_pcb",
+      "why": "classic 2-layer THT-era demo; ships a custom drawing sheet (pagelayout_logo.kicad_wks) used by m2-sheet/sheet-wks"
+    }
+  ]
+}

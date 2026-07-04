@@ -1,0 +1,28 @@
+{
+  "description": "[m2-netnames ca aa2] netnames on tracks/vias only (mode 2), pad numbers off",
+  "hotkeys": [
+    "Home"
+  ],
+  "kicad_common": {
+    "graphics": {
+      "opengl_antialiasing_mode": 2,
+      "cairo_antialiasing_mode": 2
+    }
+  },
+  "name": "ca-aa2-nn-tracks",
+  "pcbnew": {
+    "graphics": {
+      "canvas_type": 2
+    },
+    "pcb_display": {
+      "ratsnest_global": false,
+      "show_page_borders": false,
+      "net_names_mode": 2,
+      "pad_numbers": false
+    }
+  },
+  "visible_items_remove": [
+    "drawing_sheet",
+    "ratsnest"
+  ]
+}
