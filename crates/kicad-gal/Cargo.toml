@@ -1,0 +1,16 @@
+[package]
+name = "kicad-gal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Port of KiCad's Graphics Abstraction Layer (KIGFX::GAL) with a CPU raster backend matching the Cairo GAL"
+
+[dependencies]
+kicad-math = { workspace = true }
+kicad-font = { workspace = true }
+kicad-settings = { workspace = true }
+thiserror = { workspace = true }
+tiny-skia = { workspace = true }
+
+[dev-dependencies]
+approx = { workspace = true }

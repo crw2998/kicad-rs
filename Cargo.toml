@@ -31,6 +31,7 @@ members = [
     "crates/kicad-cli",
     "crates/kicad-vfs",
     "crates/kicad-wasm",
+    "crates/kicad-gal",
     "tools/trailcam-gen",
     "tools/pcbr",
     "tools/parity-compare",
@@ -69,9 +70,16 @@ kicad-sch-plot = { path = "crates/kicad-sch-plot" }
 kicad-pads = { path = "crates/kicad-pads" }
 kicad-vfs = { path = "crates/kicad-vfs" }
 kicad-wasm = { path = "crates/kicad-wasm" }
+kicad-gal = { path = "crates/kicad-gal" }
 
 # Geometry (integer-native engines chosen for KiCad's i32-nanometer model)
 i_overlay = "7"
+# CPU raster backend for kicad-gal (M1 golden backend; see docs/gui-plan.md §2).
+# default-features off: the scalar pipeline keeps rasterization deterministic
+# across native/wasm builds (the `simd` default uses `wide`, which may round
+# AA coverage differently per target); `png-format` gives Pixmap::encode_png
+# reusing the `png` crate already in the lock.
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "png-format"] }
 i_triangle = "0.45"
 rstar = "0.13"
 delaunator = "1"
