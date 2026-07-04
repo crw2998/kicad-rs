@@ -43,6 +43,8 @@ beyond Eagle/Altium (first pass).
   viewer milestone, tool framework (async/await replacing libcontext fibers),
   editing tools + undo/redo, router UI, TypeScript shell (dialogs, library browser,
   DRC panel), schematic editor. KiCanvas (MIT) is the architecture reference.
+  **Expanded plan: `docs/gui-plan.md`** — canvas pixel-parity vs the real KiCad GUI
+  (Xvfb reference rig, proven deterministic) + `pcbui` sister binary for UI-action parity.
 - **Gerber viewer**: gerber_parser crate + hand-ported Excellon reader.
 
 ## Library map (validated June 2026, all GPL-compatible)
