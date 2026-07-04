@@ -25,6 +25,8 @@
 
 pub mod cairo_matrix;
 pub mod compositor;
+mod cairo_stroke;
+mod mono_fill;
 pub mod path;
 
 use std::collections::BTreeMap;
@@ -197,6 +199,23 @@ pub struct RasterGal {
     group_counter: i32,
     /// `m_currentGroup`
     current_group: i32,
+}
+
+/// Cairo solid pattern → pixman 8-bit premultiplied source:
+/// `_cairo_color_compute_shorts` (`floor(c·a·65535 + 0.5)`) narrowed by
+/// pixman's `>> 8` (truncation, `pixman_color_to_pixel`). NOTE the low-byte
+/// truncation: `round(c·a·255)` disagrees on some near-zero channels.
+fn cairo_solid_source(color: Color4d) -> (u32, u32, u32, u32) {
+    #[inline]
+    fn chan(v: f64) -> u32 {
+        (((v * 65535.0 + 0.5).floor().clamp(0.0, 65535.0) as u32) >> 8).min(255)
+    }
+    (
+        chan(color.r * color.a),
+        chan(color.g * color.a),
+        chan(color.b * color.a),
+        chan(color.a),
+    )
 }
 
 fn ts_color(c: Color4d) -> tiny_skia::Color {
@@ -417,6 +436,14 @@ impl RasterGal {
     }
 
     fn fill_device_path(&mut self, path: &tiny_skia::Path, color: Color4d) {
+        // Cairo-exact AA-off fills (see mono_fill): geometry rasterized by
+        // the ported cairo mono scan converter, colors composited with
+        // pixman's integer OVER.
+        if !self.compositor.antialias() && self.blend == BlendMode::SourceOver {
+            self.fill_path_exact_mono(path, color);
+            return;
+        }
+
         let paint = Paint {
             shader: Shader::SolidColor(ts_color(color)),
             blend_mode: self.blend,
@@ -428,6 +455,105 @@ impl RasterGal {
     }
 
     fn stroke_device_path(&mut self, path: &tiny_skia::Path, color: Color4d, width: f64) {
+        // Cairo-exact AA-off strokes: flatten the path with the cairo
+        // tolerance, build the stroke outline with the ported cairo
+        // polygon stroker (pen-based round caps/joins, cairo miter logic),
+        // then rasterize with the mono scan converter.
+        if !self.compositor.antialias() && self.blend == BlendMode::SourceOver {
+            let tolerance = self.conventions.arc_tolerance_px;
+
+            // Feed the path structure (lines + cubics) to the cairo stroker:
+            // curves stroke via spline faces, not flattened joins.
+            let fx = |v: f32| mono_fill::fixed_from_f64(f64::from(v));
+            let mut ops: Vec<cairo_stroke::PathOp> = Vec::new();
+            let mut last: Option<(f32, f32)> = None;
+            for seg in path.segments() {
+                use tiny_skia::PathSegment;
+                match seg {
+                    PathSegment::MoveTo(p) => {
+                        ops.push(cairo_stroke::PathOp::MoveTo(cairo_stroke::Point {
+                            x: fx(p.x),
+                            y: fx(p.y),
+                        }));
+                        last = Some((p.x, p.y));
+                    }
+                    PathSegment::LineTo(p) => {
+                        ops.push(cairo_stroke::PathOp::LineTo(cairo_stroke::Point {
+                            x: fx(p.x),
+                            y: fx(p.y),
+                        }));
+                        last = Some((p.x, p.y));
+                    }
+                    PathSegment::QuadTo(c, p) => {
+                        // Elevate to cubic (cairo paths only carry cubics).
+                        let (sx, sy) = last.unwrap_or((c.x, c.y));
+                        let c1 = (
+                            f64::from(sx) + 2.0 / 3.0 * f64::from(c.x - sx),
+                            f64::from(sy) + 2.0 / 3.0 * f64::from(c.y - sy),
+                        );
+                        let c2 = (
+                            f64::from(p.x) + 2.0 / 3.0 * f64::from(c.x - p.x),
+                            f64::from(p.y) + 2.0 / 3.0 * f64::from(c.y - p.y),
+                        );
+                        ops.push(cairo_stroke::PathOp::CurveTo(
+                            cairo_stroke::Point {
+                                x: mono_fill::fixed_from_f64(c1.0),
+                                y: mono_fill::fixed_from_f64(c1.1),
+                            },
+                            cairo_stroke::Point {
+                                x: mono_fill::fixed_from_f64(c2.0),
+                                y: mono_fill::fixed_from_f64(c2.1),
+                            },
+                            cairo_stroke::Point { x: fx(p.x), y: fx(p.y) },
+                        ));
+                        last = Some((p.x, p.y));
+                    }
+                    PathSegment::CubicTo(c1, c2, p) => {
+                        ops.push(cairo_stroke::PathOp::CurveTo(
+                            cairo_stroke::Point { x: fx(c1.x), y: fx(c1.y) },
+                            cairo_stroke::Point { x: fx(c2.x), y: fx(c2.y) },
+                            cairo_stroke::Point { x: fx(p.x), y: fx(p.y) },
+                        ));
+                        last = Some((p.x, p.y));
+                    }
+                    PathSegment::Close => ops.push(cairo_stroke::PathOp::Close),
+                }
+            }
+
+            let style = cairo_stroke::StrokeStyle {
+                line_width: width,
+                cap: if self.stroke_cap == LineCap::Round {
+                    cairo_stroke::Cap::Round
+                } else {
+                    cairo_stroke::Cap::Butt
+                },
+                join: if self.stroke_join == LineJoin::Round {
+                    cairo_stroke::Join::Round
+                } else {
+                    cairo_stroke::Join::Miter
+                },
+                miter_limit: self.conventions.miter_limit,
+            };
+
+            let outline = cairo_stroke::stroke_path(&ops, style, tolerance);
+
+            let fixed_contours: Vec<(Vec<(mono_fill::Fixed, mono_fill::Fixed)>, i32)> = outline
+                .into_iter()
+                .map(|(c, dir)| (c.into_iter().map(|p| (p.x, p.y)).collect(), dir))
+                .collect();
+
+            let surface = self.current_surface_mut();
+            let clip = (surface.width() as i32, surface.height() as i32);
+            let spans = mono_fill::fill_edges_mono(&fixed_contours, clip);
+            self.composite_spans_exact(&spans, color);
+            return;
+        }
+
+        if self.exact_over_applicable(color) {
+            self.paint_path_exact(path, color, Some(width));
+            return;
+        }
+
         let paint = Paint {
             shader: Shader::SolidColor(ts_color(color)),
             blend_mode: self.blend,
@@ -443,6 +569,170 @@ impl RasterGal {
         };
         self.current_surface_mut()
             .stroke_path(path, &paint, &stroke, Transform::identity(), None);
+    }
+
+    /// NOTE(kicad parity): pixman composites `OVER` in 8-bit premultiplied
+    /// integer arithmetic (`DIV_UN8`), while tiny-skia blends in f32 and
+    /// rounds once at the end. The two disagree by ±1 LSB on some inputs —
+    /// most visibly where translucent layers stack (locked-item shadows,
+    /// mask flashes over zone fills), which the T1 strict tier counts. In
+    /// the AA-off (T1) mode translucent SourceOver paints therefore run
+    /// through an exact pixman-semantics compositor: tiny-skia rasterizes
+    /// the coverage mask (identical geometry), the blend itself is integer.
+    fn exact_over_applicable(&self, color: Color4d) -> bool {
+        !self.compositor.antialias()
+            && self.blend == BlendMode::SourceOver
+            && color.a < 1.0
+            && color.a > 0.0
+    }
+
+    /// Cairo-exact AA-off fill: mono-scan-converter spans + pixman OVER.
+    fn fill_path_exact_mono(&mut self, path: &tiny_skia::Path, color: Color4d) {
+        if color.a <= 0.0 {
+            return;
+        }
+
+        let tolerance = self.conventions.arc_tolerance_px;
+        let surface = self.current_surface_mut();
+        let (sw, sh) = (surface.width() as i32, surface.height() as i32);
+
+        let spans = mono_fill::fill_path_mono(path, tolerance, (sw, sh));
+        self.composite_spans_exact(&spans, color);
+    }
+
+    /// pixman OVER (or SOURCE for opaque colors) of mono spans.
+    fn composite_spans_exact(&mut self, spans: &[mono_fill::Span], color: Color4d) {
+        #[inline]
+        fn div_un8(a: u32, b: u32) -> u32 {
+            let t = a * b + 0x80;
+            (t + (t >> 8)) >> 8
+        }
+
+        if spans.is_empty() || color.a <= 0.0 {
+            return;
+        }
+
+        let (sr, sg, sb, sa) = cairo_solid_source(color);
+        let inv_sa = 255 - sa;
+
+        let surface = self.current_surface_mut();
+        let stride = surface.width() as usize * 4;
+        let data = surface.data_mut();
+
+        for span in spans {
+            let row = span.y as usize * stride;
+
+            if sa == 255 {
+                for x in span.x1..span.x2 {
+                    let o = row + x as usize * 4;
+                    data[o] = sr as u8;
+                    data[o + 1] = sg as u8;
+                    data[o + 2] = sb as u8;
+                    data[o + 3] = 255;
+                }
+            } else {
+                for x in span.x1..span.x2 {
+                    let o = row + x as usize * 4;
+                    let dr = u32::from(data[o]);
+                    let dg = u32::from(data[o + 1]);
+                    let db = u32::from(data[o + 2]);
+                    let da = u32::from(data[o + 3]);
+                    data[o] = (sr + div_un8(dr, inv_sa)).min(255) as u8;
+                    data[o + 1] = (sg + div_un8(dg, inv_sa)).min(255) as u8;
+                    data[o + 2] = (sb + div_un8(db, inv_sa)).min(255) as u8;
+                    data[o + 3] = (sa + div_un8(da, inv_sa)).min(255) as u8;
+                }
+            }
+        }
+    }
+
+    /// Rasterize `path` (fill, or stroke of `stroke_width`) as an AA-off
+    /// coverage mask and composite `color` OVER the current surface with
+    /// pixman's 8-bit premultiplied math.
+    fn paint_path_exact(&mut self, path: &tiny_skia::Path, color: Color4d, stroke_width: Option<f64>) {
+        // pixman `DIV_UN8`.
+        #[inline]
+        fn div_un8(a: u32, b: u32) -> u32 {
+            let t = a * b + 0x80;
+            (t + (t >> 8)) >> 8
+        }
+
+        let bounds = path.bounds();
+        let miter_limit = self.conventions.miter_limit as f32;
+        let stroke_cap = self.stroke_cap;
+        let stroke_join = self.stroke_join;
+        let surface = self.current_surface_mut();
+        let (sw, sh) = (surface.width() as i32, surface.height() as i32);
+
+        let pad = stroke_width.unwrap_or(0.0).ceil() as i32 + 2;
+        let x0 = (bounds.left().floor() as i32 - pad).max(0);
+        let y0 = (bounds.top().floor() as i32 - pad).max(0);
+        let x1 = (bounds.right().ceil() as i32 + pad).min(sw);
+        let y1 = (bounds.bottom().ceil() as i32 + pad).min(sh);
+
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        let (mw, mh) = ((x1 - x0) as u32, (y1 - y0) as u32);
+        let Some(mut mask) = Pixmap::new(mw, mh) else { return };
+
+        let mask_paint = Paint {
+            shader: Shader::SolidColor(tiny_skia::Color::WHITE),
+            blend_mode: BlendMode::Source,
+            anti_alias: false,
+            force_hq_pipeline: false,
+        };
+        let transform = Transform::from_translate(-(x0 as f32), -(y0 as f32));
+
+        match stroke_width {
+            None => {
+                mask.fill_path(path, &mask_paint, FillRule::Winding, transform, None);
+            }
+            Some(w) => {
+                let stroke = Stroke {
+                    width: w as f32,
+                    miter_limit,
+                    line_cap: stroke_cap,
+                    line_join: stroke_join,
+                    dash: None,
+                };
+                mask.stroke_path(path, &mask_paint, &stroke, transform, None);
+            }
+        }
+
+        let (sr, sg, sb, sa) = cairo_solid_source(color);
+        let inv_sa = 255 - sa;
+
+        let mask_data = mask.data();
+        let stride = sw as usize * 4;
+        let data = surface.data_mut();
+
+        for my in 0..mh as usize {
+            let row = (y0 as usize + my) * stride;
+            let mrow = my * mw as usize * 4;
+
+            for mx in 0..mw as usize {
+                // Coverage is binary with AA off; any nonzero channel is
+                // covered (the mask color is opaque white).
+                if mask_data[mrow + mx * 4 + 3] == 0 {
+                    continue;
+                }
+
+                let o = row + (x0 as usize + mx) * 4;
+
+                // tiny-skia pixmaps are premultiplied RGBA8.
+                let dr = u32::from(data[o]);
+                let dg = u32::from(data[o + 1]);
+                let db = u32::from(data[o + 2]);
+                let da = u32::from(data[o + 3]);
+
+                data[o] = (sr + div_un8(dr, inv_sa)).min(255) as u8;
+                data[o + 1] = (sg + div_un8(dg, inv_sa)).min(255) as u8;
+                data[o + 2] = (sb + div_un8(db, inv_sa)).min(255) as u8;
+                data[o + 3] = (sa + div_un8(da, inv_sa)).min(255) as u8;
+            }
+        }
     }
 
     /// `flushPath()` (cairo_gal.cpp:1199-1224): fill first (winding rule),

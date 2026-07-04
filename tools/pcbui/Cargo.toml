@@ -1,0 +1,21 @@
+[package]
+name = "pcbui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "UI-parity binary: canvas-faithful headless renders of KiCad boards (gui-plan.md §4)"
+
+[dependencies]
+kicad-math = { workspace = true }
+kicad-settings = { workspace = true }
+kicad-pcb = { workspace = true }
+kicad-gal = { workspace = true }
+kicad-view = { workspace = true }
+kicad-pcb-painter = { workspace = true }
+serde_json = { workspace = true }
+tiny-skia = { workspace = true }
+
+[[bin]]
+name = "pcbui"
+path = "src/main.rs"

@@ -1,0 +1,23 @@
+[package]
+name = "kicad-pcb-painter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Port of pcbnew's PCB_PAINTER / PCB_RENDER_SETTINGS / PCB_DRAW_PANEL_GAL (canvas rendering)"
+
+[dependencies]
+kicad-math = { workspace = true }
+kicad-settings = { workspace = true }
+kicad-font = { workspace = true }
+kicad-eda = { workspace = true }
+kicad-pcb = { workspace = true }
+kicad-gal = { workspace = true }
+kicad-view = { workspace = true }
+kicad-pcb-plot = { workspace = true }
+kicad-zone-filler = { workspace = true }
+kicad-connectivity = { workspace = true }
+kicad-drc = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]

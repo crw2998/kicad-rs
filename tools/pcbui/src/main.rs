@@ -1,0 +1,60 @@
+//! `pcbui` — the UI-parity binary (docs/gui-plan.md §4).
+//!
+//! M1 surface: `pcbui render` — a canvas-faithful headless render of a
+//! board through the ported GAL/VIEW/PCB_PAINTER stack, driven by the same
+//! scenario JSON files the gui-parity capture rig feeds to real pcbnew.
+//!
+//! main.rs is glue only; the pipeline lives in `render.rs` on top of the
+//! kicad-* crates.
+
+mod render;
+
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+pcbui — KiCad UI-parity tool
+
+USAGE:
+  pcbui render <board.kicad_pcb>... --scenario <scenario.json> --out <png-or-dir>
+               [--rig <harness/gui-parity dir>] [--size 1286x1045]
+
+      Render the board(s) exactly as pcbnew's canvas would show them under
+      the given rig scenario (theme, layer visibility, display options,
+      zoom-to-fit viewport).
+
+      --scenario  a scenarios/<family>/<name>.json file from the rig; the
+                  backend field is ignored except for the AA mode (the
+                  render always uses the CPU raster backend).
+      --rig       the harness/gui-parity directory holding config-template/
+                  and themes/ (default: inferred from the scenario path,
+                  which lives at <rig>/scenarios/<family>/<name>.json).
+      --out       output PNG path; with multiple boards, a directory
+                  (PNGs are named <board-stem>.png).
+      --size      canvas size in pixels (default 1286x1045 — the rig crop).
+
+EXIT CODES: 0 ok, 2 usage or IO error.
+";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+
+    match args[0].as_str() {
+        "render" => match render::cmd_render(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("pcbui render: {e}");
+                ExitCode::from(2)
+            }
+        },
+        other => {
+            eprintln!("pcbui: unknown subcommand '{other}' (expected: render)");
+            eprintln!("Run `pcbui --help` for usage.");
+            ExitCode::from(2)
+        }
+    }
+}

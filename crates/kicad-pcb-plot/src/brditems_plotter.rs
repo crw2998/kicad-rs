@@ -1676,7 +1676,9 @@ fn eda_text_line_positions(item: &TextItemRef<'_>, line_count: i32) -> Vec<Vecto
 
 /// `PCB_TABLE::DrawBorders` callback data: (start, end, width, style).
 /// Port of `pcb_table.cpp PCB_TABLE::DrawBorders`.
-fn table_border_strokes(
+// NOTE: pub for kicad-pcb-painter (PCB_PAINTER::draw( PCB_TABLE* ) walks
+// the same border strokes); additive visibility change only.
+pub fn table_border_strokes(
     table: &PcbTable,
 ) -> Vec<(Vector2I, Vector2I, i32, PcbLineStyle)> {
     // NOTE(kicad parity): a faithful DrawBorders needs the table row/column

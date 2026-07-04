@@ -1,0 +1,37 @@
+{
+  "description": "[m1-basic ca aa0 cls] unported features hidden; F.Cu only, active F.Cu, zoom-to-fit",
+  "hotkeys": [
+    "Home"
+  ],
+  "kicad_common": {
+    "graphics": {
+      "opengl_antialiasing_mode": 0,
+      "cairo_antialiasing_mode": 0
+    }
+  },
+  "name": "ca-aa0-fcu-cls",
+  "pcbnew": {
+    "graphics": {
+      "canvas_type": 2
+    },
+    "pcb_display": {
+      "net_names_mode": 0,
+      "pad_numbers": false,
+      "ratsnest_global": false,
+      "show_page_borders": false
+    }
+  },
+  "prl": {
+    "board": {
+      "visible_layers": "00000000_00000000_00000000_00000001",
+      "active_layer": 0
+    }
+  },
+  "theme": {
+    "file": "_builtin_classic"
+  },
+  "visible_items_remove": [
+    "drawing_sheet",
+    "ratsnest"
+  ]
+}

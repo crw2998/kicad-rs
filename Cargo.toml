@@ -33,9 +33,11 @@ members = [
     "crates/kicad-wasm",
     "crates/kicad-gal",
     "crates/kicad-view",
+    "crates/kicad-pcb-painter",
     "tools/trailcam-gen",
     "tools/pcbr",
     "tools/parity-compare",
+    "tools/pcbui",
 ]
 
 [workspace.package]
@@ -73,6 +75,7 @@ kicad-vfs = { path = "crates/kicad-vfs" }
 kicad-wasm = { path = "crates/kicad-wasm" }
 kicad-gal = { path = "crates/kicad-gal" }
 kicad-view = { path = "crates/kicad-view" }
+kicad-pcb-painter = { path = "crates/kicad-pcb-painter" }
 
 # Geometry (integer-native engines chosen for KiCad's i32-nanometer model)
 i_overlay = "7"

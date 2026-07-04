@@ -210,9 +210,12 @@ fn build_pad_primitive(
             out.push(OwnedShape::Circle(ShapeCircle::new(center, hx.max(0))));
         }
         PadShape::Oval => {
-            // SHAPE_SEGMENT of width = smaller dimension between the two
-            // extreme circle centers (KiCad models ovals as a fat segment).
-            if size.x > size.y {
+            // The oval pad is in fact a circle (pad.cpp buildEffectiveShape:
+            // equal dimensions produce a SHAPE_CIRCLE, not a degenerate
+            // segment).
+            if size.x == size.y {
+                out.push(OwnedShape::Circle(ShapeCircle::new(center, hx.max(0))));
+            } else if size.x > size.y {
                 let dx = hx - hy;
                 let a = rotate_point(Vector2I::new(center.x - dx, center.y), center, orientation);
                 let b = rotate_point(Vector2I::new(center.x + dx, center.y), center, orientation);

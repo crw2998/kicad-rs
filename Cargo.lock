@@ -988,6 +988,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "kicad-pcb-painter"
+version = "0.1.0"
+dependencies = [
+ "kicad-connectivity",
+ "kicad-drc",
+ "kicad-eda",
+ "kicad-font",
+ "kicad-gal",
+ "kicad-math",
+ "kicad-pcb",
+ "kicad-pcb-plot",
+ "kicad-settings",
+ "kicad-view",
+ "kicad-zone-filler",
+ "serde_json",
+]
+
+[[package]]
 name = "kicad-pcb-plot"
 version = "0.1.0"
 dependencies = [
@@ -1419,6 +1437,20 @@ dependencies = [
  "kicad-zone-filler",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "pcbui"
+version = "0.1.0"
+dependencies = [
+ "kicad-gal",
+ "kicad-math",
+ "kicad-pcb",
+ "kicad-pcb-painter",
+ "kicad-settings",
+ "kicad-view",
+ "serde_json",
+ "tiny-skia",
 ]
 
 [[package]]
