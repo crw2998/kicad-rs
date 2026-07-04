@@ -74,6 +74,18 @@ pub struct ZoneLayerData {
     pub is_teardrop: bool,
 }
 
+impl ZoneLayerData {
+    /// The island's copper area in IU² (nm²): the absolute area of the filled
+    /// OUTLINE (contour 0). Mirrors KiCad's island-area test at
+    /// `zone_filler.cpp:988` (`outline.Area( true )`) used for MIN_ISLAND_AREA
+    /// island removal — holes (thermal antipads) are NOT subtracted. The small
+    /// public accessor the `islands` report uses to size each filled region
+    /// without reaching into the geometry itself.
+    pub fn area_iu(&self) -> f64 {
+        self.outline.area(true)
+    }
+}
+
 /// `CN_ITEM` (and `CN_ZONE_LAYER` via [`ZoneLayerData`]).
 #[derive(Debug, Clone)]
 pub struct CnItem {

@@ -14,7 +14,10 @@
 //! file (no snapshot).
 
 use kicad_drc::board_adapter::prepare_drc;
+use kicad_math::shape_poly_set::ShapePolySet;
 use kicad_pcb::board::Board;
+use kicad_pcb::lset::Lset;
+use kicad_pcb::PcbLayerId;
 use kicad_zone_filler::zone_filler::FillOptions;
 use kicad_zone_filler::ZoneFiller;
 
@@ -97,8 +100,15 @@ pub fn fill(board_path: &str, region: Option<Rect>, out: Option<&str>, as_json: 
     write_board(&board, dest);
     let minted = in_place.then(|| state_tag::mint(board_path, "fill", &format!("{filled} zone(s)")));
 
+    // Surface the post-fill island state (the same cheap clustering `islands`
+    // runs) so a fill that severs the GND plane is visible without a second
+    // command — the one-line "N pads stranded from main pour" cue. [feature 1]
     if as_json {
-        let mut doc = json!({ "zones_filled": filled, "out": dest });
+        let mut doc = json!({
+            "zones_filled": filled,
+            "out": dest,
+            "islands": crate::islands::fill_summary_json(&board),
+        });
         if let Some(m) = &minted {
             state_tag::put(&mut doc, m);
         }
@@ -108,6 +118,182 @@ pub fn fill(board_path: &str, region: Option<Rect>, out: Option<&str>, as_json: 
             println!("fill: board has no zones (nothing to fill); wrote {dest}");
         } else {
             println!("fill: refilled {filled} zone(s); wrote {dest}");
+        }
+        for line in crate::islands::fill_summary_lines(&board) {
+            println!("{line}");
+        }
+        if let Some(m) = &minted {
+            println!("{}", state_tag::line(m));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// unfill — the first-class inverse of `fill`
+// ---------------------------------------------------------------------------
+
+/// What an `unfill` pass changed: the number of zones that had copper dropped and
+/// the total number of `filled_polygon` islands removed.
+pub struct UnfillOutcome {
+    pub zones_changed: usize,
+    pub islands_dropped: usize,
+}
+
+/// Drop the `filled_polygon` copper from the board's copper zones — the exact
+/// inverse of `fill` — while KEEPING the zone outlines (so a later `fill`
+/// restores the pour). Mirrors KiCad's `ZONE::UnFill` / `unFillLocked`
+/// (`zone.cpp:499`): for each affected layer, clear the filled polys and the
+/// insulated-island indices; then drop `is_filled` and reset `fill_flags`.
+///
+/// Optionally scoped: `net` (a board net code) restricts the pass to that net's
+/// pours; `layer` (a copper layer id) restricts it to a single layer, so a
+/// multi-layer pour keeps its other layer's copper (and stays `is_filled`).
+/// Un-scoped (both `None`) it strips every copper pour — the whole-board unfill.
+/// Returns the zones actually changed + the islands dropped, so the command can
+/// report what it did. Routing never mutates zones, so `unfill` is a pure zone
+/// edit; run `fill` again after routing to re-pour.
+pub fn unfill_zones(
+    board: &mut Board,
+    net: Option<i32>,
+    layer: Option<PcbLayerId>,
+) -> UnfillOutcome {
+    let mut zones_changed = 0usize;
+    let mut islands_dropped = 0usize;
+
+    for zone in board.zones.iter_mut() {
+        // Only copper pours carry `filled_polygon` copper; a non-copper / rule-area
+        // outline has nothing to strip.
+        if !zone.is_on_copper_layer() {
+            continue;
+        }
+        if let Some(code) = net {
+            if zone.connected.net_code != code {
+                continue;
+            }
+        }
+
+        // The filled layers this call targets: every filled layer, or only the
+        // scoped one when `--layer` is given.
+        let target_layers: Vec<PcbLayerId> = zone
+            .filled_polys_list
+            .keys()
+            .copied()
+            .filter(|l| layer.map(|want| *l == want).unwrap_or(true))
+            .collect();
+
+        let mut this_zone_changed = false;
+        for l in target_layers {
+            if let Some(polys) = zone.filled_polys_list.get_mut(&l) {
+                let n = polys.outline_count();
+                if n > 0 {
+                    islands_dropped += n as usize;
+                    this_zone_changed = true;
+                    // KiCad replaces the filled poly set with a fresh empty one
+                    // (keeping the layer key); an empty set serializes to ZERO
+                    // `filled_polygon` blocks, so the outline stays and the copper
+                    // is gone.
+                    *polys = ShapePolySet::new();
+                }
+            }
+            zone.insulated_islands.remove(&l);
+            zone.fill_flags.reset(l);
+        }
+
+        // Drop the `is_filled` flag only when NO copper remains on ANY layer — a
+        // `--layer`-scoped unfill of a multi-layer pour leaves the zone filled on
+        // its other layer(s).
+        let any_filled = zone
+            .filled_polys_list
+            .values()
+            .any(|p| p.outline_count() > 0);
+        if !any_filled {
+            zone.is_filled = false;
+            zone.fill_flags.reset_all();
+        }
+
+        if this_zone_changed {
+            zones_changed += 1;
+        }
+    }
+
+    UnfillOutcome { zones_changed, islands_dropped }
+}
+
+/// `unfill --board B [--net N] [--layer L] [--out FILE] [--json]` — drop the
+/// zones' `filled_polygon` copper (keep the outlines) and persist. The
+/// first-class inverse of `fill`, so agents never hand-strip `filled_polygon`
+/// blocks out of the board file again.
+///
+/// ROUTE-ALL → FILL-LAST workflow: a filled pour is a static obstacle to the
+/// router (it boxes a surrounded pad in and blocks any different-net track from
+/// crossing it), so the reliable order is: route every signal FIRST, then
+/// `zone` + `fill` the pours LAST. If you filled early to check DRC and a later
+/// net is now boxed in, `unfill` (optionally `--net GND --layer B.Cu` to scope
+/// it), route the blocked net, then `fill` again. Integrates with state-tagging
+/// exactly like `fill` (seed a baseline, mint a result tag).
+pub fn unfill(
+    board_path: &str,
+    net_spec: Option<&str>,
+    layer_name: Option<&str>,
+    out: Option<&str>,
+    as_json: bool,
+) {
+    let mut board = load(board_path);
+
+    // Resolve the optional net + layer scope up front (one net-index build).
+    let index = crate::netindex::NetIndex::build(&board);
+    let net = net_spec.map(|s| index.resolve(s));
+    let net_name = net.map(|code| index.code_to_name_or(code, net_spec.unwrap_or("")));
+    let layer = layer_name.map(|name| {
+        Lset::name_to_layer(name)
+            .filter(|l| l.is_copper())
+            .unwrap_or_else(|| die(&format!("unfill: --layer {name} is not a copper layer")))
+    });
+
+    let zones_total = board.zones.len();
+    let outcome = unfill_zones(&mut board, net, layer);
+
+    // Like `fill`, mint a result tag on the in-place write so a restore reproduces
+    // the exact bytes (an unfilled board is a distinct, addressable state).
+    let dest = out.unwrap_or(board_path);
+    let in_place = out.is_none();
+    if in_place {
+        state_tag::seed_baseline(board_path);
+    }
+    write_board(&board, dest);
+    let scope = format!(
+        "net={} layer={}",
+        net_name.as_deref().unwrap_or("*"),
+        layer_name.unwrap_or("*")
+    );
+    let minted = in_place.then(|| state_tag::mint(board_path, "unfill", &scope));
+
+    if as_json {
+        let mut doc = json!({
+            "zones_total": zones_total,
+            "zones_unfilled": outcome.zones_changed,
+            "islands_dropped": outcome.islands_dropped,
+            "net": net_name,
+            "layer": layer_name,
+            "out": dest,
+        });
+        if let Some(m) = &minted {
+            state_tag::put(&mut doc, m);
+        }
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+    } else {
+        if zones_total == 0 {
+            println!("unfill: board has no zones (nothing to unfill); wrote {dest}");
+        } else if outcome.zones_changed == 0 {
+            println!(
+                "unfill: no filled copper matched the scope ({scope}); {zones_total} zone(s) left as-is; wrote {dest}"
+            );
+        } else {
+            println!(
+                "unfill: dropped {} filled_polygon island(s) from {} of {zones_total} zone(s) (outlines kept); \
+                 route the blocked net, then `pcbr fill` to re-pour. wrote {dest}",
+                outcome.islands_dropped, outcome.zones_changed
+            );
         }
         if let Some(m) = &minted {
             println!("{}", state_tag::line(m));

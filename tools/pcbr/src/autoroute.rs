@@ -661,6 +661,76 @@ mod tests {
         }
     }
 
+    /// A stable, order-independent signature of the board's committed copper: the
+    /// sorted list of every track's `(kind, start, end, width, layer, net)`. Two
+    /// boards with identical copper hash to the same vector regardless of the
+    /// ORDER the tracks were appended, so this compares GEOMETRY, not file order.
+    fn copper_signature(board: &Board) -> Vec<String> {
+        use kicad_pcb::board::TrackItem;
+        let mut sig: Vec<String> = board
+            .tracks
+            .iter()
+            .map(|t| match t {
+                TrackItem::Track(x) => format!(
+                    "T {},{} {},{} w{} l{} n{}",
+                    x.start.x, x.start.y, x.end.x, x.end.y,
+                    x.width, x.item.layer as i32, x.connected.net_code
+                ),
+                TrackItem::Arc(x) => format!(
+                    "A {},{} {},{} w{} l{} n{}",
+                    x.track.start.x, x.track.start.y, x.track.end.x, x.track.end.y,
+                    x.track.width, x.track.item.layer as i32, x.track.connected.net_code
+                ),
+                TrackItem::Via(x) => format!(
+                    "V {},{} w{} n{}",
+                    x.track.start.x, x.track.start.y, x.track.width, x.track.connected.net_code
+                ),
+            })
+            .collect();
+        sig.sort();
+        sig
+    }
+
+    /// DETERMINISM (Issue 2) — the SAME greedy route pass on the SAME board must
+    /// commit IDENTICAL copper every time. Before the `release_garbage` fix
+    /// (`pns_node.rs`: the root node freed its garbage items in `HashSet`-drain
+    /// order, so arena slot-reuse — and therefore every `BTreeSet<Obstacle>`
+    /// tie-break — differed run to run), this pass laid measurably different
+    /// geometry each invocation even in one process (measured on this exact GND
+    /// subset: identical routed COUNT + total length, but a different coordinate
+    /// hash on every run). We drive `run_edges` over a fixed, sorted edge subset
+    /// N times on FRESH board clones and assert the committed copper is byte-for-
+    /// byte identical — the router analogue of the zone-filler determinism check.
+    #[test]
+    fn autoroute_is_deterministic_across_runs() {
+        let base = load(REAL_BOARD);
+
+        // A fixed, shortest-first GND subset — the same greedy input each run.
+        // (This subset walks around pads/copper, which is what exercised the
+        // non-deterministic garbage-free path.)
+        let mut edges: Vec<RatEdge> = ratsnest(&base)
+            .into_iter()
+            .filter(|e| e.net_name == "GND" && e.len_mm <= 6.0)
+            .collect();
+        edges.sort_by(|a, b| a.len_mm.total_cmp(&b.len_mm));
+        assert!(!edges.is_empty(), "expected some short GND connections to route");
+
+        let mut first: Option<Vec<String>> = None;
+        for run in 0..5 {
+            let mut board = base.clone();
+            let _ = run_edges(&mut board, &edges, "F.Cu", Some(250_000), None, false);
+            let sig = copper_signature(&board);
+            match &first {
+                None => first = Some(sig),
+                Some(f) => assert_eq!(
+                    *f, sig,
+                    "run {run}: the greedy pass committed DIFFERENT copper geometry than run 0 \
+                     — the PNS router is non-deterministic"
+                ),
+            }
+        }
+    }
+
     /// A synthetic ratsnest edge between two mm points (only the endpoint
     /// coordinates matter to `edge_in_region`).
     fn edge_at(ax: f64, ay: f64, bx: f64, by: f64) -> RatEdge {

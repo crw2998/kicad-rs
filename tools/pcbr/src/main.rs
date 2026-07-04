@@ -41,6 +41,7 @@ mod fill;
 mod freeze;
 mod geom;
 mod init;
+mod islands;
 mod load;
 mod merge;
 mod metrics;
@@ -247,7 +248,39 @@ usage:
                   new tracks/vias. --region (mm) re-pours ONLY the zones whose
                   outline overlaps the tile (incremental fill after a local
                   edit), instead of the whole-board re-pour. Snapshots before an
-                  in-place write; --out redirects.
+                  in-place write; --out redirects. Appends an `islands:` tail per
+                  fragmented pour net (regions + pads stranded from the plane).
+  pcbr unfill   --board B [--net NAME|CODE] [--layer L] [--out FILE] [--json]
+                  The first-class INVERSE of `fill`: drop the zones'
+                  filled_polygon copper (mirrors KiCad's ZONE::UnFill) while
+                  KEEPING the zone outlines, so a later `fill` restores the pour
+                  — no more hand-stripping filled_polygon blocks out of the board
+                  file. A filled pour is a static router obstacle (it boxes a
+                  surrounded pad in and blocks any different-net track crossing
+                  it), so the reliable order is ROUTE-ALL then FILL-LAST: route
+                  every signal first, then `zone`+`fill` last. If you filled
+                  early and a later net is now boxed in, `unfill` (optionally
+                  `--net GND --layer B.Cu` to scope it to one pour/layer), route
+                  the blocked net, then `fill` again. --net/--layer scope which
+                  pours are cleared; un-scoped clears every copper pour. Reports
+                  {zones_unfilled, islands_dropped}. Snapshots before an in-place
+                  write; --out redirects.
+  pcbr islands  --board B [--net NAME|CODE] [--layer L] [--json]
+                  Read-only (no write, no refill): report a copper POUR net's
+                  filled-copper REGIONS against the board's CURRENT fill state, so
+                  a routing agent can SEE a fragmented GND plane and STITCH it.
+                  Clusters the net's filled-zone sub-polygons with its
+                  pads/tracks/vias (the same kicad-connectivity clustering KiCad's
+                  island detection runs) and reports, per net: each region's
+                  layer/area_mm2/centroid/bbox/pad-count, classified MAIN pour vs
+                  island (island = `orphaned` floating copper, or `single-
+                  connection` carrying severed pads); and the STRANDED pads — net
+                  pads NOT in the main pour's cluster — each {ref,pad,x,y,layer},
+                  the actionable GND-stitch list. Default reports every pour net;
+                  --net scopes to one (GND is the case that matters); --layer L
+                  restricts the regions to one copper layer. GND-stitch loop: drop
+                  a `via` on each stranded pad, `fill`, re-run `islands` until
+                  0 stranded. JSON-first (`--json` = full {nets:[...]} structure).
   pcbr list     --board B [--json]
                   Enumerate the board's refs (footprints, with pad counts) and
                   nets (with pad counts) — the discovery surface, so an agent can
@@ -553,6 +586,8 @@ fn main() {
         "tags" | "history" => cmd_history(rest),
         "checkpoint" => cmd_checkpoint(rest),
         "fill" => cmd_fill(rest),
+        "unfill" => cmd_unfill(rest),
+        "islands" => cmd_islands(rest),
         "zone" => cmd_zone(rest),
         "set-zone-connect" => cmd_set_zone_connect(rest),
         "gerbers" => cmd_gerbers(rest),
@@ -1146,6 +1181,29 @@ fn cmd_fill(rest: &[String]) {
     let args = Args::parse(rest, &["board", "out", "region"], &["json"]);
     let region = args.get("region").map(parse_area);
     fill::fill(args.req("board"), region, args.get("out"), args.has("json"));
+}
+
+/// `unfill` — drop the zones' filled_polygon copper (the inverse of `fill`),
+/// optionally scoped by `--net`/`--layer`, keeping the zone outlines.
+fn cmd_unfill(rest: &[String]) {
+    let args = Args::parse(rest, &["board", "net", "layer", "out"], &["json"]);
+    fill::unfill(
+        args.req("board"),
+        args.get("net"),
+        args.get("layer"),
+        args.get("out"),
+        args.has("json"),
+    );
+}
+
+fn cmd_islands(rest: &[String]) {
+    let args = Args::parse(rest, &["board", "net", "layer"], &["json"]);
+    islands::islands(
+        args.req("board"),
+        args.get("net"),
+        args.get("layer"),
+        args.has("json"),
+    );
 }
 
 fn cmd_zone(rest: &[String]) {

@@ -31,8 +31,11 @@ use common::*;
 /// unchanged. The result is self-contradictory ("laid 12.669 mm … not
 /// persisted"). Correct: if no copper is persisted, `copper_added` must be
 /// false and `length_mm` must be 0 — the success claim must match reality.
+// FIXED (Issue 3): the standalone `route` now routes through the per-route
+// connectivity verify (`verify_connectivity:true`) and rolls its copper back on a
+// non-connecting result, so a `committed_not_connected` outcome persists nothing
+// AND reports `copper_added:false`. Un-ignored — it now asserts the fixed contract.
 #[test]
-#[ignore = "pcbr bug §1.1: committed_not_connected reports copper_added:true but persists nothing"]
 fn route_copper_claim_matches_what_was_persisted() {
     let b = Board::fixture("partial");
     // R10.2 -> U4.4 (+3V3) deterministically returns COMMITTED_NOT_CONNECTED on F.Cu.
@@ -80,8 +83,10 @@ fn route_copper_claim_matches_what_was_persisted() {
 /// `no_path` (no copper attempted) while `R10.2 → U4.4` returns
 /// `committed_not_connected` (copper attempted). Correct: a route between two
 /// pads is undirected — both orders must reach the same outcome.
+// FIXED (Issue 2/3): a plain `route` canonicalises the pad order (routes the
+// lexicographically-smaller ref.pin first) and the reverse-retry converges the
+// status, so `A->B` and `B->A` reach the same outcome. Un-ignored.
 #[test]
-#[ignore = "pcbr bug §1.4: route outcome depends on pad order (A->B != B->A)"]
 fn route_outcome_is_independent_of_pad_order() {
     let fwd = {
         let b = Board::fixture("partial");
@@ -215,4 +220,42 @@ fn suggest_dry_run_does_not_mutate_and_labels_honestly() {
          copper_added={:?}; the dry-run result must report copper_added:false. json: {v}",
         v["copper_added"]
     );
+}
+
+/// FOCUSED (Issue 3) — routing into a genuinely BOXED-IN pad must be an HONEST
+/// FAILURE that leaves NO phantom copper on the board: the standalone `route`
+/// runs through the per-route connectivity verify, so it rolls its committed
+/// copper back and exits non-zero, the JSON reports
+/// `committed_not_connected` / `copper_added:false` / `completed:false`, and the
+/// board's track + via COUNTS are unchanged (nothing persisted). This is the
+/// §2.5 honesty contract applied to the single-`route` path.
+/// (`R10.2 -> U4.4` on `partial` is the deterministic boxed-in case.)
+#[test]
+fn route_into_boxed_pad_is_honest_failure_with_no_phantom_copper() {
+    let b = Board::fixture("partial");
+    let count = |txt: &str, tok: &str| txt.matches(tok).count();
+    let before = b.text();
+    let (segs0, vias0) = (count(&before, "(segment"), count(&before, "(via"));
+
+    let run = pcbr_board(&b, "route", &["--from", "R10.2", "--to", "U4.4", "--json"]);
+    let v = run.json();
+
+    // Honest labelling: a non-connecting route is a FAILURE, never a success.
+    assert!(!run.ok(), "a non-connecting route must exit non-zero; json: {v}");
+    assert_eq!(v["status"], "committed_not_connected", "json: {v}");
+    assert_eq!(v["completed"], serde_json::json!(false), "json: {v}");
+    assert_eq!(v["connected"], serde_json::json!(false), "json: {v}");
+    assert_eq!(
+        v["copper_added"], serde_json::json!(false),
+        "a rolled-back route must report copper_added:false; json: {v}"
+    );
+    assert_eq!(v["length_mm"].as_f64(), Some(0.0), "json: {v}");
+    assert_eq!(v["vias"].as_i64(), Some(0), "json: {v}");
+
+    // No phantom copper: the board is byte-identical and its track/via counts
+    // are unchanged (nothing was committed).
+    let after = b.text();
+    assert_eq!(before, after, "the board must be byte-identical (nothing persisted)");
+    assert_eq!(count(&after, "(segment"), segs0, "track count changed — phantom copper left behind");
+    assert_eq!(count(&after, "(via"), vias0, "via count changed — phantom via left behind");
 }

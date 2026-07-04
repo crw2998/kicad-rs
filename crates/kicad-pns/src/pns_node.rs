@@ -784,10 +784,22 @@ impl World {
             return;
         }
 
-        let garbage: Vec<ItemId> = {
+        // DETERMINISM: the arena is a LIFO free-list, so the ORDER in which we
+        // free these garbage ids fixes which slots (idx) the next allocations
+        // reuse — and `ItemId` is the sort key of `BTreeSet<Obstacle>`, so a
+        // different reuse order flips every nearest-obstacle / collision-first /
+        // walkaround-hull tie-break, giving different committed geometry run to
+        // run (35 mm one route, 144 mm the next). `garbage` is a `HashSet`, whose
+        // drain order is `RandomState`-seeded (fresh per node/process), so we sort
+        // the drained ids before freeing — the same fix `commit` already applies
+        // to `overrides` (see above). This is the ONLY non-deterministic free path
+        // (`destroy_node` frees via the sorted `BTreeSet` index), so sorting here
+        // restores stable ItemIds and therefore a stable router.
+        let mut garbage: Vec<ItemId> = {
             let n = self.node_mut(node);
             n.garbage.drain().collect()
         };
+        garbage.sort();
 
         for id in garbage {
             let Some(item) = self.arena.get(id) else { continue };
@@ -2054,10 +2066,17 @@ impl World {
 
         let mut vvias: Vec<VviaSpec> = Vec::new();
 
-        let joints: Vec<Joint> = {
+        let mut joints: Vec<Joint> = {
             let n = self.node(node);
             n.joints.values().flat_map(|v| v.iter().map(Joint::clone_joint)).collect()
         };
+        // DETERMINISM: `joints` is a `HashMap`, so `.values()` yields a
+        // RandomState-seeded order; the vvias emitted below get fresh ItemIds via
+        // `add_via`, so a hash-ordered emit would perturb the whole board's
+        // `BTreeSet<Obstacle>` ordering (same class of bug as `release_garbage`).
+        // Canonicalise by joint position + layer before emitting. (Same-position,
+        // same-layer joints are degenerate; position+layer is a stable total key.)
+        joints.sort_by_key(|j| (j.pos().x, j.pos().y, j.layers().start()));
 
         for joint in &joints {
             if joint.layers().is_multilayer() {

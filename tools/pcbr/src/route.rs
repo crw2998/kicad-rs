@@ -1580,6 +1580,25 @@ pub fn route(cmd: RouteCmd) {
     let via_size_iu = via_size_mm.map(mm_to_iu);
     let via_drill_iu = via_drill_mm.map(mm_to_iu);
 
+    // §1.4 / Issue 2 — a PLAIN route (no direction-specific hint) is UNDIRECTED,
+    // so canonicalise the pad order: always route the lexicographically-smaller
+    // ref.pin first. Combined with the now-deterministic PNS core, this makes
+    // `route --from A --to B` and `route --from B --to A` issue the IDENTICAL PNS
+    // call and lay byte-identical copper (not merely the same status the
+    // reverse-retry below already guarantees). We keep the user's order whenever a
+    // direction-specific hint is present — `--via-at`/`--via2-at` pin a SPECIFIC
+    // side, `--waypoints` steer FROM→TO, and `--suggest` computes a corridor for
+    // the given direction — so canonicalising would silently move the pin/corridor.
+    let plain = via_at_mm.is_none()
+        && via2_at_mm.is_none()
+        && explicit_wps.is_empty()
+        && !suggest;
+    let (from, to) = if plain && (to.refdes, to.pin) < (from.refdes, from.pin) {
+        (to, from)
+    } else {
+        (from, to)
+    };
+
     let mut board = load(board_path);
     // Net classes are project-scoped — load the sibling `.kicad_pro` so the
     // routed net's class clearance (shove) and width bind.

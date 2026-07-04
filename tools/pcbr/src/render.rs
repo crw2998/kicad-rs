@@ -340,40 +340,51 @@ fn draw_waypoints(s: &mut String, wps: &[(f64, f64)]) {
     }
 }
 
+/// Draw the mm coordinate grid an agent picks via-coordinates off. Light MINOR
+/// lines at the round `step` (≈5 mm on a typical board); slightly stronger MAJOR
+/// lines on a coarser `coord_step` lattice (≈10 mm); the round axis labels along
+/// the top/left edges (kept); and — the §coordinate-picking fix — small,
+/// low-contrast `x,y` labels at EVERY major-lattice INTERSECTION across the whole
+/// board, so any interior point is within one major cell of an exact labelled
+/// coordinate (no tracing to a far edge). The grid is emitted UNDER the copper so
+/// it stays subordinate (a trace crossing a label hides it; its neighbours
+/// remain). Honours `--area` via the `(vx,vy,vw,vh)` crop window.
 fn draw_grid(s: &mut String, vx: f64, vy: f64, vw: f64, vh: f64) {
-    // Pick a round grid-line step giving ~8-20 lines across the wider axis.
+    // Minor grid step: a round value giving ~8-20 lines across the wider axis.
     let span = vw.max(vh);
     let step = [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0]
         .into_iter()
         .find(|&st| span / st <= 20.0)
         .unwrap_or(100.0);
 
-    // Font size in mm (matches the existing formula).
+    // Font size in mm (matches the existing edge-label formula).
     let fs = (step * 0.18_f64).clamp(0.8, 3.0);
 
-    // Estimate the width of one label in mm.
-    // A typical coordinate label is 3-4 chars; at this font-size a digit is
-    // ~0.6*fs mm wide.  We want label spacing >= label_width * margin so that
-    // adjacent labels never touch. Using 4 chars * 0.6*fs * 1.8 safety margin.
+    // Edge axis-label cadence (single-axis labels along top/left) — UNCHANGED.
+    // A 3-4 char label is ~0.6*fs mm/char; space them so neighbours never touch.
     let min_label_spacing = 4.0 * 0.6 * fs * 1.8;
-
-    // label_step must be a multiple of `step` so labels land on round values.
-    let label_step = {
-        let mult = (min_label_spacing / step).ceil() as u32;
-        let mult = mult.max(1);
-        // Round up to a "nice" multiplier: 1,2,5,10,20,50,…
-        let nice: u32 = [1, 2, 5, 10, 20, 50, 100]
-            .into_iter()
-            .find(|&n| n >= mult)
-            .unwrap_or(100);
+    let nice_mult = |target: f64, floor_mult: u32, allowed: &[u32]| -> f64 {
+        let mult = ((target / step).ceil() as u32).max(floor_mult);
+        let nice = allowed.iter().copied().find(|&n| n >= mult).unwrap_or(100);
         step * (nice as f64)
     };
+    let label_step = nice_mult(min_label_spacing, 1, &[1, 2, 5, 10, 20, 50, 100]);
+
+    // Coordinate-label lattice: the MAJOR lines + interior `x,y` intersection
+    // labels. At least 2× the minor step (the "10 mm" major lines on a 5 mm minor
+    // grid) AND wide enough that an "x,y" pair (~6 chars) never crowds its
+    // neighbour — so ~7×7 labels on a 65 mm board, NOT one every 5 mm.
+    let coord_min = (6.0 * 0.6 * fs * 1.5).max(2.0 * step);
+    let coord_step = nice_mult(coord_min, 2, &[2, 5, 10, 20, 50, 100]);
+    // Intersection labels are smaller + lower-contrast than the edge labels so
+    // they stay subordinate to the copper.
+    let cfs = (fs * 0.72).clamp(0.6, 1.8);
 
     let start_x = (vx / step).floor() * step;
     let start_y = (vy / step).floor() * step;
+    let on_lattice = |v: f64, lat: f64| ((v / lat).round() * lat - v).abs() < step * 0.01;
 
-    // X-axis: draw a grid LINE at every `step`, but a LABEL only at multiples
-    // of `label_step` (snapped from 0, so labels land on round numbers).
+    // --- MINOR lines (light) at every `step`, both axes ---
     let mut x = start_x;
     while x <= vx + vw + step * 0.5 {
         let _ = write!(
@@ -381,9 +392,63 @@ fn draw_grid(s: &mut String, vx: f64, vy: f64, vw: f64, vh: f64) {
             r##"<line x1="{x:.3}" y1="{vy:.3}" x2="{x:.3}" y2="{:.3}" stroke="#e6e6e0" stroke-width="0.04"/>"##,
             vy + vh
         );
-        // Emit a label only when x is (approximately) a multiple of label_step.
-        let rem = (x / label_step).round() * label_step;
-        if (rem - x).abs() < step * 0.01 {
+        x += step;
+    }
+    let mut y = start_y;
+    while y <= vy + vh + step * 0.5 {
+        let _ = write!(
+            s,
+            r##"<line x1="{vx:.3}" y1="{y:.3}" x2="{:.3}" y2="{y:.3}" stroke="#e6e6e0" stroke-width="0.04"/>"##,
+            vx + vw
+        );
+        y += step;
+    }
+
+    // --- MAJOR lines (slightly stronger) on the coord lattice, both axes ---
+    let mut x = start_x;
+    while x <= vx + vw + step * 0.5 {
+        if on_lattice(x, coord_step) {
+            let _ = write!(
+                s,
+                r##"<line x1="{x:.3}" y1="{vy:.3}" x2="{x:.3}" y2="{:.3}" stroke="#d4d4ca" stroke-width="0.09"/>"##,
+                vy + vh
+            );
+        }
+        x += step;
+    }
+    let mut y = start_y;
+    while y <= vy + vh + step * 0.5 {
+        if on_lattice(y, coord_step) {
+            let _ = write!(
+                s,
+                r##"<line x1="{vx:.3}" y1="{y:.3}" x2="{:.3}" y2="{y:.3}" stroke="#d4d4ca" stroke-width="0.09"/>"##,
+                vx + vw
+            );
+        }
+        y += step;
+    }
+
+    // --- interior `x,y` intersection labels on the coord lattice ---
+    let cstart_x = (vx / coord_step).ceil() * coord_step;
+    let cstart_y = (vy / coord_step).ceil() * coord_step;
+    let mut gx = cstart_x;
+    while gx <= vx + vw {
+        let mut gy = cstart_y;
+        while gy <= vy + vh {
+            let _ = write!(
+                s,
+                r##"<text x="{:.3}" y="{:.3}" font-size="{cfs:.2}" fill="#b6b6ac" opacity="0.85" text-anchor="middle">{:.0},{:.0}</text>"##,
+                gx, gy - cfs * 0.35, gx, gy
+            );
+            gy += coord_step;
+        }
+        gx += coord_step;
+    }
+
+    // --- edge axis labels along top (x) and left (y) — KEPT as before ---
+    let mut x = start_x;
+    while x <= vx + vw + step * 0.5 {
+        if on_lattice(x, label_step) {
             let _ = write!(
                 s,
                 r##"<text x="{:.3}" y="{:.3}" font-size="{fs:.2}" fill="#b0b0a8">{:.0}</text>"##,
@@ -392,17 +457,9 @@ fn draw_grid(s: &mut String, vx: f64, vy: f64, vw: f64, vh: f64) {
         }
         x += step;
     }
-
-    // Y-axis: same split — dense lines, thinned labels.
     let mut y = start_y;
     while y <= vy + vh + step * 0.5 {
-        let _ = write!(
-            s,
-            r##"<line x1="{vx:.3}" y1="{y:.3}" x2="{:.3}" y2="{y:.3}" stroke="#e6e6e0" stroke-width="0.04"/>"##,
-            vx + vw
-        );
-        let rem = (y / label_step).round() * label_step;
-        if (rem - y).abs() < step * 0.01 {
+        if on_lattice(y, label_step) {
             let _ = write!(
                 s,
                 r##"<text x="{:.3}" y="{:.3}" font-size="{fs:.2}" fill="#b0b0a8">{:.0}</text>"##,

@@ -74,3 +74,70 @@ fn conflict_anchor_is_near_the_true_contact_point() {
          pinned at its far-off start endpoint (100,100). conflicts: {v}"
     );
 }
+
+// FIXED (Issue 1) — `unfill` is the first-class INVERSE of `fill`. A filled pour
+// is a static router obstacle (it boxes a surrounded pad in and blocks any
+// different-net track crossing it), and the only escape used to be hand-stripping
+// filled_polygon blocks out of the board file (~27 times in the rvI run). `unfill`
+// drops that copper while KEEPING the zone outlines, mints a result tag, and a
+// later `fill` restores the pour — the route-all -> fill-last workflow.
+#[test]
+fn unfill_drops_fill_keeps_outlines_and_round_trips() {
+    let b = Board::fixture("routed");
+    let zones0 = pcbr_board(&b, "zones", &["--json"]).json()["count"].as_i64().unwrap();
+    assert!(zones0 >= 1, "fixture sanity: routed must have copper zones (got {zones0})");
+
+    // Fill so there is filled_polygon copper to strip.
+    let _ = pcbr_board(&b, "fill", &[]);
+    let fp_filled = b.text().matches("filled_polygon").count();
+    assert!(fp_filled > 0, "fill must lay filled_polygon (got {fp_filled})");
+
+    // Unfill: the copper is gone, the zone OUTLINES (zone count) are unchanged,
+    // every zone reads unfilled, and a result tag was minted.
+    let v = pcbr_board(&b, "unfill", &["--json"]).json();
+    assert_eq!(
+        v["islands_dropped"].as_i64(), Some(fp_filled as i64),
+        "unfill must report every dropped island; json: {v}"
+    );
+    assert!(v["zones_unfilled"].as_i64().unwrap() >= 1, "json: {v}");
+    assert!(v["tag"].is_string(), "unfill must mint a result tag; json: {v}");
+
+    assert_eq!(
+        b.text().matches("filled_polygon").count(), 0,
+        "unfill must drop ALL filled_polygon copper"
+    );
+    let zj = pcbr_board(&b, "zones", &["--json"]).json();
+    assert_eq!(zj["count"].as_i64(), Some(zones0), "zone OUTLINES must remain after unfill");
+    for z in zj["zones"].as_array().unwrap() {
+        assert_eq!(
+            z["filled"], serde_json::json!(false),
+            "every zone must read unfilled after unfill; zone: {z}"
+        );
+    }
+
+    // Fill again restores the pour copper (the route-all -> fill-last cycle).
+    let _ = pcbr_board(&b, "fill", &[]);
+    assert_eq!(
+        b.text().matches("filled_polygon").count(), fp_filled,
+        "fill after unfill must restore the pour copper"
+    );
+}
+
+// FIXED (Issue 1) — `unfill --layer L` scopes the strip to a single copper layer,
+// so a multi-layer pour keeps its other layer's copper. The `routed` fixture
+// pours GND on both F.Cu and B.Cu.
+#[test]
+fn unfill_layer_scoped_keeps_other_layer() {
+    let b = Board::fixture("routed");
+    let _ = pcbr_board(&b, "fill", &[]);
+    let fp_all = b.text().matches("filled_polygon").count();
+    assert!(fp_all >= 2, "fixture sanity: expected pours on >1 layer (got {fp_all})");
+
+    let v = pcbr_board(&b, "unfill", &["--layer", "B.Cu", "--json"]).json();
+    let dropped = v["islands_dropped"].as_i64().unwrap() as usize;
+    assert!(dropped >= 1 && dropped < fp_all, "a layer scope must drop SOME but not all; json: {v}");
+
+    let fp_after = b.text().matches("filled_polygon").count();
+    assert_eq!(fp_after, fp_all - dropped, "unfill dropped exactly its reported islands");
+    assert!(fp_after > 0, "the other layer's pour must survive a --layer-scoped unfill");
+}

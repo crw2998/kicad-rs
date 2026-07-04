@@ -285,6 +285,96 @@ fn shove_commit_roundtrip_is_clean() {
     assert!(pads_connected(&reloaded, j1, j2), "pads connected after shove route");
 }
 
+/// DETERMINISM (Issue 2) — the SAME route over the SAME world must commit
+/// byte-identical geometry every run. The root node's `releaseGarbage` used to
+/// free its garbage items in `HashSet`-drain order, so the arena's LIFO
+/// slot-reuse (and therefore the `BTreeSet<Obstacle>` iteration order that every
+/// nearest-obstacle / collision-first / walkaround-hull tie-break keys on)
+/// differed run to run — the same board routed to different copper each time. We
+/// route N1 across a FIELD of N2 obstacles (forcing shove + walkaround, which are
+/// what generate garbage) five times on FRESH worlds and assert the committed
+/// copper is identical across all runs. Sorting the drained garbage ids
+/// (`NODE::release_garbage`) restores stable ItemIds and makes this pass.
+#[test]
+fn route_is_deterministic_across_runs() {
+    /// A stable, order-independent signature of the committed copper.
+    fn signature(board: &Board) -> Vec<String> {
+        let mut sig: Vec<String> = board
+            .tracks
+            .iter()
+            .map(|t| match t {
+                TrackItem::Track(x) => format!(
+                    "T {},{} {},{} w{} l{} n{}",
+                    x.start.x, x.start.y, x.end.x, x.end.y,
+                    x.width, x.item.layer as i32, x.connected.net_code
+                ),
+                TrackItem::Arc(x) => format!(
+                    "A {},{} {},{} w{} n{}",
+                    x.track.start.x, x.track.start.y, x.track.end.x, x.track.end.y,
+                    x.track.width, x.track.connected.net_code
+                ),
+                TrackItem::Via(x) => format!(
+                    "V {},{} w{} n{}",
+                    x.track.start.x, x.track.start.y, x.track.width, x.track.connected.net_code
+                ),
+            })
+            .collect();
+        sig.sort();
+        sig
+    }
+
+    fn route_once() -> Vec<String> {
+        let mut board = load("phase0_two_pads.kicad_pcb");
+
+        // A field of straight N2 obstacles straddling the y=100 N1 path between
+        // J1.1 (100,100) and J2.1 (140,100). Routing N1 must shove/walk each,
+        // which drives the garbage-free path this test guards.
+        for (i, x) in [112.0_f64, 120.0, 128.0].iter().enumerate() {
+            let mut o = PcbTrack {
+                start: Vector2I::new(mm(*x), mm(97.0)),
+                end: Vector2I::new(mm(*x), mm(103.0)),
+                width: mm(0.25),
+                ..Default::default()
+            };
+            o.item.layer = kicad_pcb::PcbLayerId::FCu;
+            o.item.uuid =
+                kicad_core::kiid::Kiid::from_string(&format!("33333333-0000-0000-0000-0000000000{i:02}"));
+            o.connected.net_code = 2;
+            board.tracks.push(TrackItem::Track(o));
+        }
+
+        let prepared = prepare_drc(&board, None, None, false).expect("prepare drc");
+        let (bw, iface) = build_from_board(&board, prepared);
+        let ccount = bw.copper_layer_count;
+        let (a_id, a_pos) = pad(&board, &bw, "J1", "1");
+        let (b_id, b_pos) = pad(&board, &bw, "J2", "1");
+        let uuid_map = bw.uuid_to_item.clone();
+
+        let mut router = make_router(bw, iface);
+        let baseline = root_items(&router);
+
+        assert!(router.start_routing(a_pos, Some(a_id), 0), "start_routing on J1.1");
+        router.r#move(b_pos, Some(b_id));
+        assert!(
+            router.fix_route(b_pos, Some(b_id), true, true),
+            "the route across the obstacle field must complete"
+        );
+        commit_routing(&mut board, router.world(), &baseline, &uuid_map, ccount);
+        signature(&board)
+    }
+
+    let first = route_once();
+    assert!(!first.is_empty(), "the route must commit copper to compare");
+    for run in 1..5 {
+        assert_eq!(
+            first,
+            route_once(),
+            "run {run}: the same route committed DIFFERENT geometry — the PNS router is \
+             non-deterministic (garbage-free order leaked into the obstacle ordering)"
+        );
+    }
+}
+
 /// The fixed UUID of the obstacle the freeze A/B test plants and tracks.
 const FREEZE_OBSTACLE_UUID: &str = "22222222-0000-0000-0000-000000000099";
 
