@@ -1,0 +1,23 @@
+{
+  "description": "[smoke gl aa2] all layers, zoom-to-fit, default theme, grid lines",
+  "hotkeys": [
+    "Home"
+  ],
+  "kicad_common": {
+    "graphics": {
+      "opengl_antialiasing_mode": 2,
+      "cairo_antialiasing_mode": 2
+    }
+  },
+  "name": "gl-aa2-grid",
+  "pcbnew": {
+    "graphics": {
+      "canvas_type": 1
+    },
+    "window": {
+      "grid": {
+        "style": 1
+      }
+    }
+  }
+}

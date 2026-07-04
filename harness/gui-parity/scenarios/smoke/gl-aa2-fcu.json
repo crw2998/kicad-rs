@@ -1,0 +1,24 @@
+{
+  "description": "[smoke gl aa2] F.Cu only visible, active layer F.Cu, zoom-to-fit",
+  "hotkeys": [
+    "Home"
+  ],
+  "kicad_common": {
+    "graphics": {
+      "opengl_antialiasing_mode": 2,
+      "cairo_antialiasing_mode": 2
+    }
+  },
+  "name": "gl-aa2-fcu",
+  "pcbnew": {
+    "graphics": {
+      "canvas_type": 1
+    }
+  },
+  "prl": {
+    "board": {
+      "visible_layers": "00000000_00000000_00000000_00000001",
+      "active_layer": 0
+    }
+  }
+}

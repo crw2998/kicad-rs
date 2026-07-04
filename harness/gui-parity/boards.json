@@ -1,0 +1,30 @@
+{
+  "_doc": "Reference-capture corpus. Every board verified to load in pcbnew 9.0.2 (window title appeared; no dialogs) on 2026-07-04. Format version must be <= 20241229.",
+  "boards": [
+    {
+      "name": "interf_u",
+      "path": "/usr/share/kicad/demos/interf_u/interf_u.kicad_pcb",
+      "why": "classic 2-layer THT-era demo; the board the original determinism probe used"
+    },
+    {
+      "name": "custom_pads_test",
+      "path": "/usr/share/kicad/demos/custom_pads_test/custom_pads_test.kicad_pcb",
+      "why": "exotic custom pad shapes (primitives, polygons)"
+    },
+    {
+      "name": "pic_programmer",
+      "path": "/usr/share/kicad/demos/pic_programmer/pic_programmer.kicad_pcb",
+      "why": "mid-size board, silkscreen text variety, zones"
+    },
+    {
+      "name": "StickHub",
+      "path": "/usr/share/kicad/demos/stickhub/StickHub.kicad_pcb",
+      "why": "modern SMD board with filled copper zones on both layers"
+    },
+    {
+      "name": "trailcam_jlc",
+      "path": "boards/trailcam_jlc.kicad_pcb",
+      "why": "kicad-rs/pcbr-authored 2-layer board with GND pour; regenerate with boards/downgrade-board.py from tools/trailcam-gen/route-demo/jlc/routed/trailcam_routed.kicad_pcb (master-format -> 9.0 downgrade)"
+    }
+  ]
+}

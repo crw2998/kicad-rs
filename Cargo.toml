@@ -33,6 +33,7 @@ members = [
     "crates/kicad-wasm",
     "tools/trailcam-gen",
     "tools/pcbr",
+    "tools/parity-compare",
 ]
 
 [workspace.package]

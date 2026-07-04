@@ -1,0 +1,14 @@
+{
+  "meta": {
+    "name": "Sentinel",
+    "version": 5
+  },
+  "board": {
+    "background": "rgb(255, 0, 255)",
+    "grid": "rgb(255, 0, 255)",
+    "grid_axes": "rgb(255, 0, 255)",
+    "cursor": "rgb(255, 0, 255)",
+    "worksheet": "rgb(255, 0, 255)",
+    "page_limits": "rgb(255, 0, 255)"
+  }
+}

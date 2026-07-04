@@ -1,0 +1,34 @@
+{
+  "description": "[m1-basic gl aa0 def] unported features hidden; B.Cu only, active B.Cu, zoom-to-fit",
+  "hotkeys": [
+    "Home"
+  ],
+  "kicad_common": {
+    "graphics": {
+      "opengl_antialiasing_mode": 0,
+      "cairo_antialiasing_mode": 0
+    }
+  },
+  "name": "gl-aa0-bcu-def",
+  "pcbnew": {
+    "graphics": {
+      "canvas_type": 1
+    },
+    "pcb_display": {
+      "net_names_mode": 0,
+      "pad_numbers": false,
+      "ratsnest_global": false,
+      "show_page_borders": false
+    }
+  },
+  "prl": {
+    "board": {
+      "visible_layers": "00000000_00000000_00000000_00000004",
+      "active_layer": 2
+    }
+  },
+  "visible_items_remove": [
+    "drawing_sheet",
+    "ratsnest"
+  ]
+}

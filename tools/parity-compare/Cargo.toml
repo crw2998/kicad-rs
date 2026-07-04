@@ -1,0 +1,30 @@
+[package]
+name = "parity-compare"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# M0 image-comparison tool for the GUI-parity rig (docs/gui-plan.md §1,
+# "Parity metric tiers"). Compares Rust-renderer PNGs against reference
+# screenshots of the real KiCad canvas with tiered strictness:
+#   t1    strict geometry compare (AA off) with reference edge-mask dilation
+#   t2    perceptual compare (MSSIM-based hybrid + AA-aware pixelmatch)
+#   batch run a pairs.json manifest, emit JSON + markdown reports
+#
+# Dependency notes (PLAN.md library map): `image-compare` validated (MIT,
+# lean tree — image without default features, itertools, rayon, thiserror);
+# `dssim` rejected (AGPL); the `dify` crate exposes a library API but its lib
+# target drags in its CLI dependencies (anyhow, colored, getopts), so the
+# pixelmatch algorithm it implements is hand-ported in src/pixelmatch.rs
+# instead (provenance documented there and in COVERAGE.md).
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+image-compare = "0.5"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = "3"

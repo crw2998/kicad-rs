@@ -1,0 +1,21 @@
+{
+  "description": "[smoke gl aa0] all layers, zoom-to-fit, classic theme",
+  "hotkeys": [
+    "Home"
+  ],
+  "kicad_common": {
+    "graphics": {
+      "opengl_antialiasing_mode": 0,
+      "cairo_antialiasing_mode": 0
+    }
+  },
+  "name": "gl-aa0-cls",
+  "pcbnew": {
+    "graphics": {
+      "canvas_type": 1
+    }
+  },
+  "theme": {
+    "file": "_builtin_classic"
+  }
+}

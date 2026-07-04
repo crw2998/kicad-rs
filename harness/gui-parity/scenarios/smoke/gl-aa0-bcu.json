@@ -1,0 +1,24 @@
+{
+  "description": "[smoke gl aa0] B.Cu only visible, active layer B.Cu, zoom-to-fit",
+  "hotkeys": [
+    "Home"
+  ],
+  "kicad_common": {
+    "graphics": {
+      "opengl_antialiasing_mode": 0,
+      "cairo_antialiasing_mode": 0
+    }
+  },
+  "name": "gl-aa0-bcu",
+  "pcbnew": {
+    "graphics": {
+      "canvas_type": 1
+    }
+  },
+  "prl": {
+    "board": {
+      "visible_layers": "00000000_00000000_00000000_00000004",
+      "active_layer": 2
+    }
+  }
+}

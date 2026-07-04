@@ -1,0 +1,3 @@
+(sym_lib_table
+  (lib (name JLCPCB)(type KiCad)(uri /root/workspace/jlcpcb/JLCPCB.kicad_sym)(options "")(descr "JLCPCB/LCSC parts via easyeda2kicad"))
+)

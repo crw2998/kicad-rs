@@ -1,0 +1,23 @@
+{
+  "description": "[smoke ca aa0] all layers, zoom-to-fit, default theme, grid lines",
+  "hotkeys": [
+    "Home"
+  ],
+  "kicad_common": {
+    "graphics": {
+      "opengl_antialiasing_mode": 0,
+      "cairo_antialiasing_mode": 0
+    }
+  },
+  "name": "ca-aa0-grid",
+  "pcbnew": {
+    "graphics": {
+      "canvas_type": 2
+    },
+    "window": {
+      "grid": {
+        "style": 1
+      }
+    }
+  }
+}

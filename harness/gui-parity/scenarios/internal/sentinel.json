@@ -1,0 +1,12 @@
+{
+  "name": "sentinel",
+  "description": "Crop-rect measurement: magenta background/grid/cursor/sheet on an empty board; everything hideable hidden. Used only by measure-crop.py.",
+  "theme": {"file": "themes/sentinel.json"},
+  "pcbnew": {
+    "pcb_display": {"show_page_borders": false, "net_names_mode": 0, "pad_numbers": false, "ratsnest_global": false},
+    "window": {"grid": {"show": false}, "cursor": {"always_show_cursor": false}}
+  },
+  "visible_items_remove": ["grid", "drawing_sheet", "ratsnest"],
+  "hotkeys": ["Home"],
+  "settle_stable": 3
+}

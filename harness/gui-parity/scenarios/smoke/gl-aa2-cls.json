@@ -1,0 +1,21 @@
+{
+  "description": "[smoke gl aa2] all layers, zoom-to-fit, classic theme",
+  "hotkeys": [
+    "Home"
+  ],
+  "kicad_common": {
+    "graphics": {
+      "opengl_antialiasing_mode": 2,
+      "cairo_antialiasing_mode": 2
+    }
+  },
+  "name": "gl-aa2-cls",
+  "pcbnew": {
+    "graphics": {
+      "canvas_type": 1
+    }
+  },
+  "theme": {
+    "file": "_builtin_classic"
+  }
+}

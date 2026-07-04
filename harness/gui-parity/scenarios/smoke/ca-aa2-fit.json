@@ -1,0 +1,18 @@
+{
+  "description": "[smoke ca aa2] all layers, zoom-to-fit, default theme, grid dots",
+  "hotkeys": [
+    "Home"
+  ],
+  "kicad_common": {
+    "graphics": {
+      "opengl_antialiasing_mode": 2,
+      "cairo_antialiasing_mode": 2
+    }
+  },
+  "name": "ca-aa2-fit",
+  "pcbnew": {
+    "graphics": {
+      "canvas_type": 2
+    }
+  }
+}
