@@ -382,6 +382,11 @@ def capture(board_path, scenario, out_dir, rig, args):
                 "mesa": dpkg_version("libgl1-mesa-dri"),
                 "libwxgtk": dpkg_version("libwxgtk3.2-1t64"),
                 "imagemagick": dpkg_version("imagemagick"),
+                # outline-font rendering depends on installed font packages
+                # (missing families pop a substitution notice INTO the canvas)
+                "fonts-freefont-ttf": dpkg_version("fonts-freefont-ttf"),
+                "fonts-liberation": dpkg_version("fonts-liberation"),
+                "fonts-dejavu-core": dpkg_version("fonts-dejavu-core"),
             },
         }
         with open(manifest_path, "w") as f:

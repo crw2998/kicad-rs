@@ -1,0 +1,2684 @@
+{
+  "results": [
+    {
+      "label": "interf_u-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/interf_u.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/interf_u.png",
+      "status": "fail",
+      "summary": "mismatch 222310/1343870 (16.5425%), interior 63850, edge-allowed 158460",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/interf_u.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/interf_u.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 222310,
+        "mismatch_ratio": 0.16542522714250635,
+        "mismatch_pct": 16.542522714250634,
+        "interior_mismatch_count": 63850,
+        "edge_allowed_mismatch_count": 158460,
+        "worst_clusters": [
+          {
+            "x": 1027,
+            "y": 22,
+            "w": 231,
+            "h": 918,
+            "pixels": 106915
+          },
+          {
+            "x": 205,
+            "y": 940,
+            "w": 770,
+            "h": 92,
+            "pixels": 30149
+          },
+          {
+            "x": 118,
+            "y": 26,
+            "w": 741,
+            "h": 914,
+            "pixels": 4730
+          },
+          {
+            "x": 674,
+            "y": 776,
+            "w": 90,
+            "h": 93,
+            "pixels": 1617
+          },
+          {
+            "x": 910,
+            "y": 768,
+            "w": 96,
+            "h": 102,
+            "pixels": 1575
+          },
+          {
+            "x": 499,
+            "y": 658,
+            "w": 77,
+            "h": 142,
+            "pixels": 1514
+          },
+          {
+            "x": 309,
+            "y": 400,
+            "w": 220,
+            "h": 21,
+            "pixels": 1446
+          },
+          {
+            "x": 154,
+            "y": 738,
+            "w": 48,
+            "h": 165,
+            "pixels": 1264
+          },
+          {
+            "x": 262,
+            "y": 257,
+            "w": 161,
+            "h": 23,
+            "pixels": 1094
+          },
+          {
+            "x": 757,
+            "y": 342,
+            "w": 161,
+            "h": 45,
+            "pixels": 963
+          }
+        ]
+      }
+    },
+    {
+      "label": "custom_pads_test-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/custom_pads_test.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/custom_pads_test.png",
+      "status": "fail",
+      "summary": "mismatch 29176/1343870 (2.1710%), interior 5, edge-allowed 29171",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/custom_pads_test.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/custom_pads_test.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 29176,
+        "mismatch_ratio": 0.02171043330084011,
+        "mismatch_pct": 2.1710433300840113,
+        "interior_mismatch_count": 5,
+        "edge_allowed_mismatch_count": 29171,
+        "worst_clusters": [
+          {
+            "x": 1213,
+            "y": 60,
+            "w": 36,
+            "h": 921,
+            "pixels": 3172
+          },
+          {
+            "x": 453,
+            "y": 596,
+            "w": 209,
+            "h": 179,
+            "pixels": 1154
+          },
+          {
+            "x": 376,
+            "y": 607,
+            "w": 200,
+            "h": 4,
+            "pixels": 695
+          },
+          {
+            "x": 327,
+            "y": 655,
+            "w": 363,
+            "h": 127,
+            "pixels": 514
+          },
+          {
+            "x": 322,
+            "y": 659,
+            "w": 373,
+            "h": 128,
+            "pixels": 445
+          },
+          {
+            "x": 928,
+            "y": 213,
+            "w": 76,
+            "h": 45,
+            "pixels": 363
+          },
+          {
+            "x": 987,
+            "y": 976,
+            "w": 142,
+            "h": 6,
+            "pixels": 361
+          },
+          {
+            "x": 833,
+            "y": 575,
+            "w": 42,
+            "h": 73,
+            "pixels": 339
+          },
+          {
+            "x": 1022,
+            "y": 213,
+            "w": 107,
+            "h": 97,
+            "pixels": 337
+          },
+          {
+            "x": 760,
+            "y": 977,
+            "w": 130,
+            "h": 6,
+            "pixels": 328
+          }
+        ]
+      }
+    },
+    {
+      "label": "pic_programmer-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/pic_programmer.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/pic_programmer.png",
+      "status": "fail",
+      "summary": "mismatch 86775/1343870 (6.4571%), interior 3, edge-allowed 86772",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/pic_programmer.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/pic_programmer.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 86775,
+        "mismatch_ratio": 0.06457097784755966,
+        "mismatch_pct": 6.457097784755966,
+        "interior_mismatch_count": 3,
+        "edge_allowed_mismatch_count": 86772,
+        "worst_clusters": [
+          {
+            "x": 1046,
+            "y": 206,
+            "w": 86,
+            "h": 290,
+            "pixels": 4272
+          },
+          {
+            "x": 111,
+            "y": 843,
+            "w": 1082,
+            "h": 69,
+            "pixels": 3130
+          },
+          {
+            "x": 1025,
+            "y": 638,
+            "w": 108,
+            "h": 192,
+            "pixels": 3011
+          },
+          {
+            "x": 962,
+            "y": 136,
+            "w": 305,
+            "h": 776,
+            "pixels": 2968
+          },
+          {
+            "x": 22,
+            "y": 135,
+            "w": 757,
+            "h": 81,
+            "pixels": 2701
+          },
+          {
+            "x": 360,
+            "y": 295,
+            "w": 162,
+            "h": 176,
+            "pixels": 2699
+          },
+          {
+            "x": 12,
+            "y": 589,
+            "w": 107,
+            "h": 246,
+            "pixels": 2195
+          },
+          {
+            "x": 105,
+            "y": 382,
+            "w": 219,
+            "h": 92,
+            "pixels": 2008
+          },
+          {
+            "x": 180,
+            "y": 223,
+            "w": 83,
+            "h": 173,
+            "pixels": 1845
+          },
+          {
+            "x": 125,
+            "y": 750,
+            "w": 180,
+            "h": 34,
+            "pixels": 1687
+          }
+        ]
+      }
+    },
+    {
+      "label": "StickHub-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/StickHub.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/StickHub.png",
+      "status": "fail",
+      "summary": "mismatch 64093/1343870 (4.7693%), interior 1, edge-allowed 64092",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/StickHub.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/StickHub.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 64093,
+        "mismatch_ratio": 0.04769285719600854,
+        "mismatch_pct": 4.7692857196008545,
+        "interior_mismatch_count": 1,
+        "edge_allowed_mismatch_count": 64092,
+        "worst_clusters": [
+          {
+            "x": 404,
+            "y": 0,
+            "w": 478,
+            "h": 1038,
+            "pixels": 5891
+          },
+          {
+            "x": 492,
+            "y": 688,
+            "w": 389,
+            "h": 336,
+            "pixels": 2223
+          },
+          {
+            "x": 568,
+            "y": 691,
+            "w": 194,
+            "h": 85,
+            "pixels": 1679
+          },
+          {
+            "x": 610,
+            "y": 431,
+            "w": 97,
+            "h": 133,
+            "pixels": 1627
+          },
+          {
+            "x": 574,
+            "y": 194,
+            "w": 102,
+            "h": 102,
+            "pixels": 1201
+          },
+          {
+            "x": 694,
+            "y": 18,
+            "w": 162,
+            "h": 53,
+            "pixels": 906
+          },
+          {
+            "x": 573,
+            "y": 280,
+            "w": 139,
+            "h": 49,
+            "pixels": 863
+          },
+          {
+            "x": 793,
+            "y": 524,
+            "w": 63,
+            "h": 96,
+            "pixels": 843
+          },
+          {
+            "x": 809,
+            "y": 350,
+            "w": 47,
+            "h": 44,
+            "pixels": 651
+          },
+          {
+            "x": 577,
+            "y": 642,
+            "w": 91,
+            "h": 38,
+            "pixels": 613
+          }
+        ]
+      }
+    },
+    {
+      "label": "trailcam_jlc-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/trailcam_jlc.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/trailcam_jlc.png",
+      "status": "fail",
+      "summary": "mismatch 84498/1343870 (6.2877%), interior 32, edge-allowed 84466",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/trailcam_jlc.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/trailcam_jlc.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 84498,
+        "mismatch_ratio": 0.06287661752996941,
+        "mismatch_pct": 6.287661752996941,
+        "interior_mismatch_count": 32,
+        "edge_allowed_mismatch_count": 84466,
+        "worst_clusters": [
+          {
+            "x": 252,
+            "y": 139,
+            "w": 364,
+            "h": 328,
+            "pixels": 9375
+          },
+          {
+            "x": 431,
+            "y": 139,
+            "w": 161,
+            "h": 153,
+            "pixels": 8011
+          },
+          {
+            "x": 141,
+            "y": 21,
+            "w": 1005,
+            "h": 1005,
+            "pixels": 6183
+          },
+          {
+            "x": 426,
+            "y": 426,
+            "w": 307,
+            "h": 210,
+            "pixels": 3581
+          },
+          {
+            "x": 415,
+            "y": 139,
+            "w": 151,
+            "h": 273,
+            "pixels": 2107
+          },
+          {
+            "x": 563,
+            "y": 146,
+            "w": 171,
+            "h": 266,
+            "pixels": 1996
+          },
+          {
+            "x": 254,
+            "y": 153,
+            "w": 114,
+            "h": 108,
+            "pixels": 1519
+          },
+          {
+            "x": 830,
+            "y": 550,
+            "w": 63,
+            "h": 93,
+            "pixels": 1502
+          },
+          {
+            "x": 341,
+            "y": 549,
+            "w": 395,
+            "h": 187,
+            "pixels": 1398
+          },
+          {
+            "x": 573,
+            "y": 634,
+            "w": 236,
+            "h": 50,
+            "pixels": 1241
+          }
+        ]
+      }
+    },
+    {
+      "label": "flat_hierarchy-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/flat_hierarchy.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/flat_hierarchy.png",
+      "status": "fail",
+      "summary": "mismatch 105497/1343870 (7.8502%), interior 3858, edge-allowed 101639",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/flat_hierarchy.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/flat_hierarchy.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 105497,
+        "mismatch_ratio": 0.07850238490330166,
+        "mismatch_pct": 7.850238490330167,
+        "interior_mismatch_count": 3858,
+        "edge_allowed_mismatch_count": 101639,
+        "worst_clusters": [
+          {
+            "x": 23,
+            "y": 138,
+            "w": 1240,
+            "h": 70,
+            "pixels": 14156
+          },
+          {
+            "x": 23,
+            "y": 834,
+            "w": 1240,
+            "h": 74,
+            "pixels": 11443
+          },
+          {
+            "x": 1003,
+            "y": 207,
+            "w": 132,
+            "h": 289,
+            "pixels": 3801
+          },
+          {
+            "x": 797,
+            "y": 207,
+            "w": 172,
+            "h": 407,
+            "pixels": 3679
+          },
+          {
+            "x": 528,
+            "y": 681,
+            "w": 402,
+            "h": 158,
+            "pixels": 3244
+          },
+          {
+            "x": 109,
+            "y": 595,
+            "w": 202,
+            "h": 179,
+            "pixels": 2864
+          },
+          {
+            "x": 953,
+            "y": 637,
+            "w": 182,
+            "h": 203,
+            "pixels": 2832
+          },
+          {
+            "x": 12,
+            "y": 596,
+            "w": 97,
+            "h": 245,
+            "pixels": 1931
+          },
+          {
+            "x": 124,
+            "y": 735,
+            "w": 107,
+            "h": 56,
+            "pixels": 1611
+          },
+          {
+            "x": 580,
+            "y": 545,
+            "w": 109,
+            "h": 102,
+            "pixels": 1469
+          }
+        ]
+      }
+    },
+    {
+      "label": "complex_hierarchy-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/complex_hierarchy.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/complex_hierarchy.png",
+      "status": "fail",
+      "summary": "mismatch 112684/1343870 (8.3850%), interior 297, edge-allowed 112387",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/complex_hierarchy.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/complex_hierarchy.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 112684,
+        "mismatch_ratio": 0.08385037243185725,
+        "mismatch_pct": 8.385037243185725,
+        "interior_mismatch_count": 297,
+        "edge_allowed_mismatch_count": 112387,
+        "worst_clusters": [
+          {
+            "x": 486,
+            "y": 538,
+            "w": 169,
+            "h": 73,
+            "pixels": 4483
+          },
+          {
+            "x": 624,
+            "y": 313,
+            "w": 239,
+            "h": 95,
+            "pixels": 2480
+          },
+          {
+            "x": 25,
+            "y": 732,
+            "w": 205,
+            "h": 131,
+            "pixels": 2226
+          },
+          {
+            "x": 1067,
+            "y": 681,
+            "w": 185,
+            "h": 135,
+            "pixels": 2025
+          },
+          {
+            "x": 467,
+            "y": 170,
+            "w": 343,
+            "h": 214,
+            "pixels": 1985
+          },
+          {
+            "x": 579,
+            "y": 624,
+            "w": 139,
+            "h": 69,
+            "pixels": 1856
+          },
+          {
+            "x": 188,
+            "y": 215,
+            "w": 215,
+            "h": 111,
+            "pixels": 1714
+          },
+          {
+            "x": 27,
+            "y": 214,
+            "w": 162,
+            "h": 130,
+            "pixels": 1698
+          },
+          {
+            "x": 1067,
+            "y": 360,
+            "w": 185,
+            "h": 133,
+            "pixels": 1617
+          },
+          {
+            "x": 237,
+            "y": 808,
+            "w": 139,
+            "h": 132,
+            "pixels": 1606
+          }
+        ]
+      }
+    },
+    {
+      "label": "ecc83-pp-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/ecc83-pp.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/ecc83-pp.png",
+      "status": "fail",
+      "summary": "mismatch 76141/1343870 (5.6658%), interior 59, edge-allowed 76082",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/ecc83-pp.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/ecc83-pp.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 76141,
+        "mismatch_ratio": 0.056658010075379316,
+        "mismatch_pct": 5.665801007537931,
+        "interior_mismatch_count": 59,
+        "edge_allowed_mismatch_count": 76082,
+        "worst_clusters": [
+          {
+            "x": 916,
+            "y": 180,
+            "w": 286,
+            "h": 235,
+            "pixels": 2662
+          },
+          {
+            "x": 306,
+            "y": 380,
+            "w": 158,
+            "h": 232,
+            "pixels": 1784
+          },
+          {
+            "x": 655,
+            "y": 479,
+            "w": 326,
+            "h": 282,
+            "pixels": 1618
+          },
+          {
+            "x": 99,
+            "y": 878,
+            "w": 134,
+            "h": 137,
+            "pixels": 1495
+          },
+          {
+            "x": 99,
+            "y": 39,
+            "w": 134,
+            "h": 151,
+            "pixels": 1469
+          },
+          {
+            "x": 330,
+            "y": 644,
+            "w": 142,
+            "h": 160,
+            "pixels": 1445
+          },
+          {
+            "x": 1059,
+            "y": 40,
+            "w": 134,
+            "h": 134,
+            "pixels": 1404
+          },
+          {
+            "x": 1057,
+            "y": 878,
+            "w": 136,
+            "h": 136,
+            "pixels": 1398
+          },
+          {
+            "x": 642,
+            "y": 113,
+            "w": 224,
+            "h": 68,
+            "pixels": 1349
+          },
+          {
+            "x": 79,
+            "y": 20,
+            "w": 1129,
+            "h": 1,
+            "pixels": 1129
+          }
+        ]
+      }
+    },
+    {
+      "label": "microwave-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/microwave.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/microwave.png",
+      "status": "fail",
+      "summary": "mismatch 13170/1343870 (0.9800%), interior 214, edge-allowed 12956",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/microwave.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/microwave.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 13170,
+        "mismatch_ratio": 0.009800055064850023,
+        "mismatch_pct": 0.9800055064850023,
+        "interior_mismatch_count": 214,
+        "edge_allowed_mismatch_count": 12956,
+        "worst_clusters": [
+          {
+            "x": 25,
+            "y": 267,
+            "w": 1237,
+            "h": 511,
+            "pixels": 3489
+          },
+          {
+            "x": 61,
+            "y": 418,
+            "w": 1149,
+            "h": 6,
+            "pixels": 1156
+          },
+          {
+            "x": 54,
+            "y": 425,
+            "w": 50,
+            "h": 14,
+            "pixels": 89
+          },
+          {
+            "x": 1162,
+            "y": 426,
+            "w": 50,
+            "h": 14,
+            "pixels": 82
+          },
+          {
+            "x": 192,
+            "y": 433,
+            "w": 31,
+            "h": 2,
+            "pixels": 40
+          },
+          {
+            "x": 1041,
+            "y": 433,
+            "w": 31,
+            "h": 2,
+            "pixels": 39
+          },
+          {
+            "x": 1189,
+            "y": 532,
+            "w": 23,
+            "h": 9,
+            "pixels": 38
+          },
+          {
+            "x": 62,
+            "y": 539,
+            "w": 38,
+            "h": 2,
+            "pixels": 38
+          },
+          {
+            "x": 1164,
+            "y": 539,
+            "w": 38,
+            "h": 1,
+            "pixels": 38
+          },
+          {
+            "x": 69,
+            "y": 426,
+            "w": 29,
+            "h": 1,
+            "pixels": 29
+          }
+        ]
+      }
+    },
+    {
+      "label": "carte_test-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/carte_test.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/carte_test.png",
+      "status": "fail",
+      "summary": "mismatch 233796/1343870 (17.3972%), interior 85977, edge-allowed 147819",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/carte_test.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/carte_test.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 233796,
+        "mismatch_ratio": 0.1739721848095426,
+        "mismatch_pct": 17.397218480954262,
+        "interior_mismatch_count": 85977,
+        "edge_allowed_mismatch_count": 147819,
+        "worst_clusters": [
+          {
+            "x": 3,
+            "y": 21,
+            "w": 575,
+            "h": 1024,
+            "pixels": 129057
+          },
+          {
+            "x": 567,
+            "y": 924,
+            "w": 327,
+            "h": 121,
+            "pixels": 30100
+          },
+          {
+            "x": 408,
+            "y": 222,
+            "w": 215,
+            "h": 120,
+            "pixels": 2667
+          },
+          {
+            "x": 364,
+            "y": 364,
+            "w": 346,
+            "h": 355,
+            "pixels": 1340
+          },
+          {
+            "x": 782,
+            "y": 812,
+            "w": 163,
+            "h": 107,
+            "pixels": 1325
+          },
+          {
+            "x": 890,
+            "y": 182,
+            "w": 101,
+            "h": 77,
+            "pixels": 1262
+          },
+          {
+            "x": 1041,
+            "y": 223,
+            "w": 107,
+            "h": 107,
+            "pixels": 1197
+          },
+          {
+            "x": 895,
+            "y": 940,
+            "w": 259,
+            "h": 105,
+            "pixels": 1136
+          },
+          {
+            "x": 1121,
+            "y": 597,
+            "w": 28,
+            "h": 153,
+            "pixels": 1103
+          },
+          {
+            "x": 481,
+            "y": 109,
+            "w": 177,
+            "h": 55,
+            "pixels": 1033
+          }
+        ]
+      }
+    },
+    {
+      "label": "kit-dev-coldfire-xilinx_5213-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/kit-dev-coldfire-xilinx_5213.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/kit-dev-coldfire-xilinx_5213.png",
+      "status": "fail",
+      "summary": "mismatch 486570/1343870 (36.2066%), interior 196220, edge-allowed 290350",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/kit-dev-coldfire-xilinx_5213.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/kit-dev-coldfire-xilinx_5213.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 486570,
+        "mismatch_ratio": 0.3620662712911219,
+        "mismatch_pct": 36.20662712911219,
+        "interior_mismatch_count": 196220,
+        "edge_allowed_mismatch_count": 290350,
+        "worst_clusters": [
+          {
+            "x": 11,
+            "y": 110,
+            "w": 1247,
+            "h": 767,
+            "pixels": 339225
+          },
+          {
+            "x": 308,
+            "y": 642,
+            "w": 159,
+            "h": 143,
+            "pixels": 10740
+          },
+          {
+            "x": 83,
+            "y": 315,
+            "w": 144,
+            "h": 146,
+            "pixels": 7136
+          },
+          {
+            "x": 626,
+            "y": 441,
+            "w": 229,
+            "h": 121,
+            "pixels": 5790
+          },
+          {
+            "x": 616,
+            "y": 519,
+            "w": 89,
+            "h": 180,
+            "pixels": 5754
+          },
+          {
+            "x": 775,
+            "y": 563,
+            "w": 116,
+            "h": 103,
+            "pixels": 5328
+          },
+          {
+            "x": 310,
+            "y": 527,
+            "w": 104,
+            "h": 87,
+            "pixels": 4176
+          },
+          {
+            "x": 844,
+            "y": 206,
+            "w": 186,
+            "h": 84,
+            "pixels": 4114
+          },
+          {
+            "x": 645,
+            "y": 492,
+            "w": 139,
+            "h": 129,
+            "pixels": 3110
+          },
+          {
+            "x": 772,
+            "y": 636,
+            "w": 114,
+            "h": 58,
+            "pixels": 2776
+          }
+        ]
+      }
+    },
+    {
+      "label": "tinytapeout-demo-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/tinytapeout-demo.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/tinytapeout-demo.png",
+      "status": "fail",
+      "summary": "mismatch 429604/1343870 (31.9677%), interior 23699, edge-allowed 405905",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/tinytapeout-demo.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/tinytapeout-demo.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 429604,
+        "mismatch_ratio": 0.3196767544479749,
+        "mismatch_pct": 31.96767544479749,
+        "interior_mismatch_count": 23699,
+        "edge_allowed_mismatch_count": 405905,
+        "worst_clusters": [
+          {
+            "x": 32,
+            "y": 98,
+            "w": 1107,
+            "h": 218,
+            "pixels": 27151
+          },
+          {
+            "x": 32,
+            "y": 495,
+            "w": 1170,
+            "h": 124,
+            "pixels": 24039
+          },
+          {
+            "x": 145,
+            "y": 851,
+            "w": 737,
+            "h": 174,
+            "pixels": 20227
+          },
+          {
+            "x": 822,
+            "y": 709,
+            "w": 425,
+            "h": 316,
+            "pixels": 19040
+          },
+          {
+            "x": 0,
+            "y": 391,
+            "w": 969,
+            "h": 104,
+            "pixels": 18692
+          },
+          {
+            "x": 0,
+            "y": 760,
+            "w": 719,
+            "h": 153,
+            "pixels": 18583
+          },
+          {
+            "x": 28,
+            "y": 276,
+            "w": 938,
+            "h": 63,
+            "pixels": 17729
+          },
+          {
+            "x": 417,
+            "y": 40,
+            "w": 754,
+            "h": 98,
+            "pixels": 12838
+          },
+          {
+            "x": 217,
+            "y": 580,
+            "w": 761,
+            "h": 111,
+            "pixels": 10327
+          },
+          {
+            "x": 191,
+            "y": 562,
+            "w": 793,
+            "h": 30,
+            "pixels": 6856
+          }
+        ]
+      }
+    },
+    {
+      "label": "RoyalBlue54L-NFC-Antenna-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/RoyalBlue54L-NFC-Antenna.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/RoyalBlue54L-NFC-Antenna.png",
+      "status": "fail",
+      "summary": "mismatch 9683/1343870 (0.7205%), interior 0, edge-allowed 9683",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/RoyalBlue54L-NFC-Antenna.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/RoyalBlue54L-NFC-Antenna.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 9683,
+        "mismatch_ratio": 0.0072053100374292155,
+        "mismatch_pct": 0.7205310037429216,
+        "interior_mismatch_count": 0,
+        "edge_allowed_mismatch_count": 9683,
+        "worst_clusters": [
+          {
+            "x": 563,
+            "y": 95,
+            "w": 23,
+            "h": 462,
+            "pixels": 933
+          },
+          {
+            "x": 833,
+            "y": 602,
+            "w": 2,
+            "h": 382,
+            "pixels": 764
+          },
+          {
+            "x": 486,
+            "y": 1003,
+            "w": 344,
+            "h": 23,
+            "pixels": 698
+          },
+          {
+            "x": 480,
+            "y": 584,
+            "w": 293,
+            "h": 18,
+            "pixels": 304
+          },
+          {
+            "x": 485,
+            "y": 589,
+            "w": 295,
+            "h": 19,
+            "pixels": 303
+          },
+          {
+            "x": 497,
+            "y": 974,
+            "w": 293,
+            "h": 9,
+            "pixels": 301
+          },
+          {
+            "x": 495,
+            "y": 999,
+            "w": 297,
+            "h": 1,
+            "pixels": 297
+          },
+          {
+            "x": 496,
+            "y": 994,
+            "w": 295,
+            "h": 1,
+            "pixels": 295
+          },
+          {
+            "x": 501,
+            "y": 971,
+            "w": 285,
+            "h": 7,
+            "pixels": 293
+          },
+          {
+            "x": 511,
+            "y": 951,
+            "w": 251,
+            "h": 16,
+            "pixels": 258
+          }
+        ]
+      }
+    },
+    {
+      "label": "RoyalBlue54L-Feather-dejavu-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/RoyalBlue54L-Feather-dejavu.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/RoyalBlue54L-Feather-dejavu.png",
+      "status": "fail",
+      "summary": "mismatch 191646/1343870 (14.2608%), interior 12156, edge-allowed 179490",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/RoyalBlue54L-Feather-dejavu.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/RoyalBlue54L-Feather-dejavu.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 191646,
+        "mismatch_ratio": 0.1426075438844531,
+        "mismatch_pct": 14.26075438844531,
+        "interior_mismatch_count": 12156,
+        "edge_allowed_mismatch_count": 179490,
+        "worst_clusters": [
+          {
+            "x": 0,
+            "y": 237,
+            "w": 1132,
+            "h": 604,
+            "pixels": 50516
+          },
+          {
+            "x": 1132,
+            "y": 269,
+            "w": 141,
+            "h": 521,
+            "pixels": 23301
+          },
+          {
+            "x": 297,
+            "y": 258,
+            "w": 231,
+            "h": 292,
+            "pixels": 8687
+          },
+          {
+            "x": 1155,
+            "y": 660,
+            "w": 104,
+            "h": 103,
+            "pixels": 6286
+          },
+          {
+            "x": 725,
+            "y": 356,
+            "w": 293,
+            "h": 149,
+            "pixels": 5325
+          },
+          {
+            "x": 271,
+            "y": 398,
+            "w": 121,
+            "h": 123,
+            "pixels": 1928
+          },
+          {
+            "x": 747,
+            "y": 629,
+            "w": 318,
+            "h": 51,
+            "pixels": 1745
+          },
+          {
+            "x": 709,
+            "y": 643,
+            "w": 407,
+            "h": 44,
+            "pixels": 1570
+          },
+          {
+            "x": 632,
+            "y": 617,
+            "w": 78,
+            "h": 100,
+            "pixels": 1436
+          },
+          {
+            "x": 732,
+            "y": 492,
+            "w": 94,
+            "h": 111,
+            "pixels": 972
+          }
+        ]
+      }
+    },
+    {
+      "label": "One-Air-Max-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/One-Air-Max.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/One-Air-Max.png",
+      "status": "fail",
+      "summary": "mismatch 710156/1343870 (52.8441%), interior 203305, edge-allowed 506851",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/One-Air-Max.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/One-Air-Max.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 710156,
+        "mismatch_ratio": 0.5284409950367223,
+        "mismatch_pct": 52.844099503672226,
+        "interior_mismatch_count": 203305,
+        "edge_allowed_mismatch_count": 506851,
+        "worst_clusters": [
+          {
+            "x": 9,
+            "y": 74,
+            "w": 1254,
+            "h": 913,
+            "pixels": 648829
+          },
+          {
+            "x": 1061,
+            "y": 617,
+            "w": 173,
+            "h": 150,
+            "pixels": 6176
+          },
+          {
+            "x": 432,
+            "y": 868,
+            "w": 129,
+            "h": 102,
+            "pixels": 6105
+          },
+          {
+            "x": 1084,
+            "y": 869,
+            "w": 177,
+            "h": 102,
+            "pixels": 4913
+          },
+          {
+            "x": 1117,
+            "y": 505,
+            "w": 125,
+            "h": 111,
+            "pixels": 4372
+          },
+          {
+            "x": 1084,
+            "y": 831,
+            "w": 78,
+            "h": 100,
+            "pixels": 2195
+          },
+          {
+            "x": 1243,
+            "y": 617,
+            "w": 16,
+            "h": 218,
+            "pixels": 2017
+          },
+          {
+            "x": 48,
+            "y": 330,
+            "w": 192,
+            "h": 155,
+            "pixels": 1885
+          },
+          {
+            "x": 91,
+            "y": 878,
+            "w": 94,
+            "h": 51,
+            "pixels": 1792
+          },
+          {
+            "x": 443,
+            "y": 971,
+            "w": 109,
+            "h": 13,
+            "pixels": 1417
+          }
+        ]
+      }
+    },
+    {
+      "label": "multichannel_mixer-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/multichannel_mixer.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/multichannel_mixer.png",
+      "status": "fail",
+      "summary": "mismatch 92336/1343870 (6.8709%), interior 0, edge-allowed 92336",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/multichannel_mixer.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/multichannel_mixer.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 92336,
+        "mismatch_ratio": 0.06870902691480575,
+        "mismatch_pct": 6.870902691480575,
+        "interior_mismatch_count": 0,
+        "edge_allowed_mismatch_count": 92336,
+        "worst_clusters": [
+          {
+            "x": 145,
+            "y": 20,
+            "w": 1003,
+            "h": 1005,
+            "pixels": 8950
+          },
+          {
+            "x": 770,
+            "y": 480,
+            "w": 139,
+            "h": 529,
+            "pixels": 3591
+          },
+          {
+            "x": 373,
+            "y": 480,
+            "w": 138,
+            "h": 529,
+            "pixels": 3219
+          },
+          {
+            "x": 571,
+            "y": 480,
+            "w": 139,
+            "h": 529,
+            "pixels": 2717
+          },
+          {
+            "x": 710,
+            "y": 35,
+            "w": 240,
+            "h": 269,
+            "pixels": 2597
+          },
+          {
+            "x": 511,
+            "y": 35,
+            "w": 240,
+            "h": 269,
+            "pixels": 2095
+          },
+          {
+            "x": 355,
+            "y": 35,
+            "w": 197,
+            "h": 253,
+            "pixels": 1132
+          },
+          {
+            "x": 156,
+            "y": 35,
+            "w": 196,
+            "h": 253,
+            "pixels": 1106
+          },
+          {
+            "x": 188,
+            "y": 876,
+            "w": 124,
+            "h": 133,
+            "pixels": 1077
+          },
+          {
+            "x": 710,
+            "y": 370,
+            "w": 115,
+            "h": 96,
+            "pixels": 758
+          }
+        ]
+      }
+    },
+    {
+      "label": "trailcam_blocks-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/trailcam_blocks.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/trailcam_blocks.png",
+      "status": "fail",
+      "summary": "mismatch 32029/1343870 (2.3833%), interior 30, edge-allowed 31999",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-fit/trailcam_blocks.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-fit/trailcam_blocks.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 32029,
+        "mismatch_ratio": 0.0238334065050935,
+        "mismatch_pct": 2.38334065050935,
+        "interior_mismatch_count": 30,
+        "edge_allowed_mismatch_count": 31999,
+        "worst_clusters": [
+          {
+            "x": 141,
+            "y": 19,
+            "w": 1006,
+            "h": 1007,
+            "pixels": 6046
+          },
+          {
+            "x": 422,
+            "y": 215,
+            "w": 483,
+            "h": 107,
+            "pixels": 1173
+          },
+          {
+            "x": 79,
+            "y": 0,
+            "w": 96,
+            "h": 84,
+            "pixels": 736
+          },
+          {
+            "x": 1080,
+            "y": 669,
+            "w": 29,
+            "h": 86,
+            "pixels": 685
+          },
+          {
+            "x": 741,
+            "y": 354,
+            "w": 164,
+            "h": 112,
+            "pixels": 556
+          },
+          {
+            "x": 571,
+            "y": 364,
+            "w": 181,
+            "h": 63,
+            "pixels": 541
+          },
+          {
+            "x": 612,
+            "y": 770,
+            "w": 22,
+            "h": 146,
+            "pixels": 486
+          },
+          {
+            "x": 304,
+            "y": 84,
+            "w": 72,
+            "h": 67,
+            "pixels": 437
+          },
+          {
+            "x": 1111,
+            "y": 288,
+            "w": 2,
+            "h": 195,
+            "pixels": 388
+          },
+          {
+            "x": 483,
+            "y": 765,
+            "w": 2,
+            "h": 179,
+            "pixels": 356
+          }
+        ]
+      }
+    },
+    {
+      "label": "interf_u-fcu-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-fcu/interf_u.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-fcu/interf_u.png",
+      "status": "fail",
+      "summary": "mismatch 184108/1343870 (13.6998%), interior 88377, edge-allowed 95731",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-fcu/interf_u.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-fcu/interf_u.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 184108,
+        "mismatch_ratio": 0.13699837037808715,
+        "mismatch_pct": 13.699837037808715,
+        "interior_mismatch_count": 88377,
+        "edge_allowed_mismatch_count": 95731,
+        "worst_clusters": [
+          {
+            "x": 989,
+            "y": 267,
+            "w": 226,
+            "h": 519,
+            "pixels": 109655
+          },
+          {
+            "x": 162,
+            "y": 892,
+            "w": 776,
+            "h": 140,
+            "pixels": 35118
+          },
+          {
+            "x": 719,
+            "y": 338,
+            "w": 90,
+            "h": 43,
+            "pixels": 393
+          },
+          {
+            "x": 731,
+            "y": 338,
+            "w": 61,
+            "h": 26,
+            "pixels": 206
+          },
+          {
+            "x": 8,
+            "y": 996,
+            "w": 32,
+            "h": 32,
+            "pixels": 140
+          },
+          {
+            "x": 232,
+            "y": 669,
+            "w": 21,
+            "h": 21,
+            "pixels": 99
+          },
+          {
+            "x": 279,
+            "y": 669,
+            "w": 21,
+            "h": 21,
+            "pixels": 99
+          },
+          {
+            "x": 303,
+            "y": 669,
+            "w": 21,
+            "h": 21,
+            "pixels": 99
+          },
+          {
+            "x": 327,
+            "y": 669,
+            "w": 21,
+            "h": 21,
+            "pixels": 99
+          },
+          {
+            "x": 350,
+            "y": 669,
+            "w": 21,
+            "h": 21,
+            "pixels": 99
+          }
+        ]
+      }
+    },
+    {
+      "label": "StickHub-fcu-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-fcu/StickHub.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-fcu/StickHub.png",
+      "status": "fail",
+      "summary": "mismatch 39907/1343870 (2.9696%), interior 0, edge-allowed 39907",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-fcu/StickHub.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-fcu/StickHub.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 39907,
+        "mismatch_ratio": 0.02969558067372588,
+        "mismatch_pct": 2.969558067372588,
+        "interior_mismatch_count": 0,
+        "edge_allowed_mismatch_count": 39907,
+        "worst_clusters": [
+          {
+            "x": 411,
+            "y": 20,
+            "w": 464,
+            "h": 720,
+            "pixels": 3866
+          },
+          {
+            "x": 757,
+            "y": 799,
+            "w": 2,
+            "h": 205,
+            "pixels": 409
+          },
+          {
+            "x": 713,
+            "y": 800,
+            "w": 2,
+            "h": 203,
+            "pixels": 406
+          },
+          {
+            "x": 685,
+            "y": 798,
+            "w": 8,
+            "h": 193,
+            "pixels": 405
+          },
+          {
+            "x": 655,
+            "y": 800,
+            "w": 3,
+            "h": 184,
+            "pixels": 383
+          },
+          {
+            "x": 611,
+            "y": 522,
+            "w": 45,
+            "h": 46,
+            "pixels": 192
+          },
+          {
+            "x": 635,
+            "y": 562,
+            "w": 36,
+            "h": 34,
+            "pixels": 176
+          },
+          {
+            "x": 671,
+            "y": 521,
+            "w": 41,
+            "h": 38,
+            "pixels": 164
+          },
+          {
+            "x": 635,
+            "y": 221,
+            "w": 36,
+            "h": 28,
+            "pixels": 154
+          },
+          {
+            "x": 635,
+            "y": 691,
+            "w": 33,
+            "h": 29,
+            "pixels": 144
+          }
+        ]
+      }
+    },
+    {
+      "label": "trailcam_jlc-fcu-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-fcu/trailcam_jlc.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-fcu/trailcam_jlc.png",
+      "status": "fail",
+      "summary": "mismatch 66893/1343870 (4.9776%), interior 19, edge-allowed 66874",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-fcu/trailcam_jlc.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-fcu/trailcam_jlc.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 66893,
+        "mismatch_ratio": 0.049776392061732164,
+        "mismatch_pct": 4.977639206173216,
+        "interior_mismatch_count": 19,
+        "edge_allowed_mismatch_count": 66874,
+        "worst_clusters": [
+          {
+            "x": 243,
+            "y": 62,
+            "w": 416,
+            "h": 368,
+            "pixels": 7768
+          },
+          {
+            "x": 140,
+            "y": 19,
+            "w": 1006,
+            "h": 1007,
+            "pixels": 6318
+          },
+          {
+            "x": 431,
+            "y": 108,
+            "w": 135,
+            "h": 184,
+            "pixels": 5983
+          },
+          {
+            "x": 283,
+            "y": 819,
+            "w": 204,
+            "h": 187,
+            "pixels": 2777
+          },
+          {
+            "x": 740,
+            "y": 626,
+            "w": 158,
+            "h": 365,
+            "pixels": 2189
+          },
+          {
+            "x": 378,
+            "y": 841,
+            "w": 100,
+            "h": 160,
+            "pixels": 2115
+          },
+          {
+            "x": 257,
+            "y": 111,
+            "w": 111,
+            "h": 150,
+            "pixels": 2017
+          },
+          {
+            "x": 743,
+            "y": 406,
+            "w": 81,
+            "h": 318,
+            "pixels": 1987
+          },
+          {
+            "x": 363,
+            "y": 53,
+            "w": 380,
+            "h": 343,
+            "pixels": 1822
+          },
+          {
+            "x": 184,
+            "y": 904,
+            "w": 322,
+            "h": 111,
+            "pixels": 1680
+          }
+        ]
+      }
+    },
+    {
+      "label": "tinytapeout-demo-fcu-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-fcu/tinytapeout-demo.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-fcu/tinytapeout-demo.png",
+      "status": "fail",
+      "summary": "mismatch 137012/1343870 (10.1953%), interior 72, edge-allowed 136940",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-fcu/tinytapeout-demo.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-fcu/tinytapeout-demo.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 137012,
+        "mismatch_ratio": 0.1019533139366159,
+        "mismatch_pct": 10.19533139366159,
+        "interior_mismatch_count": 72,
+        "edge_allowed_mismatch_count": 136940,
+        "worst_clusters": [
+          {
+            "x": 67,
+            "y": 37,
+            "w": 1195,
+            "h": 914,
+            "pixels": 9226
+          },
+          {
+            "x": 223,
+            "y": 813,
+            "w": 513,
+            "h": 96,
+            "pixels": 3779
+          },
+          {
+            "x": 117,
+            "y": 264,
+            "w": 837,
+            "h": 50,
+            "pixels": 2411
+          },
+          {
+            "x": 519,
+            "y": 78,
+            "w": 621,
+            "h": 26,
+            "pixels": 1735
+          },
+          {
+            "x": 544,
+            "y": 767,
+            "w": 215,
+            "h": 28,
+            "pixels": 1396
+          },
+          {
+            "x": 304,
+            "y": 886,
+            "w": 186,
+            "h": 29,
+            "pixels": 1376
+          },
+          {
+            "x": 381,
+            "y": 461,
+            "w": 593,
+            "h": 34,
+            "pixels": 1263
+          },
+          {
+            "x": 429,
+            "y": 237,
+            "w": 528,
+            "h": 45,
+            "pixels": 1204
+          },
+          {
+            "x": 574,
+            "y": 80,
+            "w": 507,
+            "h": 32,
+            "pixels": 1200
+          },
+          {
+            "x": 117,
+            "y": 202,
+            "w": 339,
+            "h": 60,
+            "pixels": 1124
+          }
+        ]
+      }
+    },
+    {
+      "label": "One-Air-Max-fcu-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-fcu/One-Air-Max.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-fcu/One-Air-Max.png",
+      "status": "fail",
+      "summary": "mismatch 235596/1343870 (17.5312%), interior 55733, edge-allowed 179863",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-fcu/One-Air-Max.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-fcu/One-Air-Max.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 235596,
+        "mismatch_ratio": 0.17531160008036492,
+        "mismatch_pct": 17.53116000803649,
+        "interior_mismatch_count": 55733,
+        "edge_allowed_mismatch_count": 179863,
+        "worst_clusters": [
+          {
+            "x": 41,
+            "y": 196,
+            "w": 1007,
+            "h": 787,
+            "pixels": 128347
+          },
+          {
+            "x": 67,
+            "y": 110,
+            "w": 1192,
+            "h": 498,
+            "pixels": 37095
+          },
+          {
+            "x": 1049,
+            "y": 657,
+            "w": 160,
+            "h": 113,
+            "pixels": 4340
+          },
+          {
+            "x": 626,
+            "y": 473,
+            "w": 133,
+            "h": 64,
+            "pixels": 3586
+          },
+          {
+            "x": 521,
+            "y": 554,
+            "w": 178,
+            "h": 98,
+            "pixels": 3547
+          },
+          {
+            "x": 1049,
+            "y": 410,
+            "w": 58,
+            "h": 257,
+            "pixels": 3368
+          },
+          {
+            "x": 50,
+            "y": 882,
+            "w": 141,
+            "h": 44,
+            "pixels": 2824
+          },
+          {
+            "x": 926,
+            "y": 383,
+            "w": 116,
+            "h": 146,
+            "pixels": 2397
+          },
+          {
+            "x": 1124,
+            "y": 780,
+            "w": 73,
+            "h": 73,
+            "pixels": 2378
+          },
+          {
+            "x": 887,
+            "y": 196,
+            "w": 46,
+            "h": 186,
+            "pixels": 1891
+          }
+        ]
+      }
+    },
+    {
+      "label": "interf_u-bcu-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-bcu/interf_u.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-bcu/interf_u.png",
+      "status": "fail",
+      "summary": "mismatch 149880/1343870 (11.1529%), interior 45428, edge-allowed 104452",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-bcu/interf_u.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-bcu/interf_u.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 149880,
+        "mismatch_ratio": 0.11152864488380572,
+        "mismatch_pct": 11.152864488380573,
+        "interior_mismatch_count": 45428,
+        "edge_allowed_mismatch_count": 104452,
+        "worst_clusters": [
+          {
+            "x": 1192,
+            "y": 273,
+            "w": 87,
+            "h": 541,
+            "pixels": 47043
+          },
+          {
+            "x": 1044,
+            "y": 270,
+            "w": 147,
+            "h": 545,
+            "pixels": 15927
+          },
+          {
+            "x": 270,
+            "y": 974,
+            "w": 365,
+            "h": 71,
+            "pixels": 9326
+          },
+          {
+            "x": 663,
+            "y": 974,
+            "w": 250,
+            "h": 71,
+            "pixels": 6384
+          },
+          {
+            "x": 94,
+            "y": 24,
+            "w": 1098,
+            "h": 950,
+            "pixels": 5215
+          },
+          {
+            "x": 348,
+            "y": 964,
+            "w": 582,
+            "h": 9,
+            "pixels": 4240
+          },
+          {
+            "x": 960,
+            "y": 974,
+            "w": 31,
+            "h": 71,
+            "pixels": 1778
+          },
+          {
+            "x": 185,
+            "y": 974,
+            "w": 24,
+            "h": 71,
+            "pixels": 1508
+          },
+          {
+            "x": 209,
+            "y": 974,
+            "w": 56,
+            "h": 71,
+            "pixels": 1387
+          },
+          {
+            "x": 757,
+            "y": 360,
+            "w": 181,
+            "h": 33,
+            "pixels": 964
+          }
+        ]
+      }
+    },
+    {
+      "label": "StickHub-bcu-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-bcu/StickHub.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-bcu/StickHub.png",
+      "status": "fail",
+      "summary": "mismatch 21276/1343870 (1.5832%), interior 0, edge-allowed 21276",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-bcu/StickHub.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-bcu/StickHub.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 21276,
+        "mismatch_ratio": 0.0158318885011199,
+        "mismatch_pct": 1.5831888501119902,
+        "interior_mismatch_count": 0,
+        "edge_allowed_mismatch_count": 21276,
+        "worst_clusters": [
+          {
+            "x": 459,
+            "y": 224,
+            "w": 11,
+            "h": 802,
+            "pixels": 2421
+          },
+          {
+            "x": 525,
+            "y": 374,
+            "w": 149,
+            "h": 145,
+            "pixels": 269
+          },
+          {
+            "x": 500,
+            "y": 259,
+            "w": 91,
+            "h": 9,
+            "pixels": 180
+          },
+          {
+            "x": 624,
+            "y": 290,
+            "w": 126,
+            "h": 119,
+            "pixels": 162
+          },
+          {
+            "x": 726,
+            "y": 255,
+            "w": 8,
+            "h": 73,
+            "pixels": 146
+          },
+          {
+            "x": 729,
+            "y": 604,
+            "w": 40,
+            "h": 46,
+            "pixels": 137
+          },
+          {
+            "x": 613,
+            "y": 285,
+            "w": 125,
+            "h": 127,
+            "pixels": 135
+          },
+          {
+            "x": 575,
+            "y": 655,
+            "w": 48,
+            "h": 42,
+            "pixels": 131
+          },
+          {
+            "x": 724,
+            "y": 728,
+            "w": 27,
+            "h": 29,
+            "pixels": 119
+          },
+          {
+            "x": 621,
+            "y": 290,
+            "w": 118,
+            "h": 118,
+            "pixels": 118
+          }
+        ]
+      }
+    },
+    {
+      "label": "trailcam_jlc-bcu-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-bcu/trailcam_jlc.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-bcu/trailcam_jlc.png",
+      "status": "fail",
+      "summary": "mismatch 67662/1343870 (5.0349%), interior 281, edge-allowed 67381",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-bcu/trailcam_jlc.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-bcu/trailcam_jlc.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 67662,
+        "mismatch_ratio": 0.050348620030211254,
+        "mismatch_pct": 5.034862003021125,
+        "interior_mismatch_count": 281,
+        "edge_allowed_mismatch_count": 67381,
+        "worst_clusters": [
+          {
+            "x": 361,
+            "y": 152,
+            "w": 532,
+            "h": 532,
+            "pixels": 53754
+          },
+          {
+            "x": 140,
+            "y": 19,
+            "w": 1006,
+            "h": 1007,
+            "pixels": 6318
+          },
+          {
+            "x": 405,
+            "y": 918,
+            "w": 194,
+            "h": 60,
+            "pixels": 1412
+          },
+          {
+            "x": 342,
+            "y": 245,
+            "w": 20,
+            "h": 139,
+            "pixels": 993
+          },
+          {
+            "x": 634,
+            "y": 487,
+            "w": 167,
+            "h": 12,
+            "pixels": 167
+          },
+          {
+            "x": 198,
+            "y": 900,
+            "w": 35,
+            "h": 35,
+            "pixels": 159
+          },
+          {
+            "x": 637,
+            "y": 500,
+            "w": 156,
+            "h": 2,
+            "pixels": 156
+          },
+          {
+            "x": 809,
+            "y": 468,
+            "w": 57,
+            "h": 26,
+            "pixels": 121
+          },
+          {
+            "x": 1035,
+            "y": 472,
+            "w": 23,
+            "h": 24,
+            "pixels": 90
+          },
+          {
+            "x": 1035,
+            "y": 596,
+            "w": 23,
+            "h": 23,
+            "pixels": 88
+          }
+        ]
+      }
+    },
+    {
+      "label": "tinytapeout-demo-bcu-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-bcu/tinytapeout-demo.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-bcu/tinytapeout-demo.png",
+      "status": "fail",
+      "summary": "mismatch 60216/1343870 (4.4808%), interior 26, edge-allowed 60190",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-bcu/tinytapeout-demo.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-bcu/tinytapeout-demo.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 60216,
+        "mismatch_ratio": 0.04480790552657623,
+        "mismatch_pct": 4.480790552657623,
+        "interior_mismatch_count": 26,
+        "edge_allowed_mismatch_count": 60190,
+        "worst_clusters": [
+          {
+            "x": 24,
+            "y": 52,
+            "w": 1238,
+            "h": 945,
+            "pixels": 6904
+          },
+          {
+            "x": 708,
+            "y": 542,
+            "w": 22,
+            "h": 294,
+            "pixels": 1883
+          },
+          {
+            "x": 447,
+            "y": 805,
+            "w": 22,
+            "h": 77,
+            "pixels": 600
+          },
+          {
+            "x": 78,
+            "y": 88,
+            "w": 76,
+            "h": 77,
+            "pixels": 385
+          },
+          {
+            "x": 1145,
+            "y": 88,
+            "w": 76,
+            "h": 77,
+            "pixels": 363
+          },
+          {
+            "x": 1145,
+            "y": 894,
+            "w": 76,
+            "h": 77,
+            "pixels": 339
+          },
+          {
+            "x": 325,
+            "y": 860,
+            "w": 21,
+            "h": 32,
+            "pixels": 246
+          },
+          {
+            "x": 472,
+            "y": 809,
+            "w": 17,
+            "h": 33,
+            "pixels": 241
+          },
+          {
+            "x": 170,
+            "y": 646,
+            "w": 25,
+            "h": 44,
+            "pixels": 157
+          },
+          {
+            "x": 76,
+            "y": 806,
+            "w": 33,
+            "h": 33,
+            "pixels": 157
+          }
+        ]
+      }
+    },
+    {
+      "label": "One-Air-Max-bcu-aa0-t1",
+      "tier": "t1",
+      "ref": "noise-floor/../refs/noise-floor/ca-aa0-bcu/One-Air-Max.png",
+      "test": "noise-floor/../refs/noise-floor/gl-aa0-bcu/One-Air-Max.png",
+      "status": "fail",
+      "summary": "mismatch 324865/1343870 (24.1738%), interior 79110, edge-allowed 245755",
+      "report": {
+        "tier": "t1",
+        "ref": "noise-floor/../refs/noise-floor/ca-aa0-bcu/One-Air-Max.png",
+        "test": "noise-floor/../refs/noise-floor/gl-aa0-bcu/One-Air-Max.png",
+        "pass": false,
+        "width": 1286,
+        "height": 1045,
+        "options": {
+          "channel_tol": 0,
+          "max_mismatch_pct": 0.05,
+          "edge_dilate": 1
+        },
+        "total_pixels": 1343870,
+        "mismatch_count": 324865,
+        "mismatch_ratio": 0.2417384121976084,
+        "mismatch_pct": 24.17384121976084,
+        "interior_mismatch_count": 79110,
+        "edge_allowed_mismatch_count": 245755,
+        "worst_clusters": [
+          {
+            "x": 24,
+            "y": 145,
+            "w": 1210,
+            "h": 826,
+            "pixels": 219899
+          },
+          {
+            "x": 816,
+            "y": 112,
+            "w": 421,
+            "h": 424,
+            "pixels": 40037
+          },
+          {
+            "x": 430,
+            "y": 876,
+            "w": 138,
+            "h": 94,
+            "pixels": 7598
+          },
+          {
+            "x": 945,
+            "y": 534,
+            "w": 103,
+            "h": 136,
+            "pixels": 4272
+          },
+          {
+            "x": 749,
+            "y": 875,
+            "w": 141,
+            "h": 59,
+            "pixels": 2816
+          },
+          {
+            "x": 700,
+            "y": 422,
+            "w": 97,
+            "h": 111,
+            "pixels": 2810
+          },
+          {
+            "x": 50,
+            "y": 892,
+            "w": 141,
+            "h": 42,
+            "pixels": 2781
+          },
+          {
+            "x": 241,
+            "y": 880,
+            "w": 127,
+            "h": 90,
+            "pixels": 2665
+          },
+          {
+            "x": 434,
+            "y": 971,
+            "w": 127,
+            "h": 20,
+            "pixels": 2534
+          },
+          {
+            "x": 557,
+            "y": 615,
+            "w": 116,
+            "h": 98,
+            "pixels": 1851
+          }
+        ]
+      }
+    }
+  ],
+  "counts": {
+    "pass": 0,
+    "fail": 27,
+    "info": 0,
+    "error": 0
+  },
+  "all_pass": false
+}

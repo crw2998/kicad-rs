@@ -1,0 +1,18 @@
+{
+  "aa0-fit": {
+    "min_similarity": 0.5876,
+    "max_aa_mismatch_pct": 14.277
+  },
+  "aa0-layer": {
+    "min_similarity": 0.6479,
+    "max_aa_mismatch_pct": 12.224
+  },
+  "aa2-fit": {
+    "min_similarity": 0.8322,
+    "max_aa_mismatch_pct": 7.695
+  },
+  "aa2-layer": {
+    "min_similarity": 0.8568,
+    "max_aa_mismatch_pct": 5.85
+  }
+}

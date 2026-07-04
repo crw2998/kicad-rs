@@ -1,0 +1,30 @@
+{
+  "_doc": "Representative 5-board subset of boards-nf.json for the noise-floor F.Cu-only / B.Cu-only views (scenarios/noise-floor-layers). Chosen for spread: THT-era, SMD+zones, pcbr-authored, 4-layer dense, 4-layer arcs/zones.",
+  "boards": [
+    {
+      "name": "interf_u",
+      "path": "/usr/share/kicad/demos/interf_u/interf_u.kicad_pcb",
+      "why": "classic THT representative"
+    },
+    {
+      "name": "StickHub",
+      "path": "/usr/share/kicad/demos/stickhub/StickHub.kicad_pcb",
+      "why": "modern SMD + both-layer zone fills"
+    },
+    {
+      "name": "trailcam_jlc",
+      "path": "boards/trailcam_jlc.kicad_pcb",
+      "why": "pcbr-authored, GND pour"
+    },
+    {
+      "name": "tinytapeout-demo",
+      "path": "/usr/share/kicad/demos/tiny_tapeout/tinytapeout-demo.kicad_pcb",
+      "why": "4-layer dense, dimensions + arcs + heavy text"
+    },
+    {
+      "name": "One-Air-Max",
+      "path": "/root/workspace/kicad/demos/openair-max/One-Air-Max.kicad_pcb",
+      "why": "4-layer, arcs + many zones"
+    }
+  ]
+}

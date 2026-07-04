@@ -1,0 +1,90 @@
+{
+  "_doc": "M0 noise-floor corpus (gui-plan.md §1 T2). Superset of boards.json. Every board: format version <= 20241229, file < 5 MB, verified to load in pcbnew 9.0.2 via a rig capture (refs/noise-floor manifests, 2026-07-04). 'name' must equal the .kicad_pcb file stem (run-set.py names outputs by stem).",
+  "boards": [
+    {
+      "name": "interf_u",
+      "path": "/usr/share/kicad/demos/interf_u/interf_u.kicad_pcb",
+      "why": "classic 2-layer THT-era demo; the board the original determinism probe used"
+    },
+    {
+      "name": "custom_pads_test",
+      "path": "/usr/share/kicad/demos/custom_pads_test/custom_pads_test.kicad_pcb",
+      "why": "exotic custom pad shapes (primitives, polygons)"
+    },
+    {
+      "name": "pic_programmer",
+      "path": "/usr/share/kicad/demos/pic_programmer/pic_programmer.kicad_pcb",
+      "why": "mid-size board, silkscreen text variety, zones"
+    },
+    {
+      "name": "StickHub",
+      "path": "/usr/share/kicad/demos/stickhub/StickHub.kicad_pcb",
+      "why": "modern SMD board with filled copper zones on both layers"
+    },
+    {
+      "name": "trailcam_jlc",
+      "path": "boards/trailcam_jlc.kicad_pcb",
+      "why": "kicad-rs/pcbr-authored 2-layer board with GND pour; regenerate with boards/downgrade-board.py from tools/trailcam-gen/route-demo/jlc/routed/trailcam_routed.kicad_pcb (master-format -> 9.0 downgrade)"
+    },
+    {
+      "name": "flat_hierarchy",
+      "path": "/usr/share/kicad/demos/flat_hierarchy/flat_hierarchy.kicad_pcb",
+      "why": "2-layer with 177 zone fills -- stress filled-polygon coverage"
+    },
+    {
+      "name": "complex_hierarchy",
+      "path": "/usr/share/kicad/demos/complex_hierarchy/complex_hierarchy.kicad_pcb",
+      "why": "166 zones, denser sibling of flat_hierarchy"
+    },
+    {
+      "name": "ecc83-pp",
+      "path": "/usr/share/kicad/demos/ecc83/ecc83-pp.kicad_pcb",
+      "why": "small sparse THT tube-amp board -- low-density extreme of the corpus"
+    },
+    {
+      "name": "microwave",
+      "path": "/usr/share/kicad/demos/microwave/microwave.kicad_pcb",
+      "why": "microwave/RF polygon structures (gr_poly stubs, unusual geometry), tiny file"
+    },
+    {
+      "name": "carte_test",
+      "path": "/usr/share/kicad/demos/test_xil_95108/carte_test.kicad_pcb",
+      "why": "mid-size 2-layer with 62 silkscreen texts and a copper zone"
+    },
+    {
+      "name": "kit-dev-coldfire-xilinx_5213",
+      "path": "/usr/share/kicad/demos/kit-dev-coldfire-xilinx_5213/kit-dev-coldfire-xilinx_5213.kicad_pcb",
+      "why": "4 copper layers, 154 texts, large dense dev board (2.8 MB)"
+    },
+    {
+      "name": "tinytapeout-demo",
+      "path": "/usr/share/kicad/demos/tiny_tapeout/tinytapeout-demo.kicad_pcb",
+      "why": "4 copper layers, 6 dimension items, 27 arcs, 388 texts -- most feature-diverse demo (4.5 MB)"
+    },
+    {
+      "name": "RoyalBlue54L-NFC-Antenna",
+      "path": "/root/workspace/kicad/demos/royalblue54L_feather/nfc_antenna/RoyalBlue54L-NFC-Antenna/RoyalBlue54L-NFC-Antenna.kicad_pcb",
+      "why": "58 track arcs (NFC spiral antenna) + a dimension item -- arc rendering stress"
+    },
+    {
+      "name": "RoyalBlue54L-Feather-dejavu",
+      "path": "boards/RoyalBlue54L-Feather-dejavu.kicad_pcb",
+      "why": "8 copper layers, 269 zones, 19 arcs -- deepest layer stack in the corpus (3.5 MB). Local copy of /root/workspace/kicad/demos/royalblue54L_feather/RoyalBlue54L-Feather.kicad_pcb with (face \"Ubuntu Sans\") -> (face \"DejaVu Sans\"): Ubuntu Sans is not packaged in Debian 13 and pcbnew's font-substitution notice renders INTO the canvas (poisons refs). Regenerate: sed 's/(face \"Ubuntu Sans\")/(face \"DejaVu Sans\")/g'"
+    },
+    {
+      "name": "One-Air-Max",
+      "path": "/root/workspace/kicad/demos/openair-max/One-Air-Max.kicad_pcb",
+      "why": "4 copper layers, 37 zones, 36 arcs, 227 texts -- modern dense SMD board"
+    },
+    {
+      "name": "multichannel_mixer",
+      "path": "/root/workspace/kicad/demos/multichannel/multichannel_mixer.kicad_pcb",
+      "why": "routed multichannel analog board, 6 zones, repeated channel blocks (2 MB)"
+    },
+    {
+      "name": "trailcam_blocks",
+      "path": "boards/trailcam_blocks.kicad_pcb",
+      "why": "second pcbr-authored variant (blocks autoroute demo, 7 zones); regenerate with boards/downgrade-board.py from tools/trailcam-gen/route-demo/blocks/routed.kicad_pcb"
+    }
+  ]
+}

@@ -122,5 +122,23 @@ for backend in BACKENDS:
                                     f"hidden; {s['description']}")
                 write("m1-basic", f"{backend}-aa{aa}-{view}-{tname}", s)
 
+# ------------------------------------------------- noise-floor (4) + layers (8)
+# M0 noise-floor study (gui-plan.md §1 T2): identical display config to the
+# m1-basic "def" scenarios (net names / pad numbers / ratsnest / sheet hidden,
+# grid on dots, default theme). fit runs across boards-nf.json; the fcu/bcu
+# views (scenarios/noise-floor-layers) run across boards-nf-layers.json only.
+# Compared GL-vs-Cairo per (board, view, aa) to derive thresholds.json.
+for backend in BACKENDS:
+    for aa in (0, 2):
+        for view, vdelta in M1_VIEWS.items():
+            s = merge(base(backend, aa), json.loads(json.dumps(M1_BASE)))
+            s = merge(s, json.loads(json.dumps(vdelta)))
+            s["description"] = (f"[noise-floor {backend} aa{aa}] unported features "
+                                f"hidden; {s['description']}")
+            dirname = "noise-floor" if view == "fit" else "noise-floor-layers"
+            write(dirname, f"{backend}-aa{aa}-{view}", s)
+
 print("smoke:", len(os.listdir(os.path.join(ROOT, "scenarios", "smoke"))))
 print("m1-basic:", len(os.listdir(os.path.join(ROOT, "scenarios", "m1-basic"))))
+print("noise-floor:", len(os.listdir(os.path.join(ROOT, "scenarios", "noise-floor"))))
+print("noise-floor-layers:", len(os.listdir(os.path.join(ROOT, "scenarios", "noise-floor-layers"))))

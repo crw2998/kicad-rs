@@ -228,3 +228,9 @@ pns+wasm at O1 / plot+fab+cli) — 185 suite results, 0 failures.
   `--test-threads=1` (two big boards in RAM OOMed threads=2).
 - Remote: `colewinstanley@colewinstanley.com:/git/kicad-rs.git` (SSH key auth, works
   non-interactively). Branch `master`. Push after every milestone commit.
+
+## Phase 6 — GUI: canvas parity + action parity (plan: docs/gui-plan.md)
+
+| Milestone | Status | Verification |
+|---|---|---|
+| M0 — parity rig | **DONE** (2026-07-04) | Capture rig (harness/gui-parity): 100/100 smoke + 120/120 m1-basic + 108 noise-floor refs of real pcbnew 9.0.2 canvas under Xvfb; **25/25 cold re-runs byte-identical** (DETERMINISM.md) + 1 orchestrator-independent re-capture identical; crop (35,98,1286×1045) sentinel-checked. parity-compare: 17 tests, clippy clean; T1 edge-mask strict + T2 MSSIM/pixelmatch tiers. Noise floor (17 boards, GL-vs-Cairo): thresholds.json {aa2-fit ≥0.8322 sim, ≤7.70% aa-mismatch; aa2-layer ≥0.8568, ≤5.85%}; aa0 T2 envelope documented WEAK (grid-dot backend difference) → strong gates = T1-vs-Cairo + T2-aa2 (noise-floor/REPORT.md). ACTIONS-PARITY.md: 562 actions (A=188 B=238 C=136), idempotent regeneration. Rig traps found+fixed: prl preset clobbers visible_layers; crosshair persistence; XTEST-only canvas hotkeys; legacy stroked-fill dialog; font-substitution notice poisoning canvas (fonts pinned in manifests). |

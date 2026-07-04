@@ -1,0 +1,193 @@
+{
+  "pairs": [
+    {
+      "label": "interf_u-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-fit/interf_u.png",
+      "test": "../refs/noise-floor/gl-aa0-fit/interf_u.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "custom_pads_test-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-fit/custom_pads_test.png",
+      "test": "../refs/noise-floor/gl-aa0-fit/custom_pads_test.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "pic_programmer-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-fit/pic_programmer.png",
+      "test": "../refs/noise-floor/gl-aa0-fit/pic_programmer.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "StickHub-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-fit/StickHub.png",
+      "test": "../refs/noise-floor/gl-aa0-fit/StickHub.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "trailcam_jlc-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-fit/trailcam_jlc.png",
+      "test": "../refs/noise-floor/gl-aa0-fit/trailcam_jlc.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "flat_hierarchy-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-fit/flat_hierarchy.png",
+      "test": "../refs/noise-floor/gl-aa0-fit/flat_hierarchy.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "complex_hierarchy-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-fit/complex_hierarchy.png",
+      "test": "../refs/noise-floor/gl-aa0-fit/complex_hierarchy.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "ecc83-pp-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-fit/ecc83-pp.png",
+      "test": "../refs/noise-floor/gl-aa0-fit/ecc83-pp.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "microwave-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-fit/microwave.png",
+      "test": "../refs/noise-floor/gl-aa0-fit/microwave.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "carte_test-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-fit/carte_test.png",
+      "test": "../refs/noise-floor/gl-aa0-fit/carte_test.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "kit-dev-coldfire-xilinx_5213-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-fit/kit-dev-coldfire-xilinx_5213.png",
+      "test": "../refs/noise-floor/gl-aa0-fit/kit-dev-coldfire-xilinx_5213.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "tinytapeout-demo-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-fit/tinytapeout-demo.png",
+      "test": "../refs/noise-floor/gl-aa0-fit/tinytapeout-demo.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "RoyalBlue54L-NFC-Antenna-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-fit/RoyalBlue54L-NFC-Antenna.png",
+      "test": "../refs/noise-floor/gl-aa0-fit/RoyalBlue54L-NFC-Antenna.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "RoyalBlue54L-Feather-dejavu-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-fit/RoyalBlue54L-Feather-dejavu.png",
+      "test": "../refs/noise-floor/gl-aa0-fit/RoyalBlue54L-Feather-dejavu.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "One-Air-Max-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-fit/One-Air-Max.png",
+      "test": "../refs/noise-floor/gl-aa0-fit/One-Air-Max.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "multichannel_mixer-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-fit/multichannel_mixer.png",
+      "test": "../refs/noise-floor/gl-aa0-fit/multichannel_mixer.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "trailcam_blocks-fit-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-fit/trailcam_blocks.png",
+      "test": "../refs/noise-floor/gl-aa0-fit/trailcam_blocks.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "interf_u-fcu-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-fcu/interf_u.png",
+      "test": "../refs/noise-floor/gl-aa0-fcu/interf_u.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "StickHub-fcu-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-fcu/StickHub.png",
+      "test": "../refs/noise-floor/gl-aa0-fcu/StickHub.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "trailcam_jlc-fcu-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-fcu/trailcam_jlc.png",
+      "test": "../refs/noise-floor/gl-aa0-fcu/trailcam_jlc.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "tinytapeout-demo-fcu-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-fcu/tinytapeout-demo.png",
+      "test": "../refs/noise-floor/gl-aa0-fcu/tinytapeout-demo.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "One-Air-Max-fcu-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-fcu/One-Air-Max.png",
+      "test": "../refs/noise-floor/gl-aa0-fcu/One-Air-Max.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "interf_u-bcu-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-bcu/interf_u.png",
+      "test": "../refs/noise-floor/gl-aa0-bcu/interf_u.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "StickHub-bcu-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-bcu/StickHub.png",
+      "test": "../refs/noise-floor/gl-aa0-bcu/StickHub.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "trailcam_jlc-bcu-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-bcu/trailcam_jlc.png",
+      "test": "../refs/noise-floor/gl-aa0-bcu/trailcam_jlc.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "tinytapeout-demo-bcu-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-bcu/tinytapeout-demo.png",
+      "test": "../refs/noise-floor/gl-aa0-bcu/tinytapeout-demo.png",
+      "channel_tol": 0
+    },
+    {
+      "label": "One-Air-Max-bcu-aa0-t1",
+      "tier": "t1",
+      "ref": "../refs/noise-floor/ca-aa0-bcu/One-Air-Max.png",
+      "test": "../refs/noise-floor/gl-aa0-bcu/One-Air-Max.png",
+      "channel_tol": 0
+    }
+  ]
+}
