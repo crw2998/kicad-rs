@@ -139,6 +139,19 @@ struct Scenario {
     aa_mode: GalAntialiasingMode,
     /// resolved color theme
     theme: ColorSettings,
+    /// `window.cursor.always_show_cursor` → `GAL_DISPLAY_OPTIONS::m_forceDisplayCursor`
+    /// (9.0.2 app_settings.cpp:485). Idle canvas → `m_isCursorEnabled` stays
+    /// false, so `getCursorColor` dims the crosshair to 0.5 alpha.
+    cursor_force: bool,
+    /// `window.cursor.fullscreen_cursor` → 9.0.2 blitCursor's 8000px cross
+    /// (`m_fullscreenCursor`); false → the 80px small cross.
+    cursor_fullscreen: bool,
+    /// Scenario `mouse_end` (absolute screen px inside the canvas). The
+    /// crosshair draws at the grid-snapped world position of this pixel.
+    mouse_end: Option<(i32, i32)>,
+    /// Rig crop origin (`rig-config.json` `crop` [x,y,w,h]) — converts
+    /// `mouse_end` from absolute screen px to canvas-client px.
+    crop_origin: (i32, i32),
 }
 
 fn deep_merge(base: &mut Value, delta: &Value) {
@@ -235,12 +248,42 @@ impl Scenario {
 
         let theme = resolve_theme(rig, &theme_name)?;
 
+        let cursor_force = pcbnew
+            .pointer("/window/cursor/always_show_cursor")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let cursor_fullscreen = pcbnew
+            .pointer("/window/cursor/fullscreen_cursor")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mouse_end = scenario
+            .get("mouse_end")
+            .and_then(Value::as_array)
+            .and_then(|a| {
+                let x = a.first()?.as_i64()?;
+                let y = a.get(1)?.as_i64()?;
+                Some((x as i32, y as i32))
+            });
+
+        // rig-config.json crop origin (defaults to the calibrated rect).
+        let crop_origin = load_json(&rig.join("rig-config.json"))
+            .ok()
+            .and_then(|d| {
+                let a = d.get("crop")?.as_array()?;
+                Some((a.first()?.as_i64()? as i32, a.get(1)?.as_i64()? as i32))
+            })
+            .unwrap_or((35, 98));
+
         Ok(Scenario {
             pcbnew,
             prl,
             pro: scenario.get("pro").cloned(),
             aa_mode,
             theme,
+            cursor_force,
+            cursor_fullscreen,
+            mouse_end,
+            crop_origin,
         })
     }
 
@@ -503,6 +546,15 @@ fn render_board(board_path: &Path, scenario: &Scenario, size: (u32, u32)) -> Res
         grid_line_width: grid_width,
         grid_min_spacing: grid_spacing,
         axes_enabled,
+        // window.cursor.* → GAL_DISPLAY_OPTIONS (9.0.2). fullscreen_cursor
+        // maps to the FullscreenCross geometry (a centered cross with arms
+        // >> the screen, identical within the crop to 9.0.2's 8000px cross).
+        force_display_cursor: scenario.cursor_force,
+        cross_hair_mode: if scenario.cursor_fullscreen {
+            kicad_gal::gal_display_options::CrossHairMode::FullscreenCross
+        } else {
+            kicad_gal::gal_display_options::CrossHairMode::SmallCross
+        },
         ..GalDisplayOptions::default()
     };
 
@@ -684,6 +736,21 @@ fn render_board(board_path: &Path, scenario: &Scenario, size: (u32, u32)) -> Res
 
     crate::render_sheet_ratsnest::apply_hotkey_zoom_steps(&mut view, &ctx, size); // [sheet-ratsnest hook]
 
+    // Crosshair position (EDA_DRAW_PANEL_GAL::DoRePaint:
+    // m_gal->DrawCursor( m_viewControls->GetCursorPosition() )). The rig
+    // parks the pointer at `mouse_end` (absolute screen px); the canvas
+    // client pixel is that minus the crop origin. GetCursorPosition returns
+    // the grid-snapped world position (GetRawCursorPosition → GAL::GetGridPoint
+    // when snapping is ALWAYS), evaluated against the final post-fit matrix.
+    let cursor_world = scenario.mouse_end.map(|(mx, my)| {
+        let client = Vector2D::new(
+            f64::from(mx - scenario.crop_origin.0),
+            f64::from(my - scenario.crop_origin.1),
+        );
+        let world = view.to_world(client, true);
+        gal.borrow().state().get_grid_point(world)
+    });
+
     // --- One frame (EDA_DRAW_PANEL_GAL::DoRePaint, Cairo branch) ---
     view.update_items();
 
@@ -715,7 +782,7 @@ fn render_board(board_path: &Path, scenario: &Scenario, size: (u32, u32)) -> Res
 
     {
         let mut g = gal.borrow_mut();
-        g.draw_cursor(Vector2D::new(0.0, 0.0));
+        g.draw_cursor(cursor_world.unwrap_or_else(|| Vector2D::new(0.0, 0.0)));
         g.end_drawing();
     }
 

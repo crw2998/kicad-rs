@@ -96,6 +96,16 @@ not reachable from any corpus rule):
 These are additive: a provider/host that supplies the override data can layer
 them on without changing the resolution already implemented.
 
+`board_adapter::resolve_netclasses` mirrors `NET_SETTINGS::makeEffectiveNetclass`
+(`net_settings.cpp`): every effective netclass — a single defined class, a
+composite of pattern/label matches, **or an implicit class assigned by name but
+never configured** — folds the *Default* netclass in as the lowest-priority
+constituent, so any parameter (clearance, track width, via/uvia sizes) a class
+leaves unset inherits from Default. Previously a net assigned to an undefined
+class resolved to a nameless 0-clearance netclass; now it inherits Default's
+clearance, matching `PAD::GetOwnClearance` (the pad-clearance display rings on
+`multinetclasses_drc`).
+
 ## Verification
 
 * **Corpus:** 49 production `.kicad_dru` files (all of `qa/**` + `demos/**`

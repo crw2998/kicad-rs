@@ -169,6 +169,19 @@ Cross-owned residuals (reported, not hacked — see gui-parity/TREE-NOTES.md):
   CIRCLE_X, theme LAYER_GRID color) — `PCB_CONTROL::Reset`
   (pcb_control.cpp:103), the twin of the aux/place-origin marker.
 
+## M2 (final): flipped-board-view text
+
+- `pcb_painter.cpp draw(PCB_TEXT/PCB_TEXTBOX/PCB_DIMENSION_BASE)`: on a
+  mirrored-X canvas (`GAL::IsFlippedX()`, set by `View::set_mirror` for the
+  F9 flip-board action), **non-side-specific** text (layer ∉
+  `LSET::SideSpecificMask()` = copper + front/back tech) is kept readable —
+  its `m_Mirrored` is toggled. `PCB_TEXT` (9.0.2:2726) also shifts the anchor
+  by the justify-signed, draw-rotated text-box width (`eda_text_get_text_box`)
+  and strokes directly (bypassing the render cache); `PCB_TEXTBOX` (:2893)
+  strokes at `GetDrawPos(true)`; `PCB_DIMENSION_BASE` (:3300) only toggles the
+  mirror (centre-justified). Verified against m2-flip (interf_u dimension text,
+  StickHub, trailcam_jlc).
+
 ## Not covered (out of M1/M2-wave-1 scope)
 
 - OpenGL-specific paths (triangulation caches, shaders).

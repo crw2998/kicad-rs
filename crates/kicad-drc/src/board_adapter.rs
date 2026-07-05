@@ -331,16 +331,38 @@ pub fn resolve_netclasses(
         uvia_drill: mm_opt_to_iu(nc.microvia_drill),
     };
 
-    out.infos.push(to_info("Default", &default));
+    // NET_SETTINGS::makeEffectiveNetclass (net_settings.cpp) always folds in
+    // the Default netclass as the lowest-priority constituent, so any
+    // parameter a class (or an implicit, never-configured class) leaves unset
+    // inherits from Default.
+    let default_info = to_info("Default", &default);
+    let fold_default = |info: &mut NetClassInfo| {
+        info.clearance = info.clearance.or(default_info.clearance);
+        info.track_width = info.track_width.or(default_info.track_width);
+        info.diff_pair_width = info.diff_pair_width.or(default_info.diff_pair_width);
+        info.diff_pair_gap = info.diff_pair_gap.or(default_info.diff_pair_gap);
+        info.via_diameter = info.via_diameter.or(default_info.via_diameter);
+        info.via_drill = info.via_drill.or(default_info.via_drill);
+        info.uvia_diameter = info.uvia_diameter.or(default_info.uvia_diameter);
+        info.uvia_drill = info.uvia_drill.or(default_info.uvia_drill);
+    };
+
+    out.infos.push(default_info.clone());
 
     let classes = net_settings.netclasses.get();
     for (name, nc) in classes.iter() {
-        out.infos.push(to_info(name, nc));
+        let mut info = to_info(name, nc);
+        fold_default(&mut info);
+        out.infos.push(info);
     }
 
     // net → matching classes, ordered by priority then name (C++ sorts the
     // constituent set by priority).
     let mut composites: BTreeSet<Vec<String>> = BTreeSet::new();
+    // Classes assigned to a net by name but never configured (undefined in
+    // `classes`) become implicit empty netclasses; their nets inherit every
+    // parameter from Default.
+    let mut implicit_singles: BTreeSet<String> = BTreeSet::new();
 
     for net in net_names {
         if net.is_empty() {
@@ -369,7 +391,13 @@ pub fn resolve_netclasses(
 
         let effective = match matched.len() {
             0 => "Default".to_string(),
-            1 => matched[0].1.clone(),
+            1 => {
+                let name = matched[0].1.clone();
+                if !classes.contains_key(&name) {
+                    implicit_singles.insert(name.clone());
+                }
+                name
+            }
             _ => {
                 let names: Vec<String> = matched.iter().map(|(_, n)| n.clone()).collect();
                 composites.insert(names.clone());
@@ -380,7 +408,15 @@ pub fn resolve_netclasses(
         out.by_net.insert(net.clone(), effective);
     }
 
-    // Composite classes: first-defined value wins along the priority order.
+    // Implicit single netclasses: empty → all values from Default.
+    for name in implicit_singles {
+        let mut info = NetClassInfo { name: name.clone(), ..Default::default() };
+        fold_default(&mut info);
+        out.infos.push(info);
+    }
+
+    // Composite classes: first-defined value wins along the priority order,
+    // then the Default netclass fills any remaining unset parameters.
     for names in composites {
         let mut info = NetClassInfo { name: names.join(","), ..Default::default() };
         for n in &names {
@@ -396,6 +432,7 @@ pub fn resolve_netclasses(
                 info.uvia_drill = info.uvia_drill.or(c.uvia_drill);
             }
         }
+        fold_default(&mut info);
         out.constituents.insert(info.name.clone(), names);
         out.infos.push(info);
     }

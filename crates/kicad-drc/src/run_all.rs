@@ -951,6 +951,7 @@ mod tests {
     ///   * an unfilled silk circle is a `SHAPE_ARC(360°)`, not a faceted ring, so
     ///     the R24 silk circle's sub-micron near-miss with the J2 reference text
     ///     does not phantom-fire silk_overlap (was 26).
+    ///
     /// Skips if the out-of-repo board is absent.
     #[test]
     fn tier_c_silk_clearance_trailcam_ballpark() {

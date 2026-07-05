@@ -278,8 +278,16 @@ pub fn apply_hotkey_zoom_steps(view: &mut View, ctx: &Rc<BoardCtx>, size: (u32, 
             }
             "F1" => zoom_in_out_step(view, size, &zoom_factors, true, center_on_zoom),
             "F2" => zoom_in_out_step(view, size, &zoom_factors, false, center_on_zoom),
-            // Other keys (e.g. the F9 flip binding) are handled by their
-            // own feature hookups.
+            // F9 = pcbnew.Control.flipBoard (PCB_CONTROL::FlipPcbView):
+            // toggles PCB_DISPLAY_OPTIONS::m_FlipBoardView, which
+            // PCB_BASE_FRAME::SetDisplayOptions applies as
+            // `view->SetMirror( m_FlipBoardView, view->IsMirroredY() )`
+            // (pcb_base_frame.cpp:1079) — a pure X-axis GAL flip
+            // (m_globalFlipX → the -1 x-scale in ComputeWorldScreenMatrix).
+            // The trailing Home in every flip scenario re-fits (symmetric
+            // under X-flip), recomputing the world-screen matrix with the
+            // flip flag set.
+            "F9" => view.set_mirror(!view.is_mirrored_x(), view.is_mirrored_y()),
             _ => {}
         }
         first = false;

@@ -36,7 +36,7 @@ use kicad_pcb_plot::brditems_plotter::{
 };
 use kicad_pcb_plot::dimension_shapes::{
     dim_aligned_shapes, dim_center_shapes, dim_leader_shapes, dim_orthogonal_shapes,
-    dim_radial_shapes, DimShape,
+    dim_radial_shapes, eda_text_get_text_box, DimShape,
 };
 use kicad_pcb_plot::item_helpers::{
     pad_solder_mask_expansion, pad_solder_paste_margin, track_solder_mask_expansion,
@@ -1420,7 +1420,32 @@ impl PcbPainter {
                     self.line_thickness(text.text.get_effective_text_pen_width(0));
             }
 
-            // (IsFlippedX board-mirror path: flip-board scenarios are M2.)
+            // pcb_painter.cpp draw(PCB_TEXT) (9.0.2:2726): on a flipped
+            // (mirrored-X) canvas, non-side-specific text is kept readable —
+            // its m_Mirrored is toggled and the anchor shifted by the
+            // (justify-signed, draw-rotated) text-box width so it stays put.
+            // Side-specific text (copper + front/back tech) is left as-is.
+            if gal.is_flipped_x() && !Lset::side_specific_mask().test(text.item.layer) {
+                let width = eda_text_get_text_box(&text.text, Some(&resolved)).get_width() as i32;
+                let mut text_width = Vector2I::new(width, 0);
+                match text.text.attrs.halign {
+                    kicad_font::GrTextHAlign::Right => text_width.x = -text_width.x,
+                    kicad_font::GrTextHAlign::Center => text_width.x = 0,
+                    _ => {}
+                }
+                kicad_math::trigo::rotate_point(&mut text_width, attrs.angle);
+
+                let mut text_pos = text.text.pos;
+                if attrs.mirrored {
+                    text_pos -= text_width;
+                } else {
+                    text_pos += text_width;
+                }
+
+                attrs.mirrored = !attrs.mirrored;
+                stroke_text(gal, &resolved, text_pos, &attrs, metrics);
+                return;
+            }
 
             // Outline fonts draw the render cache; the stroke fallback
             // covers stroke fonts and (unreachable on KiCad-written
@@ -1518,6 +1543,15 @@ impl PcbPainter {
         let metrics = FontMetrics::default_metrics();
         let mut attrs = tb.text.attrs.clone();
         attrs.stroke_width = self.line_thickness(tb.text.get_effective_text_pen_width(0));
+
+        // pcb_painter.cpp draw(PCB_TEXTBOX) (9.0.2:2893): flipped canvas,
+        // non-side-specific textbox toggles m_Mirrored and strokes at the
+        // flipped draw position (GetDrawPos(true)).
+        if gal.is_flipped_x() && !Lset::side_specific_mask().test(tb.shape.item.layer) {
+            attrs.mirrored = !attrs.mirrored;
+            stroke_text(gal, &resolved, textbox_draw_pos(tb, true), &attrs, metrics);
+            return;
+        }
 
         // Outline fonts draw the render cache — pcb_painter.cpp
         // draw(PCB_TEXTBOX). PCB_TEXTBOX has no GetDrawRotation override,
@@ -1807,6 +1841,13 @@ impl PcbPainter {
         // PCB_TEXT they embed.
         let resolved = shown_text(&item.ctx.board, item.parent_footprint(), &dim.text.text.text);
         let mut attrs = dim.text.text.attrs.clone();
+
+        // pcb_painter.cpp draw(PCB_DIMENSION_BASE) (9.0.2:3300): on a flipped
+        // canvas, non-side-specific dimension text just toggles m_Mirrored
+        // (no anchor shift — dimension text is centre-justified).
+        if gal.is_flipped_x() && !Lset::side_specific_mask().test(dim.text.item.layer) {
+            attrs.mirrored = !attrs.mirrored;
+        }
 
         if outline_mode {
             attrs.stroke_width = self.settings.base.outline_width as i32;
