@@ -67,6 +67,14 @@ Faithful ports of the connectivity-relevant geometry:
 - `PCB_SHAPE` (copper) → segment / arc / circle / rect / poly. Bezier &
   ellipse approximated by their endpoints (connectivity copper shapes are
   overwhelmingly the former). **Mostly complete.**
+  - `shape_connection_points` (the ratsnest anchors + the CN_ITEM coarse
+    bbox in `add_shape`) is a faithful port of `PCB_SHAPE::GetConnectionPoints`
+    (pcb_shape.cpp:273): solid-filled shapes anchor at the centroid, polys at
+    every vertex, rectangles at the 4 corners, arcs at `[mid,start,end]`.
+    (Previously only the open-shape `[start,end]` arm was ported, which emitted
+    phantom `(0,0)` anchors for a **solid-filled copper polygon** — whose
+    `m_start`/`m_end` are unset — creating spurious off-net clusters + airwires
+    on RoyalBlue54L-NFC-Antenna. Oracle: kicad-cli DRC = 0 unconnected.)
 - `PAD` → circle / oval (fat segment) / rect / trapezoid / round-rect /
   chamfered-rect (polygonised), plus custom-pad primitives; positioned at
   `ShapePos(layer)` and rotated by the padstack orientation. Round/chamfer

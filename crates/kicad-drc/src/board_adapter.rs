@@ -2118,7 +2118,7 @@ pub fn map_pad_numbers_to_net_tie_groups(fp: &Footprint) -> HashMap<String, i32>
 }
 
 fn textbox_as_text(tb: &kicad_pcb::pcb_textbox::PcbTextbox) -> PcbText {
-    PcbText { item: tb.shape.item.clone(), text: tb.text.clone() }
+    PcbText { item: tb.shape.item.clone(), text: tb.text.clone(), render_cache: None }
 }
 
 struct AdapterItemBuilder {

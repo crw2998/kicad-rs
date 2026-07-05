@@ -8,6 +8,7 @@
 //! kicad-* crates.
 
 mod render;
+mod render_sheet_ratsnest; // [sheet-ratsnest hook]
 
 use std::process::ExitCode;
 

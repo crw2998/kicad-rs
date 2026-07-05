@@ -12,11 +12,13 @@
 pub mod bbox;
 pub mod display_options;
 pub mod draw_panel;
+pub mod ds_view; // [sheet-ratsnest hook]
 pub mod gal_layers;
 pub mod items;
 pub mod net_colors;
 pub mod pad_shapes;
 pub mod painter;
+pub mod ratsnest_view; // [sheet-ratsnest hook]
 pub mod render_settings;
 pub mod text_draw;
 pub mod zone_hatch;

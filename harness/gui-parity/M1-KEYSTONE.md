@@ -18,22 +18,22 @@ python3 harness/gui-parity/run-m1-keystone.py
 | ca-aa0-fit-def | interf_u | 0 | 0.0 | 0 | PASS |
 | ca-aa0-fit-def | custom_pads_test | 152 | 0.0113 | 0 | PASS |
 | ca-aa0-fit-def | pic_programmer | 56 | 0.0042 | 0 | PASS |
-| ca-aa0-fit-def | StickHub | 66 | 0.0049 | 0 | PASS |
-| ca-aa0-fit-def | trailcam_jlc | 29 | 0.0022 | 0 | PASS |
+| ca-aa0-fit-def | StickHub | 4 | 0.0003 | 0 | PASS |
+| ca-aa0-fit-def | trailcam_jlc | 0 | 0.0 | 0 | PASS |
 | ca-aa0-fit-def | complex_hierarchy | 486 | 0.0362 | 0 | PASS |
 | ca-aa0-fit-def | carte_test | 0 | 0.0 | 0 | PASS |
 | ca-aa0-fit-def | kit-dev-coldfire-xilinx_5213 | 215 | 0.016 | 0 | PASS |
-| ca-aa0-fit-def | RoyalBlue54L-NFC-Antenna | 373 | 0.0278 | 0 | PASS |
+| ca-aa0-fit-def | RoyalBlue54L-NFC-Antenna | 372 | 0.0277 | 0 | PASS |
 | ca-aa0-fit-def | multichannel_mixer | 0 | 0.0 | 0 | PASS |
 | ca-aa0-fit-cls | interf_u | 0 | 0.0 | 0 | PASS |
 | ca-aa0-fit-cls | custom_pads_test | 152 | 0.0113 | 0 | PASS |
 | ca-aa0-fit-cls | pic_programmer | 56 | 0.0042 | 0 | PASS |
-| ca-aa0-fit-cls | StickHub | 40 | 0.003 | 0 | PASS |
-| ca-aa0-fit-cls | trailcam_jlc | 63 | 0.0047 | 0 | PASS |
+| ca-aa0-fit-cls | StickHub | 4 | 0.0003 | 0 | PASS |
+| ca-aa0-fit-cls | trailcam_jlc | 0 | 0.0 | 0 | PASS |
 | ca-aa0-fit-cls | complex_hierarchy | 486 | 0.0362 | 0 | PASS |
 | ca-aa0-fit-cls | carte_test | 0 | 0.0 | 0 | PASS |
 | ca-aa0-fit-cls | kit-dev-coldfire-xilinx_5213 | 215 | 0.016 | 0 | PASS |
-| ca-aa0-fit-cls | RoyalBlue54L-NFC-Antenna | 373 | 0.0278 | 0 | PASS |
+| ca-aa0-fit-cls | RoyalBlue54L-NFC-Antenna | 372 | 0.0277 | 0 | PASS |
 | ca-aa0-fit-cls | multichannel_mixer | 0 | 0.0 | 0 | PASS |
 | ca-aa0-fcu-def | interf_u | 0 | 0.0 | 0 | PASS |
 | ca-aa0-fcu-def | custom_pads_test | 88 | 0.0065 | 0 | PASS |
@@ -86,10 +86,10 @@ python3 harness/gui-parity/run-m1-keystone.py
 | ca-aa2-fit-def | custom_pads_test | gl | 0.96544 | 0.3826 | refpair(0.9657,0.378%) >= 0.9607, <= 0.523% | PASS |
 | ca-aa2-fit-def | pic_programmer | ca | 0.99994 | 0.0059 | refpair(0.9341,3.330%) >= 0.9291, <= 4.213% | PASS |
 | ca-aa2-fit-def | pic_programmer | gl | 0.93396 | 3.334 | refpair(0.9341,3.330%) >= 0.9291, <= 4.213% | PASS |
-| ca-aa2-fit-def | StickHub | ca | 0.99976 | 0.0011 | refpair(0.8883,0.716%) >= 0.8833, <= 0.945% | PASS |
-| ca-aa2-fit-def | StickHub | gl | 0.88703 | 0.7146 | refpair(0.8883,0.716%) >= 0.8833, <= 0.945% | PASS |
-| ca-aa2-fit-def | trailcam_jlc | ca | 0.99652 | 0.0036 | refpair(0.9311,2.032%) >= 0.9261, <= 2.590% | PASS |
-| ca-aa2-fit-def | trailcam_jlc | gl | 0.93068 | 2.0774 | refpair(0.9311,2.032%) >= 0.9261, <= 2.590% | PASS |
+| ca-aa2-fit-def | StickHub | ca | 0.99983 | 0.0 | refpair(0.8883,0.716%) >= 0.8833, <= 0.945% | PASS |
+| ca-aa2-fit-def | StickHub | gl | 0.88699 | 0.7144 | refpair(0.8883,0.716%) >= 0.8833, <= 0.945% | PASS |
+| ca-aa2-fit-def | trailcam_jlc | ca | 0.99998 | 0.0 | refpair(0.9311,2.032%) >= 0.9261, <= 2.590% | PASS |
+| ca-aa2-fit-def | trailcam_jlc | gl | 0.93103 | 2.032 | refpair(0.9311,2.032%) >= 0.9261, <= 2.590% | PASS |
 | ca-aa2-fit-def | complex_hierarchy | ca | 0.99967 | 0.031 | refpair(0.9257,2.410%) >= 0.9207, <= 3.062% | PASS |
 | ca-aa2-fit-def | complex_hierarchy | gl | 0.92532 | 2.4394 | refpair(0.9257,2.410%) >= 0.9207, <= 3.062% | PASS |
 | ca-aa2-fit-def | carte_test | ca | 0.99998 | 0.0 | refpair(0.8987,4.489%) >= 0.8937, <= 5.661% | PASS |
@@ -106,12 +106,12 @@ python3 harness/gui-parity/run-m1-keystone.py
 | ca-aa2-fit-cls | custom_pads_test | gl | 0.96069 | 0.2712 | refpair(0.9610,0.267%) >= 0.9560, <= 0.384% | PASS |
 | ca-aa2-fit-cls | pic_programmer | ca | 0.99994 | 0.0039 | refpair(0.9337,2.838%) >= 0.9287, <= 3.598% | PASS |
 | ca-aa2-fit-cls | pic_programmer | gl | 0.9335 | 2.8722 | refpair(0.9337,2.838%) >= 0.9287, <= 3.598% | PASS |
-| ca-aa2-fit-cls | StickHub | ca | 0.99981 | 0.0004 | refpair(0.8732,0.704%) >= 0.8682, <= 0.930% | PASS |
-| ca-aa2-fit-cls | StickHub | gl | 0.87154 | 0.703 | refpair(0.8732,0.704%) >= 0.8682, <= 0.930% | PASS |
-| ca-aa2-fit-cls | trailcam_jlc | ca | 0.99748 | 0.2277 | refpair(0.9399,1.415%) >= 0.9349, <= 1.819% | PASS |
-| ca-aa2-fit-cls | trailcam_jlc | gl | 0.94132 | 1.4067 | refpair(0.9399,1.415%) >= 0.9349, <= 1.819% | PASS |
+| ca-aa2-fit-cls | StickHub | ca | 0.99983 | 0.0 | refpair(0.8732,0.704%) >= 0.8682, <= 0.930% | PASS |
+| ca-aa2-fit-cls | StickHub | gl | 0.87153 | 0.703 | refpair(0.8732,0.704%) >= 0.8682, <= 0.930% | PASS |
+| ca-aa2-fit-cls | trailcam_jlc | ca | 0.99998 | 0.0 | refpair(0.9399,1.415%) >= 0.9349, <= 1.819% | PASS |
+| ca-aa2-fit-cls | trailcam_jlc | gl | 0.93985 | 1.4138 | refpair(0.9399,1.415%) >= 0.9349, <= 1.819% | PASS |
 | ca-aa2-fit-cls | complex_hierarchy | ca | 0.99972 | 0.0233 | refpair(0.9298,2.198%) >= 0.9248, <= 2.797% | PASS |
-| ca-aa2-fit-cls | complex_hierarchy | gl | 0.92944 | 2.215 | refpair(0.9298,2.198%) >= 0.9248, <= 2.797% | PASS |
+| ca-aa2-fit-cls | complex_hierarchy | gl | 0.92944 | 2.2152 | refpair(0.9298,2.198%) >= 0.9248, <= 2.797% | PASS |
 | ca-aa2-fit-cls | carte_test | ca | 0.99999 | 0.0 | refpair(0.8999,3.302%) >= 0.8949, <= 4.178% | PASS |
 | ca-aa2-fit-cls | carte_test | gl | 0.89979 | 3.3087 | refpair(0.8999,3.302%) >= 0.8949, <= 4.178% | PASS |
 | ca-aa2-fit-cls | kit-dev-coldfire-xilinx_5213 | ca | 0.99995 | 0.0 | refpair(0.9085,5.084%) >= 0.9035, <= 6.405% | PASS |
@@ -185,9 +185,9 @@ python3 harness/gui-parity/run-m1-keystone.py
 | ca-aa2-bcu-cls | custom_pads_test | ca | 0.99994 | 0.0 | refpair(0.9655,0.011%) >= 0.9605, <= 0.064% | PASS |
 | ca-aa2-bcu-cls | custom_pads_test | gl | 0.96474 | 0.0106 | refpair(0.9655,0.011%) >= 0.9605, <= 0.064% | PASS |
 | ca-aa2-bcu-cls | pic_programmer | ca | 0.9998 | 0.0041 | refpair(0.9323,1.848%) >= 0.9273, <= 2.360% | PASS |
-| ca-aa2-bcu-cls | pic_programmer | gl | 0.93197 | 1.8476 | refpair(0.9323,1.848%) >= 0.9273, <= 2.360% | PASS |
+| ca-aa2-bcu-cls | pic_programmer | gl | 0.93197 | 1.8475 | refpair(0.9323,1.848%) >= 0.9273, <= 2.360% | PASS |
 | ca-aa2-bcu-cls | StickHub | ca | 0.99997 | 0.0006 | refpair(0.9875,0.326%) >= 0.9825, <= 0.457% | PASS |
-| ca-aa2-bcu-cls | StickHub | gl | 0.98742 | 0.3259 | refpair(0.9875,0.326%) >= 0.9825, <= 0.457% | PASS |
+| ca-aa2-bcu-cls | StickHub | gl | 0.98741 | 0.3259 | refpair(0.9875,0.326%) >= 0.9825, <= 0.457% | PASS |
 | ca-aa2-bcu-cls | trailcam_jlc | ca | 0.99998 | 0.0 | refpair(0.9850,0.249%) >= 0.9800, <= 0.361% | PASS |
 | ca-aa2-bcu-cls | trailcam_jlc | gl | 0.98485 | 0.249 | refpair(0.9850,0.249%) >= 0.9800, <= 0.361% | PASS |
 | ca-aa2-bcu-cls | complex_hierarchy | ca | 0.99919 | 0.0186 | refpair(0.9414,0.818%) >= 0.9364, <= 1.072% | PASS |

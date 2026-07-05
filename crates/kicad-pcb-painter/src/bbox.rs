@@ -531,85 +531,138 @@ pub fn document_extents(ctx: &BoardCtx) -> Box2I {
     }
 }
 
-/// `VIEW_ITEM::ViewBBox()` per item type. The C++ inflates by the biggest
-/// clearance / solder margins so clearance overlays never cull; the exact
-/// inflation only affects culling (a superset is always safe), so a
-/// generous fixed margin stands in for `BOARD::GetMaxClearanceValue()`.
+/// `VIEW_ITEM::ViewBBox()` per item type — exact 9.0.2 ports. These feed
+/// the per-layer R-tree insertion, whose structure decides the in-layer
+/// draw order, so the values must match real pcbnew bit-for-bit.
+///
+/// C++ evaluation context: items are re-inserted from scratch after
+/// `onBoardLoaded` runs `InitEngine` + `UpdateAllItems( ALL )` (the
+/// `VIEW::UpdateItems` `ratio > 0.3` rebuild, view.cpp), so every box is
+/// computed with the *compiled* DRC engine — `BoardCtx` precomputes
+/// `biggest_clearance` / `max_clearance` accordingly.
 pub fn view_bbox(item: &PcbItem) -> Box2I {
-    let safety = mm_to_iu(2.0);
+    let ctx = &item.ctx;
 
     match item.resolve() {
+        // PCB_TRACK::ViewBBox (pcb_track.cpp:2150, 9.0.2; shared by
+        // PCB_ARC and PCB_VIA): GetBoundingBox +
+        // Inflate( 2 * GetBiggestClearanceValue() ) — the GetWidth()
+        // fallback only fires with no BOARD, which cannot happen here.
         ResolvedItem::Track(t) => {
             let mut b = track_bounding_box(t);
-            b.inflate(safety);
+            b.inflate(2 * ctx.biggest_clearance);
             b
         }
         ResolvedItem::TrackArc(a) => {
             let mut b = arc_bounding_box(a);
-            b.inflate(safety);
+            b.inflate(2 * ctx.biggest_clearance);
             b
         }
         ResolvedItem::Via(v) => {
             let mut b = via_bounding_box(v);
-            b.inflate(safety);
+            b.inflate(2 * ctx.biggest_clearance);
             b
         }
+        // PAD::ViewBBox (pad.cpp:2482, 9.0.2): GetBoundingBox grown by the
+        // worst per-unique-layer solder mask / paste margins plus (when
+        // clearance rings are displayed) BOARD::GetMaxClearanceValue().
         ResolvedItem::Pad(p) => {
-            let mut b = pad_bounding_box(p);
-            b.inflate(safety);
-            b
+            let fp = item
+                .parent_footprint()
+                .expect("pads always live in a footprint");
+
+            let mut solder_mask_margin: i32 = 0;
+            let mut solder_paste_margin = Vector2I::new(0, 0);
+
+            for layer in p.padstack.unique_layers() {
+                solder_mask_margin = solder_mask_margin.max(
+                    kicad_pcb_plot::item_helpers::pad_solder_mask_expansion(
+                        &ctx.board, fp, p, layer,
+                    )
+                    .max(0),
+                );
+                let layer_margin = kicad_pcb_plot::item_helpers::pad_solder_paste_margin(
+                    &ctx.board, fp, p, layer,
+                );
+                solder_paste_margin.x = solder_paste_margin.x.max(layer_margin.x);
+                solder_paste_margin.y = solder_paste_margin.y.max(layer_margin.y);
+            }
+
+            let bbox = pad_bounding_box(p);
+
+            let clearance = if ctx.pad_clearance_display.get() {
+                ctx.max_clearance
+            } else {
+                0
+            };
+
+            let x_margin = solder_mask_margin.max(solder_paste_margin.x) + clearance;
+            let y_margin = solder_mask_margin.max(solder_paste_margin.y) + clearance;
+
+            Box2I::from_pos_size(
+                Vector2I::new(bbox.get_x() - x_margin, bbox.get_y() - y_margin),
+                Vector2I::new(
+                    bbox.get_width() as i32 + 2 * x_margin,
+                    bbox.get_height() as i32 + 2 * y_margin,
+                ),
+            )
         }
+        // PCB_SHAPE::ViewBBox (pcb_shape.cpp:834, 9.0.2):
+        // EDA_ITEM::ViewBBox (= GetBoundingBox) + Inflate( GetWidth() ).
         ResolvedItem::Shape(s) => {
             let mut b = shape_bounding_box(s);
-            b.inflate(s.shape.stroke.width.max(0) + safety);
+            b.inflate(s.shape.stroke.width);
             b
         }
+        // PCB_TEXT::ViewBBox (pcb_text.cpp:226, 9.0.2) = GetBoundingBox.
         ResolvedItem::Text(t) => text_bounding_box_resolved(
-            &item.ctx.board,
+            &ctx.board,
             item.parent_footprint(),
             t,
             item.parent_footprint().is_some(),
         ),
         ResolvedItem::Field(f) => text_bounding_box_resolved(
-            &item.ctx.board,
+            &ctx.board,
             item.parent_footprint(),
             &f.text,
             item.parent_footprint().is_some(),
         ),
-        ResolvedItem::Textbox(tb) => {
-            let mut b = textbox_bounding_box(tb);
-            b.inflate(safety);
-            b
-        }
+        // PCB_TEXTBOX / PCB_TABLE / PCB_TARGET have no ViewBBox override:
+        // EDA_ITEM::ViewBBox (eda_item.cpp:374) = GetBoundingBox.
+        ResolvedItem::Textbox(tb) => textbox_bounding_box(tb),
         ResolvedItem::Table(t) => table_bounding_box(t),
-        ResolvedItem::Zone(z) => {
-            let mut b = zone_bounding_box(z);
-            b.inflate(safety);
-            b
-        }
+        ResolvedItem::Target(t) => target_bounding_box(t),
+        // ZONE: no override either — GetBoundingBox, un-inflated.
+        ResolvedItem::Zone(z) => zone_bounding_box(z),
+        // FOOTPRINT::ViewBBox (footprint.cpp:2896, 9.0.2):
+        // GetBoundingBox( true ) + Inflate( GetMaxClearanceValue() ).
         ResolvedItem::Footprint(f) => {
-            let mut b = footprint_bounding_box(&item.ctx, f, true);
-            b.inflate(safety);
+            let mut b = footprint_bounding_box(ctx, f, true);
+            b.inflate(ctx.max_clearance);
             b
         }
+        // PCB_DIMENSION_BASE::ViewBBox (pcb_dimension.cpp:808, 9.0.2):
+        // GetBoundingBox merged with PCB_TEXT::ViewBBox (the text bbox).
         ResolvedItem::DimAligned(d) => dim_view_bbox(dim_aligned_bounding_box(d), &d.dim.text),
         ResolvedItem::DimOrthogonal(d) => {
             dim_view_bbox(dim_orthogonal_bounding_box(d), &d.aligned.dim.text)
         }
         ResolvedItem::DimRadial(d) => dim_view_bbox(dim_radial_bounding_box(d), &d.dim.text),
         ResolvedItem::DimLeader(d) => dim_view_bbox(dim_leader_bounding_box(d), &d.dim.text),
-        ResolvedItem::DimCenter(d) => dim_view_bbox(dim_center_bounding_box(d), &d.dim.text),
-        ResolvedItem::Target(t) => {
-            // PCB_TARGET::GetBoundingBox equivalent + width margin.
-            let mut b = target_bounding_box(t);
-            b.inflate(t.line_width + safety);
+        // PCB_DIM_CENTER::ViewBBox (pcb_dimension.cpp:1814, 9.0.2)
+        // overrides back to the plain GetBoundingBox — no text merge.
+        ResolvedItem::DimCenter(d) => dim_center_bounding_box(d),
+        // PCB_GROUP: no override — GetBoundingBox (pcb_group.cpp:263,
+        // 9.0.2): merge of the member boxes into a default-initialized
+        // BOX2I (which pins the {0,0} origin into the result — C++
+        // behavior kept), + 0.25 mm.
+        ResolvedItem::Group(g) => {
+            let mut b = Box2I::default();
+            for member in &g.members {
+                b.merge(&member_bounding_box(ctx, member));
+            }
+            b.inflate(mm_to_iu(0.25));
             b
-        }
-        ResolvedItem::Group(_) => {
-            // Groups draw nothing headless (not selected/entered); give a
-            // degenerate box.
-            let _ = item;
-            Box2I::default()
         }
         ResolvedItem::Unsupported => Box2I::default(),
     }
@@ -618,4 +671,105 @@ pub fn view_bbox(item: &PcbItem) -> Box2I {
 fn dim_view_bbox(mut b: Box2I, text: &kicad_pcb::pcb_text::PcbText) -> Box2I {
     b.merge(&text_bounding_box(text));
     b
+}
+
+/// `PCB_GROUP::GetBoundingBox` member resolution: the C++ holds direct
+/// item pointers; here the member KIIDs are looked up across the board
+/// containers. Footprint members use `GetBoundingBox( true )`, everything
+/// else its plain `GetBoundingBox` (pcb_group.cpp:263, 9.0.2). Unresolved
+/// members contribute nothing (a stale KIID cannot exist in a loaded
+/// board).
+fn member_bounding_box(ctx: &BoardCtx, member: &kicad_core::kiid::Kiid) -> Box2I {
+    let board = &ctx.board;
+
+    for fp in &board.footprints {
+        if fp.item.uuid == *member {
+            return footprint_bounding_box(ctx, fp, true);
+        }
+    }
+
+    for item in &board.tracks {
+        match item {
+            TrackItem::Track(t) => {
+                if t.item.uuid == *member {
+                    return track_bounding_box(t);
+                }
+            }
+            TrackItem::Arc(a) => {
+                if a.track.item.uuid == *member {
+                    return arc_bounding_box(a);
+                }
+            }
+            TrackItem::Via(v) => {
+                if v.track.item.uuid == *member {
+                    return via_bounding_box(v);
+                }
+            }
+        }
+    }
+
+    for zone in &board.zones {
+        if zone.item.uuid == *member {
+            return zone_bounding_box(zone);
+        }
+    }
+
+    for drawing in &board.drawings {
+        if let Some(b) = drawing_member_bounding_box(board, drawing, member) {
+            return b;
+        }
+    }
+
+    for group in &board.groups {
+        if group.item.uuid == *member {
+            // Nested group: recurse exactly like the C++ virtual call.
+            let mut b = Box2I::default();
+            for m in &group.members {
+                b.merge(&member_bounding_box(ctx, m));
+            }
+            b.inflate(mm_to_iu(0.25));
+            return b;
+        }
+    }
+
+    Box2I::default()
+}
+
+fn drawing_member_bounding_box(
+    board: &Board,
+    drawing: &BoardDrawingItem,
+    member: &kicad_core::kiid::Kiid,
+) -> Option<Box2I> {
+    match drawing {
+        BoardDrawingItem::Shape(s) => {
+            (s.item.uuid == *member).then(|| shape_bounding_box(s))
+        }
+        BoardDrawingItem::Text(t) => (t.item.uuid == *member)
+            .then(|| text_bounding_box_resolved(board, None, t, false)),
+        BoardDrawingItem::Textbox(tb) => {
+            (tb.shape.item.uuid == *member).then(|| textbox_bounding_box(tb))
+        }
+        BoardDrawingItem::Table(t) => {
+            (t.item.uuid == *member).then(|| table_bounding_box(t))
+        }
+        BoardDrawingItem::DimAligned(d) => {
+            (d.dim.text.item.uuid == *member).then(|| dim_aligned_bounding_box(d))
+        }
+        BoardDrawingItem::DimOrthogonal(d) => {
+            (d.aligned.dim.text.item.uuid == *member).then(|| dim_orthogonal_bounding_box(d))
+        }
+        BoardDrawingItem::DimRadial(d) => {
+            (d.dim.text.item.uuid == *member).then(|| dim_radial_bounding_box(d))
+        }
+        BoardDrawingItem::DimLeader(d) => {
+            (d.dim.text.item.uuid == *member).then(|| dim_leader_bounding_box(d))
+        }
+        BoardDrawingItem::DimCenter(d) => {
+            (d.dim.text.item.uuid == *member).then(|| dim_center_bounding_box(d))
+        }
+        BoardDrawingItem::Target(t) => {
+            (t.item.uuid == *member).then(|| target_bounding_box(t))
+        }
+        _ => None,
+    }
 }

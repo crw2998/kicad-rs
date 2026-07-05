@@ -92,6 +92,7 @@ pub fn cmd_render(args: &[String]) -> Result<(), String> {
     };
 
     let scenario = Scenario::load(&rig, &scenario_path)?;
+    crate::render_sheet_ratsnest::set_scenario_context(&rig, &scenario_path)?; // [sheet-ratsnest hook]
 
     let multi = boards.len() > 1;
     if multi {
@@ -487,6 +488,11 @@ fn render_board(board_path: &Path, scenario: &Scenario, size: (u32, u32)) -> Res
         project_json.as_ref(),
     );
 
+    // PAD::ViewBBox reads PCBNEW_SETTINGS::m_Display.m_PadClearance
+    // (pad.cpp:2482) — plumb the pcbnew.json value into the bbox context.
+    ctx.pad_clearance_display
+        .set(scenario.display_config().pad_clearance);
+
     // --- GAL (the Cairo-semantics raster backend) ---
     let (grid_size, grid_show, grid_style, grid_width, grid_spacing, axes_enabled) =
         scenario.grid()?;
@@ -547,6 +553,17 @@ fn render_board(board_path: &Path, scenario: &Scenario, size: (u32, u32)) -> Res
     let active_layer = scenario.active_layer();
     painter.settings.base.set_active_layer(active_layer);
 
+    // PCB_DRAW_PANEL_GAL::SetHighContrastLayer( active ): populate the
+    // high-contrast layer set. The C++ calls this on every active-layer
+    // change and GetColor/ViewGetLOD gate their use of it on
+    // GetHighContrast(); gating the population itself on HC-mode keeps every
+    // non-HC scenario (the whole M1 keystone) bit-identical.
+    if painter.settings.contrast_mode_display
+        != kicad_pcb_painter::display_options::HighContrastMode::Normal
+    {
+        draw_panel::set_high_contrast_layer(&mut painter.settings.base, active_layer);
+    }
+
     // PCB_EDIT_FRAME::LoadProjectSettings: the net color map + the
     // netclass PCB-color fallback (net_settings from the .kicad_pro).
     kicad_pcb_painter::net_colors::load_project_net_colors(
@@ -600,6 +617,19 @@ fn render_board(board_path: &Path, scenario: &Scenario, size: (u32, u32)) -> Res
     draw_panel::display_board(&mut view, &ctx);
     draw_panel::sync_layers_visibility(&mut view, &ctx);
 
+    // PCB_CONTROL::Reset (pcb_control.cpp:103, 9.0.2): the grid-origin
+    // marker (default-constructed ORIGIN_VIEWITEM → CIRCLE_X, size 16)
+    // colored PCB_EDIT_FRAME::GetGridColor() = theme LAYER_GRID. Added
+    // before the place-origin twin because PCB_CONTROL registers before
+    // BOARD_EDITOR_CONTROL (pcb_edit_frame.cpp:746-747).
+    view.add(std::rc::Rc::new(GridOriginItem {
+        pos: kicad_math::Vector2D::new(
+            f64::from(ctx.board.design_settings.grid_origin.x),
+            f64::from(ctx.board.design_settings.grid_origin.y),
+        ),
+        color: grid_color,
+    }));
+
     // BOARD_EDITOR_CONTROL::Reset: the drill/place-origin marker
     // (ORIGIN_VIEWITEM, CIRCLE_CROSS, red 0.8) at the aux origin.
     view.add(std::rc::Rc::new(PlaceOriginItem {
@@ -608,6 +638,8 @@ fn render_board(board_path: &Path, scenario: &Scenario, size: (u32, u32)) -> Res
             f64::from(ctx.board.design_settings.aux_origin.y),
         ),
     }));
+
+    crate::render_sheet_ratsnest::add_sheet_and_ratsnest(&mut view, &ctx, &painter, board_path, project_json.as_ref()); // [sheet-ratsnest hook]
 
     // SetHighContrastLayer( active ) → SetTopLayer( active ) (the
     // high-contrast layer set only matters when HC mode is on).
@@ -649,6 +681,8 @@ fn render_board(board_path: &Path, scenario: &Scenario, size: (u32, u32)) -> Res
     }
     gal.borrow_mut()
         .set_screen_size(Vector2I::new(size.0 as i32 + 1, size.1 as i32 + 1));
+
+    crate::render_sheet_ratsnest::apply_hotkey_zoom_steps(&mut view, &ctx, size); // [sheet-ratsnest hook]
 
     // --- One frame (EDA_DRAW_PANEL_GAL::DoRePaint, Cairo branch) ---
     view.update_items();
@@ -715,6 +749,53 @@ fn board_document_extents(ctx: &BoardCtx) -> Box2I {
     bbox
 }
 
+
+/// `KIGFX::ORIGIN_VIEWITEM` (common/origin_viewitem.cpp), CIRCLE_X style
+/// (the default-ctor style) — the grid-origin marker `PCB_CONTROL::Reset`
+/// puts on `LAYER_GP_OVERLAY`, colored with the theme's grid color.
+struct GridOriginItem {
+    pos: kicad_math::Vector2D,
+    color: kicad_settings::color4d::Color4d,
+}
+
+impl ViewItem for GridOriginItem {
+    fn view_bbox(&self) -> Box2I {
+        let mut bbox = Box2I::default();
+        bbox.set_maximum();
+        bbox
+    }
+
+    fn view_get_layers(&self) -> Vec<i32> {
+        vec![kicad_pcb_painter::gal_layers::LAYER_GP_OVERLAY]
+    }
+
+    fn view_draw(&self, _layer: i32, view: &View) {
+        // m_drawAtZero = false: nothing to draw when parked at (0,0).
+        if self.pos.x == 0.0 && self.pos.y == 0.0 {
+            return;
+        }
+
+        let mut scaled = view.to_world(kicad_math::Vector2D::new(16.0, 16.0), false);
+
+        let gal_rc = view.gal_rc();
+        let mut gal = gal_rc.borrow_mut();
+
+        gal.set_is_stroke(true);
+        gal.set_is_fill(false);
+        gal.set_line_width(1.0);
+        gal.set_stroke_color(self.color);
+
+        // CIRCLE_X: circle + the two diagonals (origin_viewitem.cpp:86-99).
+        gal.draw_circle(self.pos, scaled.x.abs());
+        gal.draw_line(self.pos - scaled, self.pos + scaled);
+        scaled.y = -scaled.y;
+        gal.draw_line(self.pos - scaled, self.pos + scaled);
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
 
 /// `KIGFX::ORIGIN_VIEWITEM` (common/origin_viewitem.cpp), CIRCLE_CROSS
 /// style — the drill/place origin marker `BOARD_EDITOR_CONTROL` puts on

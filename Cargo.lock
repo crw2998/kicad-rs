@@ -992,6 +992,7 @@ name = "kicad-pcb-painter"
 version = "0.1.0"
 dependencies = [
  "kicad-connectivity",
+ "kicad-core",
  "kicad-drc",
  "kicad-eda",
  "kicad-font",
@@ -1001,6 +1002,7 @@ dependencies = [
  "kicad-pcb-plot",
  "kicad-settings",
  "kicad-view",
+ "kicad-wks",
  "kicad-zone-filler",
  "serde_json",
 ]
@@ -1449,6 +1451,7 @@ dependencies = [
  "kicad-pcb-painter",
  "kicad-settings",
  "kicad-view",
+ "kicad-wks",
  "serde_json",
  "tiny-skia",
 ]

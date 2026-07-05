@@ -5,9 +5,30 @@
 
 use kicad_core::base_units::PCB_IU_SCALE;
 use kicad_eda::eda_text::EdaText;
+use kicad_math::eda_angle::EdaAngle;
+use kicad_math::Vector2I;
 
 use crate::board_item::BoardItemCommon;
 use crate::layer_ids::PcbLayerId;
+
+/// `EDA_TEXT`'s render cache as parsed from a `(render_cache ...)` block
+/// (`m_render_cache_text` / `m_render_cache_angle` / `m_render_cache`,
+/// eda_text.h). The C++ stores `OUTLINE_GLYPH`s (SHAPE_POLY_SETs); the
+/// model keeps the raw closed point chains — one entry per `(polygon ...)`,
+/// whose first chain is the outline and the rest are holes
+/// (`PCB_IO_KICAD_SEXPR_PARSER::parseRenderCache`). `m_render_cache_offset`
+/// is always `(0, 0)` in the file format and is not stored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextRenderCache {
+    /// `m_render_cache_text` — the resolved (shown) text the cache was
+    /// generated for.
+    pub text: String,
+    /// `m_render_cache_angle` — the draw rotation at generation time.
+    pub angle: EdaAngle,
+    /// The glyph polygons: `glyphs[i]` = the point chains of the i-th
+    /// `(polygon ...)` (closed; no arcs occur in render caches).
+    pub glyphs: Vec<Vec<Vec<Vector2I>>>,
+}
 
 /// `PCB_TEXT` (`pcb_text.h:43`).
 #[derive(Debug, Clone, PartialEq)]
@@ -15,6 +36,9 @@ pub struct PcbText {
     pub item: BoardItemCommon,
     /// `EDA_TEXT` base.
     pub text: EdaText,
+    /// The `(render_cache ...)` block (outline-font texts only; `None`
+    /// when the file carries none).
+    pub render_cache: Option<TextRenderCache>,
 }
 
 impl Default for PcbText {
@@ -32,6 +56,7 @@ impl PcbText {
         PcbText {
             item: BoardItemCommon::default(),
             text,
+            render_cache: None,
         }
     }
 
@@ -48,6 +73,7 @@ impl PcbText {
                 PcbLayerId::FSilkS
             }),
             text,
+            render_cache: None,
         }
     }
 }

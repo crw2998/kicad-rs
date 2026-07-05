@@ -329,9 +329,84 @@ pub fn sync_layers_visibility(view: &mut View, ctx: &BoardCtx) {
     view.set_layer_visible(LAYER_VIA_HOLEWALLS, true);
     view.set_layer_visible(LAYER_GP_OVERLAY, true);
     view.set_layer_visible(LAYER_SELECT_OVERLAY, true);
-    view.set_layer_visible(LAYER_RATSNEST, true);
+    // NOTE(kicad parity, rig deviation): C++ SyncLayersVisibility force-shows
+    // LAYER_RATSNEST and relies on RATSNEST_VIEW_ITEM::ViewDraw's per-edge
+    // m_ShowGlobalRatsnest / GetLocalRatsnestVisible logic + the fact that a
+    // fully-routed net yields no MST airwires at all. The capture rig never
+    // exercises the local (interactive) ratsnest, so the board element
+    // visibility (`SetElementVisibility(LAYER_RATSNEST, m_ShowGlobalRatsnest)`,
+    // pcb_edit_frame.cpp:1643) is the sole gate here — honoring it keeps the
+    // ratsnest-off scenarios (all m1-basic cells) from drawing airwires even
+    // if the connectivity snapshot mis-classifies an edge as visible.
+    // See harness/gui-parity/TREE-NOTES.md (ratsnest correctness = the
+    // sheet-ratsnest agent's build_ratsnest_nets).
+    view.set_layer_visible(LAYER_RATSNEST, ctx.is_element_visible(LAYER_RATSNEST));
     view.set_layer_visible(LAYER_MARKER_SHADOWS, true);
     view.set_layer_visible(LAYER_DRC_SHAPES, true);
+}
+
+/// `PCB_DRAW_PANEL_GAL::SetHighContrastLayer( PCB_LAYER_ID )`
+/// (pcb_draw_panel_gal.cpp, 9.0.2) — the high-contrast *layer set*
+/// population half (the `SetTopLayer` half is [`set_top_layer`], called
+/// separately by the host). Fills `RENDER_SETTINGS::m_highContrastLayers`
+/// with the active layer plus, for a copper active layer, the dependent
+/// GAL layers that must stay un-dimmed (its pad/via/zone/netname layers,
+/// hole layers, DRC/overlay layers, and the matching footprint side). Every
+/// board/GAL layer NOT in this set is dimmed / hidden by
+/// `PcbRenderSettings::get_color` when high-contrast mode is on.
+pub fn set_high_contrast_layer(settings: &mut kicad_view::painter::RenderSettings, layer: i32) {
+    settings.clear_high_contrast_layers();
+    settings.set_layer_is_high_contrast(layer, true);
+
+    if is_copper_layer(layer) {
+        let layers = [
+            LAYER_CONFLICTS_SHADOW,
+            get_netname_layer(layer),
+            LAYER_PAD_FR_NETNAMES,
+            LAYER_PAD_BK_NETNAMES,
+            LAYER_PAD_NETNAMES,
+            LAYER_VIA_NETNAMES,
+            pad_copper_layer_for(layer),
+            via_copper_layer_for(layer),
+            zone_layer_for(layer),
+            bitmap_layer_for(layer),
+            LAYER_PAD_PLATEDHOLES,
+            LAYER_PAD_HOLEWALLS,
+            LAYER_NON_PLATEDHOLES,
+            LAYER_VIA_THROUGH,
+            LAYER_VIA_BLIND,
+            LAYER_VIA_BURIED,
+            LAYER_VIA_MICROVIA,
+            LAYER_VIA_HOLES,
+            LAYER_VIA_HOLEWALLS,
+            LAYER_DRC_ERROR,
+            LAYER_DRC_WARNING,
+            LAYER_DRC_EXCLUSION,
+            LAYER_MARKER_SHADOWS,
+            LAYER_DRC_SHAPES,
+            LAYER_SELECT_OVERLAY,
+            LAYER_GP_OVERLAY,
+            LAYER_RATSNEST,
+            LAYER_CURSOR,
+            LAYER_ANCHOR,
+            LAYER_LOCKED_ITEM_SHADOW,
+        ];
+
+        for i in layers {
+            settings.set_layer_is_high_contrast(i, true);
+        }
+
+        for i in LAYER_UI_START..LAYER_UI_END {
+            settings.set_layer_is_high_contrast(i, true);
+        }
+
+        // Pads should be shown too.
+        if layer == B_CU {
+            settings.set_layer_is_high_contrast(LAYER_FOOTPRINTS_BK, true);
+        } else if layer == F_CU {
+            settings.set_layer_is_high_contrast(LAYER_FOOTPRINTS_FR, true);
+        }
+    }
 }
 
 /// `PCB_DRAW_PANEL_GAL::SetTopLayer( PCB_LAYER_ID )`.

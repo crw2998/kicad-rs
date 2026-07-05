@@ -296,10 +296,11 @@ impl<'b> ConnectivityAlgo<'b> {
         let s = self.access.shape(d).unwrap();
         let cl = cn_layer(s.item.layer);
         let pts = shape_connection_points(s);
-        let mut bbox = Box2I::default();
-        for p in &pts {
-            bbox.merge_point(*p);
-        }
+        // CN_ITEM bbox = the shape's own bounding box (the C++ CN_ITEM stores
+        // the parent's `GetBoundingBox()`), NOT the anchor set: a solid-filled
+        // shape anchors at a single centroid, so a pts-derived box would
+        // collapse to a point and miss the coarse collision filter.
+        let bbox = shape_bounding_box(s);
         let id = self.new_item(BoardItemRef::Shape(d), true, cl, cl, bbox);
         for pt in pts {
             self.list.add_anchor(id, pt);
@@ -1082,14 +1083,98 @@ fn pad_is_on_copper(pad: &kicad_pcb::pad::Pad) -> bool {
     !cu.is_empty()
 }
 
+/// `PCB_SHAPE::GetConnectionPoints()` (pcb_shape.cpp:273, 9.0.2/master).
 fn shape_connection_points(shape: &kicad_pcb::pcb_shape::PcbShape) -> Vec<Vector2I> {
     use kicad_eda::eda_shape::ShapeT;
-    // Mirror PCB_SHAPE::GetConnectionPoints: endpoints for open shapes.
-    match shape.shape.shape {
-        ShapeT::Segment => vec![shape.shape.start, shape.shape.end],
-        ShapeT::Arc => vec![shape.shape.start, shape.shape.end],
-        ShapeT::Circle => vec![shape.shape.get_center()],
-        ShapeT::Rectangle => vec![shape.shape.start, shape.shape.end],
-        _ => vec![shape.shape.start, shape.shape.end],
+    let s = &shape.shape;
+
+    // "For filled shapes, we may as well use a centroid." `IsSolidFill()` is
+    // every non-`NO_FILL`/non-hatch mode; kicad-eda's `FillT` has no hatch
+    // variant, so `is_filled()` == `IsSolidFill()` here. Without this a filled
+    // polygon (whose `m_start`/`m_end` are unset = 0,0 — the geometry lives in
+    // `m_poly`) would emit phantom (0,0) anchors and cluster off-net.
+    if s.is_filled() {
+        return vec![eda_shape_center(s)];
     }
+
+    match s.shape {
+        // ARC falls through to add its endpoints after the mid.
+        ShapeT::Arc => vec![s.get_arc_mid(), s.start, s.end],
+        ShapeT::Segment | ShapeT::Bezier => vec![s.start, s.end],
+        ShapeT::Poly => {
+            let mut pts = Vec::new();
+            for oi in 0..s.poly.outline_count() {
+                pts.extend_from_slice(s.poly.outline(oi).cpoints());
+            }
+            if pts.is_empty() {
+                vec![eda_shape_center(s)]
+            } else {
+                pts
+            }
+        }
+        // `GetRectCorners()` (eda_shape.cpp): TL, TR, BR, BL.
+        ShapeT::Rectangle => rect_corners(s.start, s.end),
+        // CIRCLE (key points) / ELLIPSE are not exercised by any copper-shape
+        // in the corpus; the centre is a safe, non-degenerate fallback (and
+        // matches the pre-fix behavior for circles).
+        _ => vec![eda_shape_center(s)],
+    }
+}
+
+/// `EDA_SHAPE::getCenter()` (eda_shape.cpp) — bbox centre for poly/rect/bezier,
+/// else the type-specific centre. (kicad-eda's `get_center` returns (0,0) for
+/// poly/rect, so the bbox centre is computed here.)
+fn eda_shape_center(s: &kicad_eda::eda_shape::EdaShape) -> Vector2I {
+    use kicad_eda::eda_shape::ShapeT;
+    match s.shape {
+        ShapeT::Poly | ShapeT::Rectangle | ShapeT::Bezier => shape_bbox_of(s).centre(),
+        _ => s.get_center(),
+    }
+}
+
+/// TL, TR, BR, BL corners of an axis-aligned rectangle shape.
+fn rect_corners(start: Vector2I, end: Vector2I) -> Vec<Vector2I> {
+    vec![
+        start,
+        Vector2I::new(end.x, start.y),
+        end,
+        Vector2I::new(start.x, end.y),
+    ]
+}
+
+/// `PCB_SHAPE::GetBoundingBox()` (geometry extent only; the CN_ITEM coarse
+/// collision box). Line-width inflation is irrelevant to clustering.
+fn shape_bounding_box(shape: &kicad_pcb::pcb_shape::PcbShape) -> Box2I {
+    shape_bbox_of(&shape.shape)
+}
+
+fn shape_bbox_of(s: &kicad_eda::eda_shape::EdaShape) -> Box2I {
+    use kicad_eda::eda_shape::ShapeT;
+    let mut bbox = Box2I::default();
+    match s.shape {
+        ShapeT::Poly => {
+            for oi in 0..s.poly.outline_count() {
+                for p in s.poly.outline(oi).cpoints() {
+                    bbox.merge_point(*p);
+                }
+            }
+        }
+        ShapeT::Arc => {
+            bbox.merge_point(s.start);
+            bbox.merge_point(s.end);
+            bbox.merge_point(s.get_arc_mid());
+        }
+        ShapeT::Circle => {
+            let c = s.get_center();
+            let r = s.get_radius();
+            bbox.merge_point(Vector2I::new(c.x - r, c.y - r));
+            bbox.merge_point(Vector2I::new(c.x + r, c.y + r));
+        }
+        // Segment / rectangle / bezier: bounded by the defining points.
+        _ => {
+            bbox.merge_point(s.start);
+            bbox.merge_point(s.end);
+        }
+    }
+    bbox
 }

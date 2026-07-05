@@ -208,14 +208,19 @@ impl PcbIoKicadSexprParser<'_> {
         Ok(())
     }
 
-    /// `parseRenderCache( EDA_TEXT* )`.
-    ///
-    /// NOTE(kicad parity): the data model has no render cache; the cache
-    /// polygons are parsed (validating the token stream) and dropped.
-    pub(crate) fn parse_render_cache(&mut self) -> Result<(), Error> {
+    /// `parseRenderCache( EDA_TEXT* )` — `SetupRenderCache( cacheText,
+    /// font, cacheAngle, {0,0} )` + one `AddRenderCacheGlyph` per
+    /// `(polygon ...)` (first `(pts)` = outline, the rest = holes, all
+    /// closed). The chains are kept verbatim in the model so the writer
+    /// can round-trip the block byte-exactly.
+    pub(crate) fn parse_render_cache(
+        &mut self,
+    ) -> Result<crate::pcb_text::TextRenderCache, Error> {
         self.need_symbol_or_number()?;
-        let _cache_text = self.from_utf8();
-        let _cache_angle = self.parse_double("render cache angle")?;
+        let cache_text = self.from_utf8();
+        let cache_angle = self.parse_double("render cache angle")?;
+
+        let mut glyphs: Vec<Vec<Vec<kicad_math::Vector2I>>> = Vec::new();
 
         loop {
             let token = self.next_tok()?;
@@ -232,6 +237,8 @@ impl PcbIoKicadSexprParser<'_> {
             if token != kw(K::Polygon) {
                 return Err(self.expecting_tok(kw(K::Polygon)));
             }
+
+            let mut chains: Vec<Vec<kicad_math::Vector2I>> = Vec::new();
 
             loop {
                 let token = self.next_tok()?;
@@ -258,10 +265,18 @@ impl PcbIoKicadSexprParser<'_> {
                     }
                     self.parse_outline_points(&mut line_chain)?;
                 }
+
+                chains.push(line_chain.cpoints().to_vec());
             }
+
+            glyphs.push(chains);
         }
 
-        Ok(())
+        Ok(crate::pcb_text::TextRenderCache {
+            text: cache_text,
+            angle: kicad_math::eda_angle::EdaAngle::from_degrees(cache_angle),
+            glyphs,
+        })
     }
 
     /// `parsePCB_TEXT( BOARD_ITEM* aParent = board )` — a `gr_text` outside
@@ -473,7 +488,7 @@ impl PcbIoKicadSexprParser<'_> {
                 }
 
                 Token::Keyword(K::RenderCache) => {
-                    self.parse_render_cache()?;
+                    text.render_cache = Some(self.parse_render_cache()?);
                 }
 
                 _ => {
@@ -712,7 +727,7 @@ impl PcbIoKicadSexprParser<'_> {
                 }
 
                 Token::Keyword(K::RenderCache) => {
-                    self.parse_render_cache()?;
+                    textbox.render_cache = Some(self.parse_render_cache()?);
                 }
 
                 _ => {

@@ -1422,7 +1422,20 @@ impl PcbPainter {
 
             // (IsFlippedX board-mirror path: flip-board scenarios are M2.)
 
-            stroke_text(gal, &resolved, text.text.pos, &attrs, metrics);
+            // Outline fonts draw the render cache; the stroke fallback
+            // covers stroke fonts and (unreachable on KiCad-written
+            // files) stale caches — pcb_painter.cpp draw(PCB_TEXT).
+            if let Some(glyphs) = crate::text_draw::render_cache_glyphs(
+                text.render_cache.as_ref(),
+                &text.text.attrs.font_name,
+                &resolved,
+                attrs.angle,
+            ) {
+                gal.set_line_width(attrs.stroke_width as f32);
+                let _ = gal.draw_glyphs(&glyphs);
+            } else {
+                stroke_text(gal, &resolved, text.text.pos, &attrs, metrics);
+            }
         }
 
         // Umbilical line: selected footprint text only.
@@ -1506,7 +1519,20 @@ impl PcbPainter {
         let mut attrs = tb.text.attrs.clone();
         attrs.stroke_width = self.line_thickness(tb.text.get_effective_text_pen_width(0));
 
-        stroke_text(gal, &resolved, textbox_draw_pos(tb, false), &attrs, metrics);
+        // Outline fonts draw the render cache — pcb_painter.cpp
+        // draw(PCB_TEXTBOX). PCB_TEXTBOX has no GetDrawRotation override,
+        // so the cache angle compares against the raw text angle.
+        if let Some(glyphs) = crate::text_draw::render_cache_glyphs(
+            tb.render_cache.as_ref(),
+            &tb.text.attrs.font_name,
+            &resolved,
+            tb.text.attrs.angle,
+        ) {
+            gal.set_line_width(attrs.stroke_width as f32);
+            let _ = gal.draw_glyphs(&glyphs);
+        } else {
+            stroke_text(gal, &resolved, textbox_draw_pos(tb, false), &attrs, metrics);
+        }
     }
 
     fn draw_table(&self, item: &PcbItem, table: &PcbTable, layer: i32, gal: &mut dyn Gal) {
@@ -1582,7 +1608,19 @@ impl PcbPainter {
         let mut attrs = tb.text.attrs.clone();
         attrs.stroke_width = self.line_thickness(tb.text.get_effective_text_pen_width(0));
 
-        stroke_text(gal, &resolved, textbox_draw_pos(tb, false), &attrs, metrics);
+        // Table cells go through draw(PCB_TEXTBOX) in the C++, so the
+        // outline-font render cache applies here too.
+        if let Some(glyphs) = crate::text_draw::render_cache_glyphs(
+            tb.render_cache.as_ref(),
+            &tb.text.attrs.font_name,
+            &resolved,
+            tb.text.attrs.angle,
+        ) {
+            gal.set_line_width(attrs.stroke_width as f32);
+            let _ = gal.draw_glyphs(&glyphs);
+        } else {
+            stroke_text(gal, &resolved, textbox_draw_pos(tb, false), &attrs, metrics);
+        }
     }
 
     // ------------------------------------------------------------------

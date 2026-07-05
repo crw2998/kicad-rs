@@ -13,6 +13,7 @@ kicad-pcb = { workspace = true }
 kicad-gal = { workspace = true }
 kicad-view = { workspace = true }
 kicad-pcb-painter = { workspace = true }
+kicad-wks = { workspace = true } # [sheet-ratsnest hook]
 serde_json = { workspace = true }
 tiny-skia = { workspace = true }
 

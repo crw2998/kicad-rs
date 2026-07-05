@@ -94,6 +94,24 @@ pub struct BoardCtx {
     /// locked-item shadow margin. The silk line-width default lives in the
     /// project file (`board.design_settings.defaults.silk_line_width`).
     pub locked_shadow_margin: i32,
+    /// `BOARD_DESIGN_SETTINGS::GetBiggestClearanceValue()`
+    /// (board_design_settings.cpp:1278, 9.0.2) evaluated against the
+    /// compiled DRC engine: max of the BDS minima (`m_MinClearance`,
+    /// `m_HoleClearance`, `m_HoleToHoleMin`, `m_CopperEdgeClearance`) and
+    /// the worst CLEARANCE / PHYSICAL_CLEARANCE / HOLE_CLEARANCE /
+    /// EDGE_CLEARANCE / HOLE_TO_HOLE constraints (implicit netclass rules
+    /// included). Feeds `PCB_TRACK::ViewBBox`.
+    pub biggest_clearance: i32,
+    /// `BOARD::GetMaxClearanceValue()` (board.cpp:957, 9.0.2):
+    /// `GetBiggestClearanceValue()` + zone local clearances (rule areas
+    /// contribute 0) + pad clearance overrides. Feeds `PAD::ViewBBox` /
+    /// `FOOTPRINT::ViewBBox`.
+    pub max_clearance: i32,
+    /// `PCBNEW_SETTINGS::m_Display.m_PadClearance` — `PAD::ViewBBox` reads
+    /// it through `Kiface().KifaceSettings()` (pad.cpp:2482, 9.0.2).
+    /// Default true (pcbnew_settings.cpp / rig config template). A `Cell`
+    /// so the host can set it after `BoardCtx::new` returns the `Rc`.
+    pub pad_clearance_display: std::cell::Cell<bool>,
 }
 
 impl BoardCtx {
@@ -123,9 +141,42 @@ impl BoardCtx {
         // netclasses).
         let mut pad_clearance: BTreeMap<(usize, usize, i32), i32> = BTreeMap::new();
 
+        // BOARD_DESIGN_SETTINGS::GetBiggestClearanceValue() — the BDS
+        // minima seed (the project file's `rules.*` overrides the model
+        // defaults exactly like the C++ NESTED_SETTINGS load). The worst
+        // DRC-engine constraints are folded in below once the engine is
+        // compiled; without an engine the C++ returns just the seed.
+        let mut biggest_clearance = {
+            let mut bds = board.design_settings.clone();
+            if let Some(doc) = project_json {
+                kicad_drc::board_adapter::apply_project_design_settings(&mut bds, doc);
+            }
+            bds.min_clearance
+                .max(bds.hole_clearance)
+                .max(bds.hole_to_hole_min)
+                .max(bds.copper_edge_clearance)
+        };
+
         if let Ok(prepared) =
             kicad_drc::board_adapter::prepare_drc(&board, project_json, None, false)
         {
+            // QueryWorstConstraint over the five clearance families —
+            // only positive minima raise the value (the C++ query starts
+            // its `worst` at 0), which `.max()` reproduces.
+            {
+                use kicad_drc::board_adapter::worst_constraint_min;
+                use kicad_drc::drc_rule::DrcConstraintType as Ct;
+                for ct in [
+                    Ct::Clearance,
+                    Ct::PhysicalClearance,
+                    Ct::HoleClearance,
+                    Ct::EdgeClearance,
+                    Ct::HoleToHole,
+                ] {
+                    biggest_clearance = biggest_clearance
+                        .max(worst_constraint_min(&prepared.engine, ct, false).unwrap_or(0));
+                }
+            }
             // Map snapshot items back to (footprint, pad) indices by uuid.
             let mut pad_index: BTreeMap<String, (usize, usize)> = BTreeMap::new();
             for (fp_idx, fp) in board.footprints.iter().enumerate() {
@@ -228,6 +279,32 @@ impl BoardCtx {
             }
         }
 
+        // BOARD::GetMaxClearanceValue() (board.cpp:957, 9.0.2): fold in the
+        // zone local clearances (ZONE::GetLocalClearance — rule areas
+        // return 0) and the pad clearance overrides
+        // (PAD::GetClearanceOverrides — pad-local, else footprint-local).
+        let mut max_clearance = biggest_clearance;
+
+        for zone in &board.zones {
+            if !zone.is_rule_area {
+                max_clearance = max_clearance.max(zone.zone_clearance);
+            }
+        }
+
+        for fp in &board.footprints {
+            for pad in &fp.pads {
+                if let Some(override_v) = pad.local_clearance().or(fp.clearance) {
+                    max_clearance = max_clearance.max(override_v);
+                }
+            }
+
+            for zone in &fp.zones {
+                if !zone.is_rule_area {
+                    max_clearance = max_clearance.max(zone.zone_clearance);
+                }
+            }
+        }
+
         Rc::new(BoardCtx {
             board,
             visible_layers,
@@ -237,6 +314,9 @@ impl BoardCtx {
             connected_on_layer,
             pad_clearance,
             locked_shadow_margin,
+            biggest_clearance,
+            max_clearance,
+            pad_clearance_display: std::cell::Cell::new(true),
         })
     }
 

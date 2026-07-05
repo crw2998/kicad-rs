@@ -26,6 +26,8 @@ pub struct PcbTextbox {
     pub margin_top: i32,
     pub margin_right: i32,
     pub margin_bottom: i32,
+    /// The `(render_cache ...)` block (outline-font textboxes only).
+    pub render_cache: Option<crate::pcb_text::TextRenderCache>,
 }
 
 impl Default for PcbTextbox {
@@ -53,6 +55,7 @@ impl PcbTextbox {
             margin_top: 0,
             margin_right: 0,
             margin_bottom: 0,
+            render_cache: None,
         };
         let margin = tb.legacy_text_margin();
         tb.margin_left = margin;

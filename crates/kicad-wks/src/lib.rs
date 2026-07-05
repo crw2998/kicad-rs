@@ -9,6 +9,10 @@
 //! - [`ds_data_item`] ← `ds_data_item.h` / `ds_data_item.cpp`
 //!   (`DS_DATA_ITEM` + `_TEXT`, `_POLYGONS`, `_BITMAP`).
 //! - [`ds_data_model`] ← `ds_data_model.h` / `ds_data_model.cpp`.
+//! - [`ds_draw_item`] ← `ds_draw_item.h`/`.cpp` (`DS_DRAW_ITEM_*` +
+//!   `BuildDrawItemsList`), the `SyncDrawItems` expansion of
+//!   `ds_data_item.cpp` and `BuildFullText`/text-variable resolution of
+//!   `ds_painter.cpp` (9.0.2).
 //! - [`drawing_sheet_parser`] ← `drawing_sheet_parser.cpp`.
 //! - [`ds_data_model_io`] ← `ds_data_model_io.cpp`.
 //! - [`drawing_sheet_default_description`] ←
@@ -25,6 +29,7 @@
 pub mod drawing_sheet_default_description;
 pub mod drawing_sheet_parser;
 pub mod ds_data_item;
+pub mod ds_draw_item;
 pub mod ds_data_model;
 pub mod ds_data_model_io;
 pub mod ds_file_versions;
@@ -38,6 +43,10 @@ pub use ds_data_item::{
     PointCoord, TB_DEFAULT_TEXTSIZE,
 };
 pub use ds_data_model::DsDataModel;
+pub use ds_draw_item::{
+    expand_text_vars, DsDrawBitmap, DsDrawItem, DsDrawItemList, DsDrawLine, DsDrawPolyPolygons,
+    DsDrawRect, DsDrawText, DsProject, DsTextMeasure, DsTextMeasurer,
+};
 pub use ds_data_model_io::{save_file_string, save_in_string, save_items_in_string};
 pub use ds_file_versions::SEXPR_WORKSHEET_FILE_VERSION;
 pub use keywords::{DsKeyword, DS_KEYWORDS};
