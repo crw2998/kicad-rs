@@ -1168,6 +1168,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kicad-tool"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "kicad-vfs"
 version = "0.1.0"
 dependencies = [

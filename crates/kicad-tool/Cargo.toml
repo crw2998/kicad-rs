@@ -1,0 +1,14 @@
+[package]
+name = "kicad-tool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rust port of KiCad's common/tool framework core (TOOL_ACTION / TOOL_EVENT / TOOL_MANAGER / COMMIT), with coroutines replaced by a hand-rolled single-threaded async executor."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

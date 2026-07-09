@@ -35,6 +35,7 @@ members = [
     "crates/kicad-view",
     "crates/kicad-pcb-painter",
     "crates/kicad-gal-glow",
+    "crates/kicad-tool",
     "tools/trailcam-gen",
     "tools/pcbr",
     "tools/parity-compare",
@@ -78,6 +79,7 @@ kicad-gal = { path = "crates/kicad-gal" }
 kicad-gal-glow = { path = "crates/kicad-gal-glow" }
 kicad-view = { path = "crates/kicad-view" }
 kicad-pcb-painter = { path = "crates/kicad-pcb-painter" }
+kicad-tool = { path = "crates/kicad-tool" }
 
 # Geometry (integer-native engines chosen for KiCad's i32-nanometer model)
 i_overlay = "7"

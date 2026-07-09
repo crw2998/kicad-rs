@@ -52,6 +52,7 @@ CRATES=(
     kicad-gal-glow
     kicad-view
     kicad-pcb-painter
+    kicad-tool
 )
 
 if ! rustup target list --installed 2>/dev/null | grep -qx "$TARGET"; then
