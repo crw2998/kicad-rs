@@ -1,0 +1,15 @@
+{
+  "name": "tc-mirror-h-tracks",
+  "board": "trailcam_jlc",
+  "select": {
+    "type": "track",
+    "unlocked": true,
+    "n": 2
+  },
+  "actions": [
+    "pcbnew.InteractiveEdit.mirrorHoriontally"
+  ],
+  "expect": "mutate",
+  "family": "InteractiveEdit",
+  "note": "mirror 2 tracks horizontally (works on segments; no-op on footprints)"
+}

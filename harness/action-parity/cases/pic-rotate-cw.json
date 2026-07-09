@@ -1,0 +1,15 @@
+{
+  "name": "pic-rotate-cw",
+  "board": "pic_programmer",
+  "select": {
+    "type": "footprint",
+    "unlocked": true,
+    "n": 1
+  },
+  "actions": [
+    "pcbnew.InteractiveEdit.rotateCw"
+  ],
+  "expect": "mutate",
+  "family": "InteractiveEdit",
+  "note": "rotate on pic_programmer"
+}

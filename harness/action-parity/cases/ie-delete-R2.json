@@ -1,0 +1,15 @@
+{
+  "name": "ie-delete-R2",
+  "board": "interf_u",
+  "select": {
+    "footprint_ref": [
+      "R2"
+    ]
+  },
+  "actions": [
+    "common.Interactive.delete"
+  ],
+  "expect": "mutate",
+  "family": "InteractiveEdit",
+  "note": "plain delete (common.Interactive.delete)"
+}

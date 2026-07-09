@@ -1,0 +1,15 @@
+{
+  "name": "cpt-flip",
+  "board": "custom_pads_test",
+  "select": {
+    "type": "footprint",
+    "unlocked": true,
+    "n": 1
+  },
+  "actions": [
+    "pcbnew.InteractiveEdit.flip"
+  ],
+  "expect": "mutate",
+  "family": "InteractiveEdit",
+  "note": "flip a custom-pad footprint"
+}

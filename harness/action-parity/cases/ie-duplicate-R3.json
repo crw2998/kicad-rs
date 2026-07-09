@@ -1,0 +1,15 @@
+{
+  "name": "ie-duplicate-R3",
+  "board": "interf_u",
+  "select": {
+    "footprint_ref": [
+      "R3"
+    ]
+  },
+  "actions": [
+    "common.Interactive.duplicate"
+  ],
+  "expect": "no-op",
+  "family": "InteractiveEdit",
+  "note": "common.Interactive.duplicate via RunAction: RAS_OK but creates a floating copy in interactive MOVE mode (not committed) -> board text unchanged. Documents the interactive-not-workable behavior."
+}

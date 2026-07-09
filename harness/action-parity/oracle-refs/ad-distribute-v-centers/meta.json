@@ -1,0 +1,54 @@
+{
+  "name": "ad-distribute-v-centers",
+  "board": "interf_u",
+  "board_path": "/usr/share/kicad/demos/interf_u/interf_u.kicad_pcb",
+  "actions": [
+    "pcbnew.AlignAndDistribute.distributeVerticallyCenters"
+  ],
+  "family": "AlignDistribute",
+  "selection_spec": {
+    "footprint_ref": [
+      "C1",
+      "C2",
+      "C3",
+      "C4"
+    ]
+  },
+  "selection_kiids": [
+    "00000000-0000-0000-0000-000032307dcf",
+    "00000000-0000-0000-0000-000032307de2",
+    "00000000-0000-0000-0000-000032307ecf",
+    "00000000-0000-0000-0000-000032307ed4"
+  ],
+  "run_statuses": [
+    {
+      "status": "ok",
+      "raw_status": 1,
+      "dialog": null,
+      "err": null
+    }
+  ],
+  "mutated": true,
+  "expect": "mutate",
+  "expect_met": true,
+  "diff_before_after": {
+    "changed_lines": 4,
+    "sample": [
+      "-\t\t(at 83.185 83.82)",
+      "+\t\t(at 83.185 68.222167)",
+      "-\t\t(at 121.305 91.44)",
+      "+\t\t(at 121.305 83.519833)"
+    ]
+  },
+  "undo_restores_raw": false,
+  "undo_restores_normalized": true,
+  "sizes": {
+    "before": 615976,
+    "after": 615984,
+    "after_undo": 615976
+  },
+  "elapsed_s": 1.9,
+  "kicad": "9.0.2+dfsg-1",
+  "kipy": "0.7.1",
+  "serialization": "SaveDocumentToString"
+}

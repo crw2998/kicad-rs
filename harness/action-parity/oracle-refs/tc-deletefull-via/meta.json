@@ -1,0 +1,52 @@
+{
+  "name": "tc-deletefull-via",
+  "board": "trailcam_jlc",
+  "board_path": "/root/workspace/kicad-rs/harness/gui-parity/boards/trailcam_jlc.kicad_pcb",
+  "actions": [
+    "pcbnew.InteractiveEdit.deleteFull"
+  ],
+  "family": "InteractiveEdit",
+  "selection_spec": {
+    "type": "via",
+    "unlocked": true,
+    "n": 1
+  },
+  "selection_kiids": [
+    "2b94f52d-51e5-4f40-9100-6d7e084cbc67"
+  ],
+  "run_statuses": [
+    {
+      "status": "ok",
+      "raw_status": 1,
+      "dialog": null,
+      "err": null
+    }
+  ],
+  "mutated": true,
+  "expect": "mutate",
+  "expect_met": true,
+  "diff_before_after": {
+    "changed_lines": 8,
+    "sample": [
+      "-\t)",
+      "-\t(via",
+      "-\t\t(at 21.43 62.5)",
+      "-\t\t(size 0.5)",
+      "-\t\t(drill 0.3)",
+      "-\t\t(layers \"F.Cu\" \"B.Cu\")",
+      "-\t\t(net 1)",
+      "-\t\t(uuid \"2b94f52d-51e5-4f40-9100-6d7e084cbc67\")"
+    ]
+  },
+  "undo_restores_raw": true,
+  "undo_restores_normalized": true,
+  "sizes": {
+    "before": 526350,
+    "after": 526213,
+    "after_undo": 526350
+  },
+  "elapsed_s": 1.8,
+  "kicad": "9.0.2+dfsg-1",
+  "kipy": "0.7.1",
+  "serialization": "SaveDocumentToString"
+}

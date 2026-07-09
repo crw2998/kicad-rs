@@ -1,0 +1,46 @@
+{
+  "name": "tc-zone-merge",
+  "board": "trailcam_jlc",
+  "board_path": "/root/workspace/kicad-rs/harness/gui-parity/boards/trailcam_jlc.kicad_pcb",
+  "actions": [
+    "pcbnew.EditorControl.zoneMerge"
+  ],
+  "family": "EditorControl",
+  "selection_spec": {
+    "type": "zone",
+    "n": 2
+  },
+  "selection_kiids": [
+    "d138ba4d-c89e-4f1e-8ae7-d722d40d7b13",
+    "e6130292-297b-4a9c-911e-d1e2f25791d0"
+  ],
+  "run_statuses": [
+    {
+      "status": "ok",
+      "raw_status": 1,
+      "dialog": null,
+      "err": null
+    }
+  ],
+  "mutated": true,
+  "expect": "mutate",
+  "expect_met": true,
+  "diff_before_after": {
+    "changed_lines": 2,
+    "sample": [
+      "-\t\t\t\t(xy 0 0) (xy 65 0) (xy 65 65) (xy 0 65)",
+      "+\t\t\t\t(xy 65 65) (xy 0 65) (xy 0 0) (xy 65 0)"
+    ]
+  },
+  "undo_restores_raw": true,
+  "undo_restores_normalized": true,
+  "sizes": {
+    "before": 526350,
+    "after": 526350,
+    "after_undo": 526350
+  },
+  "elapsed_s": 3.1,
+  "kicad": "9.0.2+dfsg-1",
+  "kipy": "0.7.1",
+  "serialization": "SaveDocumentToString"
+}

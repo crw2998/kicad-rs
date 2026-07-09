@@ -1,0 +1,15 @@
+{
+  "name": "tc-swap-fps",
+  "board": "trailcam_jlc",
+  "select": {
+    "type": "footprint",
+    "unlocked": true,
+    "n": 2
+  },
+  "actions": [
+    "pcbnew.InteractiveEdit.swap"
+  ],
+  "expect": "mutate",
+  "family": "InteractiveEdit",
+  "note": "swap two unlocked footprints"
+}

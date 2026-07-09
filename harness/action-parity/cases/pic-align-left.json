@@ -1,0 +1,15 @@
+{
+  "name": "pic-align-left",
+  "board": "pic_programmer",
+  "select": {
+    "type": "footprint",
+    "unlocked": true,
+    "n": 3
+  },
+  "actions": [
+    "pcbnew.AlignAndDistribute.alignLeft"
+  ],
+  "expect": "mutate",
+  "family": "AlignDistribute",
+  "note": "align 3 footprints on pic_programmer"
+}

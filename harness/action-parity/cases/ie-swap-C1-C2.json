@@ -1,0 +1,16 @@
+{
+  "name": "ie-swap-C1-C2",
+  "board": "interf_u",
+  "select": {
+    "footprint_ref": [
+      "C1",
+      "C2"
+    ]
+  },
+  "actions": [
+    "pcbnew.InteractiveEdit.swap"
+  ],
+  "expect": "mutate",
+  "family": "InteractiveEdit",
+  "note": "swap positions of two footprints"
+}

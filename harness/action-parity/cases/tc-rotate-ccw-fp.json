@@ -1,0 +1,15 @@
+{
+  "name": "tc-rotate-ccw-fp",
+  "board": "trailcam_jlc",
+  "select": {
+    "type": "footprint",
+    "unlocked": true,
+    "n": 1
+  },
+  "actions": [
+    "pcbnew.InteractiveEdit.rotateCcw"
+  ],
+  "expect": "mutate",
+  "family": "InteractiveEdit",
+  "note": "rotate an unlocked footprint on the routed board"
+}

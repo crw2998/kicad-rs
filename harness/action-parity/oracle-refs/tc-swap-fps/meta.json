@@ -1,0 +1,49 @@
+{
+  "name": "tc-swap-fps",
+  "board": "trailcam_jlc",
+  "board_path": "/root/workspace/kicad-rs/harness/gui-parity/boards/trailcam_jlc.kicad_pcb",
+  "actions": [
+    "pcbnew.InteractiveEdit.swap"
+  ],
+  "family": "InteractiveEdit",
+  "selection_spec": {
+    "type": "footprint",
+    "unlocked": true,
+    "n": 2
+  },
+  "selection_kiids": [
+    "07510023-b6b5-498b-a928-814207c28e1d",
+    "0e2cacb9-20e2-4d17-b225-a95cf66b1c71"
+  ],
+  "run_statuses": [
+    {
+      "status": "ok",
+      "raw_status": 1,
+      "dialog": null,
+      "err": null
+    }
+  ],
+  "mutated": true,
+  "expect": "mutate",
+  "expect_met": true,
+  "diff_before_after": {
+    "changed_lines": 4,
+    "sample": [
+      "-\t\t(at 19 58.5)",
+      "+\t\t(at 36 33)",
+      "-\t\t(at 36 33)",
+      "+\t\t(at 19 58.5)"
+    ]
+  },
+  "undo_restores_raw": false,
+  "undo_restores_normalized": true,
+  "sizes": {
+    "before": 526350,
+    "after": 526350,
+    "after_undo": 526350
+  },
+  "elapsed_s": 1.6,
+  "kicad": "9.0.2+dfsg-1",
+  "kipy": "0.7.1",
+  "serialization": "SaveDocumentToString"
+}

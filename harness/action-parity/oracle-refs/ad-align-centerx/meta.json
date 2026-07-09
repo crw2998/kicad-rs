@@ -1,0 +1,52 @@
+{
+  "name": "ad-align-centerx",
+  "board": "interf_u",
+  "board_path": "/usr/share/kicad/demos/interf_u/interf_u.kicad_pcb",
+  "actions": [
+    "pcbnew.AlignAndDistribute.alignCenterX"
+  ],
+  "family": "AlignDistribute",
+  "selection_spec": {
+    "footprint_ref": [
+      "C1",
+      "C2",
+      "C3"
+    ]
+  },
+  "selection_kiids": [
+    "00000000-0000-0000-0000-000032307de2",
+    "00000000-0000-0000-0000-000032307ecf",
+    "00000000-0000-0000-0000-000032307ed4"
+  ],
+  "run_statuses": [
+    {
+      "status": "ok",
+      "raw_status": 1,
+      "dialog": null,
+      "err": null
+    }
+  ],
+  "mutated": true,
+  "expect": "mutate",
+  "expect_met": true,
+  "diff_before_after": {
+    "changed_lines": 4,
+    "sample": [
+      "-\t\t(at 121.305 91.44)",
+      "+\t\t(at 89.435 91.44)",
+      "-\t\t(at 121.305 99.06)",
+      "+\t\t(at 89.435 99.06)"
+    ]
+  },
+  "undo_restores_raw": false,
+  "undo_restores_normalized": true,
+  "sizes": {
+    "before": 615976,
+    "after": 615974,
+    "after_undo": 615976
+  },
+  "elapsed_s": 1.8,
+  "kicad": "9.0.2+dfsg-1",
+  "kipy": "0.7.1",
+  "serialization": "SaveDocumentToString"
+}

@@ -1,0 +1,15 @@
+{
+  "name": "tc-delete-via",
+  "board": "trailcam_jlc",
+  "select": {
+    "type": "via",
+    "unlocked": true,
+    "n": 1
+  },
+  "actions": [
+    "common.Interactive.delete"
+  ],
+  "expect": "mutate",
+  "family": "InteractiveEdit",
+  "note": "delete one unlocked via"
+}

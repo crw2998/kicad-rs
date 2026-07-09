@@ -1,0 +1,13 @@
+{
+  "name": "tc-zone-unfill-all",
+  "board": "trailcam_jlc",
+  "select": {
+    "none": true
+  },
+  "actions": [
+    "pcbnew.ZoneFiller.zoneUnfillAll"
+  ],
+  "expect": "mutate",
+  "family": "ZoneFiller",
+  "note": "unfill all zones on a board with real GND pours"
+}

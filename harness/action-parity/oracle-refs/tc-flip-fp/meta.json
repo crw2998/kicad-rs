@@ -1,0 +1,52 @@
+{
+  "name": "tc-flip-fp",
+  "board": "trailcam_jlc",
+  "board_path": "/root/workspace/kicad-rs/harness/gui-parity/boards/trailcam_jlc.kicad_pcb",
+  "actions": [
+    "pcbnew.InteractiveEdit.flip"
+  ],
+  "family": "InteractiveEdit",
+  "selection_spec": {
+    "type": "footprint",
+    "unlocked": true,
+    "n": 1
+  },
+  "selection_kiids": [
+    "07510023-b6b5-498b-a928-814207c28e1d"
+  ],
+  "run_statuses": [
+    {
+      "status": "ok",
+      "raw_status": 1,
+      "dialog": null,
+      "err": null
+    }
+  ],
+  "mutated": true,
+  "expect": "mutate",
+  "expect_met": true,
+  "diff_before_after": {
+    "changed_lines": 354,
+    "sample": [
+      "-\t(footprint \"easyeda2kicad:SOT-23-6_L2.9-W1.6-P0.95-LS2.8-BR\"",
+      "-\t\t(version 20241229)",
+      "-\t\t(generator \"pcbnew\")",
+      "-\t\t(generator_version \"9.0\")",
+      "-\t\t(layer \"F.Cu\")",
+      "-\t\t(uuid \"07510023-b6b5-498b-a928-814207c28e1d\")",
+      "-\t\t(at 19 58.5)",
+      "-\t\t(property \"Reference\" \"U1\""
+    ]
+  },
+  "undo_restores_raw": false,
+  "undo_restores_normalized": true,
+  "sizes": {
+    "before": 526350,
+    "after": 526510,
+    "after_undo": 526350
+  },
+  "elapsed_s": 1.7,
+  "kicad": "9.0.2+dfsg-1",
+  "kipy": "0.7.1",
+  "serialization": "SaveDocumentToString"
+}

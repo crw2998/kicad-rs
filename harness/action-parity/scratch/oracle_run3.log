@@ -1,0 +1,15 @@
+[oracle] ie-changetrackwidth: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.7s)
+[oracle] tc-zone-merge: statuses=['ok'] mutated=True expect_met=True undo_norm=True (3.1s)
+
+[oracle] SUMMARY: [
+  {
+    "name": "ie-changetrackwidth",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "tc-zone-merge",
+    "expect_met": true,
+    "undo_norm": true
+  }
+]

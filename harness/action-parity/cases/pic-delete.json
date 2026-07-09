@@ -1,0 +1,15 @@
+{
+  "name": "pic-delete",
+  "board": "pic_programmer",
+  "select": {
+    "type": "footprint",
+    "unlocked": true,
+    "n": 1
+  },
+  "actions": [
+    "common.Interactive.delete"
+  ],
+  "expect": "mutate",
+  "family": "InteractiveEdit",
+  "note": "delete a footprint on pic_programmer"
+}

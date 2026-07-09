@@ -1,0 +1,17 @@
+{
+  "name": "ad-align-right",
+  "board": "interf_u",
+  "select": {
+    "footprint_ref": [
+      "C1",
+      "C2",
+      "C3"
+    ]
+  },
+  "actions": [
+    "pcbnew.AlignAndDistribute.alignRight"
+  ],
+  "expect": "mutate",
+  "family": "AlignDistribute",
+  "note": "align rights"
+}

@@ -1,0 +1,53 @@
+{
+  "name": "tc-mirror-h-tracks",
+  "board": "trailcam_jlc",
+  "board_path": "/root/workspace/kicad-rs/harness/gui-parity/boards/trailcam_jlc.kicad_pcb",
+  "actions": [
+    "pcbnew.InteractiveEdit.mirrorHoriontally"
+  ],
+  "family": "InteractiveEdit",
+  "selection_spec": {
+    "type": "track",
+    "unlocked": true,
+    "n": 2
+  },
+  "selection_kiids": [
+    "0cb65a10-8cc2-4bfc-a3b5-68a81d1ea8d8",
+    "1c19503a-f963-455a-8873-f0a48bddaa82"
+  ],
+  "run_statuses": [
+    {
+      "status": "ok",
+      "raw_status": 1,
+      "dialog": null,
+      "err": null
+    }
+  ],
+  "mutated": true,
+  "expect": "mutate",
+  "expect_met": true,
+  "diff_before_after": {
+    "changed_lines": 8,
+    "sample": [
+      "-\t\t(start 14.25 5.805736)",
+      "-\t\t(end 14.475736 5.58)",
+      "+\t\t(start 14.75 5.805736)",
+      "+\t\t(end 14.524264 5.58)",
+      "-\t\t(start 14.475736 5.58)",
+      "-\t\t(end 15.024264 5.58)",
+      "+\t\t(start 14.524264 5.58)",
+      "+\t\t(end 13.975736 5.58)"
+    ]
+  },
+  "undo_restores_raw": true,
+  "undo_restores_normalized": true,
+  "sizes": {
+    "before": 526350,
+    "after": 526350,
+    "after_undo": 526350
+  },
+  "elapsed_s": 1.6,
+  "kicad": "9.0.2+dfsg-1",
+  "kipy": "0.7.1",
+  "serialization": "SaveDocumentToString"
+}

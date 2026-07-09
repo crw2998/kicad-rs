@@ -1,0 +1,16 @@
+{
+  "name": "seq-rotate-flip-C2",
+  "board": "interf_u",
+  "select": {
+    "footprint_ref": [
+      "C2"
+    ]
+  },
+  "actions": [
+    "pcbnew.InteractiveEdit.rotateCcw",
+    "pcbnew.InteractiveEdit.flip"
+  ],
+  "expect": "mutate",
+  "family": "InteractiveEdit",
+  "note": "rotate then flip (sequence)"
+}

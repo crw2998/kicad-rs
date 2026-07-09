@@ -1,0 +1,34 @@
+[determinism] ie-rotate-ccw-C1: raw_equal=True normalized_equal=True
+[determinism] tc-delete-track: raw_equal=True normalized_equal=True
+[determinism] ad-align-top: raw_equal=True normalized_equal=True
+[determinism] tc-mirror-h-tracks: raw_equal=True normalized_equal=True
+[determinism] seq-rotate-flip-C2: raw_equal=True normalized_equal=True
+
+[oracle] SUMMARY: [
+  {
+    "name": "ie-rotate-ccw-C1",
+    "raw_equal": true,
+    "normalized_equal": true
+  },
+  {
+    "name": "tc-delete-track",
+    "raw_equal": true,
+    "normalized_equal": true
+  },
+  {
+    "name": "ad-align-top",
+    "raw_equal": true,
+    "normalized_equal": true
+  },
+  {
+    "name": "tc-mirror-h-tracks",
+    "raw_equal": true,
+    "normalized_equal": true
+  },
+  {
+    "name": "seq-rotate-flip-C2",
+    "raw_equal": true,
+    "normalized_equal": true
+  }
+]
+DONE_ALL

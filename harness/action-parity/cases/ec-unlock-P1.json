@@ -1,0 +1,15 @@
+{
+  "name": "ec-unlock-P1",
+  "board": "interf_u",
+  "select": {
+    "footprint_ref": [
+      "P1"
+    ]
+  },
+  "actions": [
+    "pcbnew.EditorControl.unlock"
+  ],
+  "expect": "mutate",
+  "family": "EditorControl",
+  "note": "unlock a locked footprint (P1 is locked)"
+}

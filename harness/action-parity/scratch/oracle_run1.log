@@ -1,0 +1,141 @@
+[oracle] ad-align-bottom: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.7s)
+[oracle] ad-align-centerx: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.8s)
+[oracle] ad-align-centery: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.6s)
+[oracle] ad-align-left: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.7s)
+[oracle] ad-align-right: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.8s)
+[oracle] ad-align-top: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.9s)
+[oracle] ad-distribute-h-centers: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.8s)
+[oracle] ad-distribute-h-gaps: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.8s)
+[oracle] ad-distribute-v-centers: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.9s)
+[oracle] ad-distribute-v-gaps: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.9s)
+[oracle] ec-lock-C5: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.7s)
+[oracle] ec-togglelock-C6: statuses=['ok'] mutated=True expect_met=True undo_norm=True (2.4s)
+[oracle] ec-unlock-P1: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.9s)
+[oracle] ie-delete-R2: statuses=['ok'] mutated=True expect_met=True undo_norm=True (2.1s)
+[oracle] ie-deletefull-R1: statuses=['ok'] mutated=True expect_met=True undo_norm=True (2.2s)
+[oracle] ie-duplicate-R3: statuses=['ok'] mutated=False expect_met=False undo_norm=True (3.5s)
+[oracle] ie-flip-C1: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.8s)
+[oracle] ie-flip-D1: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.9s)
+[oracle] ie-rotate-ccw-C1: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.7s)
+[oracle] ie-rotate-ccw-multi: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.8s)
+[oracle] ie-rotate-cw-C1: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.9s)
+[oracle] ie-swap-C1-C2: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.8s)
+[oracle] seq-rotate-flip-C2: statuses=['ok', 'ok'] mutated=True expect_met=True undo_norm=True (2.8s)
+
+[oracle] SUMMARY: [
+  {
+    "name": "ad-align-bottom",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "ad-align-centerx",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "ad-align-centery",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "ad-align-left",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "ad-align-right",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "ad-align-top",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "ad-distribute-h-centers",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "ad-distribute-h-gaps",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "ad-distribute-v-centers",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "ad-distribute-v-gaps",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "ec-lock-C5",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "ec-togglelock-C6",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "ec-unlock-P1",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "ie-delete-R2",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "ie-deletefull-R1",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "ie-duplicate-R3",
+    "expect_met": false,
+    "undo_norm": true
+  },
+  {
+    "name": "ie-flip-C1",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "ie-flip-D1",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "ie-rotate-ccw-C1",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "ie-rotate-ccw-multi",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "ie-rotate-cw-C1",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "ie-swap-C1-C2",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "seq-rotate-flip-C2",
+    "expect_met": true,
+    "undo_norm": true
+  }
+]

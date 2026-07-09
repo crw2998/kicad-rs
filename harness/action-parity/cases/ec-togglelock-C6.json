@@ -1,0 +1,15 @@
+{
+  "name": "ec-togglelock-C6",
+  "board": "interf_u",
+  "select": {
+    "footprint_ref": [
+      "C6"
+    ]
+  },
+  "actions": [
+    "pcbnew.EditorControl.toggleLock"
+  ],
+  "expect": "mutate",
+  "family": "EditorControl",
+  "note": "toggle lock state"
+}

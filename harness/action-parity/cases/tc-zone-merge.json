@@ -1,0 +1,14 @@
+{
+  "name": "tc-zone-merge",
+  "board": "trailcam_jlc",
+  "select": {
+    "type": "zone",
+    "n": 2
+  },
+  "actions": [
+    "pcbnew.EditorControl.zoneMerge"
+  ],
+  "expect": "mutate",
+  "family": "EditorControl",
+  "note": "merge the two GND-pour zones into one"
+}

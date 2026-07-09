@@ -1,0 +1,15 @@
+{
+  "name": "tc-lock-track",
+  "board": "trailcam_jlc",
+  "select": {
+    "type": "track",
+    "unlocked": true,
+    "n": 1
+  },
+  "actions": [
+    "pcbnew.EditorControl.lock"
+  ],
+  "expect": "mutate",
+  "family": "EditorControl",
+  "note": "lock a track"
+}

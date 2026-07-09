@@ -1,0 +1,15 @@
+{
+  "name": "ec-lock-C5",
+  "board": "interf_u",
+  "select": {
+    "footprint_ref": [
+      "C5"
+    ]
+  },
+  "actions": [
+    "pcbnew.EditorControl.lock"
+  ],
+  "expect": "mutate",
+  "family": "EditorControl",
+  "note": "lock a footprint"
+}

@@ -1,0 +1,15 @@
+{
+  "name": "ie-rotate-ccw-C1",
+  "board": "interf_u",
+  "select": {
+    "footprint_ref": [
+      "C1"
+    ]
+  },
+  "actions": [
+    "pcbnew.InteractiveEdit.rotateCcw"
+  ],
+  "expect": "mutate",
+  "family": "InteractiveEdit",
+  "note": "rotate one footprint 90 CCW"
+}

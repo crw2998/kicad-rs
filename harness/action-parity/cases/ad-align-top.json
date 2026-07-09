@@ -1,0 +1,17 @@
+{
+  "name": "ad-align-top",
+  "board": "interf_u",
+  "select": {
+    "footprint_ref": [
+      "C1",
+      "C2",
+      "C3"
+    ]
+  },
+  "actions": [
+    "pcbnew.AlignAndDistribute.alignTop"
+  ],
+  "expect": "mutate",
+  "family": "AlignDistribute",
+  "note": "align tops"
+}

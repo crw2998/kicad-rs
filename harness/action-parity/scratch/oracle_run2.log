@@ -1,0 +1,123 @@
+[oracle] cpt-flip: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.3s)
+[oracle] cpt-rotate-ccw: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.2s)
+[oracle] ie-duplicate-R3: statuses=['ok'] mutated=False expect_met=True undo_norm=True (3.4s)
+[oracle] pic-align-left: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.6s)
+[oracle] pic-delete: statuses=['ok'] mutated=True expect_met=True undo_norm=True (2.0s)
+[oracle] pic-rotate-cw: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.9s)
+[oracle] tc-align-top-fps: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.8s)
+[oracle] tc-delete-track: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.8s)
+[oracle] tc-delete-via: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.8s)
+[oracle] tc-deletefull-track: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.8s)
+[oracle] tc-deletefull-via: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.8s)
+[oracle] tc-flip-fp: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.7s)
+[oracle] tc-lock-track: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.6s)
+[oracle] tc-mirror-h-tracks: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.6s)
+[oracle] tc-mirror-v-tracks: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.5s)
+[oracle] tc-rotate-ccw-fp: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.7s)
+[oracle] tc-rotate-cw-track: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.7s)
+[oracle] tc-swap-fps: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.6s)
+[oracle] tc-togglelock-via: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.4s)
+[oracle] tc-zone-unfill-all: statuses=['ok'] mutated=True expect_met=True undo_norm=True (1.3s)
+
+[oracle] SUMMARY: [
+  {
+    "name": "cpt-flip",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "cpt-rotate-ccw",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "ie-duplicate-R3",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "pic-align-left",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "pic-delete",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "pic-rotate-cw",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "tc-align-top-fps",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "tc-delete-track",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "tc-delete-via",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "tc-deletefull-track",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "tc-deletefull-via",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "tc-flip-fp",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "tc-lock-track",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "tc-mirror-h-tracks",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "tc-mirror-v-tracks",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "tc-rotate-ccw-fp",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "tc-rotate-cw-track",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "tc-swap-fps",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "tc-togglelock-via",
+    "expect_met": true,
+    "undo_norm": true
+  },
+  {
+    "name": "tc-zone-unfill-all",
+    "expect_met": true,
+    "undo_norm": true
+  }
+]

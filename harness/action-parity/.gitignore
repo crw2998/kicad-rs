@@ -1,0 +1,4 @@
+.venv/
+scratch/tmp/
+__pycache__/
+*.pyc

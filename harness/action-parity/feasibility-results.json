@@ -1,0 +1,955 @@
+{
+  "probes": [
+    {
+      "board": "/usr/share/kicad/demos/interf_u/interf_u.kicad_pcb",
+      "board_name": "interf_u.kicad_pcb",
+      "kipy": "0.7.1",
+      "kicad": "9.0.2",
+      "timeout_s": 7.0,
+      "results": [
+        {
+          "status": "works",
+          "n_sel": 1,
+          "delta_bytes": 19,
+          "action": "pcbnew.InteractiveEdit.rotateCcw",
+          "selector": "fp1",
+          "desc": "rotate footprint CCW"
+        },
+        {
+          "status": "works",
+          "n_sel": 1,
+          "delta_bytes": 19,
+          "action": "pcbnew.InteractiveEdit.rotateCw",
+          "selector": "fp1",
+          "desc": "rotate footprint CW"
+        },
+        {
+          "status": "works",
+          "n_sel": 1,
+          "delta_bytes": 117,
+          "action": "pcbnew.InteractiveEdit.flip",
+          "selector": "fp1",
+          "desc": "flip footprint to back"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.mirrorHoriontally",
+          "selector": "fp1",
+          "desc": "mirror H (sic: KiCad spelling)"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.mirrorVertically",
+          "selector": "fp1",
+          "desc": "mirror V"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.duplicate",
+          "selector": "fp1",
+          "desc": "duplicate selection"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.duplicateIncrementPads",
+          "selector": "fp1",
+          "desc": "duplicate + increment"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.doDelete",
+          "selector": "fp1",
+          "desc": "delete selection"
+        },
+        {
+          "status": "works",
+          "n_sel": 1,
+          "delta_bytes": -4839,
+          "action": "pcbnew.InteractiveEdit.deleteFull",
+          "selector": "fp1",
+          "desc": "delete incl. connected"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.move",
+          "selector": "fp1",
+          "desc": "interactive move (pointer)"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Move Item",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.moveExact",
+          "selector": "fp1",
+          "desc": "move-exact dialog"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Footprint Properties",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.properties",
+          "selector": "fp1",
+          "desc": "properties dialog"
+        },
+        {
+          "status": "probe-exception",
+          "note": "ApiError('KiCad returned error: KiCad is busy and cannot respond to API requests right now')",
+          "action": "pcbnew.InteractiveEdit.packAndMoveFootprints",
+          "selector": "fp2",
+          "desc": "pack & move"
+        },
+        {
+          "status": "works",
+          "n_sel": 1,
+          "delta_bytes": -3,
+          "action": "pcbnew.InteractiveEdit.changeTrackWidth",
+          "selector": "track1",
+          "desc": "change track width"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Fillet Tracks",
+          "n_sel": 2,
+          "action": "pcbnew.InteractiveEdit.filletTracks",
+          "selector": "track2",
+          "desc": "fillet tracks"
+        },
+        {
+          "status": "works",
+          "n_sel": 2,
+          "delta_bytes": 0,
+          "action": "pcbnew.InteractiveEdit.swap",
+          "selector": "fp2",
+          "desc": "swap two footprints"
+        },
+        {
+          "status": "works",
+          "n_sel": 3,
+          "delta_bytes": 0,
+          "action": "pcbnew.AlignAndDistribute.alignTop",
+          "selector": "fp3",
+          "desc": "align top"
+        },
+        {
+          "status": "works",
+          "n_sel": 3,
+          "delta_bytes": -2,
+          "action": "pcbnew.AlignAndDistribute.alignLeft",
+          "selector": "fp3",
+          "desc": "align left"
+        },
+        {
+          "status": "works",
+          "n_sel": 3,
+          "delta_bytes": 0,
+          "action": "pcbnew.AlignAndDistribute.alignCenterX",
+          "selector": "fp3",
+          "desc": "align center X"
+        },
+        {
+          "status": "works",
+          "n_sel": 3,
+          "delta_bytes": 2,
+          "action": "pcbnew.AlignAndDistribute.distributeHorizontallyCenters",
+          "selector": "fp3",
+          "desc": "distribute H centers"
+        },
+        {
+          "status": "works",
+          "n_sel": 3,
+          "delta_bytes": 0,
+          "action": "pcbnew.AlignAndDistribute.distributeVerticallyCenters",
+          "selector": "fp3",
+          "desc": "distribute V centers"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.PositionRelative.positionRelative",
+          "selector": "fp1",
+          "desc": "position relative dialog"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.Array.createArray",
+          "selector": "fp1",
+          "desc": "create array dialog"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Conversion Settings",
+          "n_sel": 2,
+          "action": "pcbnew.Convert.convertToPoly",
+          "selector": "shape2",
+          "desc": "graphics -> polygon"
+        },
+        {
+          "status": "timeout",
+          "n_sel": 1,
+          "err": "ApiError('KiCad returned error: KiCad is busy and cannot respond to API requests right now')",
+          "action": "pcbnew.Convert.convertToLines",
+          "selector": "shape1",
+          "desc": "poly -> lines"
+        },
+        {
+          "status": "timeout",
+          "n_sel": 1,
+          "err": "ApiError('KiCad returned error: KiCad is busy and cannot respond to API requests right now')",
+          "action": "pcbnew.Convert.convertToTracks",
+          "selector": "shape1",
+          "desc": "graphics -> tracks"
+        },
+        {
+          "status": "timeout",
+          "n_sel": 1,
+          "err": "ApiError('KiCad returned error: KiCad is busy and cannot respond to API requests right now')",
+          "action": "pcbnew.Convert.convertToArc",
+          "selector": "shape1",
+          "desc": "-> arc"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Convert to Copper Zone",
+          "n_sel": 2,
+          "action": "pcbnew.Convert.convertToZone",
+          "selector": "shape2",
+          "desc": "-> zone dialog"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Convert to Rule Area",
+          "n_sel": 2,
+          "action": "pcbnew.Convert.convertToKeepout",
+          "selector": "shape2",
+          "desc": "-> rule area dialog"
+        },
+        {
+          "status": "timeout",
+          "n_sel": 1,
+          "err": "ApiError('KiCad returned error: KiCad is busy and cannot respond to API requests right now')",
+          "action": "pcbnew.Convert.outsetItems",
+          "selector": "shape1",
+          "desc": "outset dialog"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 2,
+          "action": "common.Interactive.group",
+          "selector": "fp2",
+          "desc": "group items"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 2,
+          "action": "common.Interactive.ungroup",
+          "selector": "fp2",
+          "desc": "ungroup"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Edit Text and Graphic Properties",
+          "n_sel": 0,
+          "action": "pcbnew.GlobalEdit.editTextAndGraphics",
+          "selector": "none",
+          "desc": "edit text&graphics dialog"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Set Track and Via Properties",
+          "n_sel": 0,
+          "action": "pcbnew.GlobalEdit.editTracksAndVias",
+          "selector": "none",
+          "desc": "edit tracks&vias dialog"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Cleanup Tracks and Vias",
+          "n_sel": 0,
+          "action": "pcbnew.GlobalEdit.cleanupTracksAndVias",
+          "selector": "none",
+          "desc": "cleanup tracks&vias dialog"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Cleanup Graphics",
+          "n_sel": 0,
+          "action": "pcbnew.GlobalEdit.cleanupGraphics",
+          "selector": "none",
+          "desc": "cleanup graphics dialog"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Unused Pads",
+          "n_sel": 0,
+          "action": "pcbnew.GlobalEdit.removeUnusedPads",
+          "selector": "none",
+          "desc": "remove unused pads"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Swap Layers",
+          "n_sel": 0,
+          "action": "pcbnew.GlobalEdit.swapLayers",
+          "selector": "none",
+          "desc": "swap layers dialog"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Delete Items",
+          "n_sel": 0,
+          "action": "pcbnew.GlobalEdit.globalDeletions",
+          "selector": "none",
+          "desc": "global delete dialog"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Fill All Zones",
+          "n_sel": 0,
+          "action": "pcbnew.ZoneFiller.zoneFillAll",
+          "selector": "none",
+          "desc": "fill all zones"
+        },
+        {
+          "status": "works",
+          "n_sel": 0,
+          "delta_bytes": -255719,
+          "action": "pcbnew.ZoneFiller.zoneUnfillAll",
+          "selector": "none",
+          "desc": "unfill all zones"
+        },
+        {
+          "status": "timeout",
+          "n_sel": 1,
+          "err": "ApiError('KiCad returned error: KiCad is busy and cannot respond to API requests right now')",
+          "action": "pcbnew.ZoneFiller.zoneFill",
+          "selector": "zone1",
+          "desc": "fill selected zone"
+        },
+        {
+          "status": "timeout",
+          "n_sel": 1,
+          "err": "ApiError('KiCad returned error: KiCad is busy and cannot respond to API requests right now')",
+          "action": "pcbnew.ZoneFiller.zoneUnfill",
+          "selector": "zone1",
+          "desc": "unfill selected zone"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.PadTool.enumeratePads",
+          "selector": "fp1",
+          "desc": "enumerate pads (interactive)"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.PadTool.placePad",
+          "selector": "fp1",
+          "desc": "place pad (interactive)"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.lock",
+          "selector": "fp1",
+          "desc": "lock selection"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.unlock",
+          "selector": "fp1",
+          "desc": "unlock selection"
+        }
+      ]
+    },
+    {
+      "board": "../gui-parity/boards/trailcam_jlc.kicad_pcb",
+      "board_name": "trailcam_jlc.kicad_pcb",
+      "kipy": "0.7.1",
+      "kicad": "9.0.2",
+      "timeout_s": 8.0,
+      "results": [
+        {
+          "status": "works",
+          "n_sel": 1,
+          "delta_bytes": 34,
+          "action": "pcbnew.InteractiveEdit.rotateCcw",
+          "selector": "fp1",
+          "desc": "rotate footprint CCW"
+        },
+        {
+          "status": "works",
+          "n_sel": 1,
+          "delta_bytes": 34,
+          "action": "pcbnew.InteractiveEdit.rotateCw",
+          "selector": "fp1",
+          "desc": "rotate footprint CW"
+        },
+        {
+          "status": "works",
+          "n_sel": 1,
+          "delta_bytes": 160,
+          "action": "pcbnew.InteractiveEdit.flip",
+          "selector": "fp1",
+          "desc": "flip footprint to back"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.mirrorHoriontally",
+          "selector": "fp1",
+          "desc": "mirror H (sic: KiCad spelling)"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.mirrorVertically",
+          "selector": "fp1",
+          "desc": "mirror V"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.duplicate",
+          "selector": "fp1",
+          "desc": "duplicate selection"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.duplicateIncrementPads",
+          "selector": "fp1",
+          "desc": "duplicate + increment"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.doDelete",
+          "selector": "fp1",
+          "desc": "delete selection"
+        },
+        {
+          "status": "works",
+          "n_sel": 1,
+          "delta_bytes": -4026,
+          "action": "pcbnew.InteractiveEdit.deleteFull",
+          "selector": "fp1",
+          "desc": "delete incl. connected"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.move",
+          "selector": "fp1",
+          "desc": "interactive move (pointer)"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Move Item",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.moveExact",
+          "selector": "fp1",
+          "desc": "move-exact dialog"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Footprint Properties",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.properties",
+          "selector": "fp1",
+          "desc": "properties dialog"
+        },
+        {
+          "status": "probe-exception",
+          "note": "ApiError('KiCad returned error: KiCad is busy and cannot respond to API requests right now')",
+          "action": "pcbnew.InteractiveEdit.packAndMoveFootprints",
+          "selector": "fp2",
+          "desc": "pack & move"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Locked Items",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.changeTrackWidth",
+          "selector": "track1",
+          "desc": "change track width"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Locked Items",
+          "n_sel": 2,
+          "action": "pcbnew.InteractiveEdit.filletTracks",
+          "selector": "track2",
+          "desc": "fillet tracks"
+        },
+        {
+          "status": "works",
+          "n_sel": 2,
+          "delta_bytes": 0,
+          "action": "pcbnew.InteractiveEdit.swap",
+          "selector": "fp2",
+          "desc": "swap two footprints"
+        },
+        {
+          "status": "works",
+          "n_sel": 3,
+          "delta_bytes": 2,
+          "action": "pcbnew.AlignAndDistribute.alignTop",
+          "selector": "fp3",
+          "desc": "align top"
+        },
+        {
+          "status": "works",
+          "n_sel": 3,
+          "delta_bytes": 8,
+          "action": "pcbnew.AlignAndDistribute.alignLeft",
+          "selector": "fp3",
+          "desc": "align left"
+        },
+        {
+          "status": "works",
+          "n_sel": 3,
+          "delta_bytes": 0,
+          "action": "pcbnew.AlignAndDistribute.alignCenterX",
+          "selector": "fp3",
+          "desc": "align center X"
+        },
+        {
+          "status": "works",
+          "n_sel": 3,
+          "delta_bytes": 0,
+          "action": "pcbnew.AlignAndDistribute.distributeHorizontallyCenters",
+          "selector": "fp3",
+          "desc": "distribute H centers"
+        },
+        {
+          "status": "works",
+          "n_sel": 3,
+          "delta_bytes": 4,
+          "action": "pcbnew.AlignAndDistribute.distributeVerticallyCenters",
+          "selector": "fp3",
+          "desc": "distribute V centers"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.PositionRelative.positionRelative",
+          "selector": "fp1",
+          "desc": "position relative dialog"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.Array.createArray",
+          "selector": "fp1",
+          "desc": "create array dialog"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Conversion Settings",
+          "n_sel": 2,
+          "action": "pcbnew.Convert.convertToPoly",
+          "selector": "shape2",
+          "desc": "graphics -> polygon"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.Convert.convertToLines",
+          "selector": "shape1",
+          "desc": "poly -> lines"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.Convert.convertToTracks",
+          "selector": "shape1",
+          "desc": "graphics -> tracks"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.Convert.convertToArc",
+          "selector": "shape1",
+          "desc": "-> arc"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Convert to Copper Zone",
+          "n_sel": 2,
+          "action": "pcbnew.Convert.convertToZone",
+          "selector": "shape2",
+          "desc": "-> zone dialog"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Convert to Rule Area",
+          "n_sel": 2,
+          "action": "pcbnew.Convert.convertToKeepout",
+          "selector": "shape2",
+          "desc": "-> rule area dialog"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.Convert.outsetItems",
+          "selector": "shape1",
+          "desc": "outset dialog"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 2,
+          "action": "common.Interactive.group",
+          "selector": "fp2",
+          "desc": "group items"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 2,
+          "action": "common.Interactive.ungroup",
+          "selector": "fp2",
+          "desc": "ungroup"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Edit Text and Graphic Properties",
+          "n_sel": 0,
+          "action": "pcbnew.GlobalEdit.editTextAndGraphics",
+          "selector": "none",
+          "desc": "edit text&graphics dialog"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Set Track and Via Properties",
+          "n_sel": 0,
+          "action": "pcbnew.GlobalEdit.editTracksAndVias",
+          "selector": "none",
+          "desc": "edit tracks&vias dialog"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Cleanup Tracks and Vias",
+          "n_sel": 0,
+          "action": "pcbnew.GlobalEdit.cleanupTracksAndVias",
+          "selector": "none",
+          "desc": "cleanup tracks&vias dialog"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Cleanup Graphics",
+          "n_sel": 0,
+          "action": "pcbnew.GlobalEdit.cleanupGraphics",
+          "selector": "none",
+          "desc": "cleanup graphics dialog"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Unused Pads",
+          "n_sel": 0,
+          "action": "pcbnew.GlobalEdit.removeUnusedPads",
+          "selector": "none",
+          "desc": "remove unused pads"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Swap Layers",
+          "n_sel": 0,
+          "action": "pcbnew.GlobalEdit.swapLayers",
+          "selector": "none",
+          "desc": "swap layers dialog"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Delete Items",
+          "n_sel": 0,
+          "action": "pcbnew.GlobalEdit.globalDeletions",
+          "selector": "none",
+          "desc": "global delete dialog"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Fill All Zones",
+          "n_sel": 0,
+          "action": "pcbnew.ZoneFiller.zoneFillAll",
+          "selector": "none",
+          "desc": "fill all zones"
+        },
+        {
+          "status": "works",
+          "n_sel": 0,
+          "delta_bytes": -291827,
+          "action": "pcbnew.ZoneFiller.zoneUnfillAll",
+          "selector": "none",
+          "desc": "unfill all zones"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.ZoneFiller.zoneFill",
+          "selector": "zone1",
+          "desc": "fill selected zone"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.ZoneFiller.zoneUnfill",
+          "selector": "zone1",
+          "desc": "unfill selected zone"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.PadTool.enumeratePads",
+          "selector": "fp1",
+          "desc": "enumerate pads (interactive)"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.PadTool.placePad",
+          "selector": "fp1",
+          "desc": "place pad (interactive)"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.lock",
+          "selector": "fp1",
+          "desc": "lock selection"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.unlock",
+          "selector": "fp1",
+          "desc": "unlock selection"
+        }
+      ]
+    },
+    {
+      "board": "/root/workspace/kicad-rs/harness/gui-parity/boards/trailcam_jlc.kicad_pcb#supp",
+      "board_name": "trailcam_jlc.kicad_pcb (supp)",
+      "kipy": "0.7.1",
+      "kicad": "9.0.2",
+      "results": [
+        {
+          "status": "works",
+          "n_sel": 1,
+          "delta_bytes": -150,
+          "action": "common.Interactive.delete",
+          "selector": "utrack1",
+          "desc": "delete an unlocked track"
+        },
+        {
+          "status": "works",
+          "n_sel": 1,
+          "delta_bytes": -137,
+          "action": "common.Interactive.delete",
+          "selector": "uvia1",
+          "desc": "delete an unlocked via"
+        },
+        {
+          "status": "works",
+          "n_sel": 1,
+          "delta_bytes": -150,
+          "action": "pcbnew.InteractiveEdit.deleteFull",
+          "selector": "utrack1",
+          "desc": "deleteFull on a track"
+        },
+        {
+          "status": "works",
+          "n_sel": 1,
+          "delta_bytes": 15,
+          "action": "pcbnew.EditorControl.toggleLock",
+          "selector": "utrack1",
+          "desc": "toggle-lock a track"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "common.Interactive.duplicate",
+          "selector": "utrack1",
+          "desc": "duplicate a track"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Heal Shapes",
+          "n_sel": 2,
+          "action": "pcbnew.InteractiveEdit.healShapes",
+          "selector": "shape2",
+          "desc": "heal (join) shapes"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.simplifyPolygons",
+          "selector": "shape1",
+          "desc": "simplify polygon"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 2,
+          "action": "pcbnew.InteractiveEdit.mergePolygons",
+          "selector": "shape2",
+          "desc": "merge polygons"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Chamfer Lines",
+          "n_sel": 2,
+          "action": "pcbnew.InteractiveEdit.chamferLines",
+          "selector": "shape2",
+          "desc": "chamfer lines"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Fillet Lines",
+          "n_sel": 2,
+          "action": "pcbnew.InteractiveEdit.filletLines",
+          "selector": "shape2",
+          "desc": "fillet lines"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.dogboneCorners",
+          "selector": "shape1",
+          "desc": "dogbone corners"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 2,
+          "action": "pcbnew.InteractiveEdit.extendLines",
+          "selector": "shape2",
+          "desc": "extend lines"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 2,
+          "action": "pcbnew.InteractiveEdit.subtractPolygons",
+          "selector": "shape2",
+          "desc": "subtract polygons"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 2,
+          "action": "pcbnew.InteractiveEdit.intersectPolygons",
+          "selector": "shape2",
+          "desc": "intersect polygons"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.ZoneFiller.zoneFillDirty",
+          "selector": "none",
+          "desc": "fill only dirty zones"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.Generator.regenerateAll",
+          "selector": "none",
+          "desc": "rebuild all generators"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.Generator.regenerateSelected",
+          "selector": "fp1",
+          "desc": "rebuild selected generators"
+        },
+        {
+          "status": "works",
+          "n_sel": 2,
+          "delta_bytes": 0,
+          "action": "pcbnew.InteractiveEdit.mirrorHoriontally",
+          "selector": "utrack2",
+          "desc": "mirror tracks H"
+        }
+      ]
+    },
+    {
+      "board": "/root/workspace/kicad-rs/harness/gui-parity/boards/trailcam_jlc.kicad_pcb#extra",
+      "board_name": "trailcam_jlc (extra)",
+      "kipy": "0.7.1",
+      "kicad": "9.0.2",
+      "results": [
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.EditorControl.trackWidthInc",
+          "selector": "utrack1"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.EditorControl.trackWidthDec",
+          "selector": "utrack1"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.EditorControl.viaSizeInc",
+          "selector": "uvia1"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.EditorControl.viaSizeDec",
+          "selector": "uvia1"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.EditorControl.zonePriorityRaise",
+          "selector": "zone1"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.EditorControl.zonePriorityLower",
+          "selector": "zone1"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.EditorControl.zoneDuplicate",
+          "selector": "zone1"
+        },
+        {
+          "status": "probe-exception",
+          "note": "ApiError('KiCad returned error: KiCad is busy and cannot respond to API requests right now')",
+          "action": "pcbnew.EditorControl.zoneMerge",
+          "selector": "zone2"
+        },
+        {
+          "status": "sel-error",
+          "note": "AttributeError(\"'FootprintInstance' object has no attribute 'pads'\")",
+          "action": "pcbnew.PadTool.CopyPadSettings",
+          "selector": "pad1"
+        },
+        {
+          "status": "sel-error",
+          "note": "AttributeError(\"'FootprintInstance' object has no attribute 'pads'\")",
+          "action": "pcbnew.PadTool.ApplyPadSettings",
+          "selector": "pad1"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Add Netclass Assignment",
+          "n_sel": 1,
+          "action": "pcbnew.EditorControl.assignNetclass",
+          "selector": "utrack1"
+        }
+      ]
+    }
+  ]
+}

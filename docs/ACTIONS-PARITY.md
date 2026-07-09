@@ -23,7 +23,7 @@ Scraped from the KiCad C++ sources (see `scripts/scrape-actions.py` and
 
 | Tier | Description | Actions | pending | implemented | verified | N/A |
 |---|---|---|---|---|---|---|
-| A | board-mutating editing | 188 | 188 | 0 | 0 | 0 |
+| A | board-mutating editing | 188 | 171 | 0 | 0 | 17 |
 | B | selection / view / appearance / inspection | 238 | 238 | 0 | 0 | 0 |
 | C | app-level (file, library, wizards, scripting, design blocks, misc) | 136 | 136 | 0 | 0 | 0 |
 
@@ -67,11 +67,11 @@ or confirm Tier C is right:
 | `pcbnew.Autoplacer.autoplaceOffboard` | Place Off-Board Footprints |  | pending |  |
 | `pcbnew.Autoplacer.autoplaceSelected` | Place Selected Footprints |  | pending |  |
 | `pcbnew.Convert.convertToArc` | Create Arc from Selection |  | pending |  |
-| `pcbnew.Convert.convertToKeepout` | Create Rule Area from Selection... |  | pending |  |
+| `pcbnew.Convert.convertToKeepout` | Create Rule Area from Selection... |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
 | `pcbnew.Convert.convertToLines` | Create Lines from Selection... |  | pending |  |
-| `pcbnew.Convert.convertToPoly` | Create Polygon from Selection... |  | pending |  |
+| `pcbnew.Convert.convertToPoly` | Create Polygon from Selection... |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
 | `pcbnew.Convert.convertToTracks` | Create Tracks from Selection |  | pending |  |
-| `pcbnew.Convert.convertToZone` | Create Zone from Selection... |  | pending |  |
+| `pcbnew.Convert.convertToZone` | Create Zone from Selection... |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
 | `pcbnew.Convert.outsetItems` | Create Outsets from Selection... |  | pending |  |
 | `pcbnew.Generator.genCacnelEdit` |  |  | pending |  |
 | `pcbnew.Generator.genFinishEdit` |  |  | pending |  |
@@ -84,15 +84,15 @@ or confirm Tier C is right:
 | `pcbnew.Generator.showManager` | Generators Manager |  | pending |  |
 | `pcbnew.GlobalEdit.changeFootprint` | Change Footprint... |  | pending |  |
 | `pcbnew.GlobalEdit.changeFootprints` | Change Footprints... |  | pending |  |
-| `pcbnew.GlobalEdit.cleanupGraphics` | Cleanup Graphics... |  | pending |  |
-| `pcbnew.GlobalEdit.cleanupTracksAndVias` | Cleanup Tracks & Vias... |  | pending |  |
+| `pcbnew.GlobalEdit.cleanupGraphics` | Cleanup Graphics... |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
+| `pcbnew.GlobalEdit.cleanupTracksAndVias` | Cleanup Tracks & Vias... |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
 | `pcbnew.GlobalEdit.editTeardrops` | Edit Teardrops... |  | pending |  |
-| `pcbnew.GlobalEdit.editTextAndGraphics` | Edit Text & Graphics Properties... |  | pending |  |
-| `pcbnew.GlobalEdit.editTracksAndVias` | Edit Track & Via Properties... |  | pending |  |
-| `pcbnew.GlobalEdit.globalDeletions` | Global Deletions... |  | pending |  |
+| `pcbnew.GlobalEdit.editTextAndGraphics` | Edit Text & Graphics Properties... |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
+| `pcbnew.GlobalEdit.editTracksAndVias` | Edit Track & Via Properties... |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
+| `pcbnew.GlobalEdit.globalDeletions` | Global Deletions... |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
 | `pcbnew.GlobalEdit.migrate3DModels` | Migrate 3D Models... |  | pending |  |
-| `pcbnew.GlobalEdit.removeUnusedPads` | Remove Unused Pads... |  | pending |  |
-| `pcbnew.GlobalEdit.swapLayers` | Swap Layers... |  | pending |  |
+| `pcbnew.GlobalEdit.removeUnusedPads` | Remove Unused Pads... |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
+| `pcbnew.GlobalEdit.swapLayers` | Swap Layers... |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
 | `pcbnew.GlobalEdit.updateFootprint` | Update Footprint... |  | pending |  |
 | `pcbnew.GlobalEdit.updateFootprints` | Update Footprints from Library... |  | pending |  |
 | `pcbnew.InteractiveDrawing.alignedDimension` | Draw Aligned Dimensions |  | pending |  |
@@ -136,26 +136,26 @@ or confirm Tier C is right:
 | `pcbnew.InteractiveDrawing.zone` | Draw Filled Zones | `Alt+Z` | pending |  |
 | `pcbnew.InteractiveDrawing.zoneCutout` | Add a Zone Cutout | `Shift+C` | pending |  |
 | `pcbnew.InteractiveEdit.FindMove` | Get and Move Footprint | `T` | pending |  |
-| `pcbnew.InteractiveEdit.chamferLines` | Chamfer Lines... |  | pending |  |
+| `pcbnew.InteractiveEdit.chamferLines` | Chamfer Lines... |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
 | `pcbnew.InteractiveEdit.changeTrackWidth` | Change Track Width |  | pending |  |
 | `pcbnew.InteractiveEdit.deleteFull` | Delete Full Track | `Shift+Del` | pending |  |
 | `pcbnew.InteractiveEdit.dogboneCorners` | Dogbone Corners... |  | pending |  |
 | `pcbnew.InteractiveEdit.duplicateIncrementPads` | Duplicate and Increment | `Ctrl+Shift+D` | pending |  |
 | `pcbnew.InteractiveEdit.editVertices` | Edit Corners... |  | pending |  |
 | `pcbnew.InteractiveEdit.extendLines` | Extend Lines to Meet |  | pending |  |
-| `pcbnew.InteractiveEdit.filletLines` | Fillet Lines... |  | pending |  |
-| `pcbnew.InteractiveEdit.filletTracks` | Fillet Tracks |  | pending |  |
+| `pcbnew.InteractiveEdit.filletLines` | Fillet Lines... |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
+| `pcbnew.InteractiveEdit.filletTracks` | Fillet Tracks |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
 | `pcbnew.InteractiveEdit.flip` | Change Side / Flip | `F` | pending |  |
-| `pcbnew.InteractiveEdit.healShapes` | Heal Shapes |  | pending |  |
+| `pcbnew.InteractiveEdit.healShapes` | Heal Shapes |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
 | `pcbnew.InteractiveEdit.intersectPolygons` | Intersect Polygons |  | pending |  |
 | `pcbnew.InteractiveEdit.mergePolygons` | Merge Polygons |  | pending |  |
 | `pcbnew.InteractiveEdit.mirrorHoriontally` | Mirror Horizontally |  | pending |  |
 | `pcbnew.InteractiveEdit.mirrorVertically` | Mirror Vertically |  | pending |  |
 | `pcbnew.InteractiveEdit.moveCorner` | Move Corner To... |  | pending |  |
-| `pcbnew.InteractiveEdit.moveExact` | Move Exactly... | `Shift+M` | pending |  |
+| `pcbnew.InteractiveEdit.moveExact` | Move Exactly... | `Shift+M` | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
 | `pcbnew.InteractiveEdit.moveMidpoint` | Move Midpoint To... |  | pending |  |
 | `pcbnew.InteractiveEdit.packAndMoveFootprints` | Pack and Move Footprints | `P` | pending |  |
-| `pcbnew.InteractiveEdit.properties` | Properties... | `E` | pending |  |
+| `pcbnew.InteractiveEdit.properties` | Properties... | `E` | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
 | `pcbnew.InteractiveEdit.rotateCcw` | Rotate Counterclockwise | `R` | pending |  |
 | `pcbnew.InteractiveEdit.rotateCw` | Rotate Clockwise | `Shift+R` | pending |  |
 | `pcbnew.InteractiveEdit.simplifyPolygons` | Simplify Polygons |  | pending |  |
@@ -227,7 +227,7 @@ or confirm Tier C is right:
 | `pcbnew.PositionRelative.interactiveOffsetTool` | Interactive Offset Tool |  | pending |  |
 | `pcbnew.PositionRelative.positionRelative` | Position Relative To... | `Shift+P` | pending |  |
 | `pcbnew.ZoneFiller.zoneFill` | Draft Fill Selected Zone(s) |  | pending |  |
-| `pcbnew.ZoneFiller.zoneFillAll` | Fill All Zones | `B` | pending |  |
+| `pcbnew.ZoneFiller.zoneFillAll` | Fill All Zones | `B` | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
 | `pcbnew.ZoneFiller.zoneFillDirty` |  |  | pending |  |
 | `pcbnew.ZoneFiller.zoneUnfill` | Unfill Selected Zone(s) |  | pending |  |
 | `pcbnew.ZoneFiller.zoneUnfillAll` | Unfill All Zones | `Ctrl+B` | pending |  |

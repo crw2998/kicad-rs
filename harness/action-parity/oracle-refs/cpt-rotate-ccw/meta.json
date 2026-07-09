@@ -1,0 +1,52 @@
+{
+  "name": "cpt-rotate-ccw",
+  "board": "custom_pads_test",
+  "board_path": "/usr/share/kicad/demos/custom_pads_test/custom_pads_test.kicad_pcb",
+  "actions": [
+    "pcbnew.InteractiveEdit.rotateCcw"
+  ],
+  "family": "InteractiveEdit",
+  "selection_spec": {
+    "type": "footprint",
+    "unlocked": true,
+    "n": 1
+  },
+  "selection_kiids": [
+    "00000000-0000-0000-0000-000056a72d3c"
+  ],
+  "run_statuses": [
+    {
+      "status": "ok",
+      "raw_status": 1,
+      "dialog": null,
+      "err": null
+    }
+  ],
+  "mutated": true,
+  "expect": "mutate",
+  "expect_met": true,
+  "diff_before_after": {
+    "changed_lines": 134,
+    "sample": [
+      "-\t\t(at 136.9 101.5)",
+      "+\t\t(at 136.9 101.5 -90)",
+      "-\t\t\t(at 0 -4.2 0)",
+      "+\t\t\t(at 0 -4.2 90)",
+      "-\t\t\t(at 0 4.6 0)",
+      "+\t\t\t(at 0 4.6 90)",
+      "-\t\t\t(at 0 0 0)",
+      "+\t\t\t(at 0 0 270)"
+    ]
+  },
+  "undo_restores_raw": false,
+  "undo_restores_normalized": true,
+  "sizes": {
+    "before": 124274,
+    "after": 120850,
+    "after_undo": 124274
+  },
+  "elapsed_s": 1.2,
+  "kicad": "9.0.2+dfsg-1",
+  "kipy": "0.7.1",
+  "serialization": "SaveDocumentToString"
+}

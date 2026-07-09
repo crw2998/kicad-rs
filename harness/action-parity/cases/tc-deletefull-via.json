@@ -1,0 +1,15 @@
+{
+  "name": "tc-deletefull-via",
+  "board": "trailcam_jlc",
+  "select": {
+    "type": "via",
+    "unlocked": true,
+    "n": 1
+  },
+  "actions": [
+    "pcbnew.InteractiveEdit.deleteFull"
+  ],
+  "expect": "mutate",
+  "family": "InteractiveEdit",
+  "note": "deleteFull on a via"
+}

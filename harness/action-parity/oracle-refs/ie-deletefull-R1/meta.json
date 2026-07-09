@@ -1,0 +1,52 @@
+{
+  "name": "ie-deletefull-R1",
+  "board": "interf_u",
+  "board_path": "/usr/share/kicad/demos/interf_u/interf_u.kicad_pcb",
+  "actions": [
+    "pcbnew.InteractiveEdit.deleteFull"
+  ],
+  "family": "InteractiveEdit",
+  "selection_spec": {
+    "footprint_ref": [
+      "R1"
+    ]
+  },
+  "selection_kiids": [
+    "00000000-0000-0000-0000-00005a59c0b8"
+  ],
+  "run_statuses": [
+    {
+      "status": "ok",
+      "raw_status": 1,
+      "dialog": null,
+      "err": null
+    }
+  ],
+  "mutated": true,
+  "expect": "mutate",
+  "expect_met": true,
+  "diff_before_after": {
+    "changed_lines": 195,
+    "sample": [
+      "-\t\t)",
+      "-\t\t(embedded_fonts no)",
+      "-\t\t(model \"${KICAD6_3DMODEL_DIR}/Resistor_THT.3dshapes/R_Axial_DIN0207_L6.3mm_D2.5mm_P7.62mm_Horizontal.wrl\"",
+      "-\t\t\t(offset (xyz 0 0 0))",
+      "-\t\t\t(scale (xyz 1 1 1))",
+      "-\t\t\t(rotate (xyz 0 0 0))",
+      "-\t\t)",
+      "-\t)"
+    ]
+  },
+  "undo_restores_raw": true,
+  "undo_restores_normalized": true,
+  "sizes": {
+    "before": 615976,
+    "after": 611105,
+    "after_undo": 615976
+  },
+  "elapsed_s": 2.2,
+  "kicad": "9.0.2+dfsg-1",
+  "kipy": "0.7.1",
+  "serialization": "SaveDocumentToString"
+}

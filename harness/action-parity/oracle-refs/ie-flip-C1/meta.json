@@ -1,0 +1,52 @@
+{
+  "name": "ie-flip-C1",
+  "board": "interf_u",
+  "board_path": "/usr/share/kicad/demos/interf_u/interf_u.kicad_pcb",
+  "actions": [
+    "pcbnew.InteractiveEdit.flip"
+  ],
+  "family": "InteractiveEdit",
+  "selection_spec": {
+    "footprint_ref": [
+      "C1"
+    ]
+  },
+  "selection_kiids": [
+    "00000000-0000-0000-0000-000032307de2"
+  ],
+  "run_statuses": [
+    {
+      "status": "ok",
+      "raw_status": 1,
+      "dialog": null,
+      "err": null
+    }
+  ],
+  "mutated": true,
+  "expect": "mutate",
+  "expect_met": true,
+  "diff_before_after": {
+    "changed_lines": 619,
+    "sample": [
+      "-\t(footprint \"interf_u:CP_Axial_L10.0mm_D4.5mm_P15.00mm_Horizontal\"",
+      "-\t\t(version 20241229)",
+      "-\t\t(generator \"pcbnew\")",
+      "-\t\t(generator_version \"9.0\")",
+      "-\t\t(layer \"F.Cu\")",
+      "-\t\t(uuid \"00000000-0000-0000-0000-000032307de2\")",
+      "-\t\t(at 83.185 83.82)",
+      "-\t\t(descr \"CP, Axial series, Axial, Horizontal, pin pitch=15mm, , length*diameter=10*4.5mm^2, Electrolytic Capacitor, , http://www.vishay.com/docs/28325/021asm.pdf\")"
+    ]
+  },
+  "undo_restores_raw": false,
+  "undo_restores_normalized": true,
+  "sizes": {
+    "before": 615976,
+    "after": 616089,
+    "after_undo": 615976
+  },
+  "elapsed_s": 1.8,
+  "kicad": "9.0.2+dfsg-1",
+  "kipy": "0.7.1",
+  "serialization": "SaveDocumentToString"
+}

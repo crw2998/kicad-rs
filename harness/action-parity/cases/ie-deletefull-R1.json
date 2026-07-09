@@ -1,0 +1,15 @@
+{
+  "name": "ie-deletefull-R1",
+  "board": "interf_u",
+  "select": {
+    "footprint_ref": [
+      "R1"
+    ]
+  },
+  "actions": [
+    "pcbnew.InteractiveEdit.deleteFull"
+  ],
+  "expect": "mutate",
+  "family": "InteractiveEdit",
+  "note": "delete footprint incl. connected"
+}

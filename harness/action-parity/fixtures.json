@@ -1,0 +1,26 @@
+{
+  "_doc": "Fixture boards for the action-parity oracle. All must load in pcbnew 9.0.2 (format version <= 20241229) and are copied read-only into a temp project per run. Reuses the gui-parity corpus.",
+  "boards": {
+    "interf_u": {
+      "path": "/usr/share/kicad/demos/interf_u/interf_u.kicad_pcb",
+      "why": "classic 2-layer THT demo; footprints + gr_lines; no tracks/vias/zones",
+      "has": ["footprints", "shapes"]
+    },
+    "custom_pads_test": {
+      "path": "/usr/share/kicad/demos/custom_pads_test/custom_pads_test.kicad_pcb",
+      "why": "smallest fixture (124 KB); exotic custom pad shapes",
+      "has": ["footprints"]
+    },
+    "pic_programmer": {
+      "path": "/usr/share/kicad/demos/pic_programmer/pic_programmer.kicad_pcb",
+      "why": "63 footprints, silkscreen variety, gr_poly graphics",
+      "has": ["footprints", "shapes"]
+    },
+    "trailcam_jlc": {
+      "path": "boards/trailcam_jlc.kicad_pcb",
+      "why": "pcbr-authored 2-layer routed board: 375 segments, 54 vias, 2 zones (GND pour), 36 footprints; the rich fixture for track/via/zone actions",
+      "has": ["footprints", "tracks", "vias", "zones", "shapes"],
+      "path_relative_to": "gui-parity-boards"
+    }
+  }
+}

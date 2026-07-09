@@ -1,0 +1,43 @@
+{
+  "name": "ie-duplicate-R3",
+  "board": "interf_u",
+  "board_path": "/usr/share/kicad/demos/interf_u/interf_u.kicad_pcb",
+  "actions": [
+    "common.Interactive.duplicate"
+  ],
+  "family": "InteractiveEdit",
+  "selection_spec": {
+    "footprint_ref": [
+      "R3"
+    ]
+  },
+  "selection_kiids": [
+    "00000000-0000-0000-0000-00005a59c08c"
+  ],
+  "run_statuses": [
+    {
+      "status": "ok",
+      "raw_status": 1,
+      "dialog": null,
+      "err": null
+    }
+  ],
+  "mutated": false,
+  "expect": "no-op",
+  "expect_met": true,
+  "diff_before_after": {
+    "changed_lines": 0,
+    "sample": []
+  },
+  "undo_restores_raw": true,
+  "undo_restores_normalized": true,
+  "sizes": {
+    "before": 615976,
+    "after": 615976,
+    "after_undo": 615976
+  },
+  "elapsed_s": 3.4,
+  "kicad": "9.0.2+dfsg-1",
+  "kipy": "0.7.1",
+  "serialization": "SaveDocumentToString"
+}

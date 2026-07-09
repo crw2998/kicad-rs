@@ -1,0 +1,52 @@
+{
+  "name": "tc-rotate-ccw-fp",
+  "board": "trailcam_jlc",
+  "board_path": "/root/workspace/kicad-rs/harness/gui-parity/boards/trailcam_jlc.kicad_pcb",
+  "actions": [
+    "pcbnew.InteractiveEdit.rotateCcw"
+  ],
+  "family": "InteractiveEdit",
+  "selection_spec": {
+    "type": "footprint",
+    "unlocked": true,
+    "n": 1
+  },
+  "selection_kiids": [
+    "07510023-b6b5-498b-a928-814207c28e1d"
+  ],
+  "run_statuses": [
+    {
+      "status": "ok",
+      "raw_status": 1,
+      "dialog": null,
+      "err": null
+    }
+  ],
+  "mutated": true,
+  "expect": "mutate",
+  "expect_met": true,
+  "diff_before_after": {
+    "changed_lines": 80,
+    "sample": [
+      "-\t\t(at 19 58.5)",
+      "+\t\t(at 19 58.5 -90)",
+      "-\t\t\t(at 0 -4.95 0)",
+      "+\t\t\t(at 0 -4.95 90)",
+      "-\t\t\t(at 0 4.95 0)",
+      "+\t\t\t(at 0 4.95 90)",
+      "-\t\t\t(at 0 0 0)",
+      "+\t\t\t(at 0 0 90)"
+    ]
+  },
+  "undo_restores_raw": false,
+  "undo_restores_normalized": true,
+  "sizes": {
+    "before": 526350,
+    "after": 526384,
+    "after_undo": 526350
+  },
+  "elapsed_s": 1.7,
+  "kicad": "9.0.2+dfsg-1",
+  "kipy": "0.7.1",
+  "serialization": "SaveDocumentToString"
+}

@@ -1,0 +1,14 @@
+{
+  "name": "ie-changetrackwidth",
+  "board": "interf_u",
+  "select": {
+    "type": "track",
+    "n": 1
+  },
+  "actions": [
+    "pcbnew.InteractiveEdit.changeTrackWidth"
+  ],
+  "expect": "mutate",
+  "family": "InteractiveEdit",
+  "note": "change a track's width to the netclass width (probed WORKS on interf_u; opens a modal on trailcam which carries a track-width list)"
+}

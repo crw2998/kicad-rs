@@ -1,0 +1,15 @@
+{
+  "name": "tc-mirror-v-tracks",
+  "board": "trailcam_jlc",
+  "select": {
+    "type": "track",
+    "unlocked": true,
+    "n": 2
+  },
+  "actions": [
+    "pcbnew.InteractiveEdit.mirrorVertically"
+  ],
+  "expect": "mutate",
+  "family": "InteractiveEdit",
+  "note": "mirror 2 tracks vertically"
+}

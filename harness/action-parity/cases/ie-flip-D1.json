@@ -1,0 +1,15 @@
+{
+  "name": "ie-flip-D1",
+  "board": "interf_u",
+  "select": {
+    "footprint_ref": [
+      "D1"
+    ]
+  },
+  "actions": [
+    "pcbnew.InteractiveEdit.flip"
+  ],
+  "expect": "mutate",
+  "family": "InteractiveEdit",
+  "note": "flip a diode footprint"
+}

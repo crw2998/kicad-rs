@@ -1,0 +1,52 @@
+{
+  "name": "cpt-flip",
+  "board": "custom_pads_test",
+  "board_path": "/usr/share/kicad/demos/custom_pads_test/custom_pads_test.kicad_pcb",
+  "actions": [
+    "pcbnew.InteractiveEdit.flip"
+  ],
+  "family": "InteractiveEdit",
+  "selection_spec": {
+    "type": "footprint",
+    "unlocked": true,
+    "n": 1
+  },
+  "selection_kiids": [
+    "00000000-0000-0000-0000-000056a72d3c"
+  ],
+  "run_statuses": [
+    {
+      "status": "ok",
+      "raw_status": 1,
+      "dialog": null,
+      "err": null
+    }
+  ],
+  "mutated": true,
+  "expect": "mutate",
+  "expect_met": true,
+  "diff_before_after": {
+    "changed_lines": 358,
+    "sample": [
+      "-\t(footprint \"custom_pads_test:DO-214AB\"",
+      "-\t\t(version 20241229)",
+      "-\t\t(generator \"pcbnew\")",
+      "-\t\t(generator_version \"9.0\")",
+      "-\t\t(layer \"F.Cu\")",
+      "-\t\t(uuid \"00000000-0000-0000-0000-000056a72d3c\")",
+      "-\t\t(at 136.9 101.5)",
+      "-\t\t(descr \"Jedec DO-214AB diode package. Designed according to Fairchild SS32 datasheet.\")"
+    ]
+  },
+  "undo_restores_raw": false,
+  "undo_restores_normalized": true,
+  "sizes": {
+    "before": 124274,
+    "after": 120927,
+    "after_undo": 124274
+  },
+  "elapsed_s": 1.3,
+  "kicad": "9.0.2+dfsg-1",
+  "kipy": "0.7.1",
+  "serialization": "SaveDocumentToString"
+}

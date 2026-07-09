@@ -1,0 +1,48 @@
+{
+  "name": "tc-zone-unfill-all",
+  "board": "trailcam_jlc",
+  "board_path": "/root/workspace/kicad-rs/harness/gui-parity/boards/trailcam_jlc.kicad_pcb",
+  "actions": [
+    "pcbnew.ZoneFiller.zoneUnfillAll"
+  ],
+  "family": "ZoneFiller",
+  "selection_spec": {
+    "none": true
+  },
+  "selection_kiids": [],
+  "run_statuses": [
+    {
+      "status": "ok",
+      "raw_status": 1,
+      "dialog": null,
+      "err": null
+    }
+  ],
+  "mutated": true,
+  "expect": "mutate",
+  "expect_met": true,
+  "diff_before_after": {
+    "changed_lines": 2750,
+    "sample": [
+      "-\t\t(fill yes (thermal_gap 0.5) (thermal_bridge_width 0.5))",
+      "+\t\t(fill (thermal_gap 0.5) (thermal_bridge_width 0.5))",
+      "-\t\t\t)",
+      "-\t\t)",
+      "-\t\t(filled_polygon",
+      "-\t\t\t(layer \"F.Cu\")",
+      "-\t\t\t(pts",
+      "-\t\t\t\t(xy 0.5005 64.4005) (xy 0.5005 51.854822) (xy 15.05 51.854822) (xy 15.05 52.008993) (xy 15.091007 52.05)"
+    ]
+  },
+  "undo_restores_raw": true,
+  "undo_restores_normalized": true,
+  "sizes": {
+    "before": 526350,
+    "after": 234523,
+    "after_undo": 526350
+  },
+  "elapsed_s": 1.3,
+  "kicad": "9.0.2+dfsg-1",
+  "kipy": "0.7.1",
+  "serialization": "SaveDocumentToString"
+}

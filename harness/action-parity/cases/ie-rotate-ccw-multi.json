@@ -1,0 +1,17 @@
+{
+  "name": "ie-rotate-ccw-multi",
+  "board": "interf_u",
+  "select": {
+    "footprint_ref": [
+      "C1",
+      "C2",
+      "C3"
+    ]
+  },
+  "actions": [
+    "pcbnew.InteractiveEdit.rotateCcw"
+  ],
+  "expect": "mutate",
+  "family": "InteractiveEdit",
+  "note": "rotate 3 footprints CCW about group center"
+}

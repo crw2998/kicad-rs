@@ -1,0 +1,15 @@
+{
+  "name": "cpt-rotate-ccw",
+  "board": "custom_pads_test",
+  "select": {
+    "type": "footprint",
+    "unlocked": true,
+    "n": 1
+  },
+  "actions": [
+    "pcbnew.InteractiveEdit.rotateCcw"
+  ],
+  "expect": "mutate",
+  "family": "InteractiveEdit",
+  "note": "rotate on custom-pad board"
+}

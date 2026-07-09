@@ -1,0 +1,50 @@
+{
+  "name": "pic-align-left",
+  "board": "pic_programmer",
+  "board_path": "/usr/share/kicad/demos/pic_programmer/pic_programmer.kicad_pcb",
+  "actions": [
+    "pcbnew.AlignAndDistribute.alignLeft"
+  ],
+  "family": "AlignDistribute",
+  "selection_spec": {
+    "type": "footprint",
+    "unlocked": true,
+    "n": 3
+  },
+  "selection_kiids": [
+    "00000000-0000-0000-0000-000054032b86",
+    "00000000-0000-0000-0000-000054032b95",
+    "00000000-0000-0000-0000-000054033012"
+  ],
+  "run_statuses": [
+    {
+      "status": "ok",
+      "raw_status": 1,
+      "dialog": null,
+      "err": null
+    }
+  ],
+  "mutated": true,
+  "expect": "mutate",
+  "expect_met": true,
+  "diff_before_after": {
+    "changed_lines": 4,
+    "sample": [
+      "-\t\t(at 110.49 78.867 180)",
+      "+\t\t(at 99.37 78.867 180)",
+      "-\t\t(at 84.582 90.17)",
+      "+\t\t(at 74.37 90.17)"
+    ]
+  },
+  "undo_restores_raw": false,
+  "undo_restores_normalized": true,
+  "sizes": {
+    "before": 684088,
+    "after": 684086,
+    "after_undo": 684088
+  },
+  "elapsed_s": 1.6,
+  "kicad": "9.0.2+dfsg-1",
+  "kipy": "0.7.1",
+  "serialization": "SaveDocumentToString"
+}

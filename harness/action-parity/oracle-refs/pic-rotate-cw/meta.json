@@ -1,0 +1,52 @@
+{
+  "name": "pic-rotate-cw",
+  "board": "pic_programmer",
+  "board_path": "/usr/share/kicad/demos/pic_programmer/pic_programmer.kicad_pcb",
+  "actions": [
+    "pcbnew.InteractiveEdit.rotateCw"
+  ],
+  "family": "InteractiveEdit",
+  "selection_spec": {
+    "type": "footprint",
+    "unlocked": true,
+    "n": 1
+  },
+  "selection_kiids": [
+    "00000000-0000-0000-0000-000054032b86"
+  ],
+  "run_statuses": [
+    {
+      "status": "ok",
+      "raw_status": 1,
+      "dialog": null,
+      "err": null
+    }
+  ],
+  "mutated": true,
+  "expect": "mutate",
+  "expect_met": true,
+  "diff_before_after": {
+    "changed_lines": 308,
+    "sample": [
+      "-\t\t(at 110.49 78.867 180)",
+      "+\t\t(at 110.49 78.867 90)",
+      "-\t\t\t(at 12.5 -4.31 180)",
+      "+\t\t\t(at 12.5 -4.31 90)",
+      "-\t\t\t(at 12.5 4.31 180)",
+      "+\t\t\t(at 12.5 4.31 90)",
+      "-\t\t\t(at 0 0 180)",
+      "+\t\t\t(at 0 0 90)"
+    ]
+  },
+  "undo_restores_raw": false,
+  "undo_restores_normalized": true,
+  "sizes": {
+    "before": 684088,
+    "after": 684080,
+    "after_undo": 684088
+  },
+  "elapsed_s": 1.9,
+  "kicad": "9.0.2+dfsg-1",
+  "kipy": "0.7.1",
+  "serialization": "SaveDocumentToString"
+}

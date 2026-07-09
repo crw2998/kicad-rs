@@ -1,0 +1,15 @@
+{
+  "name": "tc-align-top-fps",
+  "board": "trailcam_jlc",
+  "select": {
+    "type": "footprint",
+    "unlocked": true,
+    "n": 3
+  },
+  "actions": [
+    "pcbnew.AlignAndDistribute.alignTop"
+  ],
+  "expect": "mutate",
+  "family": "AlignDistribute",
+  "note": "align 3 unlocked footprints"
+}

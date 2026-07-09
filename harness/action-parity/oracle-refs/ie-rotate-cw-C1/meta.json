@@ -1,0 +1,52 @@
+{
+  "name": "ie-rotate-cw-C1",
+  "board": "interf_u",
+  "board_path": "/usr/share/kicad/demos/interf_u/interf_u.kicad_pcb",
+  "actions": [
+    "pcbnew.InteractiveEdit.rotateCw"
+  ],
+  "family": "InteractiveEdit",
+  "selection_spec": {
+    "footprint_ref": [
+      "C1"
+    ]
+  },
+  "selection_kiids": [
+    "00000000-0000-0000-0000-000032307de2"
+  ],
+  "run_statuses": [
+    {
+      "status": "ok",
+      "raw_status": 1,
+      "dialog": null,
+      "err": null
+    }
+  ],
+  "mutated": true,
+  "expect": "mutate",
+  "expect_met": true,
+  "diff_before_after": {
+    "changed_lines": 308,
+    "sample": [
+      "-\t\t(at 83.185 83.82)",
+      "+\t\t(at 83.185 83.82 -90)",
+      "-\t\t\t(at 7.5 -3.31 0)",
+      "+\t\t\t(at 7.5 -3.31 90)",
+      "-\t\t\t(at 7.5 3.31 0)",
+      "+\t\t\t(at 7.5 3.31 90)",
+      "-\t\t\t(at 0 0 0)",
+      "+\t\t\t(at 0 0 270)"
+    ]
+  },
+  "undo_restores_raw": false,
+  "undo_restores_normalized": true,
+  "sizes": {
+    "before": 615976,
+    "after": 615995,
+    "after_undo": 615976
+  },
+  "elapsed_s": 1.9,
+  "kicad": "9.0.2+dfsg-1",
+  "kipy": "0.7.1",
+  "serialization": "SaveDocumentToString"
+}

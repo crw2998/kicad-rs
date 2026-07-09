@@ -1,0 +1,45 @@
+{
+  "name": "ie-changetrackwidth",
+  "board": "interf_u",
+  "board_path": "/usr/share/kicad/demos/interf_u/interf_u.kicad_pcb",
+  "actions": [
+    "pcbnew.InteractiveEdit.changeTrackWidth"
+  ],
+  "family": "InteractiveEdit",
+  "selection_spec": {
+    "type": "track",
+    "n": 1
+  },
+  "selection_kiids": [
+    "0c257d09-37e5-45be-b453-f8061f66fea5"
+  ],
+  "run_statuses": [
+    {
+      "status": "ok",
+      "raw_status": 1,
+      "dialog": null,
+      "err": null
+    }
+  ],
+  "mutated": true,
+  "expect": "mutate",
+  "expect_met": true,
+  "diff_before_after": {
+    "changed_lines": 2,
+    "sample": [
+      "-\t\t(width 0.4318)",
+      "+\t\t(width 0.4)"
+    ]
+  },
+  "undo_restores_raw": true,
+  "undo_restores_normalized": true,
+  "sizes": {
+    "before": 615976,
+    "after": 615973,
+    "after_undo": 615976
+  },
+  "elapsed_s": 1.7,
+  "kicad": "9.0.2+dfsg-1",
+  "kipy": "0.7.1",
+  "serialization": "SaveDocumentToString"
+}
