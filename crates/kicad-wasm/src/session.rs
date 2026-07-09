@@ -18,9 +18,11 @@ use crate::error::ApiError;
 use crate::registry::{DocHandle, Registry};
 use crate::types::{
     BBoxMode, BoundingBox, DocInfo, DocType, DrcReport, ErcReport, FabOutput, ItemRef, ItemType,
-    NetInfo, NetlistFormat, OutputFile, PlotFormat, PointNm, SchPlotFormat,
+    LayerInfo, NetInfo, NetlistFormat, OutputFile, PlotFormat, PointNm, RenderFrame, ScenarioInputs,
+    SchPlotFormat,
 };
 use crate::vfs::SessionVfs;
+use crate::view::{Viewer, ViewerHandle, ViewerRegistry};
 use crate::{board_api, engines, sch_api};
 
 /// Translate `ApiResult<T>` to the wasm-bindgen boundary type.
@@ -34,6 +36,7 @@ fn out<T>(r: Result<T, ApiError>) -> Result<T, JsValue> {
 pub struct Session {
     registry: Registry,
     vfs: SessionVfs,
+    viewers: ViewerRegistry,
 }
 
 #[wasm_bindgen]
@@ -47,7 +50,11 @@ impl Session {
     /// functional for string-in/bytes-out flows and is the native test backend.
     #[wasm_bindgen(constructor)]
     pub fn new() -> Session {
-        Session { registry: Registry::new(), vfs: SessionVfs::in_memory() }
+        Session {
+            registry: Registry::new(),
+            vfs: SessionVfs::in_memory(),
+            viewers: ViewerRegistry::new(),
+        }
     }
 
     /// Stage a file into the session VFS (helper for the in-memory backend so
@@ -251,6 +258,151 @@ impl Session {
     pub fn export_netlist(&self, handle: DocHandle, format: NetlistFormat) -> Result<String, JsValue> {
         out(engines::export_netlist(&self.registry, handle, format))
     }
+
+    // ---- M3 canvas viewer ------------------------------------------------
+
+    /// Create a viewer bound to an open board handle, at the given canvas size.
+    /// The board is cloned into the viewer's prepared context (the expensive,
+    /// KiCad-`DisplayBoard`-equivalent step; this is the time-to-first-render
+    /// cost the M3 budget measures).
+    #[wasm_bindgen(js_name = createViewer)]
+    pub fn create_viewer(&self, handle: DocHandle, width: u32, height: u32) -> Result<ViewerHandle, JsValue> {
+        out((|| {
+            let board = self.registry.with_board(handle, |b| Ok(b.board.clone()))?;
+            let viewer = Viewer::create(board, (width, height))?;
+            Ok(self.viewers.insert(viewer))
+        })())
+    }
+
+    /// Close a viewer, freeing its scene + prepared context.
+    #[wasm_bindgen(js_name = closeViewer)]
+    pub fn close_viewer(&self, viewer: ViewerHandle) -> bool {
+        self.viewers.remove(viewer)
+    }
+
+    /// Resize the canvas (recreates the render surface; keeps the board ctx).
+    #[wasm_bindgen(js_name = viewerSetCanvasSize)]
+    pub fn viewer_set_canvas_size(&self, viewer: ViewerHandle, width: u32, height: u32) -> Result<(), JsValue> {
+        out(self.viewers.with_mut(viewer, |v| {
+            v.set_canvas_size(width, height);
+            Ok(())
+        }))
+    }
+
+    /// Select a theme. Builtins by stem (`_builtin_default` / `_builtin_classic`);
+    /// a non-builtin theme also needs its JSON text in `themeJson`.
+    #[wasm_bindgen(js_name = viewerSetTheme)]
+    pub fn viewer_set_theme(&self, viewer: ViewerHandle, name: &str, theme_json: Option<String>) -> Result<(), JsValue> {
+        out(self.viewers.with_mut(viewer, |v| v.set_theme(name, theme_json.as_deref())))
+    }
+
+    /// Set the active (top-promoted) layer — a GAL layer id.
+    #[wasm_bindgen(js_name = viewerSetActiveLayer)]
+    pub fn viewer_set_active_layer(&self, viewer: ViewerHandle, layer: i32) -> Result<(), JsValue> {
+        out(self.viewers.with_mut(viewer, |v| {
+            v.set_active_layer(layer);
+            Ok(())
+        }))
+    }
+
+    /// Toggle a GAL layer's visibility (layer panel).
+    #[wasm_bindgen(js_name = viewerSetLayerVisible)]
+    pub fn viewer_set_layer_visible(&self, viewer: ViewerHandle, layer: i32, visible: bool) -> Result<(), JsValue> {
+        out(self.viewers.with_mut(viewer, |v| {
+            v.set_layer_visible(layer, visible);
+            Ok(())
+        }))
+    }
+
+    /// Replace the copper/board visible-layer set from a hex mask.
+    #[wasm_bindgen(js_name = viewerSetVisibleLayersHex)]
+    pub fn viewer_set_visible_layers_hex(&self, viewer: ViewerHandle, hex: &str) -> Result<(), JsValue> {
+        out(self.viewers.with_mut(viewer, |v| {
+            v.set_visible_layers_hex(hex);
+            Ok(())
+        }))
+    }
+
+    /// Zoom-to-fit (the on-open "Zoom Auto").
+    #[wasm_bindgen(js_name = viewerFit)]
+    pub fn viewer_fit(&self, viewer: ViewerHandle) -> Result<(), JsValue> {
+        out(self.viewers.with_mut(viewer, |v| {
+            v.fit();
+            Ok(())
+        }))
+    }
+
+    /// Set an explicit viewport (world scale + world center).
+    #[wasm_bindgen(js_name = viewerSetViewport)]
+    pub fn viewer_set_viewport(&self, viewer: ViewerHandle, scale: f64, cx: f64, cy: f64) -> Result<(), JsValue> {
+        out(self.viewers.with_mut(viewer, |v| {
+            v.set_viewport(scale, cx, cy);
+            Ok(())
+        }))
+    }
+
+    /// Drag-pan by a screen-pixel delta (viewport math is in Rust).
+    #[wasm_bindgen(js_name = viewerPan)]
+    pub fn viewer_pan(&self, viewer: ViewerHandle, dx: f64, dy: f64) -> Result<(), JsValue> {
+        out(self.viewers.with_mut(viewer, |v| v.pan(dx, dy)))
+    }
+
+    /// Wheel-zoom by `factor` anchored at screen pixel `(px, py)`.
+    #[wasm_bindgen(js_name = viewerZoomAt)]
+    pub fn viewer_zoom_at(&self, viewer: ViewerHandle, factor: f64, px: f64, py: f64) -> Result<(), JsValue> {
+        out(self.viewers.with_mut(viewer, |v| v.zoom_at(factor, px, py)))
+    }
+
+    /// The board's enabled layers (id, name, visibility) for the layers panel.
+    #[wasm_bindgen(js_name = viewerLayers)]
+    pub fn viewer_layers(&self, viewer: ViewerHandle) -> Result<Vec<LayerInfo>, JsValue> {
+        out(self.viewers.with_mut(viewer, |v| {
+            Ok(v.layers()
+                .into_iter()
+                .map(|(id, name, visible)| LayerInfo { id, name, visible })
+                .collect())
+        }))
+    }
+
+    /// The current viewport as `[scale, centerX, centerY]` (interaction smoke).
+    #[wasm_bindgen(js_name = viewerViewport)]
+    pub fn viewer_viewport(&self, viewer: ViewerHandle) -> Result<Vec<f64>, JsValue> {
+        out(self.viewers.with_mut(viewer, |v| {
+            let (s, cx, cy) = v.viewport()?;
+            Ok(vec![s, cx, cy])
+        }))
+    }
+
+    /// Apply a full rig scenario (theme/display/layers/active/grid/cursor/AA/
+    /// net-colors) + fit. After this, `viewerRender` is byte-identical to native
+    /// `pcbui render` for the same board + scenario (M3 T3 contract).
+    #[wasm_bindgen(js_name = viewerApplyScenario)]
+    pub fn viewer_apply_scenario(&self, viewer: ViewerHandle, inputs: ScenarioInputs) -> Result<(), JsValue> {
+        let inner = to_view_inputs(&inputs);
+        out(self.viewers.with_mut(viewer, |v| v.apply_scenario(&inner)))
+    }
+
+    /// Render one frame → RGBA8 (a `Uint8Array`, transferable).
+    #[wasm_bindgen(js_name = viewerRender)]
+    pub fn viewer_render(&self, viewer: ViewerHandle) -> Result<RenderFrame, JsValue> {
+        out(self.viewers.with_mut(viewer, |v| {
+            let frame = v.render()?;
+            Ok(RenderFrame { width: frame.width, height: frame.height, rgba: frame.rgba })
+        }))
+    }
+}
+
+/// Map the JS-facing [`ScenarioInputs`] DTO onto the view module's input struct.
+fn to_view_inputs(dto: &ScenarioInputs) -> crate::view::scenario::ScenarioInputs {
+    crate::view::scenario::ScenarioInputs {
+        pcbnew_template: dto.pcbnew_template.clone(),
+        kicad_common_template: dto.kicad_common_template.clone(),
+        prl_template: dto.prl_template.clone(),
+        rig_config: dto.rig_config.clone(),
+        scenario: dto.scenario.clone(),
+        theme_json: dto.theme_json.clone(),
+        project_json: dto.project_json.clone(),
+    }
 }
 
 impl Default for Session {
@@ -266,7 +418,7 @@ impl Default for Session {
 impl Session {
     /// Build a session over an existing `kicad-vfs` handle.
     pub fn from_vfs(vfs: SessionVfs) -> Session {
-        Session { registry: Registry::new(), vfs }
+        Session { registry: Registry::new(), vfs, viewers: ViewerRegistry::new() }
     }
 }
 

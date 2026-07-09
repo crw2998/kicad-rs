@@ -25,6 +25,20 @@ directly (the stopgap `VfsBackend` trait is retired), saves go through
 | `sch_api` | Schematic lifecycle (`load_with` VFS reader) + hierarchy / `schematicToString` / netlist bodies |
 | `engines` | DRC / ERC / zone-fill / plot / fab / netlist bodies |
 | `wasm_seam` *(wasm32 only)* | Worker free-function seam: `vfs_mount_opfs` / `vfs_mount_memory` / `vfs_take_dirty` / `vfs_opfs_*`, a process-global `Session`. Matches `web/src/worker.ts`'s `Seam`. |
+| `view` **(M3)** | Canvas viewer bound to a board handle: builds the M1/M2 pipeline (board→`View`→`PCB_PAINTER`→`RasterGal`) in the worker; pan/zoom/fit viewport math (JS forwards gestures), layer visibility/order, active layer, theme, display options, `render() → RGBA8`. `view::scenario` resolves rig scenario files (same JSON schema/logic as `pcbui render`) for the byte-identity path. **Native unit-tested** + byte-identical to `pcbui render` (`bin/view-shot`, 25/25). |
+
+## M3 view API (canvas viewer)
+
+`Session` methods (one worker-RPC verb each): `createViewer(handle,w,h)`,
+`viewerSetCanvasSize`, `viewerSetTheme`, `viewerSetActiveLayer`,
+`viewerSetLayerVisible`, `viewerSetVisibleLayersHex`, `viewerLayers`,
+`viewerFit`, `viewerSetViewport`, `viewerPan`, `viewerZoomAt`, `viewerViewport`,
+`viewerApplyScenario`, `viewerRender → RenderFrame{width,height,rgba}`,
+`closeViewer`. Viewport math lives in Rust (`kicad-view` `zoom_fit` +
+`set_scale_anchored`/`set_center`); the frame is straight-alpha RGBA8 handed back
+as a transferable `Uint8Array` for `putImageData`. Backend is `RasterGal` (CPU);
+the `renderer=raster|webgl` seam swaps in `kicad-gal-glow` (`View` already holds
+`Rc<RefCell<dyn Gal>>`) — see `harness/gui-parity/TREE-NOTES.md`.
 
 ## v1 operations matrix
 

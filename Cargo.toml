@@ -34,6 +34,7 @@ members = [
     "crates/kicad-gal",
     "crates/kicad-view",
     "crates/kicad-pcb-painter",
+    "crates/kicad-gal-glow",
     "tools/trailcam-gen",
     "tools/pcbr",
     "tools/parity-compare",
@@ -74,6 +75,7 @@ kicad-pads = { path = "crates/kicad-pads" }
 kicad-vfs = { path = "crates/kicad-vfs" }
 kicad-wasm = { path = "crates/kicad-wasm" }
 kicad-gal = { path = "crates/kicad-gal" }
+kicad-gal-glow = { path = "crates/kicad-gal-glow" }
 kicad-view = { path = "crates/kicad-view" }
 kicad-pcb-painter = { path = "crates/kicad-pcb-painter" }
 

@@ -27,6 +27,13 @@ kicad-vfs = { workspace = true }
 kicad-core = { workspace = true }
 kicad-math = { workspace = true }
 kicad-plot = { workspace = true }
+# Canvas render stack (M3 view module): the M1/M2-proven native pipeline
+# (board -> View -> PCB_PAINTER -> RasterGal), all wasm-clean by construction.
+kicad-settings = { workspace = true }
+kicad-gal = { workspace = true }
+kicad-view = { workspace = true }
+kicad-pcb-painter = { workspace = true }
+tiny-skia = { workspace = true }
 kicad-pcb = { workspace = true }
 kicad-sch = { workspace = true }
 kicad-sch-conn = { workspace = true }

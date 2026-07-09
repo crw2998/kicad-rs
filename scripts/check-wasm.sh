@@ -49,6 +49,7 @@ CRATES=(
     kicad-vfs
     kicad-wasm
     kicad-gal
+    kicad-gal-glow
     kicad-view
     kicad-pcb-painter
 )

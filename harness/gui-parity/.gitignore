@@ -1,3 +1,5 @@
 refs/
 tmp/
 noise-floor/heatmaps/
+browser/node_modules/
+browser/out/

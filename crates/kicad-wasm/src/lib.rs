@@ -22,6 +22,10 @@ pub mod sch_api;
 pub mod session;
 pub mod types;
 pub mod vfs;
+/// M3 canvas viewer: board → View → PCB_PAINTER → RasterGal, with pan/zoom/fit
+/// viewport math and a scenario one-shot that is byte-identical to native
+/// `pcbui render` (see module docs).
+pub mod view;
 
 /// The wasm32-only worker seam (VFS mount + write-behind free functions, global
 /// `Session`). On native this module is absent (the seam needs `web-sys`).

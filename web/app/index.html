@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>kicad-rs board viewer</title>
+    <style>
+      :root { color-scheme: dark; }
+      * { box-sizing: border-box; }
+      html, body { margin: 0; height: 100%; font-family: system-ui, sans-serif; background: #1e1e1e; color: #ddd; }
+      #app { display: grid; grid-template-rows: auto 1fr; height: 100%; }
+      #toolbar { display: flex; gap: 12px; align-items: center; padding: 8px 12px; background: #262626; border-bottom: 1px solid #333; flex-wrap: wrap; }
+      #toolbar button, #toolbar label.btn { background: #333; color: #ddd; border: 1px solid #444; border-radius: 4px; padding: 5px 10px; cursor: pointer; font-size: 13px; }
+      #toolbar button:hover, #toolbar label.btn:hover { background: #3d3d3d; }
+      #toolbar select { background: #333; color: #ddd; border: 1px solid #444; border-radius: 4px; padding: 4px; }
+      #status { margin-left: auto; font-size: 12px; color: #999; }
+      #main { display: grid; grid-template-columns: 1fr 220px; overflow: hidden; }
+      #canvas-wrap { position: relative; overflow: hidden; background: #111; }
+      #canvas { display: block; touch-action: none; cursor: grab; }
+      #canvas.panning { cursor: grabbing; }
+      #panel { background: #232323; border-left: 1px solid #333; overflow-y: auto; padding: 8px; }
+      #panel h3 { margin: 8px 4px; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: #888; }
+      .layer-row { display: flex; align-items: center; gap: 6px; padding: 3px 4px; font-size: 13px; border-radius: 3px; }
+      .layer-row.active { background: #2f3b46; }
+      .layer-row input[type=checkbox] { accent-color: #4a9; }
+      .layer-row .name { flex: 1; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .layer-row .name:hover { color: #fff; }
+      .swatch { width: 10px; height: 10px; border-radius: 2px; border: 1px solid #555; }
+      #empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #666; font-size: 15px; text-align: center; padding: 20px; }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <div id="toolbar">
+        <label class="btn">Open .kicad_pcb<input id="file" type="file" accept=".kicad_pcb" hidden /></label>
+        <button id="fit" title="Zoom to fit">Fit</button>
+        <label>Theme
+          <select id="theme">
+            <option value="_builtin_default">default</option>
+            <option value="_builtin_classic">classic</option>
+          </select>
+        </label>
+        <label>Renderer
+          <select id="renderer">
+            <option value="raster">raster (CPU)</option>
+            <option value="webgl">webgl</option>
+          </select>
+        </label>
+        <span id="status">booting…</span>
+      </div>
+      <div id="main">
+        <div id="canvas-wrap">
+          <canvas id="canvas" width="800" height="600"></canvas>
+          <div id="empty">Open a <code>.kicad_pcb</code> file to view it.</div>
+        </div>
+        <div id="panel">
+          <h3>Layers</h3>
+          <div id="layers"></div>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

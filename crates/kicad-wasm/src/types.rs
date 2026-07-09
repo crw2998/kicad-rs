@@ -153,6 +153,56 @@ pub struct OutputFile {
     pub bytes: Vec<u8>,
 }
 
+/// A rendered canvas frame from the view module: straight-alpha RGBA8,
+/// row-major, `width*height*4` bytes (M3 view API). The `rgba` field crosses
+/// the boundary as a `Uint8Array` and is listed as a transferable by the worker
+/// (zero-copy move to the main thread for `putImageData`).
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[tsify(into_wasm_abi, from_wasm_abi)]
+pub struct RenderFrame {
+    pub width: u32,
+    pub height: u32,
+    #[tsify(type = "Uint8Array")]
+    #[serde(with = "serde_bytes")]
+    pub rgba: Vec<u8>,
+}
+
+/// One board layer for the viewer's layers panel: GAL layer id, display name,
+/// and current visibility (M3 view API).
+#[derive(Debug, Clone, Serialize, Deserialize, Tsify)]
+#[tsify(into_wasm_abi, from_wasm_abi)]
+pub struct LayerInfo {
+    pub id: i32,
+    pub name: String,
+    pub visible: bool,
+}
+
+/// The raw rig files a scenario render needs (the M3 byte-identity path). The
+/// browser fetches these over HTTP / the harness reads them off disk and hands
+/// their raw text to the viewer, which resolves them with the *same Rust logic*
+/// as native `pcbui render` (see `view::scenario`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Tsify)]
+#[tsify(into_wasm_abi, from_wasm_abi)]
+#[serde(rename_all = "camelCase")]
+pub struct ScenarioInputs {
+    /// `config-template/9.0/pcbnew.json`
+    pub pcbnew_template: String,
+    /// `config-template/9.0/kicad_common.json`
+    pub kicad_common_template: String,
+    /// `config-template/prl-template.json`
+    pub prl_template: String,
+    /// `rig-config.json`
+    pub rig_config: String,
+    /// `scenarios/<family>/<name>.json`
+    pub scenario: String,
+    /// Theme JSON for a non-builtin theme (`None` ⇒ builtin selected by stem).
+    #[tsify(optional)]
+    pub theme_json: Option<String>,
+    /// The board's `.kicad_pro`, if any.
+    #[tsify(optional)]
+    pub project_json: Option<String>,
+}
+
 /// Supported PCB plot formats (kiapi `RunBoardJobExport*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Tsify)]
 #[tsify(into_wasm_abi, from_wasm_abi)]

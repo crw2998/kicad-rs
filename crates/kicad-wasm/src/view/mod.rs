@@ -1,0 +1,675 @@
+//! Canvas viewer bound to an open board — the M1/M2-proven native render
+//! pipeline (board → View → PCB_PAINTER → RasterGal), run inside the worker.
+//!
+//! This module mirrors `tools/pcbui/src/render.rs::render_board` **exactly**
+//! for the scenario one-shot path (that is the M3 byte-identity contract: same
+//! code + same inputs ⇒ same pixels as native `pcbui render`), and additionally
+//! exposes an interactive stateful [`Viewer`] whose viewport math (pan / zoom /
+//! fit) lives here in Rust — JS only forwards gestures.
+//!
+//! Deviations from `render_board`, and why they are byte-safe for the M3 T3
+//! scenario set:
+//! - the drawing-sheet + ratsnest hooks (`render_sheet_ratsnest.rs`, a
+//!   pcbui-private module) are NOT ported here. The M3 T3 scenarios all set
+//!   `ratsnest_global=false` + `show_page_borders=false` and remove
+//!   `drawing_sheet`/`ratsnest` from `visible_items`, so those hooks add only
+//!   invisible view items in native `pcbui render` — zero pixels. Documented in
+//!   `harness/gui-parity/browser/README.md`; a follow-up ports the sheet/
+//!   ratsnest painters (they live in workspace crates) when the browser wants
+//!   those layers.
+
+pub mod scenario;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use kicad_gal::{Gal, GalDisplayOptions, RasterGal, RenderTarget};
+use kicad_math::{Box2I, Vector2D, Vector2I};
+use kicad_pcb::board::Board;
+use kicad_pcb_painter::{draw_panel, BoardCtx, PcbPainter};
+use kicad_pcb_painter::gal_layers::{LAYER_CURSOR, LAYER_GRID, LAYER_GRID_AXES};
+use kicad_settings::color4d::Color4d;
+use kicad_view::view::View;
+use kicad_view::view_item::ViewItem;
+use kicad_view::zoom_fit::zoom_fit_screen;
+
+use crate::error::{ApiError, ApiResult};
+use scenario::{Resolved, ScenarioInputs};
+
+/// Opaque viewer handle (its own namespace, minted like `DocHandle`).
+pub type ViewerHandle = u32;
+
+/// Per-session registry of open viewers (mirrors [`crate::registry::Registry`]
+/// conventions: monotonic non-zero ids, never reused, interior mutability).
+#[derive(Default)]
+pub struct ViewerRegistry {
+    next: std::cell::Cell<u32>,
+    viewers: RefCell<HashMap<ViewerHandle, Viewer>>,
+}
+
+impl ViewerRegistry {
+    pub fn new() -> Self {
+        Self { next: std::cell::Cell::new(1), viewers: RefCell::new(HashMap::new()) }
+    }
+
+    pub fn insert(&self, v: Viewer) -> ViewerHandle {
+        let mut id = self.next.get();
+        if id == 0 {
+            id = 1;
+        }
+        self.next.set(id.wrapping_add(1).max(1));
+        self.viewers.borrow_mut().insert(id, v);
+        id
+    }
+
+    pub fn remove(&self, h: ViewerHandle) -> bool {
+        self.viewers.borrow_mut().remove(&h).is_some()
+    }
+
+    pub fn with_mut<R>(&self, h: ViewerHandle, f: impl FnOnce(&mut Viewer) -> ApiResult<R>) -> ApiResult<R> {
+        let mut m = self.viewers.borrow_mut();
+        match m.get_mut(&h) {
+            Some(v) => f(v),
+            None => Err(ApiError::bad_handle(h)),
+        }
+    }
+}
+
+/// A rendered frame: straight-alpha RGBA8, row-major, `width*height*4` bytes.
+/// The board canvas is fully opaque, so tiny-skia's premultiplied buffer equals
+/// straight alpha byte-for-byte (and equals a decode of `pcbui render`'s PNG).
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// The interactive viewer bound to one board. Holds the (expensive) prepared
+/// [`BoardCtx`] once; rebuilds the cheap render scene (GAL/painter/View) on a
+/// display-config change; mutates the viewport in place for pan/zoom/fit.
+pub struct Viewer {
+    ctx: Rc<BoardCtx>,
+    resolved: Resolved,
+    size: (u32, u32),
+    /// `None` ⇒ fit-on-next-build; `Some((scale, center))` ⇒ explicit viewport.
+    viewport: Option<(f64, Vector2D)>,
+    /// Interactive per-GAL-layer visibility overrides (layer panel toggles),
+    /// re-applied after any scene rebuild so they survive theme/size changes.
+    layer_overrides: HashMap<i32, bool>,
+    /// Lazily (re)built scene; invalidated by any config change.
+    scene: Option<Scene>,
+}
+
+impl Viewer {
+    /// Build a viewer with app defaults (interactive open).
+    pub fn create(board: Board, size: (u32, u32)) -> ApiResult<Viewer> {
+        Self::with_resolved(board, Resolved::defaults(), size)
+    }
+
+    /// Build a viewer whose display state is a fully-resolved rig scenario
+    /// (the M3 byte-identity path: `viewer_apply_scenario` on a fresh board).
+    pub fn create_scenario(board: Board, inputs: &ScenarioInputs, size: (u32, u32)) -> ApiResult<Viewer> {
+        let resolved = Resolved::from_inputs(inputs)?;
+        Self::with_resolved(board, resolved, size)
+    }
+
+    fn with_resolved(board: Board, resolved: Resolved, size: (u32, u32)) -> ApiResult<Viewer> {
+        let ctx = BoardCtx::new(
+            board,
+            resolved.visible_layers,
+            resolved.visible_elements.clone(),
+            resolved.project_json.as_ref(),
+        );
+        // PAD::ViewBBox reads the pad-clearance display flag (pad.cpp:2482).
+        ctx.pad_clearance_display.set(resolved.pad_clearance_display);
+        Ok(Viewer {
+            ctx,
+            resolved,
+            size,
+            viewport: None,
+            layer_overrides: HashMap::new(),
+            scene: None,
+        })
+    }
+
+    /// Rebuild the prepared context (visible layers / elements / project can
+    /// change with a scenario re-apply). Reuses the board by clone.
+    fn rebuild_ctx(&mut self) {
+        let board = self.ctx.board.clone();
+        let ctx = BoardCtx::new(
+            board,
+            self.resolved.visible_layers,
+            self.resolved.visible_elements.clone(),
+            self.resolved.project_json.as_ref(),
+        );
+        ctx.pad_clearance_display.set(self.resolved.pad_clearance_display);
+        self.ctx = ctx;
+        self.scene = None;
+    }
+
+    pub fn set_canvas_size(&mut self, w: u32, h: u32) {
+        if (w, h) != self.size {
+            self.size = (w, h);
+            self.scene = None; // surface must be recreated
+        }
+    }
+
+    pub fn set_theme(&mut self, name: &str, theme_json: Option<&str>) -> ApiResult<()> {
+        self.resolved.theme = scenario::resolve_theme_pub(name, theme_json)?;
+        self.scene = None;
+        Ok(())
+    }
+
+    pub fn set_active_layer(&mut self, layer: i32) {
+        self.resolved.active_layer = layer;
+        self.scene = None;
+    }
+
+    /// Toggle a GAL layer's visibility (layer panel). `layer` is a GAL layer id
+    /// (board copper/tech layers share their `PcbLayerId` value). Applied live
+    /// and remembered so it survives a scene rebuild.
+    pub fn set_layer_visible(&mut self, layer: i32, visible: bool) {
+        self.layer_overrides.insert(layer, visible);
+        if let Some(scene) = self.scene.as_mut() {
+            scene.view.set_layer_visible(layer, visible);
+        }
+    }
+
+    /// Replace the resolved copper/board visible-layer set from a hex mask and
+    /// rebuild (scenario-style bulk layer selection).
+    pub fn set_visible_layers_hex(&mut self, hex: &str) {
+        let mut set = kicad_pcb::lset::Lset::new();
+        set.parse_hex(hex);
+        self.resolved.visible_layers = set;
+        self.layer_overrides.clear();
+        self.scene = None;
+    }
+
+    /// Apply a full rig scenario in place (theme/display/layers/active/grid/
+    /// cursor/AA/net-colors) and request a fit on the next render.
+    pub fn apply_scenario(&mut self, inputs: &ScenarioInputs) -> ApiResult<()> {
+        self.resolved = Resolved::from_inputs(inputs)?;
+        self.viewport = None; // fit
+        self.rebuild_ctx();
+        Ok(())
+    }
+
+    // ---- viewport (pan / zoom / fit) — math lives here, JS forwards gestures.
+
+    /// Request zoom-to-fit on the next render.
+    pub fn fit(&mut self) {
+        self.viewport = None;
+        if let Some(scene) = self.scene.as_mut() {
+            scene.fit();
+            self.viewport = Some((scene.view.get_scale(), scene.view.get_center()));
+        }
+    }
+
+    /// Set an explicit viewport (scale + world center).
+    pub fn set_viewport(&mut self, scale: f64, cx: f64, cy: f64) {
+        self.viewport = Some((scale, Vector2D::new(cx, cy)));
+        if let Some(scene) = self.scene.as_mut() {
+            scene.apply_viewport(scale, Vector2D::new(cx, cy));
+            self.viewport = Some((scene.view.get_scale(), scene.view.get_center()));
+        }
+    }
+
+    /// Drag-pan by a screen-pixel delta (content follows the cursor).
+    pub fn pan(&mut self, dx: f64, dy: f64) -> ApiResult<()> {
+        self.ensure_scene()?;
+        let scene = self.scene.as_mut().unwrap();
+        let delta_world = scene.view.to_world(Vector2D::new(dx, dy), false);
+        let new_center = scene.view.get_center() - delta_world;
+        scene.view.set_center(new_center);
+        self.viewport = Some((scene.view.get_scale(), scene.view.get_center()));
+        Ok(())
+    }
+
+    /// Wheel-zoom by `factor` anchored at screen pixel `(px, py)` so the world
+    /// point under the cursor stays put (`VIEW::SetScale(scale, anchor)`).
+    pub fn zoom_at(&mut self, factor: f64, px: f64, py: f64) -> ApiResult<()> {
+        self.ensure_scene()?;
+        let scene = self.scene.as_mut().unwrap();
+        let anchor = scene.view.to_world(Vector2D::new(px, py), true);
+        let scale = scene.view.get_scale() * factor;
+        scene.view.set_scale_anchored(scale, anchor);
+        self.viewport = Some((scene.view.get_scale(), scene.view.get_center()));
+        Ok(())
+    }
+
+    fn ensure_scene(&mut self) -> ApiResult<()> {
+        if self.scene.is_none() {
+            let mut scene = Scene::build(&self.ctx, &self.resolved, self.size)?;
+            // Re-apply interactive layer-panel overrides after a rebuild.
+            for (&layer, &vis) in &self.layer_overrides {
+                scene.view.set_layer_visible(layer, vis);
+            }
+            match self.viewport {
+                Some((scale, center)) => scene.apply_viewport(scale, center),
+                None => {
+                    scene.fit();
+                    self.viewport = Some((scene.view.get_scale(), scene.view.get_center()));
+                }
+            }
+            scene.compute_cursor(&self.resolved);
+            self.scene = Some(scene);
+        }
+        Ok(())
+    }
+
+    /// Render one frame → straight-alpha RGBA8 at the client canvas size.
+    pub fn render(&mut self) -> ApiResult<Frame> {
+        self.ensure_scene()?;
+        let scene = self.scene.as_mut().unwrap();
+        let pixmap = scene.draw_frame()?;
+        Ok(Frame { width: pixmap.width(), height: pixmap.height(), rgba: pixmap.data().to_vec() })
+    }
+
+    /// The board's enabled layers for the layers panel: (GAL layer id, display
+    /// name, current visibility). GAL layer id == `PcbLayerId` value for board
+    /// layers.
+    pub fn layers(&self) -> Vec<(i32, String, bool)> {
+        let board = &self.ctx.board;
+        let visset: std::collections::HashSet<i32> =
+            self.resolved.visible_layers.iter().map(|l| l as i32).collect();
+        board
+            .enabled_layers()
+            .ui_order()
+            .into_iter()
+            .map(|l| {
+                let id = l as i32;
+                let name = board.layer_name(l);
+                let visible = self
+                    .layer_overrides
+                    .get(&id)
+                    .copied()
+                    .unwrap_or_else(|| visset.contains(&id));
+                (id, name, visible)
+            })
+            .collect()
+    }
+
+    /// Current viewport (scale, center-x, center-y) — for the interaction smoke
+    /// test to observe that gestures actually move the viewport.
+    pub fn viewport(&mut self) -> ApiResult<(f64, f64, f64)> {
+        self.ensure_scene()?;
+        let s = self.scene.as_ref().unwrap();
+        Ok((s.view.get_scale(), s.view.get_center().x, s.view.get_center().y))
+    }
+}
+
+/// The rebuildable render scene (GAL + painter + View + frame colors).
+struct Scene {
+    gal: Rc<RefCell<RasterGal>>,
+    #[allow(dead_code)]
+    painter: Rc<RefCell<PcbPainter>>,
+    view: View,
+    size: (u32, u32),
+    background: Color4d,
+    grid_color: Color4d,
+    cursor_color: Color4d,
+    cursor_world: Option<Vector2D>,
+    document_extents: Box2I,
+}
+
+impl Scene {
+    /// The `render_board` setup, up to (not including) the zoom fit.
+    fn build(ctx: &Rc<BoardCtx>, resolved: &Resolved, size: (u32, u32)) -> ApiResult<Scene> {
+        let (grid_size, grid_show, grid_style, grid_width, grid_spacing, axes_enabled) = resolved.grid;
+
+        let options = GalDisplayOptions {
+            antialiasing_mode: resolved.aa_mode,
+            grid_style,
+            grid_line_width: grid_width,
+            grid_min_spacing: grid_spacing,
+            axes_enabled,
+            force_display_cursor: resolved.cursor_force,
+            cross_hair_mode: if resolved.cursor_fullscreen {
+                kicad_gal::gal_display_options::CrossHairMode::FullscreenCross
+            } else {
+                kicad_gal::gal_display_options::CrossHairMode::SmallCross
+            },
+            ..GalDisplayOptions::default()
+        };
+
+        // EDA_DRAW_PANEL_GAL::onSize: GAL surface is client size + 1.
+        let mut raster = RasterGal::new(size.0 + 1, size.1 + 1, &options)
+            .map_err(|e| ApiError::engine(format!("create {}x{} surface: {e}", size.0 + 1, size.1 + 1)))?;
+
+        // Cairo roundp tie-breaking (see render.rs).
+        raster.conventions.odd_width_center_offset = 0.5;
+
+        raster.state_mut().grid_visibility = grid_show;
+        raster.state_mut().set_grid_size(grid_size);
+        raster.state_mut().set_grid_origin(Vector2D::new(
+            f64::from(ctx.board.design_settings.grid_origin.x),
+            f64::from(ctx.board.design_settings.grid_origin.y),
+        ));
+        raster.set_cursor_enabled(false);
+
+        // --- Painter ---
+        let mut painter = PcbPainter::new();
+        painter.display = resolved.display.clone();
+        painter.settings.load_display_options(&painter.display.clone());
+        painter.settings.load_colors(&resolved.theme);
+        painter.settings.base.set_highlight_factor(resolved.highlight_factor);
+        painter.settings.base.set_select_factor(resolved.select_factor);
+        painter.settings.base.set_default_font("");
+
+        let active_layer = resolved.active_layer;
+        painter.settings.base.set_active_layer(active_layer);
+
+        if painter.settings.contrast_mode_display
+            != kicad_pcb_painter::display_options::HighContrastMode::Normal
+        {
+            draw_panel::set_high_contrast_layer(&mut painter.settings.base, active_layer);
+        }
+
+        kicad_pcb_painter::net_colors::load_project_net_colors(
+            &mut painter.settings,
+            &ctx.board,
+            resolved.project_json.as_ref(),
+        );
+
+        let background = painter.settings.background_color();
+        let grid_color = resolved.theme.get_color(LAYER_GRID);
+        let axes_color = resolved.theme.get_color(LAYER_GRID_AXES);
+        let cursor_color = resolved.theme.get_color(LAYER_CURSOR);
+
+        raster.state_mut().grid_color = grid_color;
+        raster.state_mut().axes_color = axes_color;
+        raster.set_cursor_color(cursor_color);
+
+        let gal = Rc::new(RefCell::new(raster));
+        let painter = Rc::new(RefCell::new(painter));
+
+        // --- View (PCB_VIEW ctor + PCB_DRAW_PANEL_GAL ctor) ---
+        let mut view = View::new();
+        view.set_gal(gal.clone());
+        view.set_painter(painter.clone());
+
+        let pos = f64::from(i32::MIN);
+        let view_size = f64::from(i32::MAX) - f64::from(i32::MIN);
+        view.set_boundary(kicad_math::Box2D::new(
+            Vector2D::new(pos, pos),
+            Vector2D::new(view_size, view_size),
+        ));
+        view.set_scale_limits(50000.0, 0.1);
+
+        draw_panel::set_default_layer_order(&mut view);
+        draw_panel::set_default_layer_deps(&mut view);
+        draw_panel::display_board(&mut view, ctx);
+        draw_panel::sync_layers_visibility(&mut view, ctx);
+
+        // Grid-origin + place-origin markers (PCB_CONTROL / BOARD_EDITOR_CONTROL
+        // Reset). Draw nothing when parked at (0,0).
+        view.add(Rc::new(GridOriginItem {
+            pos: Vector2D::new(
+                f64::from(ctx.board.design_settings.grid_origin.x),
+                f64::from(ctx.board.design_settings.grid_origin.y),
+            ),
+            color: grid_color,
+        }));
+        view.add(Rc::new(PlaceOriginItem {
+            pos: Vector2D::new(
+                f64::from(ctx.board.design_settings.aux_origin.x),
+                f64::from(ctx.board.design_settings.aux_origin.y),
+            ),
+        }));
+
+        draw_panel::set_top_layer(&mut view, active_layer);
+
+        if kicad_pcb_painter::gal_layers::is_copper_layer(active_layer) {
+            view.set_layer_visible(kicad_pcb_painter::gal_layers::clearance_layer_for(active_layer), true);
+        }
+
+        view.update_all_layers_color();
+
+        let document_extents = board_document_extents(ctx);
+
+        Ok(Scene {
+            gal,
+            painter,
+            view,
+            size,
+            background,
+            grid_color,
+            cursor_color,
+            cursor_world: None,
+            document_extents,
+        })
+    }
+
+    /// `COMMON_TOOLS::doZoomFit( ZOOM_FIT_ALL )` — the on-open "Zoom Auto".
+    fn fit(&mut self) {
+        let default_view_bbox = Box2I::default(); // drawing sheet hidden
+        self.gal.borrow_mut().set_screen_size(Vector2I::new(self.size.0 as i32, self.size.1 as i32));
+        zoom_fit_screen(&mut self.view, &self.document_extents, &default_view_bbox);
+        self.gal
+            .borrow_mut()
+            .set_screen_size(Vector2I::new(self.size.0 as i32 + 1, self.size.1 as i32 + 1));
+    }
+
+    fn apply_viewport(&mut self, scale: f64, center: Vector2D) {
+        self.view.set_scale(scale);
+        self.view.set_center(center);
+    }
+
+    /// Crosshair world position from the scenario `mouse_end` (post-viewport).
+    fn compute_cursor(&mut self, resolved: &Resolved) {
+        self.cursor_world = resolved.mouse_end.map(|(mx, my)| {
+            let client = Vector2D::new(
+                f64::from(mx - resolved.crop_origin.0),
+                f64::from(my - resolved.crop_origin.1),
+            );
+            let world = self.view.to_world(client, true);
+            self.gal.borrow().state().get_grid_point(world)
+        });
+    }
+
+    /// One frame (EDA_DRAW_PANEL_GAL::DoRePaint, Cairo branch) + crop to client
+    /// size. Marks the view fully dirty first so repeated frames (pan/zoom loop)
+    /// re-render correctly; idempotent on the first (naturally all-dirty) frame,
+    /// so byte-identity with `render_board`'s single frame is preserved.
+    fn draw_frame(&mut self) -> ApiResult<tiny_skia::Pixmap> {
+        self.view.mark_dirty();
+        self.view.mark_target_dirty(RenderTarget::Cached);
+        self.view.mark_target_dirty(RenderTarget::Noncached);
+        self.view.mark_target_dirty(RenderTarget::Overlay);
+
+        self.view.update_items();
+
+        {
+            let mut g = self.gal.borrow_mut();
+            g.set_clear_color(self.background);
+            g.state_mut().grid_color = self.grid_color;
+            g.set_cursor_color(self.cursor_color);
+            g.begin_drawing();
+        }
+
+        if self.view.is_dirty() {
+            if self.view.is_target_dirty(RenderTarget::Noncached) {
+                self.gal.borrow_mut().clear_screen();
+            }
+            self.view.clear_targets();
+            if self.view.is_target_dirty(RenderTarget::Noncached) {
+                self.gal.borrow_mut().draw_grid();
+            }
+            self.view.redraw();
+        }
+
+        {
+            let mut g = self.gal.borrow_mut();
+            g.draw_cursor(self.cursor_world.unwrap_or_else(|| Vector2D::new(0.0, 0.0)));
+            g.end_drawing();
+        }
+
+        let g = self.gal.borrow();
+        let pixmap = g.screen_pixmap();
+        let rect = tiny_skia::IntRect::from_xywh(0, 0, self.size.0, self.size.1)
+            .ok_or_else(|| ApiError::engine("bad crop rect"))?;
+        pixmap.clone_rect(rect).ok_or_else(|| ApiError::engine("crop failed"))
+    }
+}
+
+/// `PCB_BASE_FRAME::GetDocumentExtents( false )` + the page fallback.
+fn board_document_extents(ctx: &BoardCtx) -> Box2I {
+    let bbox = kicad_pcb_painter::bbox::document_extents(ctx);
+    if bbox.get_width() == 0 && bbox.get_height() == 0 {
+        const IU_PER_MILS: f64 = 25400.0;
+        let page = &ctx.board.page_settings;
+        let w = page.get_width_iu(IU_PER_MILS);
+        let h = page.get_height_iu(IU_PER_MILS);
+        return Box2I::from_pos_size(Vector2I::new(0, 0), Vector2I::new(w, h));
+    }
+    bbox
+}
+
+// --- origin markers (copied verbatim from render.rs) ---------------------
+
+struct GridOriginItem {
+    pos: Vector2D,
+    color: Color4d,
+}
+
+impl ViewItem for GridOriginItem {
+    fn view_bbox(&self) -> Box2I {
+        let mut bbox = Box2I::default();
+        bbox.set_maximum();
+        bbox
+    }
+    fn view_get_layers(&self) -> Vec<i32> {
+        vec![kicad_pcb_painter::gal_layers::LAYER_GP_OVERLAY]
+    }
+    fn view_draw(&self, _layer: i32, view: &View) {
+        if self.pos.x == 0.0 && self.pos.y == 0.0 {
+            return;
+        }
+        let mut scaled = view.to_world(Vector2D::new(16.0, 16.0), false);
+        let gal_rc = view.gal_rc();
+        let mut gal = gal_rc.borrow_mut();
+        gal.set_is_stroke(true);
+        gal.set_is_fill(false);
+        gal.set_line_width(1.0);
+        gal.set_stroke_color(self.color);
+        gal.draw_circle(self.pos, scaled.x.abs());
+        gal.draw_line(self.pos - scaled, self.pos + scaled);
+        scaled.y = -scaled.y;
+        gal.draw_line(self.pos - scaled, self.pos + scaled);
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    const DEMO: &str = "/usr/share/kicad/demos/interf_u/interf_u.kicad_pcb";
+
+    fn demo_board() -> Option<Board> {
+        let data = std::fs::read(DEMO).ok()?;
+        kicad_pcb::load_board_bytes(&data, DEMO).ok()
+    }
+
+    #[test]
+    fn render_produces_a_frame_with_content() {
+        let Some(board) = demo_board() else {
+            eprintln!("skip: {DEMO} absent");
+            return;
+        };
+        let mut viewer = Viewer::create(board, (400, 300)).unwrap();
+        let frame = viewer.render().unwrap();
+        assert_eq!(frame.width, 400);
+        assert_eq!(frame.height, 300);
+        assert_eq!(frame.rgba.len(), 400 * 300 * 4);
+        // The board fit + drawn ⇒ not a single flat color.
+        let first = &frame.rgba[0..4];
+        assert!(
+            frame.rgba.chunks_exact(4).any(|px| px != first),
+            "frame is a flat color — nothing was drawn"
+        );
+    }
+
+    #[test]
+    fn pan_zoom_fit_move_the_viewport() {
+        let Some(board) = demo_board() else { return };
+        let mut viewer = Viewer::create(board, (600, 400)).unwrap();
+        let (s0, cx0, cy0) = viewer.viewport().unwrap();
+        assert!(s0 > 0.0);
+
+        viewer.pan(100.0, 50.0).unwrap();
+        let (_, cx1, cy1) = viewer.viewport().unwrap();
+        assert!((cx1 - cx0).abs() > 0.0 || (cy1 - cy0).abs() > 0.0, "pan did not move the center");
+
+        viewer.zoom_at(2.0, 300.0, 200.0).unwrap();
+        let (s2, _, _) = viewer.viewport().unwrap();
+        assert!(s2 > s0, "zoom-in did not raise the scale");
+
+        viewer.fit();
+        let (s3, cx3, cy3) = viewer.viewport().unwrap();
+        assert!((s3 - s0).abs() < s0 * 1e-9, "fit did not restore the scale");
+        assert!((cx3 - cx0).abs() < 1.0 && (cy3 - cy0).abs() < 1.0, "fit did not restore the center");
+    }
+
+    #[test]
+    fn layers_lists_named_board_layers() {
+        let Some(board) = demo_board() else { return };
+        let viewer = Viewer::create(board, (400, 300)).unwrap();
+        let layers = viewer.layers();
+        assert!(!layers.is_empty(), "no layers listed");
+        assert!(layers.iter().any(|(_, name, _)| name.contains("Cu")), "no copper layer named");
+    }
+
+    #[test]
+    fn layer_toggle_survives_and_changes_output() {
+        let Some(board) = demo_board() else { return };
+        let mut viewer = Viewer::create(board, (400, 300)).unwrap();
+        let before = viewer.render().unwrap().rgba;
+        // hide F.Cu (GAL id 0)
+        viewer.set_layer_visible(0, false);
+        let after = viewer.render().unwrap().rgba;
+        assert_ne!(before, after, "hiding a copper layer changed nothing");
+    }
+}
+
+struct PlaceOriginItem {
+    pos: Vector2D,
+}
+
+impl ViewItem for PlaceOriginItem {
+    fn view_bbox(&self) -> Box2I {
+        let mut bbox = Box2I::default();
+        bbox.set_maximum();
+        bbox
+    }
+    fn view_get_layers(&self) -> Vec<i32> {
+        vec![kicad_pcb_painter::gal_layers::LAYER_GP_OVERLAY]
+    }
+    fn view_draw(&self, _layer: i32, view: &View) {
+        if self.pos.x == 0.0 && self.pos.y == 0.0 {
+            return;
+        }
+        let scaled = view.to_world(Vector2D::new(16.0, 16.0), false);
+        let gal_rc = view.gal_rc();
+        let mut gal = gal_rc.borrow_mut();
+        gal.set_is_stroke(true);
+        gal.set_is_fill(false);
+        gal.set_line_width(1.0);
+        gal.set_stroke_color(Color4d::new(0.8, 0.0, 0.0, 1.0));
+        gal.draw_circle(self.pos, scaled.x.abs());
+        gal.draw_line(
+            self.pos - Vector2D::new(scaled.x, 0.0),
+            self.pos + Vector2D::new(scaled.x, 0.0),
+        );
+        gal.draw_line(
+            self.pos - Vector2D::new(0.0, scaled.y),
+            self.pos + Vector2D::new(0.0, scaled.y),
+        );
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}

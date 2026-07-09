@@ -1,0 +1,23 @@
+[package]
+name = "kicad-gal-glow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WebGL2/OpenGL GAL backend (port of KiCad OPENGL_GAL) on glow, implementing kicad-gal's Gal trait"
+
+[dependencies]
+kicad-gal = { workspace = true }
+kicad-math = { workspace = true }
+kicad-font = { workspace = true }
+kicad-settings = { workspace = true }
+thiserror = { workspace = true }
+# glow: pure-Rust GL bindings. On wasm32 it uses web-sys/js-sys/wasm-bindgen
+# (already in the lock); on native it binds a caller-provided GL loader (no
+# system GL link required). Pinned here (not via workspace deps) — this is the
+# only crate that touches GL.
+glow = "0.16"
+# Zero-copy VERTEX <-> bytes for the vertex buffers (already in the lock).
+bytemuck = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+approx = { workspace = true }

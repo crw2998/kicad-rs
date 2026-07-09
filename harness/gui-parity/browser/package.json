@@ -1,0 +1,15 @@
+{
+  "name": "kicad-gui-parity-browser",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "M3 browser harness: drives the web viewer in headless Chromium (SwiftShader-deterministic) and captures byte-exact RGBA frames for the T3 raster-in-browser parity tier.",
+  "scripts": {
+    "probe": "node probe-webgl.mjs",
+    "serve": "node server.mjs"
+  },
+  "dependencies": {
+    "playwright": "^1.48.0",
+    "pngjs": "^7.0.0"
+  }
+}
