@@ -10,9 +10,11 @@ description = "UI-parity binary: canvas-faithful headless renders of KiCad board
 kicad-math = { workspace = true }
 kicad-settings = { workspace = true }
 kicad-pcb = { workspace = true }
+kicad-core = { workspace = true }
 kicad-gal = { workspace = true }
 kicad-view = { workspace = true }
 kicad-pcb-painter = { workspace = true }
+kicad-pcb-tools = { workspace = true }
 kicad-wks = { workspace = true } # [sheet-ratsnest hook]
 serde_json = { workspace = true }
 tiny-skia = { workspace = true }

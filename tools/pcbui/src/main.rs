@@ -7,6 +7,8 @@
 //! main.rs is glue only; the pipeline lives in `render.rs` on top of the
 //! kicad-* crates.
 
+mod act;
+mod history;
 mod render;
 mod render_sheet_ratsnest; // [sheet-ratsnest hook]
 
@@ -33,6 +35,22 @@ USAGE:
                   (PNGs are named <board-stem>.png).
       --size      canvas size in pixels (default 1286x1045 — the rig crop).
 
+  pcbui act <board.kicad_pcb> <action[,action...]> [--items KIID,...]
+            [--project <.kicad_pro>] [--at x,y] [--param STR]
+            [--out <after.kicad_pcb>]
+            [--undo-out <after_undo.kicad_pcb>] [--undo-count N] [--tag]
+
+      Run a KiCad UI action (by its real name, e.g.
+      pcbnew.InteractiveEdit.rotateCcw) through the ported tool framework
+      against the KIID selection, then save. --undo-out records the board
+      after undoing --undo-count levels (default = #actions).
+
+  pcbui undo|redo <board.kicad_pcb> [--count N]
+      Walk the pcbr-compatible .history state tags.
+
+  pcbui actions [--json]
+      List the implemented actions with status.
+
 EXIT CODES: 0 ok, 2 usage or IO error.
 ";
 
@@ -52,9 +70,23 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        "act" => dispatch(act::cmd_act(&args[1..]), "act"),
+        "undo" => dispatch(act::cmd_undo(&args[1..]), "undo"),
+        "redo" => dispatch(act::cmd_redo(&args[1..]), "redo"),
+        "actions" => dispatch(act::cmd_actions(&args[1..]), "actions"),
         other => {
-            eprintln!("pcbui: unknown subcommand '{other}' (expected: render)");
+            eprintln!("pcbui: unknown subcommand '{other}' (expected: render, act, undo, redo, actions)");
             eprintln!("Run `pcbui --help` for usage.");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn dispatch(r: Result<(), String>, name: &str) -> ExitCode {
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("pcbui {name}: {e}");
             ExitCode::from(2)
         }
     }

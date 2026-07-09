@@ -1,0 +1,59 @@
+{
+  "name": "seq2-rotate-unfillall",
+  "board": "interf_u",
+  "board_path": "/usr/share/kicad/demos/interf_u/interf_u.kicad_pcb",
+  "actions": [
+    "pcbnew.InteractiveEdit.rotateCcw",
+    "pcbnew.ZoneFiller.zoneUnfillAll"
+  ],
+  "family": "sequence",
+  "selection_spec": {
+    "footprint_ref": [
+      "C2"
+    ]
+  },
+  "selection_kiids": [
+    "00000000-0000-0000-0000-000032307ecf"
+  ],
+  "run_statuses": [
+    {
+      "status": "ok",
+      "raw_status": 1,
+      "dialog": null,
+      "err": null
+    },
+    {
+      "status": "ok",
+      "raw_status": 1,
+      "dialog": null,
+      "err": null
+    }
+  ],
+  "mutated": true,
+  "expect": "mutate",
+  "expect_met": true,
+  "diff_before_after": {
+    "changed_lines": 2602,
+    "sample": [
+      "-\t\t(at 121.305 91.44)",
+      "+\t\t(at 121.305 91.44 -90)",
+      "-\t\t\t(at 1.25 -2.31 0)",
+      "+\t\t\t(at 1.25 -2.31 90)",
+      "-\t\t\t(at 1.25 2.31 0)",
+      "+\t\t\t(at 1.25 2.31 90)",
+      "-\t\t\t(at 0 0 0)",
+      "+\t\t\t(at 0 0 270)"
+    ]
+  },
+  "undo_restores_raw": false,
+  "undo_restores_normalized": true,
+  "sizes": {
+    "before": 615976,
+    "after": 360276,
+    "after_undo": 615976
+  },
+  "elapsed_s": 3.0,
+  "kicad": "9.0.2+dfsg-1",
+  "kipy": "0.7.1",
+  "serialization": "SaveDocumentToString"
+}

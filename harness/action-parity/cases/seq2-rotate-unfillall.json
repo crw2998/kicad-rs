@@ -1,0 +1,16 @@
+{
+  "name": "seq2-rotate-unfillall",
+  "board": "interf_u",
+  "select": {
+    "footprint_ref": [
+      "C2"
+    ]
+  },
+  "actions": [
+    "pcbnew.InteractiveEdit.rotateCcw",
+    "pcbnew.ZoneFiller.zoneUnfillAll"
+  ],
+  "expect": "mutate",
+  "family": "sequence",
+  "note": "multi-action sequence + double undo where the 2nd action needs no selection (zoneUnfillAll); replaces seq-rotate-flip-C2 as the sequence-parity witness (that recording's 2nd action hit the rig's implicit cursor-pick after Escape cleared the selection - an M5 gesture behavior)"
+}

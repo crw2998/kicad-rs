@@ -1,0 +1,417 @@
+{
+  "results": [
+    {
+      "name": "ad-align-bottom",
+      "family": "AlignDistribute",
+      "actions": [
+        "pcbnew.AlignAndDistribute.alignBottom"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "ad-align-centerx",
+      "family": "AlignDistribute",
+      "actions": [
+        "pcbnew.AlignAndDistribute.alignCenterX"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "ad-align-centery",
+      "family": "AlignDistribute",
+      "actions": [
+        "pcbnew.AlignAndDistribute.alignCenterY"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "ad-align-left",
+      "family": "AlignDistribute",
+      "actions": [
+        "pcbnew.AlignAndDistribute.alignLeft"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "ad-align-right",
+      "family": "AlignDistribute",
+      "actions": [
+        "pcbnew.AlignAndDistribute.alignRight"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "ad-align-top",
+      "family": "AlignDistribute",
+      "actions": [
+        "pcbnew.AlignAndDistribute.alignTop"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "ad-distribute-h-centers",
+      "family": "AlignDistribute",
+      "actions": [
+        "pcbnew.AlignAndDistribute.distributeHorizontallyCenters"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "ad-distribute-h-gaps",
+      "family": "AlignDistribute",
+      "actions": [
+        "pcbnew.AlignAndDistribute.distributeHorizontallyGaps"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "ad-distribute-v-centers",
+      "family": "AlignDistribute",
+      "actions": [
+        "pcbnew.AlignAndDistribute.distributeVerticallyCenters"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "ad-distribute-v-gaps",
+      "family": "AlignDistribute",
+      "actions": [
+        "pcbnew.AlignAndDistribute.distributeVerticallyGaps"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "cpt-flip",
+      "family": "InteractiveEdit",
+      "actions": [
+        "pcbnew.InteractiveEdit.flip"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "cpt-rotate-ccw",
+      "family": "InteractiveEdit",
+      "actions": [
+        "pcbnew.InteractiveEdit.rotateCcw"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "ec-lock-C5",
+      "family": "EditorControl",
+      "actions": [
+        "pcbnew.EditorControl.lock"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "ec-togglelock-C6",
+      "family": "EditorControl",
+      "actions": [
+        "pcbnew.EditorControl.toggleLock"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "ec-unlock-P1",
+      "family": "EditorControl",
+      "actions": [
+        "pcbnew.EditorControl.unlock"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "ie-changetrackwidth",
+      "family": "InteractiveEdit",
+      "actions": [
+        "pcbnew.InteractiveEdit.changeTrackWidth"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "ie-delete-R2",
+      "family": "InteractiveEdit",
+      "actions": [
+        "common.Interactive.delete"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "ie-deletefull-R1",
+      "family": "InteractiveEdit",
+      "actions": [
+        "pcbnew.InteractiveEdit.deleteFull"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "ie-duplicate-R3",
+      "family": "InteractiveEdit",
+      "actions": [
+        "common.Interactive.duplicate"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "ie-flip-C1",
+      "family": "InteractiveEdit",
+      "actions": [
+        "pcbnew.InteractiveEdit.flip"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "ie-flip-D1",
+      "family": "InteractiveEdit",
+      "actions": [
+        "pcbnew.InteractiveEdit.flip"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "ie-rotate-ccw-C1",
+      "family": "InteractiveEdit",
+      "actions": [
+        "pcbnew.InteractiveEdit.rotateCcw"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "ie-rotate-ccw-multi",
+      "family": "InteractiveEdit",
+      "actions": [
+        "pcbnew.InteractiveEdit.rotateCcw"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "ie-rotate-cw-C1",
+      "family": "InteractiveEdit",
+      "actions": [
+        "pcbnew.InteractiveEdit.rotateCw"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "ie-swap-C1-C2",
+      "family": "InteractiveEdit",
+      "actions": [
+        "pcbnew.InteractiveEdit.swap"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "pic-align-left",
+      "family": "AlignDistribute",
+      "actions": [
+        "pcbnew.AlignAndDistribute.alignLeft"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "pic-delete",
+      "family": "InteractiveEdit",
+      "actions": [
+        "common.Interactive.delete"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "pic-rotate-cw",
+      "family": "InteractiveEdit",
+      "actions": [
+        "pcbnew.InteractiveEdit.rotateCw"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "seq-rotate-flip-C2",
+      "family": "InteractiveEdit",
+      "actions": [
+        "pcbnew.InteractiveEdit.rotateCcw",
+        "pcbnew.InteractiveEdit.flip"
+      ],
+      "after_match": false,
+      "undo_match": true
+    },
+    {
+      "name": "seq2-rotate-unfillall",
+      "family": "sequence",
+      "actions": [
+        "pcbnew.InteractiveEdit.rotateCcw",
+        "pcbnew.ZoneFiller.zoneUnfillAll"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "tc-align-top-fps",
+      "family": "AlignDistribute",
+      "actions": [
+        "pcbnew.AlignAndDistribute.alignTop"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "tc-delete-track",
+      "family": "InteractiveEdit",
+      "actions": [
+        "common.Interactive.delete"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "tc-delete-via",
+      "family": "InteractiveEdit",
+      "actions": [
+        "common.Interactive.delete"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "tc-deletefull-track",
+      "family": "InteractiveEdit",
+      "actions": [
+        "pcbnew.InteractiveEdit.deleteFull"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "tc-deletefull-via",
+      "family": "InteractiveEdit",
+      "actions": [
+        "pcbnew.InteractiveEdit.deleteFull"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "tc-flip-fp",
+      "family": "InteractiveEdit",
+      "actions": [
+        "pcbnew.InteractiveEdit.flip"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "tc-lock-track",
+      "family": "EditorControl",
+      "actions": [
+        "pcbnew.EditorControl.lock"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "tc-mirror-h-tracks",
+      "family": "InteractiveEdit",
+      "actions": [
+        "pcbnew.InteractiveEdit.mirrorHoriontally"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "tc-mirror-v-tracks",
+      "family": "InteractiveEdit",
+      "actions": [
+        "pcbnew.InteractiveEdit.mirrorVertically"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "tc-rotate-ccw-fp",
+      "family": "InteractiveEdit",
+      "actions": [
+        "pcbnew.InteractiveEdit.rotateCcw"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "tc-rotate-cw-track",
+      "family": "InteractiveEdit",
+      "actions": [
+        "pcbnew.InteractiveEdit.rotateCw"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "tc-swap-fps",
+      "family": "InteractiveEdit",
+      "actions": [
+        "pcbnew.InteractiveEdit.swap"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "tc-togglelock-via",
+      "family": "EditorControl",
+      "actions": [
+        "pcbnew.EditorControl.toggleLock"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "tc-zone-merge",
+      "family": "EditorControl",
+      "actions": [
+        "pcbnew.EditorControl.zoneMerge"
+      ],
+      "after_match": true,
+      "undo_match": true
+    },
+    {
+      "name": "tc-zone-unfill-all",
+      "family": "ZoneFiller",
+      "actions": [
+        "pcbnew.ZoneFiller.zoneUnfillAll"
+      ],
+      "after_match": true,
+      "undo_match": true
+    }
+  ],
+  "totals": {
+    "n": 45,
+    "after_ok": 44,
+    "undo_ok": 45,
+    "both": 44
+  }
+}

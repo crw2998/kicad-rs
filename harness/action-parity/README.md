@@ -114,10 +114,22 @@ batch and a gui-parity capture concurrently — they share display `:99`.
 |---|---|
 | `session.py` | Xvfb+pcbnew+kipy driver; selection, run_action_guarded (dialog/busy detection), undo, recovery |
 | `normalize.py` | UUID-canonicalizing comparison normalizer |
-| `probe_feasibility.py` / `probe_supplemental.py` | the feasibility sweep |
+| `probe_feasibility.py` / `probe_supplemental.py` | the wave-1 feasibility sweeps |
+| `probe_m4w2.py` | wave-2 expansion: probes every Tier-A action not yet classified (completes the 188-action matrix; resumable, merges under `#m4w2`) |
 | `gen_feasibility.py` | `feasibility-results.json` → `FEASIBILITY-TABLE.md` |
 | `run-oracle.py` | case runner (before/after/undo + determinism) |
+| `verify-rust.py` | **the M4 keystone check**: replays every recorded case through `pcbui act` (the Rust tool stack) and byte-compares (UUID-normalized, both sides routed through our serializer) the after-state and the undo round-trip against the recorded ground truth |
+| `gen_m4_keystone.py` | `verify-rust.json` + feasibility -> `M4-KEYSTONE.md` + ACTIONS-PARITY.md Tier-A status cells |
 | `fixtures.json` | fixture board registry |
 | `cases/` | declarative case fixtures |
 | `oracle-refs/` | recorded ground-truth triples (gzipped) + meta |
 | `FEASIBILITY.md` | the empirical classification + root-cause analysis |
+
+## Verifying the Rust tool layer (M4 wave 2)
+
+```sh
+# all recorded cases through the Rust stack (pcbui must be built)
+python3 verify-rust.py
+# regenerate the keystone doc + ACTIONS-PARITY statuses
+python3 verify-rust.py --json verify-rust.json && python3 gen_m4_keystone.py
+```

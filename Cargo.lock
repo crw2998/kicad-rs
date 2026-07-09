@@ -1065,6 +1065,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "kicad-pcb-tools"
+version = "0.1.0"
+dependencies = [
+ "kicad-connectivity",
+ "kicad-core",
+ "kicad-drc",
+ "kicad-eda",
+ "kicad-math",
+ "kicad-pcb",
+ "kicad-pcb-painter",
+ "kicad-tool",
+ "kicad-zone-filler",
+ "serde_json",
+]
+
+[[package]]
 name = "kicad-plot"
 version = "0.1.0"
 dependencies = [
@@ -1501,10 +1517,12 @@ dependencies = [
 name = "pcbui"
 version = "0.1.0"
 dependencies = [
+ "kicad-core",
  "kicad-gal",
  "kicad-math",
  "kicad-pcb",
  "kicad-pcb-painter",
+ "kicad-pcb-tools",
  "kicad-settings",
  "kicad-view",
  "kicad-wks",

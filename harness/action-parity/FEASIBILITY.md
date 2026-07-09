@@ -56,32 +56,27 @@ track-less interf_u but the honest verdict "opens-dialog" on trailcam_jlc).
 
 ## Verdict summary
 
-**73 distinct Tier-A actions probed** across the two fixtures + 3 supplemental
-sweeps (best-of verdict; `feasibility-results.json`):
+**Full Tier-A coverage (M4 wave 2): all 188 Tier-A actions classified**, via
+the wave-1 sweeps (73 distinct actions across interf_u + trailcam_jlc + 3
+supplemental sweeps) plus the `probe_m4w2.py` expansion (the remaining 136
+probes on trailcam_jlc, the fixture carrying every item type). Best-of-board
+verdict per action (`feasibility-results.json`; per-action table:
+`FEASIBILITY-TABLE.md`):
 
-| Verdict | Count | Examples |
+| Verdict (best-of) | Tier-A actions | Examples |
 |---|---|---|
-| **WORKS** (RunAction-oracle-able) | 15 | rotateCcw/Cw, flip, swap, deleteFull, delete, mirror{H,V}(tracks), align/distribute, changeTrackWidth, zoneUnfillAll, toggleLock |
-| **N/A-dialog** (modal, blocks headless) | 18 | moveExact, properties, filletTracks/Lines, chamferLines, healShapes, convertTo{Poly,Zone,Keepout}, all 7 GlobalEdit.*, zoneFillAll, assignNetclass |
-| **interactive** (waits for canvas events) | 13 | convertTo{Tracks,Lines,Arc}, outsetItems, duplicate(IncrementPads), simplify/dogbone, zoneFill/Unfill, zonePriorityRaise/Lower, zoneDuplicate |
-| **no-op** (RAS_OK, needs params) | 16 | mirror{H,V}(footprints), positionRelative, createArray, enumeratePads, placePad, trackWidthInc/Dec, viaSizeInc/Dec, merge/extend/subtract/intersectPolygons |
-| **invalid** (wrong probe name — NOT a real verdict) | 7 | doDelete, duplicate, move, lock, unlock, group, ungroup |
+| **WORKS** (RunAction-oracle-able) | 20 distinct probed works + corrected-name families | rotate/flip/swap/delete/deleteFull, mirror (tracks), all 10 align/distribute, changeTrackWidth, zoneUnfillAll, zoneMerge, lock family |
+| **no-op** (RAS_OK, board unchanged) | 58 | trackWidthInc/viaSizeInc (set defaults), pad-tool ops, generator ops, router/tuner sub-commands, posture/mode toggles |
+| **interactive** (waits for canvas events) | 43 | draw*/route*/tune*, move, duplicate-into-move, point editor, microwave place, packAndMoveFootprints (AS_BUSY on next call) |
+| **N/A-dialog** (modal blocks headless) | 38 | properties, moveExact, all GlobalEdit dialogs, convertTo{Poly,Zone,Keepout}, zone/graphic dialogs, zoneFillAll (progress modal) |
+| **invalid** (not registered on the 9.0.2 board frame) | 29 | master-only actions (barcode, design-block, point ops), lengthTuner.* router-locals, group/ungroup (enablement unmet via API) |
 
-**Confirmed-workable set exercised as recorded cases: 24 distinct mutating
-actions** (the 15 probe-WORKS plus align/distribute siblings + `EditorControl.lock`/
-`unlock`, `mirrorVertically`, `zoneMerge`, all verified WORKS via `run-oracle.py`).
+The M4-wave-2 keystone consumes this matrix: WORKS actions are recorded as
+oracle cases and byte-verified against the Rust tool layer (`verify-rust.py`
+→ `M4-KEYSTONE.md`); the rest carry evidence-based ACTIONS-PARITY statuses
+(`no-op-verified`, `interactive-M5`, `N/A (dialog)`, `N/A (not registered)`).
 
-**The 7 `invalid` are probe-naming artefacts, not true unavailability.** The real
-names are `common.Interactive.delete`/`duplicate`, `pcbnew.InteractiveMove.move`
-(interactive), `pcbnew.EditorControl.lock`/`unlock`/`toggleLock`, and
-`common.Interactive.group`/`ungroup` (the last two still return `RAS_INVALID` —
-group needs an enablement context the API selection doesn't satisfy). The corrected
-editing names are recorded oracle cases and confirmed WORKS. `changeTrackWidth` is
-WORKS on interf_u but opens a modal on trailcam_jlc (which carries a track-width
-list) → board-dependent. `common.Interactive.duplicate` returns RAS_OK but creates
-a *floating* copy in interactive move (no commit) → recorded as a no-op case.
-
-Notable surprises:
+Notable surprises (wave 1, all still hold):
 - `mirrorHoriontally`/`Vertically` are **no-ops on footprints** but **WORK on
   tracks/segments** (need a mirror axis the footprint path doesn't supply).
 - `trackWidthInc`/`viaSizeInc` are **no-ops** on a selection — they change the
@@ -92,8 +87,8 @@ Notable surprises:
   runs clean; per-zone `zoneFill`/`zoneUnfill` activate an interactive tool.
 - `convertToTracks`/`Lines`/`Arc` are **interactive** (not dialog) — they enter a
   tool loop; only `convertToPoly`/`Zone`/`Keepout` are true modals.
-- footprint `mirrorHoriontally`/`mirrorVertically` are **no-ops** via RunAction
-  (need a mirror axis the API path doesn't supply).
+- IPC `RunAction` **drops action parameters**: `rotateCcw` and `rotateCw` both
+  apply −90° (the angle multiplier is lost) — recorded cases are byte-identical.
 
 See `FEASIBILITY-TABLE.md` for the full per-action table (regenerate with
 `gen_feasibility.py`).

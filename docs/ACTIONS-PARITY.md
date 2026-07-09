@@ -23,9 +23,9 @@ Scraped from the KiCad C++ sources (see `scripts/scrape-actions.py` and
 
 | Tier | Description | Actions | pending | implemented | verified | N/A |
 |---|---|---|---|---|---|---|
-| A | board-mutating editing | 188 | 171 | 0 | 0 | 17 |
-| B | selection / view / appearance / inspection | 238 | 238 | 0 | 0 | 0 |
-| C | app-level (file, library, wizards, scripting, design blocks, misc) | 136 | 136 | 0 | 0 | 0 |
+| A | board-mutating editing | 188 | 0 | 1 | 19 | 67 |
+| B | selection / view / appearance / inspection | 238 | 236 | 0 | 2 | 0 |
+| C | app-level (file, library, wizards, scripting, design blocks, misc) | 136 | 132 | 0 | 4 | 0 |
 
 ### WARN — prefixes not in the tier map (auto-assigned Tier C)
 
@@ -47,194 +47,194 @@ or confirm Tier C is right:
 
 | Action | Friendly name | Hotkey | Status | Notes |
 |---|---|---|---|---|
-| `common.Groups.groupProperties` |  |  | pending |  |
-| `common.Groups.selectNewGroupMember` |  |  | pending |  |
-| `common.Interactive.addToGroup` | Add Items |  | pending |  |
-| `common.Interactive.group` | Group Items |  | pending |  |
-| `common.Interactive.removeFromGroup` | Remove Items |  | pending |  |
-| `common.Interactive.ungroup` | Ungroup Items |  | pending |  |
-| `pcbnew.AlignAndDistribute.alignBottom` | Align to Bottom |  | pending |  |
-| `pcbnew.AlignAndDistribute.alignCenterX` | Align to Horizontal Center |  | pending |  |
-| `pcbnew.AlignAndDistribute.alignCenterY` | Align to Vertical Center |  | pending |  |
-| `pcbnew.AlignAndDistribute.alignLeft` | Align to Left |  | pending |  |
-| `pcbnew.AlignAndDistribute.alignRight` | Align to Right |  | pending |  |
-| `pcbnew.AlignAndDistribute.alignTop` | Align to Top |  | pending |  |
-| `pcbnew.AlignAndDistribute.distributeHorizontallyCenters` | Distribute Horizontally by Centers |  | pending |  |
-| `pcbnew.AlignAndDistribute.distributeHorizontallyGaps` | Distribute Horizontally with Even Gaps |  | pending |  |
-| `pcbnew.AlignAndDistribute.distributeVerticallyCenters` | Distribute Vertically by Centers |  | pending |  |
-| `pcbnew.AlignAndDistribute.distributeVerticallyGaps` | Distribute Vertically with Even Gaps |  | pending |  |
-| `pcbnew.Array.createArray` | Create Array... | `Ctrl+T` | pending |  |
-| `pcbnew.Autoplacer.autoplaceOffboard` | Place Off-Board Footprints |  | pending |  |
-| `pcbnew.Autoplacer.autoplaceSelected` | Place Selected Footprints |  | pending |  |
-| `pcbnew.Convert.convertToArc` | Create Arc from Selection |  | pending |  |
-| `pcbnew.Convert.convertToKeepout` | Create Rule Area from Selection... |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
-| `pcbnew.Convert.convertToLines` | Create Lines from Selection... |  | pending |  |
-| `pcbnew.Convert.convertToPoly` | Create Polygon from Selection... |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
-| `pcbnew.Convert.convertToTracks` | Create Tracks from Selection |  | pending |  |
-| `pcbnew.Convert.convertToZone` | Create Zone from Selection... |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
-| `pcbnew.Convert.outsetItems` | Create Outsets from Selection... |  | pending |  |
-| `pcbnew.Generator.genCacnelEdit` |  |  | pending |  |
-| `pcbnew.Generator.genFinishEdit` |  |  | pending |  |
-| `pcbnew.Generator.genRemove` |  |  | pending |  |
-| `pcbnew.Generator.genStartEdit` |  |  | pending |  |
-| `pcbnew.Generator.genUpdateEdit` |  |  | pending |  |
-| `pcbnew.Generator.regenerateAll` | Rebuild All Generators |  | pending |  |
-| `pcbnew.Generator.regenerateAllTuning` | Update All Tuning Patterns |  | pending |  |
-| `pcbnew.Generator.regenerateSelected` | Rebuild Selected Generators |  | pending |  |
-| `pcbnew.Generator.showManager` | Generators Manager |  | pending |  |
-| `pcbnew.GlobalEdit.changeFootprint` | Change Footprint... |  | pending |  |
-| `pcbnew.GlobalEdit.changeFootprints` | Change Footprints... |  | pending |  |
-| `pcbnew.GlobalEdit.cleanupGraphics` | Cleanup Graphics... |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
-| `pcbnew.GlobalEdit.cleanupTracksAndVias` | Cleanup Tracks & Vias... |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
-| `pcbnew.GlobalEdit.editTeardrops` | Edit Teardrops... |  | pending |  |
-| `pcbnew.GlobalEdit.editTextAndGraphics` | Edit Text & Graphics Properties... |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
-| `pcbnew.GlobalEdit.editTracksAndVias` | Edit Track & Via Properties... |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
-| `pcbnew.GlobalEdit.globalDeletions` | Global Deletions... |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
-| `pcbnew.GlobalEdit.migrate3DModels` | Migrate 3D Models... |  | pending |  |
-| `pcbnew.GlobalEdit.removeUnusedPads` | Remove Unused Pads... |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
-| `pcbnew.GlobalEdit.swapLayers` | Swap Layers... |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
-| `pcbnew.GlobalEdit.updateFootprint` | Update Footprint... |  | pending |  |
-| `pcbnew.GlobalEdit.updateFootprints` | Update Footprints from Library... |  | pending |  |
-| `pcbnew.InteractiveDrawing.alignedDimension` | Draw Aligned Dimensions |  | pending |  |
-| `pcbnew.InteractiveDrawing.applyDesignBlockLayout` | Apply Design Block Layout |  | pending |  |
-| `pcbnew.InteractiveDrawing.arc` | Draw Arcs | `Ctrl+Shift+A` | pending |  |
-| `pcbnew.InteractiveDrawing.arcPosture` | Switch Arc Posture | `/` | pending |  |
-| `pcbnew.InteractiveDrawing.barcode` | Add Barcode |  | pending |  |
-| `pcbnew.InteractiveDrawing.bezier` | Draw Bezier Curve | `Ctrl+Shift+B` | pending |  |
-| `pcbnew.InteractiveDrawing.centerDimension` | Draw Center Dimensions |  | pending |  |
-| `pcbnew.InteractiveDrawing.changeDimensionArrows` | Switch Dimension Arrows |  | pending |  |
-| `pcbnew.InteractiveDrawing.circle` | Draw Circles | `Ctrl+Shift+C` | pending |  |
-| `pcbnew.InteractiveDrawing.closeOutline` | Close Outline |  | pending |  |
-| `pcbnew.InteractiveDrawing.copperThievingZone` | Draw Copper Thieving Zone |  | pending |  |
-| `pcbnew.InteractiveDrawing.ddImportGraphics` |  |  | pending |  |
-| `pcbnew.InteractiveDrawing.decWidth` | Decrease Line Width | `Ctrl+-` | pending |  |
-| `pcbnew.InteractiveDrawing.deleteLastPoint` | Delete Last Point | `Backspace` | pending |  |
-| `pcbnew.InteractiveDrawing.drawTable` | Draw Tables |  | pending |  |
-| `pcbnew.InteractiveDrawing.ellipse` | Draw Ellipse |  | pending |  |
-| `pcbnew.InteractiveDrawing.ellipseArc` | Draw Elliptical Arcs |  | pending |  |
-| `pcbnew.InteractiveDrawing.graphicPolygon` | Draw Polygons | `Ctrl+Shift+P` | pending |  |
-| `pcbnew.InteractiveDrawing.incWidth` | Increase Line Width | `Ctrl++` | pending |  |
-| `pcbnew.InteractiveDrawing.leader` | Draw Leaders |  | pending |  |
-| `pcbnew.InteractiveDrawing.line` | Draw Lines | `Ctrl+Shift+L` | pending |  |
-| `pcbnew.InteractiveDrawing.orthogonalDimension` | Draw Orthogonal Dimensions | `Ctrl+Shift+H` | pending |  |
-| `pcbnew.InteractiveDrawing.placeCharacteristics` | Add Board Characteristics |  | pending |  |
-| `pcbnew.InteractiveDrawing.placeDesignBlock` | Place Design Block | `Shift+B` | pending |  |
-| `pcbnew.InteractiveDrawing.placeImportedGraphics` | Import Graphics... | `Ctrl+Shift+F` | pending |  |
-| `pcbnew.InteractiveDrawing.placeLinkedDesignBlock` | Place Linked Design Block |  | pending |  |
-| `pcbnew.InteractiveDrawing.placePoint` | Place Point |  | pending |  |
-| `pcbnew.InteractiveDrawing.placeReferenceImage` | Place Reference Images |  | pending |  |
-| `pcbnew.InteractiveDrawing.placeStackup` | Add Stackup Table |  | pending |  |
-| `pcbnew.InteractiveDrawing.radialDimension` | Draw Radial Dimensions |  | pending |  |
-| `pcbnew.InteractiveDrawing.rectangle` | Draw Rectangles |  | pending |  |
-| `pcbnew.InteractiveDrawing.ruleArea` | Draw Rule Areas | `Ctrl+Shift+K` | pending |  |
-| `pcbnew.InteractiveDrawing.saveToLinkedDesignBlock` | Save to Linked Design Block |  | pending |  |
-| `pcbnew.InteractiveDrawing.setAnchor` | Place the Footprint Anchor | `Ctrl+Shift+N` | pending |  |
-| `pcbnew.InteractiveDrawing.similarZone` | Add a Similar Zone | `Ctrl+Shift+.` | pending |  |
-| `pcbnew.InteractiveDrawing.text` | Draw Text | `Ctrl+Shift+T` | pending |  |
-| `pcbnew.InteractiveDrawing.textbox` | Draw Text Boxes |  | pending |  |
-| `pcbnew.InteractiveDrawing.via` | Place Vias | `Ctrl+Shift+X` | pending |  |
-| `pcbnew.InteractiveDrawing.zone` | Draw Filled Zones | `Alt+Z` | pending |  |
-| `pcbnew.InteractiveDrawing.zoneCutout` | Add a Zone Cutout | `Shift+C` | pending |  |
-| `pcbnew.InteractiveEdit.FindMove` | Get and Move Footprint | `T` | pending |  |
-| `pcbnew.InteractiveEdit.chamferLines` | Chamfer Lines... |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
-| `pcbnew.InteractiveEdit.changeTrackWidth` | Change Track Width |  | pending |  |
-| `pcbnew.InteractiveEdit.deleteFull` | Delete Full Track | `Shift+Del` | pending |  |
-| `pcbnew.InteractiveEdit.dogboneCorners` | Dogbone Corners... |  | pending |  |
-| `pcbnew.InteractiveEdit.duplicateIncrementPads` | Duplicate and Increment | `Ctrl+Shift+D` | pending |  |
-| `pcbnew.InteractiveEdit.editVertices` | Edit Corners... |  | pending |  |
-| `pcbnew.InteractiveEdit.extendLines` | Extend Lines to Meet |  | pending |  |
-| `pcbnew.InteractiveEdit.filletLines` | Fillet Lines... |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
-| `pcbnew.InteractiveEdit.filletTracks` | Fillet Tracks |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
-| `pcbnew.InteractiveEdit.flip` | Change Side / Flip | `F` | pending |  |
-| `pcbnew.InteractiveEdit.healShapes` | Heal Shapes |  | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
-| `pcbnew.InteractiveEdit.intersectPolygons` | Intersect Polygons |  | pending |  |
-| `pcbnew.InteractiveEdit.mergePolygons` | Merge Polygons |  | pending |  |
-| `pcbnew.InteractiveEdit.mirrorHoriontally` | Mirror Horizontally |  | pending |  |
-| `pcbnew.InteractiveEdit.mirrorVertically` | Mirror Vertically |  | pending |  |
-| `pcbnew.InteractiveEdit.moveCorner` | Move Corner To... |  | pending |  |
-| `pcbnew.InteractiveEdit.moveExact` | Move Exactly... | `Shift+M` | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
-| `pcbnew.InteractiveEdit.moveMidpoint` | Move Midpoint To... |  | pending |  |
-| `pcbnew.InteractiveEdit.packAndMoveFootprints` | Pack and Move Footprints | `P` | pending |  |
-| `pcbnew.InteractiveEdit.properties` | Properties... | `E` | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
-| `pcbnew.InteractiveEdit.rotateCcw` | Rotate Counterclockwise | `R` | pending |  |
-| `pcbnew.InteractiveEdit.rotateCw` | Rotate Clockwise | `Shift+R` | pending |  |
-| `pcbnew.InteractiveEdit.simplifyPolygons` | Simplify Polygons |  | pending |  |
-| `pcbnew.InteractiveEdit.skip` | Skip | `Tab` | pending |  |
-| `pcbnew.InteractiveEdit.subtractPolygons` | Subtract Polygons |  | pending |  |
-| `pcbnew.InteractiveEdit.swap` | Swap | `Alt+S` | pending |  |
-| `pcbnew.InteractiveEdit.swapGateNets` | Swap Gate Nets |  | pending |  |
-| `pcbnew.InteractiveEdit.swapPadNets` | Swap Pad Nets |  | pending |  |
-| `pcbnew.InteractiveMove.copyWithReference` | Copy with Reference... |  | pending |  |
-| `pcbnew.InteractiveMove.move` | Move | `M` | pending |  |
-| `pcbnew.InteractiveMove.moveIndividually` | Move Individually | `Ctrl+M` | pending |  |
-| `pcbnew.InteractiveMove.moveWithReference` | Move with Reference... |  | pending |  |
-| `pcbnew.InteractiveRouter.AttemptFinish` | Attempt Finish | `F` | pending |  |
-| `pcbnew.InteractiveRouter.Autoroute` | Attempt Finish Selected (Autoroute) | `Shift+F` | pending |  |
-| `pcbnew.InteractiveRouter.BreakTrack` | Break Track |  | pending |  |
-| `pcbnew.InteractiveRouter.CancelCurrentItem` | Cancel Current Item |  | pending |  |
-| `pcbnew.InteractiveRouter.ContinueFromEnd` | Route From Other End | `Ctrl+E` | pending |  |
-| `pcbnew.InteractiveRouter.CustomTrackViaSize` | Custom Track/Via Size... | `Q` | pending |  |
-| `pcbnew.InteractiveRouter.CycleRouterMode` | Cycle Router Mode |  | pending |  |
-| `pcbnew.InteractiveRouter.DiffPair` | Route Differential Pair | `6` | pending |  |
-| `pcbnew.InteractiveRouter.DiffPairDialog` | Differential Pair Dimensions... |  | pending |  |
-| `pcbnew.InteractiveRouter.Drag45Degree` | Drag 45 Degree Mode | `D` | pending |  |
-| `pcbnew.InteractiveRouter.DragFreeAngle` | Drag Free Angle | `G` | pending |  |
-| `pcbnew.InteractiveRouter.HighlightMode` | Router Highlight Mode |  | pending |  |
-| `pcbnew.InteractiveRouter.InlineDrag` |  |  | pending |  |
-| `pcbnew.InteractiveRouter.PlaceBlindVia` | Place Blind/Buried Via | `Shift+Alt+V` | pending |  |
-| `pcbnew.InteractiveRouter.PlaceMicroVia` | Place Microvia | `Ctrl+V` | pending |  |
-| `pcbnew.InteractiveRouter.PlaceVia` | Place Through Via | `V` | pending |  |
-| `pcbnew.InteractiveRouter.RouteSelected` | Route Selected | `Shift+X` | pending |  |
-| `pcbnew.InteractiveRouter.RouteSelectedFromEnd` | Route Selected From Other End | `Shift+E` | pending |  |
-| `pcbnew.InteractiveRouter.SelLayerAndPlaceBlindVia` | Select Layer and Place Blind/Buried Via... | `Alt+<` | pending |  |
-| `pcbnew.InteractiveRouter.SelLayerAndPlaceMicroVia` | Select Layer and Place Micro Via... |  | pending |  |
-| `pcbnew.InteractiveRouter.SelLayerAndPlaceVia` | Select Layer and Place Through Via... | `<` | pending |  |
-| `pcbnew.InteractiveRouter.SelectLayerPair` | Set Layer Pair... |  | pending |  |
-| `pcbnew.InteractiveRouter.SettingsDialog` | Interactive Router Settings... | `Ctrl+<` | pending |  |
-| `pcbnew.InteractiveRouter.ShoveMode` | Router Shove Mode |  | pending |  |
-| `pcbnew.InteractiveRouter.SingleTrack` | Route Single Track | `X` | pending |  |
-| `pcbnew.InteractiveRouter.SwitchPosture` | Switch Track Posture | `/` | pending |  |
-| `pcbnew.InteractiveRouter.SwitchRounding45` | Track Corner Mode 45 | `Ctrl+W` | pending |  |
-| `pcbnew.InteractiveRouter.SwitchRounding90` | Track Corner Mode 90 | `Ctrl+Alt+W` | pending |  |
-| `pcbnew.InteractiveRouter.SwitchRoundingArc45` | Track Corner Mode Arc 45 | `Ctrl+Shift+W` | pending |  |
-| `pcbnew.InteractiveRouter.SwitchRoundingArc90` | Track Corner Mode Arc 90 | `Alt+W` | pending |  |
-| `pcbnew.InteractiveRouter.SwitchRoundingToNext` | Track Corner Mode Switch | `Ctrl+/` | pending |  |
-| `pcbnew.InteractiveRouter.UndoLastSegment` | Undo Last Segment | `Backspace` | pending |  |
-| `pcbnew.InteractiveRouter.WalkaroundMode` | Router Walkaround Mode |  | pending |  |
-| `pcbnew.LengthTuner.Settings` | Length Tuning Settings | `Ctrl+L` | pending |  |
-| `pcbnew.LengthTuner.TuneDiffPair` | Tune Length of a Differential Pair | `8` | pending |  |
-| `pcbnew.LengthTuner.TuneDiffPairSkew` | Tune Skew of a Differential Pair | `9` | pending |  |
-| `pcbnew.LengthTuner.TuneSingleTrack` | Tune Length of a Single Track | `7` | pending |  |
-| `pcbnew.MicrowaveTool.createFunctionShape` | Draw Microwave Polygonal Shapes |  | pending |  |
-| `pcbnew.MicrowaveTool.createGap` | Draw Microwave Gaps |  | pending |  |
-| `pcbnew.MicrowaveTool.createLine` | Draw Microwave Lines |  | pending |  |
-| `pcbnew.MicrowaveTool.createStub` | Draw Microwave Stubs |  | pending |  |
-| `pcbnew.MicrowaveTool.createStubArc` | Draw Microwave Arc Stubs |  | pending |  |
-| `pcbnew.PadTool.ApplyPadSettings` | Paste Default Pad Properties to Selected |  | pending |  |
-| `pcbnew.PadTool.CopyPadSettings` | Copy Pad Properties to Default |  | pending |  |
-| `pcbnew.PadTool.PushPadSettings` | Push Pad Properties to Other Pads... |  | pending |  |
-| `pcbnew.PadTool.defaultPadProperties` | Default Pad Properties... |  | pending |  |
-| `pcbnew.PadTool.enumeratePads` | Renumber Pads... |  | pending |  |
-| `pcbnew.PadTool.explodePad` | Edit Pad as Graphic Shapes | `Ctrl+E` | pending |  |
-| `pcbnew.PadTool.placePad` | Add Pad |  | pending |  |
-| `pcbnew.PadTool.recombinePad` | Finish Pad Edit | `Ctrl+E` | pending |  |
-| `pcbnew.PointEditor.addCorner` | Create Corner | `Ins` | pending |  |
-| `pcbnew.PointEditor.arcKeepCenter` | Keep Arc Center, Adjust Radius |  | pending |  |
-| `pcbnew.PointEditor.arcKeepEndpoint` | Keep Arc Endpoints or Direction of Starting Point |  | pending |  |
-| `pcbnew.PointEditor.arcKeepRadius` | Keep Arc Radius and Center, adjust angle |  | pending |  |
-| `pcbnew.PointEditor.chamferCorner` | Chamfer Corner |  | pending |  |
-| `pcbnew.PointEditor.removeCorner` | Remove Corner |  | pending |  |
-| `pcbnew.PositionRelative.interactiveOffsetTool` | Interactive Offset Tool |  | pending |  |
-| `pcbnew.PositionRelative.positionRelative` | Position Relative To... | `Shift+P` | pending |  |
-| `pcbnew.ZoneFiller.zoneFill` | Draft Fill Selected Zone(s) |  | pending |  |
-| `pcbnew.ZoneFiller.zoneFillAll` | Fill All Zones | `B` | N/A (dialog-bound: RunAction opens modal) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
-| `pcbnew.ZoneFiller.zoneFillDirty` |  |  | pending |  |
-| `pcbnew.ZoneFiller.zoneUnfill` | Unfill Selected Zone(s) |  | pending |  |
-| `pcbnew.ZoneFiller.zoneUnfillAll` | Unfill All Zones | `Ctrl+B` | pending |  |
-| `pcbnew.lengthTuner.AmplDecrease` | Decrease Amplitude | `4` | pending |  |
-| `pcbnew.lengthTuner.AmplIncrease` | Increase Amplitude | `3` | pending |  |
-| `pcbnew.lengthTuner.SpacingDecrease` | Decrease Spacing | `2` | pending |  |
-| `pcbnew.lengthTuner.SpacingIncrease` | Increase Spacing | `1` | pending |  |
+| `common.Groups.groupProperties` |  |  | N/A (not registered for the board frame) |  |
+| `common.Groups.selectNewGroupMember` |  |  | N/A (not registered for the board frame) |  |
+| `common.Interactive.addToGroup` | Add Items |  | N/A (not registered for the board frame) |  |
+| `common.Interactive.group` | Group Items |  | N/A (not registered for the board frame) |  |
+| `common.Interactive.removeFromGroup` | Remove Items |  | N/A (not registered for the board frame) |  |
+| `common.Interactive.ungroup` | Ungroup Items |  | N/A (not registered for the board frame) |  |
+| `pcbnew.AlignAndDistribute.alignBottom` | Align to Bottom |  | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 1 oracle case(s) pass after+undo |
+| `pcbnew.AlignAndDistribute.alignCenterX` | Align to Horizontal Center |  | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 1 oracle case(s) pass after+undo |
+| `pcbnew.AlignAndDistribute.alignCenterY` | Align to Vertical Center |  | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 1 oracle case(s) pass after+undo |
+| `pcbnew.AlignAndDistribute.alignLeft` | Align to Left |  | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 2 oracle case(s) pass after+undo |
+| `pcbnew.AlignAndDistribute.alignRight` | Align to Right |  | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 1 oracle case(s) pass after+undo |
+| `pcbnew.AlignAndDistribute.alignTop` | Align to Top |  | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 2 oracle case(s) pass after+undo |
+| `pcbnew.AlignAndDistribute.distributeHorizontallyCenters` | Distribute Horizontally by Centers |  | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 1 oracle case(s) pass after+undo |
+| `pcbnew.AlignAndDistribute.distributeHorizontallyGaps` | Distribute Horizontally with Even Gaps |  | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 1 oracle case(s) pass after+undo |
+| `pcbnew.AlignAndDistribute.distributeVerticallyCenters` | Distribute Vertically by Centers |  | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 1 oracle case(s) pass after+undo |
+| `pcbnew.AlignAndDistribute.distributeVerticallyGaps` | Distribute Vertically with Even Gaps |  | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 1 oracle case(s) pass after+undo |
+| `pcbnew.Array.createArray` | Create Array... | `Ctrl+T` | no-op-verified |  |
+| `pcbnew.Autoplacer.autoplaceOffboard` | Place Off-Board Footprints |  | N/A (dialog) |  |
+| `pcbnew.Autoplacer.autoplaceSelected` | Place Selected Footprints |  | N/A (dialog) |  |
+| `pcbnew.Convert.convertToArc` | Create Arc from Selection |  | interactive-M5 |  |
+| `pcbnew.Convert.convertToKeepout` | Create Rule Area from Selection... |  | N/A (dialog) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
+| `pcbnew.Convert.convertToLines` | Create Lines from Selection... |  | interactive-M5 |  |
+| `pcbnew.Convert.convertToPoly` | Create Polygon from Selection... |  | N/A (dialog) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
+| `pcbnew.Convert.convertToTracks` | Create Tracks from Selection |  | interactive-M5 |  |
+| `pcbnew.Convert.convertToZone` | Create Zone from Selection... |  | N/A (dialog) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
+| `pcbnew.Convert.outsetItems` | Create Outsets from Selection... |  | interactive-M5 |  |
+| `pcbnew.Generator.genCacnelEdit` |  |  | N/A (not registered for the board frame) |  |
+| `pcbnew.Generator.genFinishEdit` |  |  | N/A (not registered for the board frame) |  |
+| `pcbnew.Generator.genRemove` |  |  | no-op-verified |  |
+| `pcbnew.Generator.genStartEdit` |  |  | no-op-verified |  |
+| `pcbnew.Generator.genUpdateEdit` |  |  | no-op-verified |  |
+| `pcbnew.Generator.regenerateAll` | Rebuild All Generators |  | no-op-verified |  |
+| `pcbnew.Generator.regenerateAllTuning` | Update All Tuning Patterns |  | no-op-verified |  |
+| `pcbnew.Generator.regenerateSelected` | Rebuild Selected Generators |  | no-op-verified |  |
+| `pcbnew.Generator.showManager` | Generators Manager |  | no-op-verified |  |
+| `pcbnew.GlobalEdit.changeFootprint` | Change Footprint... |  | N/A (dialog) |  |
+| `pcbnew.GlobalEdit.changeFootprints` | Change Footprints... |  | N/A (dialog) |  |
+| `pcbnew.GlobalEdit.cleanupGraphics` | Cleanup Graphics... |  | N/A (dialog) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
+| `pcbnew.GlobalEdit.cleanupTracksAndVias` | Cleanup Tracks & Vias... |  | N/A (dialog) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
+| `pcbnew.GlobalEdit.editTeardrops` | Edit Teardrops... |  | N/A (dialog) |  |
+| `pcbnew.GlobalEdit.editTextAndGraphics` | Edit Text & Graphics Properties... |  | N/A (dialog) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
+| `pcbnew.GlobalEdit.editTracksAndVias` | Edit Track & Via Properties... |  | N/A (dialog) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
+| `pcbnew.GlobalEdit.globalDeletions` | Global Deletions... |  | N/A (dialog) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
+| `pcbnew.GlobalEdit.migrate3DModels` | Migrate 3D Models... |  | N/A (not registered for the board frame) |  |
+| `pcbnew.GlobalEdit.removeUnusedPads` | Remove Unused Pads... |  | N/A (dialog) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
+| `pcbnew.GlobalEdit.swapLayers` | Swap Layers... |  | N/A (dialog) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
+| `pcbnew.GlobalEdit.updateFootprint` | Update Footprint... |  | N/A (dialog) |  |
+| `pcbnew.GlobalEdit.updateFootprints` | Update Footprints from Library... |  | N/A (dialog) |  |
+| `pcbnew.InteractiveDrawing.alignedDimension` | Draw Aligned Dimensions |  | interactive-M5 |  |
+| `pcbnew.InteractiveDrawing.applyDesignBlockLayout` | Apply Design Block Layout |  | N/A (not registered for the board frame) |  |
+| `pcbnew.InteractiveDrawing.arc` | Draw Arcs | `Ctrl+Shift+A` | interactive-M5 |  |
+| `pcbnew.InteractiveDrawing.arcPosture` | Switch Arc Posture | `/` | no-op-verified |  |
+| `pcbnew.InteractiveDrawing.barcode` | Add Barcode |  | N/A (not registered for the board frame) |  |
+| `pcbnew.InteractiveDrawing.bezier` | Draw Bezier Curve | `Ctrl+Shift+B` | interactive-M5 |  |
+| `pcbnew.InteractiveDrawing.centerDimension` | Draw Center Dimensions |  | interactive-M5 |  |
+| `pcbnew.InteractiveDrawing.changeDimensionArrows` | Switch Dimension Arrows |  | no-op-verified |  |
+| `pcbnew.InteractiveDrawing.circle` | Draw Circles | `Ctrl+Shift+C` | interactive-M5 |  |
+| `pcbnew.InteractiveDrawing.closeOutline` | Close Outline |  | no-op-verified |  |
+| `pcbnew.InteractiveDrawing.copperThievingZone` | Draw Copper Thieving Zone |  | N/A (not registered for the board frame) |  |
+| `pcbnew.InteractiveDrawing.ddImportGraphics` |  |  | N/A (not registered for the board frame) |  |
+| `pcbnew.InteractiveDrawing.decWidth` | Decrease Line Width | `Ctrl+-` | no-op-verified |  |
+| `pcbnew.InteractiveDrawing.deleteLastPoint` | Delete Last Point | `Backspace` | no-op-verified |  |
+| `pcbnew.InteractiveDrawing.drawTable` | Draw Tables |  | interactive-M5 |  |
+| `pcbnew.InteractiveDrawing.ellipse` | Draw Ellipse |  | N/A (not registered for the board frame) |  |
+| `pcbnew.InteractiveDrawing.ellipseArc` | Draw Elliptical Arcs |  | N/A (not registered for the board frame) |  |
+| `pcbnew.InteractiveDrawing.graphicPolygon` | Draw Polygons | `Ctrl+Shift+P` | N/A (dialog) |  |
+| `pcbnew.InteractiveDrawing.incWidth` | Increase Line Width | `Ctrl++` | no-op-verified |  |
+| `pcbnew.InteractiveDrawing.leader` | Draw Leaders |  | interactive-M5 |  |
+| `pcbnew.InteractiveDrawing.line` | Draw Lines | `Ctrl+Shift+L` | interactive-M5 |  |
+| `pcbnew.InteractiveDrawing.orthogonalDimension` | Draw Orthogonal Dimensions | `Ctrl+Shift+H` | interactive-M5 |  |
+| `pcbnew.InteractiveDrawing.placeCharacteristics` | Add Board Characteristics |  | N/A (dialog) |  |
+| `pcbnew.InteractiveDrawing.placeDesignBlock` | Place Design Block | `Shift+B` | N/A (not registered for the board frame) |  |
+| `pcbnew.InteractiveDrawing.placeImportedGraphics` | Import Graphics... | `Ctrl+Shift+F` | N/A (dialog) |  |
+| `pcbnew.InteractiveDrawing.placeLinkedDesignBlock` | Place Linked Design Block |  | N/A (not registered for the board frame) |  |
+| `pcbnew.InteractiveDrawing.placePoint` | Place Point |  | N/A (not registered for the board frame) |  |
+| `pcbnew.InteractiveDrawing.placeReferenceImage` | Place Reference Images |  | N/A (dialog) |  |
+| `pcbnew.InteractiveDrawing.placeStackup` | Add Stackup Table |  | N/A (dialog) |  |
+| `pcbnew.InteractiveDrawing.radialDimension` | Draw Radial Dimensions |  | interactive-M5 |  |
+| `pcbnew.InteractiveDrawing.rectangle` | Draw Rectangles |  | interactive-M5 |  |
+| `pcbnew.InteractiveDrawing.ruleArea` | Draw Rule Areas | `Ctrl+Shift+K` | N/A (dialog) |  |
+| `pcbnew.InteractiveDrawing.saveToLinkedDesignBlock` | Save to Linked Design Block |  | N/A (not registered for the board frame) |  |
+| `pcbnew.InteractiveDrawing.setAnchor` | Place the Footprint Anchor | `Ctrl+Shift+N` | no-op-verified |  |
+| `pcbnew.InteractiveDrawing.similarZone` | Add a Similar Zone | `Ctrl+Shift+.` | N/A (dialog) |  |
+| `pcbnew.InteractiveDrawing.text` | Draw Text | `Ctrl+Shift+T` | N/A (dialog) |  |
+| `pcbnew.InteractiveDrawing.textbox` | Draw Text Boxes |  | interactive-M5 |  |
+| `pcbnew.InteractiveDrawing.via` | Place Vias | `Ctrl+Shift+X` | interactive-M5 |  |
+| `pcbnew.InteractiveDrawing.zone` | Draw Filled Zones | `Alt+Z` | N/A (dialog) |  |
+| `pcbnew.InteractiveDrawing.zoneCutout` | Add a Zone Cutout | `Shift+C` | N/A (dialog) |  |
+| `pcbnew.InteractiveEdit.FindMove` | Get and Move Footprint | `T` | N/A (dialog) |  |
+| `pcbnew.InteractiveEdit.chamferLines` | Chamfer Lines... |  | N/A (dialog) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
+| `pcbnew.InteractiveEdit.changeTrackWidth` | Change Track Width |  | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 1 oracle case(s) pass after+undo |
+| `pcbnew.InteractiveEdit.deleteFull` | Delete Full Track | `Shift+Del` | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 3 oracle case(s) pass after+undo |
+| `pcbnew.InteractiveEdit.dogboneCorners` | Dogbone Corners... |  | interactive-M5 |  |
+| `pcbnew.InteractiveEdit.duplicateIncrementPads` | Duplicate and Increment | `Ctrl+Shift+D` | interactive-M5 |  |
+| `pcbnew.InteractiveEdit.editVertices` | Edit Corners... |  | N/A (not registered for the board frame) |  |
+| `pcbnew.InteractiveEdit.extendLines` | Extend Lines to Meet |  | no-op-verified |  |
+| `pcbnew.InteractiveEdit.filletLines` | Fillet Lines... |  | N/A (dialog) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
+| `pcbnew.InteractiveEdit.filletTracks` | Fillet Tracks |  | N/A (dialog) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
+| `pcbnew.InteractiveEdit.flip` | Change Side / Flip | `F` | verified-against-oracle | kicad-pcb-tools; 4/5 cases pass (residual = zone-refill/render-cache, see M4-KEYSTONE.md) |
+| `pcbnew.InteractiveEdit.healShapes` | Heal Shapes |  | N/A (dialog) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
+| `pcbnew.InteractiveEdit.intersectPolygons` | Intersect Polygons |  | no-op-verified |  |
+| `pcbnew.InteractiveEdit.mergePolygons` | Merge Polygons |  | no-op-verified |  |
+| `pcbnew.InteractiveEdit.mirrorHoriontally` | Mirror Horizontally |  | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 1 oracle case(s) pass after+undo |
+| `pcbnew.InteractiveEdit.mirrorVertically` | Mirror Vertically |  | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 1 oracle case(s) pass after+undo |
+| `pcbnew.InteractiveEdit.moveCorner` | Move Corner To... |  | no-op-verified |  |
+| `pcbnew.InteractiveEdit.moveExact` | Move Exactly... | `Shift+M` | N/A (dialog) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
+| `pcbnew.InteractiveEdit.moveMidpoint` | Move Midpoint To... |  | no-op-verified |  |
+| `pcbnew.InteractiveEdit.packAndMoveFootprints` | Pack and Move Footprints | `P` | interactive-M5 |  |
+| `pcbnew.InteractiveEdit.properties` | Properties... | `E` | N/A (dialog) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
+| `pcbnew.InteractiveEdit.rotateCcw` | Rotate Counterclockwise | `R` | verified-against-oracle | kicad-pcb-tools; 4/5 cases pass (residual = zone-refill/render-cache, see M4-KEYSTONE.md) |
+| `pcbnew.InteractiveEdit.rotateCw` | Rotate Clockwise | `Shift+R` | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 3 oracle case(s) pass after+undo |
+| `pcbnew.InteractiveEdit.simplifyPolygons` | Simplify Polygons |  | interactive-M5 |  |
+| `pcbnew.InteractiveEdit.skip` | Skip | `Tab` | no-op-verified |  |
+| `pcbnew.InteractiveEdit.subtractPolygons` | Subtract Polygons |  | no-op-verified |  |
+| `pcbnew.InteractiveEdit.swap` | Swap | `Alt+S` | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 2 oracle case(s) pass after+undo |
+| `pcbnew.InteractiveEdit.swapGateNets` | Swap Gate Nets |  | N/A (not registered for the board frame) |  |
+| `pcbnew.InteractiveEdit.swapPadNets` | Swap Pad Nets |  | N/A (not registered for the board frame) |  |
+| `pcbnew.InteractiveMove.copyWithReference` | Copy with Reference... |  | interactive-M5 |  |
+| `pcbnew.InteractiveMove.move` | Move | `M` | interactive-M5 |  |
+| `pcbnew.InteractiveMove.moveIndividually` | Move Individually | `Ctrl+M` | interactive-M5 |  |
+| `pcbnew.InteractiveMove.moveWithReference` | Move with Reference... |  | interactive-M5 |  |
+| `pcbnew.InteractiveRouter.AttemptFinish` | Attempt Finish | `F` | no-op-verified |  |
+| `pcbnew.InteractiveRouter.Autoroute` | Attempt Finish Selected (Autoroute) | `Shift+F` | no-op-verified |  |
+| `pcbnew.InteractiveRouter.BreakTrack` | Break Track |  | no-op-verified |  |
+| `pcbnew.InteractiveRouter.CancelCurrentItem` | Cancel Current Item |  | N/A (not registered for the board frame) |  |
+| `pcbnew.InteractiveRouter.ContinueFromEnd` | Route From Other End | `Ctrl+E` | no-op-verified |  |
+| `pcbnew.InteractiveRouter.CustomTrackViaSize` | Custom Track/Via Size... | `Q` | N/A (dialog) |  |
+| `pcbnew.InteractiveRouter.CycleRouterMode` | Cycle Router Mode |  | no-op-verified |  |
+| `pcbnew.InteractiveRouter.DiffPair` | Route Differential Pair | `6` | interactive-M5 |  |
+| `pcbnew.InteractiveRouter.DiffPairDialog` | Differential Pair Dimensions... |  | N/A (dialog) |  |
+| `pcbnew.InteractiveRouter.Drag45Degree` | Drag 45 Degree Mode | `D` | no-op-verified |  |
+| `pcbnew.InteractiveRouter.DragFreeAngle` | Drag Free Angle | `G` | no-op-verified |  |
+| `pcbnew.InteractiveRouter.HighlightMode` | Router Highlight Mode |  | no-op-verified |  |
+| `pcbnew.InteractiveRouter.InlineDrag` |  |  | no-op-verified |  |
+| `pcbnew.InteractiveRouter.PlaceBlindVia` | Place Blind/Buried Via | `Shift+Alt+V` | no-op-verified |  |
+| `pcbnew.InteractiveRouter.PlaceMicroVia` | Place Microvia | `Ctrl+V` | no-op-verified |  |
+| `pcbnew.InteractiveRouter.PlaceVia` | Place Through Via | `V` | no-op-verified |  |
+| `pcbnew.InteractiveRouter.RouteSelected` | Route Selected | `Shift+X` | no-op-verified |  |
+| `pcbnew.InteractiveRouter.RouteSelectedFromEnd` | Route Selected From Other End | `Shift+E` | no-op-verified |  |
+| `pcbnew.InteractiveRouter.SelLayerAndPlaceBlindVia` | Select Layer and Place Blind/Buried Via... | `Alt+<` | no-op-verified |  |
+| `pcbnew.InteractiveRouter.SelLayerAndPlaceMicroVia` | Select Layer and Place Micro Via... |  | no-op-verified |  |
+| `pcbnew.InteractiveRouter.SelLayerAndPlaceVia` | Select Layer and Place Through Via... | `<` | no-op-verified |  |
+| `pcbnew.InteractiveRouter.SelectLayerPair` | Set Layer Pair... |  | N/A (dialog) |  |
+| `pcbnew.InteractiveRouter.SettingsDialog` | Interactive Router Settings... | `Ctrl+<` | N/A (dialog) |  |
+| `pcbnew.InteractiveRouter.ShoveMode` | Router Shove Mode |  | no-op-verified |  |
+| `pcbnew.InteractiveRouter.SingleTrack` | Route Single Track | `X` | interactive-M5 |  |
+| `pcbnew.InteractiveRouter.SwitchPosture` | Switch Track Posture | `/` | no-op-verified |  |
+| `pcbnew.InteractiveRouter.SwitchRounding45` | Track Corner Mode 45 | `Ctrl+W` | N/A (not registered for the board frame) |  |
+| `pcbnew.InteractiveRouter.SwitchRounding90` | Track Corner Mode 90 | `Ctrl+Alt+W` | N/A (not registered for the board frame) |  |
+| `pcbnew.InteractiveRouter.SwitchRoundingArc45` | Track Corner Mode Arc 45 | `Ctrl+Shift+W` | N/A (not registered for the board frame) |  |
+| `pcbnew.InteractiveRouter.SwitchRoundingArc90` | Track Corner Mode Arc 90 | `Alt+W` | N/A (not registered for the board frame) |  |
+| `pcbnew.InteractiveRouter.SwitchRoundingToNext` | Track Corner Mode Switch | `Ctrl+/` | N/A (not registered for the board frame) |  |
+| `pcbnew.InteractiveRouter.UndoLastSegment` | Undo Last Segment | `Backspace` | no-op-verified |  |
+| `pcbnew.InteractiveRouter.WalkaroundMode` | Router Walkaround Mode |  | no-op-verified |  |
+| `pcbnew.LengthTuner.Settings` | Length Tuning Settings | `Ctrl+L` | no-op-verified |  |
+| `pcbnew.LengthTuner.TuneDiffPair` | Tune Length of a Differential Pair | `8` | interactive-M5 |  |
+| `pcbnew.LengthTuner.TuneDiffPairSkew` | Tune Skew of a Differential Pair | `9` | interactive-M5 |  |
+| `pcbnew.LengthTuner.TuneSingleTrack` | Tune Length of a Single Track | `7` | interactive-M5 |  |
+| `pcbnew.MicrowaveTool.createFunctionShape` | Draw Microwave Polygonal Shapes |  | interactive-M5 |  |
+| `pcbnew.MicrowaveTool.createGap` | Draw Microwave Gaps |  | interactive-M5 |  |
+| `pcbnew.MicrowaveTool.createLine` | Draw Microwave Lines |  | interactive-M5 |  |
+| `pcbnew.MicrowaveTool.createStub` | Draw Microwave Stubs |  | interactive-M5 |  |
+| `pcbnew.MicrowaveTool.createStubArc` | Draw Microwave Arc Stubs |  | interactive-M5 |  |
+| `pcbnew.PadTool.ApplyPadSettings` | Paste Default Pad Properties to Selected |  | no-op-verified |  |
+| `pcbnew.PadTool.CopyPadSettings` | Copy Pad Properties to Default |  | no-op-verified |  |
+| `pcbnew.PadTool.PushPadSettings` | Push Pad Properties to Other Pads... |  | no-op-verified |  |
+| `pcbnew.PadTool.defaultPadProperties` | Default Pad Properties... |  | no-op-verified |  |
+| `pcbnew.PadTool.enumeratePads` | Renumber Pads... |  | no-op-verified |  |
+| `pcbnew.PadTool.explodePad` | Edit Pad as Graphic Shapes | `Ctrl+E` | no-op-verified |  |
+| `pcbnew.PadTool.placePad` | Add Pad |  | no-op-verified |  |
+| `pcbnew.PadTool.recombinePad` | Finish Pad Edit | `Ctrl+E` | no-op-verified |  |
+| `pcbnew.PointEditor.addCorner` | Create Corner | `Ins` | interactive-M5 |  |
+| `pcbnew.PointEditor.arcKeepCenter` | Keep Arc Center, Adjust Radius |  | interactive-M5 |  |
+| `pcbnew.PointEditor.arcKeepEndpoint` | Keep Arc Endpoints or Direction of Starting Point |  | interactive-M5 |  |
+| `pcbnew.PointEditor.arcKeepRadius` | Keep Arc Radius and Center, adjust angle |  | interactive-M5 |  |
+| `pcbnew.PointEditor.chamferCorner` | Chamfer Corner |  | interactive-M5 |  |
+| `pcbnew.PointEditor.removeCorner` | Remove Corner |  | interactive-M5 |  |
+| `pcbnew.PositionRelative.interactiveOffsetTool` | Interactive Offset Tool |  | N/A (not registered for the board frame) |  |
+| `pcbnew.PositionRelative.positionRelative` | Position Relative To... | `Shift+P` | no-op-verified |  |
+| `pcbnew.ZoneFiller.zoneFill` | Draft Fill Selected Zone(s) |  | interactive-M5 |  |
+| `pcbnew.ZoneFiller.zoneFillAll` | Fill All Zones | `B` | implemented | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
+| `pcbnew.ZoneFiller.zoneFillDirty` |  |  | no-op-verified |  |
+| `pcbnew.ZoneFiller.zoneUnfill` | Unfill Selected Zone(s) |  | interactive-M5 |  |
+| `pcbnew.ZoneFiller.zoneUnfillAll` | Unfill All Zones | `Ctrl+B` | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 1 oracle case(s) pass after+undo |
+| `pcbnew.lengthTuner.AmplDecrease` | Decrease Amplitude | `4` | no-op-verified |  |
+| `pcbnew.lengthTuner.AmplIncrease` | Increase Amplitude | `3` | no-op-verified |  |
+| `pcbnew.lengthTuner.SpacingDecrease` | Decrease Spacing | `2` | no-op-verified |  |
+| `pcbnew.lengthTuner.SpacingIncrease` | Increase Spacing | `1` | no-op-verified |  |
 
 ## Tier B — selection / view / appearance / inspection (238 actions)
 
@@ -350,9 +350,9 @@ or confirm Tier C is right:
 | `common.Interactive.copyAsText` | Copy as Text | `Ctrl+Shift+C` | pending |  |
 | `common.Interactive.cut` | Cut | `Ctrl+X` | pending |  |
 | `common.Interactive.cycleArcEditMode` | Cycle Arc Editing Mode | `Ctrl+Space` | pending |  |
-| `common.Interactive.delete` | Delete | `Del` | pending |  |
+| `common.Interactive.delete` | Delete | `Del` | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 4 oracle case(s) pass after+undo |
 | `common.Interactive.deleteTool` | Interactive Delete Tool |  | pending |  |
-| `common.Interactive.duplicate` | Duplicate | `Ctrl+D` | pending |  |
+| `common.Interactive.duplicate` | Duplicate | `Ctrl+D` | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 1 oracle case(s) pass after+undo |
 | `common.Interactive.find` | Find | `Ctrl+F` | pending |  |
 | `common.Interactive.findAndReplace` | Find and Replace | `Ctrl+Alt+F` | pending |  |
 | `common.Interactive.findNext` | Find Next | `F3` | pending |  |
@@ -560,7 +560,7 @@ or confirm Tier C is right:
 | `pcbnew.EditorControl.lineModeFree` | Line Modes |  | pending |  |
 | `pcbnew.EditorControl.lineModeNext` | Line Modes | `Shift+Space` | pending |  |
 | `pcbnew.EditorControl.lineModeOrthonal` | Line Modes |  | pending |  |
-| `pcbnew.EditorControl.lock` | Lock |  | pending |  |
+| `pcbnew.EditorControl.lock` | Lock |  | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 2 oracle case(s) pass after+undo |
 | `pcbnew.EditorControl.openNonKicadBoard` | Import Non-KiCad Board File... |  | pending |  |
 | `pcbnew.EditorControl.placeFootprint` | Place Footprints | `A` | pending |  |
 | `pcbnew.EditorControl.rescueAutosave` | Rescue |  | pending |  |
@@ -568,16 +568,16 @@ or confirm Tier C is right:
 | `pcbnew.EditorControl.showEeschema` | Switch to Schematic Editor |  | pending |  |
 | `pcbnew.EditorControl.showNet` | Show Net in Ratsnest |  | pending |  |
 | `pcbnew.EditorControl.toggleLastNetHighlight` | Toggle Last Net Highlight |  | pending |  |
-| `pcbnew.EditorControl.toggleLock` | Toggle Lock | `L` | pending |  |
+| `pcbnew.EditorControl.toggleLock` | Toggle Lock | `L` | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 2 oracle case(s) pass after+undo |
 | `pcbnew.EditorControl.toggleNetHighlight` | Toggle Net Highlight | `Alt+`` | pending |  |
 | `pcbnew.EditorControl.trackViaSizeChanged` |  |  | pending |  |
 | `pcbnew.EditorControl.trackWidthDec` | Switch Track Width to Previous | `Shift+W` | pending |  |
 | `pcbnew.EditorControl.trackWidthInc` | Switch Track Width to Next | `W` | pending |  |
-| `pcbnew.EditorControl.unlock` | Unlock |  | pending |  |
+| `pcbnew.EditorControl.unlock` | Unlock |  | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 1 oracle case(s) pass after+undo |
 | `pcbnew.EditorControl.viaSizeDec` | Decrease Via Size | `\` | pending |  |
 | `pcbnew.EditorControl.viaSizeInc` | Increase Via Size | `'` | pending |  |
 | `pcbnew.EditorControl.zoneDuplicate` | Duplicate Zone onto Layer... |  | pending |  |
-| `pcbnew.EditorControl.zoneMerge` | Merge Zones |  | pending |  |
+| `pcbnew.EditorControl.zoneMerge` | Merge Zones |  | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 1 oracle case(s) pass after+undo |
 | `pcbnew.EditorControl.zonePriorityLower` | Lower |  | pending |  |
 | `pcbnew.EditorControl.zonePriorityMoveToBottom` | Move to Bottom |  | pending |  |
 | `pcbnew.EditorControl.zonePriorityMoveToTop` | Move to Top |  | pending |  |

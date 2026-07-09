@@ -950,6 +950,987 @@
           "selector": "utrack1"
         }
       ]
+    },
+    {
+      "board": "/root/workspace/kicad-rs/harness/gui-parity/boards/trailcam_jlc.kicad_pcb#m4w2",
+      "board_name": "trailcam_jlc.kicad_pcb (m4w2)",
+      "kipy": "0.7.1",
+      "kicad": "9.0.2",
+      "timeout_s": 7.0,
+      "results": [
+        {
+          "status": "invalid",
+          "n_sel": 2,
+          "action": "common.Groups.groupProperties",
+          "selector": "fp2",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 2,
+          "action": "common.Groups.selectNewGroupMember",
+          "selector": "fp2",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 2,
+          "action": "common.Interactive.addToGroup",
+          "selector": "fp2",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 2,
+          "action": "common.Interactive.removeFromGroup",
+          "selector": "fp2",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "works",
+          "n_sel": 3,
+          "delta_bytes": 6,
+          "action": "pcbnew.AlignAndDistribute.alignBottom",
+          "selector": "fp3",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "works",
+          "n_sel": 3,
+          "delta_bytes": 1,
+          "action": "pcbnew.AlignAndDistribute.alignCenterY",
+          "selector": "fp3",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "works",
+          "n_sel": 3,
+          "delta_bytes": 7,
+          "action": "pcbnew.AlignAndDistribute.alignRight",
+          "selector": "fp3",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "works",
+          "n_sel": 3,
+          "delta_bytes": 5,
+          "action": "pcbnew.AlignAndDistribute.distributeHorizontallyGaps",
+          "selector": "fp3",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "works",
+          "n_sel": 3,
+          "delta_bytes": 2,
+          "action": "pcbnew.AlignAndDistribute.distributeVerticallyGaps",
+          "selector": "fp3",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Autoplace Components",
+          "n_sel": 2,
+          "action": "pcbnew.Autoplacer.autoplaceOffboard",
+          "selector": "fp2",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Autoplace Components",
+          "n_sel": 2,
+          "action": "pcbnew.Autoplacer.autoplaceSelected",
+          "selector": "fp2",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 0,
+          "action": "pcbnew.Generator.genCacnelEdit",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 0,
+          "action": "pcbnew.Generator.genFinishEdit",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.Generator.genRemove",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.Generator.genStartEdit",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.Generator.genUpdateEdit",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.Generator.regenerateAllTuning",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.Generator.showManager",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Change Footprints",
+          "n_sel": 0,
+          "action": "pcbnew.GlobalEdit.changeFootprint",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Change Footprints",
+          "n_sel": 0,
+          "action": "pcbnew.GlobalEdit.changeFootprints",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Set Teardrops",
+          "n_sel": 0,
+          "action": "pcbnew.GlobalEdit.editTeardrops",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 0,
+          "action": "pcbnew.GlobalEdit.migrate3DModels",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Update Footprints from Library",
+          "n_sel": 0,
+          "action": "pcbnew.GlobalEdit.updateFootprint",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Update Footprints from Library",
+          "n_sel": 0,
+          "action": "pcbnew.GlobalEdit.updateFootprints",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.alignedDimension",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.applyDesignBlockLayout",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.arc",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.arcPosture",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.barcode",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.bezier",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.centerDimension",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.changeDimensionArrows",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.circle",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.closeOutline",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.copperThievingZone",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.ddImportGraphics",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.decWidth",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.deleteLastPoint",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.drawTable",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.ellipse",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.ellipseArc",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Copper Zone Properties",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.graphicPolygon",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.incWidth",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.leader",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.line",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.orthogonalDimension",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Select Layer",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.placeCharacteristics",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.placeDesignBlock",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Import Vector Graphics File",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.placeImportedGraphics",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.placeLinkedDesignBlock",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.placePoint",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Choose Image",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.placeReferenceImage",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Select Layer",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.placeStackup",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.radialDimension",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.rectangle",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Rule Area Properties",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.ruleArea",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.saveToLinkedDesignBlock",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.setAnchor",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Copper Zone Properties",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.similarZone",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Text Properties",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.text",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.textbox",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.via",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Copper Zone Properties",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.zone",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Copper Zone Properties",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveDrawing.zoneCutout",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Get and Move Footprint",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.FindMove",
+          "selector": "fp1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.editVertices",
+          "selector": "fp1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.moveCorner",
+          "selector": "fp1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.moveMidpoint",
+          "selector": "fp1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.skip",
+          "selector": "fp1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.swapGateNets",
+          "selector": "fp1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveEdit.swapPadNets",
+          "selector": "fp1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveMove.copyWithReference",
+          "selector": "fp1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveMove.move",
+          "selector": "fp1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveMove.moveIndividually",
+          "selector": "fp1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.InteractiveMove.moveWithReference",
+          "selector": "fp1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.AttemptFinish",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.Autoroute",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.BreakTrack",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.CancelCurrentItem",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.ContinueFromEnd",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Track and Via Dimensions",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.CustomTrackViaSize",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.CycleRouterMode",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.DiffPair",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Differential Pair Dimensions",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.DiffPairDialog",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.Drag45Degree",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.DragFreeAngle",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.HighlightMode",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.InlineDrag",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.PlaceBlindVia",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.PlaceMicroVia",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.PlaceVia",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.RouteSelected",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.RouteSelectedFromEnd",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.SelLayerAndPlaceBlindVia",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.SelLayerAndPlaceMicroVia",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.SelLayerAndPlaceVia",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Select Copper Layer Pair",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.SelectLayerPair",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "opens-dialog",
+          "dialog": "Interactive Router Settings",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.SettingsDialog",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.ShoveMode",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.SingleTrack",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.SwitchPosture",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.SwitchRounding45",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.SwitchRounding90",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.SwitchRoundingArc45",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.SwitchRoundingArc90",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.SwitchRoundingToNext",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.UndoLastSegment",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 0,
+          "action": "pcbnew.InteractiveRouter.WalkaroundMode",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.LengthTuner.Settings",
+          "selector": "track1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.LengthTuner.TuneDiffPair",
+          "selector": "track1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.LengthTuner.TuneDiffPairSkew",
+          "selector": "track1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.LengthTuner.TuneSingleTrack",
+          "selector": "track1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 0,
+          "action": "pcbnew.MicrowaveTool.createFunctionShape",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 0,
+          "action": "pcbnew.MicrowaveTool.createGap",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 0,
+          "action": "pcbnew.MicrowaveTool.createLine",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 0,
+          "action": "pcbnew.MicrowaveTool.createStub",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 0,
+          "action": "pcbnew.MicrowaveTool.createStubArc",
+          "selector": "none",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.PointEditor.addCorner",
+          "selector": "shape1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.PointEditor.arcKeepCenter",
+          "selector": "shape1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.PointEditor.arcKeepEndpoint",
+          "selector": "shape1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.PointEditor.arcKeepRadius",
+          "selector": "shape1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.PointEditor.chamferCorner",
+          "selector": "shape1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "interactive",
+          "n_sel": 1,
+          "action": "pcbnew.PointEditor.removeCorner",
+          "selector": "shape1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "invalid",
+          "n_sel": 1,
+          "action": "pcbnew.PositionRelative.interactiveOffsetTool",
+          "selector": "fp1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.lengthTuner.AmplDecrease",
+          "selector": "track1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.lengthTuner.AmplIncrease",
+          "selector": "track1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.lengthTuner.SpacingDecrease",
+          "selector": "track1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.lengthTuner.SpacingIncrease",
+          "selector": "track1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.PadTool.PushPadSettings",
+          "selector": "fp1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.PadTool.defaultPadProperties",
+          "selector": "fp1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.PadTool.explodePad",
+          "selector": "fp1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.PadTool.recombinePad",
+          "selector": "fp1",
+          "desc": "m4w2 expansion"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.PadTool.ApplyPadSettings",
+          "selector": "fp1",
+          "desc": "m4w2 fix3"
+        },
+        {
+          "status": "no-op",
+          "n_sel": 1,
+          "action": "pcbnew.PadTool.CopyPadSettings",
+          "selector": "fp1",
+          "desc": "m4w2 fix3"
+        },
+        {
+          "status": "interactive",
+          "note": "RunAction packs then enters interactive MOVE with floating items; frame AS_BUSY on the next API call (ApiError busy on post-read) = the interactive signature",
+          "action": "pcbnew.InteractiveEdit.packAndMoveFootprints",
+          "selector": "fp2",
+          "desc": "m4w2 fix3"
+        }
+      ]
     }
   ]
 }

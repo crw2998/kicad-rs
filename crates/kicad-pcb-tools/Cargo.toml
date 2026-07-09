@@ -1,0 +1,21 @@
+[package]
+name = "kicad-pcb-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Port of pcbnew/tools + board_commit.cpp: BOARD_COMMIT, undo/redo, selection, and the EDIT/ALIGN/ZONE_FILLER tools over kicad-pcb (gui-plan.md §5)"
+
+[dependencies]
+kicad-core = { workspace = true }
+kicad-math = { workspace = true }
+kicad-eda = { workspace = true }
+kicad-pcb = { workspace = true }
+kicad-tool = { workspace = true }
+kicad-connectivity = { workspace = true }
+kicad-zone-filler = { workspace = true }
+kicad-drc = { workspace = true }
+kicad-pcb-painter = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
