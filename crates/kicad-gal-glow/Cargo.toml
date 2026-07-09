@@ -19,5 +19,12 @@ glow = "0.16"
 # Zero-copy VERTEX <-> bytes for the vertex buffers (already in the lock).
 bytemuck = { version = "1", features = ["derive"] }
 
+# wasm32: name `web_sys::WebGl2RenderingContext` for the `from_webgl2_context`
+# convenience constructor (keeps `glow` internal to this crate — embedders hand
+# in a WebGL2 context, not a glow::Context). Version-pinned to the lock.
+[target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
+version = "0.3.100"
+features = ["WebGl2RenderingContext"]
+
 [dev-dependencies]
 approx = { workspace = true }

@@ -280,6 +280,23 @@ impl Session {
         self.viewers.remove(viewer)
     }
 
+    /// Select the render backend: `"webgl"` swaps in the `GlowGal` WebGL2
+    /// backend (worker-owned `OffscreenCanvas`); anything else selects the CPU
+    /// `RasterGal`. Rebuilds the scene on the next render.
+    #[wasm_bindgen(js_name = viewerSetRenderer)]
+    pub fn viewer_set_renderer(&self, viewer: ViewerHandle, renderer: &str) -> Result<(), JsValue> {
+        out(self.viewers.with_mut(viewer, |v| {
+            v.set_renderer(renderer == "webgl");
+            Ok(())
+        }))
+    }
+
+    /// The viewer's active render backend (`"raster"` / `"webgl"`).
+    #[wasm_bindgen(js_name = viewerRenderer)]
+    pub fn viewer_renderer(&self, viewer: ViewerHandle) -> Result<String, JsValue> {
+        out(self.viewers.with_mut(viewer, |v| Ok(v.renderer().to_string())))
+    }
+
     /// Resize the canvas (recreates the render surface; keeps the board ctx).
     #[wasm_bindgen(js_name = viewerSetCanvasSize)]
     pub fn viewer_set_canvas_size(&self, viewer: ViewerHandle, width: u32, height: u32) -> Result<(), JsValue> {

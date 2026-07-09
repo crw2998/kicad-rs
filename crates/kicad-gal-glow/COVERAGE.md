@@ -138,20 +138,36 @@ Generated from KiCad master; **not** run at build time (checked-in `.bin` +
 - **`RAM`-vs-GPU container split**: WebGL2 has no `glMapBuffer`; both containers
   use the RAM path (CPU mirror + `bufferData`). The GPU-mapped path is N/A.
 
-## What remains browser-validated-only (for the harness agent)
+## Browser-validation results (M3, SwiftShader/ANGLE ES 3.00)
 
-1. On-GPU compilation/link of every ES-3.00 program (kicad main pair, blit,
-   xor, SMAA ×3) — string assembly is unit-tested; GPU compile is not.
-2. Pixel output of the main pipeline vs the Cairo/raster reference (T3 tier).
-3. **Fullscreen-quad V orientation** for the present blit (texcoord flip) — pick
-   is documented in `compositor.rs::make_quad`; confirm it isn’t upside-down.
-4. SMAA 3-pass correctness (area/search sampling, edge threshold 0.005) — the
-   riskiest path; if wrong, `present_smaa` falls back to a plain blit.
-5. Supersampling downsample + alpha color-mask.
-6. Diff-mode `copyTexSubImage2D` + xor shader result.
-7. `read_pixels` row-flip vs the canvas (top-left origin) for T3 comparison.
-8. Depth ordering across layers (the +1 z offset baked by the modelview, benign
-   but unverified on GPU).
+Driven in headless Chromium via `kicad-wasm`'s worker-owned OffscreenCanvas →
+WebGL2 → `GlowGal` (see `harness/gui-parity/browser/webgl-keystone.mjs`).
+
+1. **On-GPU compile/link** — VALIDATED, one bug found+fixed: the main VS had
+   `vec4(0, 2 * pixelR, 0, 0)` (`2 * pixelR` = `int * float`), which ES 3.00
+   rejects (no implicit conversion). Now `2.0 * pixelR` (regression-tested in
+   `shaders.rs`). blit/xor compile clean. SMAA compiles only under AA=Fast.
+2. **Main-pipeline pixel output** — VALIDATED as visually correct (traces, pads,
+   MSDF text, silk, grid, connectors all render in the right place/colour).
+   Found+fixed: `draw_polygon` fan-filled **fractured** (non-convex) zone pours,
+   overfilling every knockout/slit — now triangulates a clone (earcut) like
+   `OPENGL_GAL::drawTriangulatedPolyset`. Residual: semi-transparent, multi-layer
+   copper pours composite **±1** off Cairo/real-pcbnew-GL (e.g. GND pour green
+   82→83). Root-caused as a SwiftShader software-GL blend/interpolation rounding
+   artifact: blend funcs, buffer clears, and `c*255` quantization all match
+   KiCad; **real pcbnew GL matches Cairo**, and an RGBA16F intermediate gives
+   byte-identical SwiftShader output (so it is not 8-bit precision). This ±1 is
+   the dominant term in the T2 MSSIM gap on SwiftShader (see M3-KEYSTONE.md).
+3. **Present-quad V orientation** — VALIDATED correct: identity alignment beats
+   vflip/hflip/rot180 by ~2× (not upside-down / not mirrored).
+4. **SMAA 3-pass** — compiles + renders under AA=Fast (smoke); not gated.
+5. **Supersampling (2× + downsample)** — VALIDATED renders (T2 aa2 path).
+6. **Diff-mode `copyTexSubImage2D` + xor** — not exercised (no gerbview/diff
+   scenario in the M3 set); remains browser-validated-only.
+7. **`read_pixels` row-flip** — VALIDATED correct (top-left origin; frames align
+   with the raster backend pixel-for-pixel modulo the ±1 fill residual).
+8. **Depth ordering across layers** — VALIDATED (layers stack correctly; copper
+   pours sit under tracks/pads as expected).
 
 ## Verification
 

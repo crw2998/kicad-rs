@@ -974,6 +974,7 @@ dependencies = [
  "kicad-math",
  "kicad-settings",
  "thiserror",
+ "web-sys",
 ]
 
 [[package]]
@@ -1203,6 +1204,7 @@ dependencies = [
  "kicad-erc",
  "kicad-fab",
  "kicad-gal",
+ "kicad-gal-glow",
  "kicad-math",
  "kicad-netlist",
  "kicad-pcb",

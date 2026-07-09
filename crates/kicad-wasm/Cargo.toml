@@ -51,7 +51,13 @@ kicad-fab = { workspace = true }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3.100"
 wasm-bindgen-futures = "0.4.50"
+# M3 WebGL2 GAL backend — only reachable on wasm32 (needs a live GL context from
+# a worker-owned OffscreenCanvas; native has no context, so the crate is
+# wasm-gated here and the `webgl` renderer errors gracefully off-wasm).
+kicad-gal-glow = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
 version = "0.3.100"
-features = ["FileSystemDirectoryHandle"]
+# OffscreenCanvas + WebGl2RenderingContext: the worker creates its own
+# OffscreenCanvas, gets a WebGL2 context, and hands it to `glow` / `GlowGal`.
+features = ["FileSystemDirectoryHandle", "OffscreenCanvas", "WebGl2RenderingContext"]

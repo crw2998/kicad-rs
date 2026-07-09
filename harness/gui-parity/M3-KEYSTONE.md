@@ -24,36 +24,36 @@ the geometry stack extends cleanly to the full canvas render.
 
 | board | scenario | browser≡wasm | vs native pcbui | first-render (ms) |
 |---|---|---|---|---|
-| interf_u | m1-basic/ca-aa0-fit-def | **0 ✓** | 0 (0%, Δ≤0) | 978 |
-| interf_u | m1-basic/ca-aa0-fcu-def | **0 ✓** | 0 (0%, Δ≤0) | 699 |
-| interf_u | m1-basic/ca-aa0-bcu-cls | **0 ✓** | 0 (0%, Δ≤0) | 642 |
-| interf_u | m2-netnames/ca-aa0-nn-all | **0 ✓** | 0 (0%, Δ≤0) | 753 |
-| interf_u | m2-hicontrast/ca-aa0-hc-dim-fcu | **0 ✓** | 0 (0%, Δ≤0) | 723 |
-| custom_pads_test | m1-basic/ca-aa0-fit-def | **0 ✓** | 0 (0%, Δ≤0) | 611 |
-| custom_pads_test | m1-basic/ca-aa0-fcu-def | **0 ✓** | 0 (0%, Δ≤0) | 546 |
-| custom_pads_test | m1-basic/ca-aa0-bcu-cls | **0 ✓** | 0 (0%, Δ≤0) | 518 |
-| custom_pads_test | m2-netnames/ca-aa0-nn-all | **0 ✓** | 0 (0%, Δ≤0) | 566 |
-| custom_pads_test | m2-hicontrast/ca-aa0-hc-dim-fcu | **0 ✓** | 0 (0%, Δ≤0) | 522 |
-| pic_programmer | m1-basic/ca-aa0-fit-def | **0 ✓** | 0 (0%, Δ≤0) | 593 |
-| pic_programmer | m1-basic/ca-aa0-fcu-def | **0 ✓** | 0 (0%, Δ≤0) | 580 |
-| pic_programmer | m1-basic/ca-aa0-bcu-cls | **0 ✓** | 0 (0%, Δ≤0) | 558 |
-| pic_programmer | m2-netnames/ca-aa0-nn-all | **0 ✓** | 0 (0%, Δ≤0) | 619 |
-| pic_programmer | m2-hicontrast/ca-aa0-hc-dim-fcu | **0 ✓** | 0 (0%, Δ≤0) | 567 |
-| StickHub | m1-basic/ca-aa0-fit-def | **0 ✓** | 0 (0%, Δ≤0) | 637 |
-| StickHub | m1-basic/ca-aa0-fcu-def | **0 ✓** | 0 (0%, Δ≤0) | 610 |
-| StickHub | m1-basic/ca-aa0-bcu-cls | **0 ✓** | 0 (0%, Δ≤0) | 584 |
-| StickHub | m2-netnames/ca-aa0-nn-all | **0 ✓** | 0 (0%, Δ≤0) | 639 |
-| StickHub | m2-hicontrast/ca-aa0-hc-dim-fcu | **0 ✓** | 0 (0%, Δ≤0) | 646 |
-| trailcam_jlc | m1-basic/ca-aa0-fit-def | **0 ✓** | 0 (0%, Δ≤0) | 527 |
-| trailcam_jlc | m1-basic/ca-aa0-fcu-def | **0 ✓** | 0 (0%, Δ≤0) | 513 |
-| trailcam_jlc | m1-basic/ca-aa0-bcu-cls | **0 ✓** | 0 (0%, Δ≤0) | 546 |
-| trailcam_jlc | m2-netnames/ca-aa0-nn-all | **0 ✓** | 0 (0%, Δ≤0) | 551 |
-| trailcam_jlc | m2-hicontrast/ca-aa0-hc-dim-fcu | **0 ✓** | 0 (0%, Δ≤0) | 515 |
-| stonehenge | m1-basic/ca-aa0-fit-def | **0 ✓** | 0 (0%, Δ≤0) | 675 |
-| stonehenge | m1-basic/ca-aa0-fcu-def | **0 ✓** | 0 (0%, Δ≤0) | 592 |
-| stonehenge | m1-basic/ca-aa0-bcu-cls | **0 ✓** | 0 (0%, Δ≤0) | 600 |
-| stonehenge | m2-netnames/ca-aa0-nn-all | **0 ✓** | 0 (0%, Δ≤0) | 659 |
-| stonehenge | m2-hicontrast/ca-aa0-hc-dim-fcu | **0 ✓** | 0 (0%, Δ≤0) | 657 |
+| interf_u | m1-basic/ca-aa0-fit-def | **0 ✓** | 0 (0%, Δ≤0) | 2335 |
+| interf_u | m1-basic/ca-aa0-fcu-def | **0 ✓** | 0 (0%, Δ≤0) | 632 |
+| interf_u | m1-basic/ca-aa0-bcu-cls | **0 ✓** | 0 (0%, Δ≤0) | 578 |
+| interf_u | m2-netnames/ca-aa0-nn-all | **0 ✓** | 0 (0%, Δ≤0) | 657 |
+| interf_u | m2-hicontrast/ca-aa0-hc-dim-fcu | **0 ✓** | 0 (0%, Δ≤0) | 601 |
+| custom_pads_test | m1-basic/ca-aa0-fit-def | **0 ✓** | 0 (0%, Δ≤0) | 544 |
+| custom_pads_test | m1-basic/ca-aa0-fcu-def | **0 ✓** | 0 (0%, Δ≤0) | 525 |
+| custom_pads_test | m1-basic/ca-aa0-bcu-cls | **0 ✓** | 0 (0%, Δ≤0) | 499 |
+| custom_pads_test | m2-netnames/ca-aa0-nn-all | **0 ✓** | 0 (0%, Δ≤0) | 508 |
+| custom_pads_test | m2-hicontrast/ca-aa0-hc-dim-fcu | **0 ✓** | 0 (0%, Δ≤0) | 639 |
+| pic_programmer | m1-basic/ca-aa0-fit-def | **0 ✓** | 0 (0%, Δ≤0) | 652 |
+| pic_programmer | m1-basic/ca-aa0-fcu-def | **0 ✓** | 0 (0%, Δ≤0) | 520 |
+| pic_programmer | m1-basic/ca-aa0-bcu-cls | **0 ✓** | 0 (0%, Δ≤0) | 582 |
+| pic_programmer | m2-netnames/ca-aa0-nn-all | **0 ✓** | 0 (0%, Δ≤0) | 578 |
+| pic_programmer | m2-hicontrast/ca-aa0-hc-dim-fcu | **0 ✓** | 0 (0%, Δ≤0) | 526 |
+| StickHub | m1-basic/ca-aa0-fit-def | **0 ✓** | 0 (0%, Δ≤0) | 650 |
+| StickHub | m1-basic/ca-aa0-fcu-def | **0 ✓** | 0 (0%, Δ≤0) | 605 |
+| StickHub | m1-basic/ca-aa0-bcu-cls | **0 ✓** | 0 (0%, Δ≤0) | 613 |
+| StickHub | m2-netnames/ca-aa0-nn-all | **0 ✓** | 0 (0%, Δ≤0) | 659 |
+| StickHub | m2-hicontrast/ca-aa0-hc-dim-fcu | **0 ✓** | 0 (0%, Δ≤0) | 641 |
+| trailcam_jlc | m1-basic/ca-aa0-fit-def | **0 ✓** | 0 (0%, Δ≤0) | 539 |
+| trailcam_jlc | m1-basic/ca-aa0-fcu-def | **0 ✓** | 0 (0%, Δ≤0) | 528 |
+| trailcam_jlc | m1-basic/ca-aa0-bcu-cls | **0 ✓** | 0 (0%, Δ≤0) | 516 |
+| trailcam_jlc | m2-netnames/ca-aa0-nn-all | **0 ✓** | 0 (0%, Δ≤0) | 564 |
+| trailcam_jlc | m2-hicontrast/ca-aa0-hc-dim-fcu | **0 ✓** | 0 (0%, Δ≤0) | 541 |
+| stonehenge | m1-basic/ca-aa0-fit-def | **0 ✓** | 0 (0%, Δ≤0) | 664 |
+| stonehenge | m1-basic/ca-aa0-fcu-def | **0 ✓** | 0 (0%, Δ≤0) | 579 |
+| stonehenge | m1-basic/ca-aa0-bcu-cls | **0 ✓** | 0 (0%, Δ≤0) | 541 |
+| stonehenge | m2-netnames/ca-aa0-nn-all | **0 ✓** | 0 (0%, Δ≤0) | 686 |
+| stonehenge | m2-hicontrast/ca-aa0-hc-dim-fcu | **0 ✓** | 0 (0%, Δ≤0) | 679 |
 
 ## Interaction smoke (interf_u, m1-basic/ca-aa0-fit-def)
 
@@ -66,8 +66,8 @@ the geometry stack extends cleanly to the full canvas render.
 
 | board | time-to-first-render | pan-loop fps (20 frames) |
 |---|---|---|
-| interf_u | 978 ms | 1.9 fps (513 ms/frame) |
-| stonehenge | 675 ms | 1.7 fps (577 ms/frame) |
+| interf_u | 2335 ms | 1.9 fps (513 ms/frame) |
+| stonehenge | 664 ms | 1.7 fps (574 ms/frame) |
 
 _Raster path, opt-level-2 wasm (`wasm-diff` profile), SwiftShader + putImageData.
 Honest numbers: the CPU raster path exists to make the pipeline testable +

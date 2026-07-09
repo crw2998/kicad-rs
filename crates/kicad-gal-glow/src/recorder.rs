@@ -453,26 +453,32 @@ impl Recorder {
 
     /// `DrawPolygon(SHAPE_POLY_SET)` — fill via the cached triangulation
     /// (`drawTriangulatedPolyset`), stroke via outline polylines.
+    ///
+    /// Zone pours arrive **fractured** (each outline is a highly non-convex
+    /// simple polygon whose knockouts/holes are stitched into the boundary via
+    /// zero-width slits) and usually **without** a cached triangulation. A fan
+    /// from vertex 0 is only valid for convex polygons, so it overfilled every
+    /// concave slit — the whole pour rendered solid. Instead, when the incoming
+    /// triangulation is stale we triangulate a clone (earcut, hole/concavity
+    /// aware), exactly as `OPENGL_GAL::DrawPolygon` triangulates before
+    /// `drawTriangulatedPolyset`. (browser-validated: interf_u GND pour.)
     pub fn draw_polygon(&mut self, poly_set: &ShapePolySet, _stroke_triangulation: bool) {
         let depth = self.depth();
-        if self.state.is_fill_enabled && poly_set.is_triangulation_up_to_date() {
-            let fill = self.state.fill_color;
-            let m = self.cur();
-            m.color(fill);
-            m.shader(sm::NONE, 0.0, 0.0, 0.0);
-            for j in 0..poly_set.triangulated_poly_count() {
-                let tp = poly_set.triangulated_polygon(j);
-                for t in 0..tp.get_triangle_count() {
-                    let (a, b, c) = tp.get_triangle(t);
-                    m.vertex(a.x as f32, a.y as f32, depth);
-                    m.vertex(b.x as f32, b.y as f32, depth);
-                    m.vertex(c.x as f32, c.y as f32, depth);
+        if self.state.is_fill_enabled {
+            if poly_set.is_triangulation_up_to_date() {
+                self.fill_triangulated(poly_set, depth);
+            } else {
+                let mut ps = poly_set.clone();
+                ps.cache_triangulation(false);
+                if ps.is_triangulation_up_to_date() {
+                    self.fill_triangulated(&ps, depth);
+                } else {
+                    // Degenerate polyset (triangulation failed): fan the
+                    // outlines as a last resort (convex-only correctness).
+                    for i in 0..poly_set.outline_count() {
+                        self.fill_outline_fan(poly_set.outline(i));
+                    }
                 }
-            }
-        } else if self.state.is_fill_enabled {
-            // Fallback: fan-triangulate each outline (GLU-tesselator stand-in).
-            for i in 0..poly_set.outline_count() {
-                self.fill_outline_fan(poly_set.outline(i));
             }
         }
         if self.state.is_stroke_enabled {
@@ -482,7 +488,25 @@ impl Recorder {
         }
     }
 
-    /// Simple fan triangulation of a convex-ish outline (fallback path).
+    /// Emit the triangles of an already-triangulated polyset (holes/concavity
+    /// respected by the earcut triangulation).
+    fn fill_triangulated(&mut self, poly_set: &ShapePolySet, depth: f32) {
+        let fill = self.state.fill_color;
+        let m = self.cur();
+        m.color(fill);
+        m.shader(sm::NONE, 0.0, 0.0, 0.0);
+        for j in 0..poly_set.triangulated_poly_count() {
+            let tp = poly_set.triangulated_polygon(j);
+            for t in 0..tp.get_triangle_count() {
+                let (a, b, c) = tp.get_triangle(t);
+                m.vertex(a.x as f32, a.y as f32, depth);
+                m.vertex(b.x as f32, b.y as f32, depth);
+                m.vertex(c.x as f32, c.y as f32, depth);
+            }
+        }
+    }
+
+    /// Simple fan triangulation of a convex outline (degenerate last resort).
     fn fill_outline_fan(&mut self, chain: &ShapeLineChain) {
         let n = chain.point_count();
         if n < 3 {

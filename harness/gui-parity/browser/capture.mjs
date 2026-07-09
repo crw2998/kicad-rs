@@ -58,9 +58,9 @@ export class Harness {
    * `firstRenderMs` times createViewer→applyScenario→render (time-to-first-
    * render after open, the M3 budget metric).
    */
-  async renderScenario({ boardB64, name, inputs, width, height }) {
+  async renderScenario({ boardB64, name, inputs, width, height, renderer = "raster" }) {
     const r = await this.page.evaluate(
-      async ({ boardB64, name, inputs, width, height }) => {
+      async ({ boardB64, name, inputs, width, height, renderer }) => {
         const H = window.kicadHarness;
         const bin = atob(boardB64);
         const bytes = new Uint8Array(bin.length);
@@ -69,21 +69,30 @@ export class Harness {
         const t0 = performance.now();
         const handle = await H.openBoard(bytes, name);
         const vh = await H.createViewer(handle, width, height);
+        if (renderer === "webgl") await H.setRenderer(vh, "webgl");
         await H.applyScenario(vh, inputs);
-        const frame = await H.render(vh);
+        let frame, error = null, active = renderer;
+        try {
+          frame = await H.render(vh); // direct call — raw GL error propagates
+          active = await H.rendererOf(vh);
+        } catch (e) {
+          error = String(e && e.message ? e.message : e);
+        }
         const firstRenderMs = performance.now() - t0;
         // free worker-side handles so a batch stays bounded
         await window.kicadClient.call("closeViewer", [vh]).catch(() => {});
         await window.kicadClient.call("close", [handle]).catch(() => {});
-        return { ...frame, firstRenderMs };
+        return frame ? { ...frame, firstRenderMs, active, error } : { error, firstRenderMs, active };
       },
-      { boardB64, name, inputs, width, height },
+      { boardB64, name, inputs, width, height, renderer },
     );
+    if (r.error) return { error: r.error, active: r.active, firstRenderMs: r.firstRenderMs };
     return {
       width: r.width,
       height: r.height,
       rgba: Buffer.from(r.b64, "base64"),
       firstRenderMs: r.firstRenderMs,
+      active: r.active,
     };
   }
 
@@ -144,10 +153,13 @@ export class Harness {
     );
   }
 
-  /** 20-frame pan-loop fps estimate (render is the cost; pan is a Rust no-op). */
-  async panFps({ boardB64, name, inputs, width, height, frames = 20 }) {
+  /** 20-frame pan-loop fps estimate (render is the cost; pan is a Rust no-op).
+   * `cold` = the first render (full record + upload + composite); `warm` = the
+   * pan-loop average, which for webgl reuses the cached VBO groups (pan only
+   * changes the MVP uniform), and for raster re-rasters the whole scene. */
+  async panFps({ boardB64, name, inputs, width, height, frames = 20, renderer = "raster" }) {
     return this.page.evaluate(
-      async ({ boardB64, name, inputs, width, height, frames }) => {
+      async ({ boardB64, name, inputs, width, height, frames, renderer }) => {
         const H = window.kicadHarness;
         const bin = atob(boardB64);
         const bytes = new Uint8Array(bin.length);
@@ -155,8 +167,13 @@ export class Harness {
 
         const handle = await H.openBoard(bytes, name);
         const vh = await H.createViewer(handle, width, height);
+        if (renderer === "webgl") await H.setRenderer(vh, "webgl");
         await H.applyScenario(vh, inputs);
-        await H.render(vh); // warm
+
+        const c0 = performance.now();
+        await H.render(vh); // cold (first render)
+        const coldMs = performance.now() - c0;
+        const active = await H.rendererOf(vh);
 
         const t0 = performance.now();
         for (let i = 0; i < frames; i++) {
@@ -167,9 +184,9 @@ export class Harness {
 
         await window.kicadClient.call("closeViewer", [vh]).catch(() => {});
         await window.kicadClient.call("close", [handle]).catch(() => {});
-        return { frames, totalMs: ms, msPerFrame: ms / frames, fps: (frames * 1000) / ms };
+        return { frames, totalMs: ms, msPerFrame: ms / frames, fps: (frames * 1000) / ms, coldMs, active };
       },
-      { boardB64, name, inputs, width, height, frames },
+      { boardB64, name, inputs, width, height, frames, renderer },
     );
   }
 }

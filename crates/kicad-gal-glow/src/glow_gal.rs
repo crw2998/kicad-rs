@@ -134,6 +134,21 @@ impl GlowGal {
         })
     }
 
+    /// Convenience constructor for wasm embedders (`API.md §2`): build the
+    /// backend directly from a canvas/OffscreenCanvas `WebGl2RenderingContext`
+    /// (wraps `glow::Context::from_webgl2_context`). Keeps `glow` internal to
+    /// this crate — the embedder only deals in `web_sys` + `GalDisplayOptions`.
+    #[cfg(target_arch = "wasm32")]
+    pub fn from_webgl2_context(
+        context: web_sys::WebGl2RenderingContext,
+        width: i32,
+        height: i32,
+        options: &GalDisplayOptions,
+    ) -> Result<GlowGal, GlowError> {
+        let gl = glow::Context::from_webgl2_context(context);
+        GlowGal::new(Rc::new(gl), width, height, options)
+    }
+
     /// See `API.md` §4.
     pub fn resize(&mut self, width: i32, height: i32) {
         self.recorder.state.screen_size = Vector2I::new(width, height);

@@ -119,6 +119,14 @@ impl Compositor {
 
             let color = gl.create_texture()?;
             gl.bind_texture(glow::TEXTURE_2D, Some(color));
+            // RGBA8, faithful to OPENGL_COMPOSITOR (opengl_compositor.cpp:266).
+            // NOTE (browser-validated): semi-transparent copper pours composite
+            // ±1 off Cairo/real-pcbnew-GL on SwiftShader's software rasterizer —
+            // an 8-bit blend/interpolation rounding artifact of SwiftShader, not
+            // a port bug (blend funcs, clears, and c*255 quantization all match
+            // KiCad; real pcbnew GL matches Cairo). An RGBA16F intermediate was
+            // tried and produced byte-identical SwiftShader output, so the
+            // residual is not 8-bit precision. Documented in COVERAGE.md.
             gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,

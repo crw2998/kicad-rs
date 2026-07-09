@@ -65,24 +65,27 @@ async function scheduleRender(): Promise<void> {
   }
 }
 
-/** Render one frame through the active renderer path (raster now; webgl seam). */
-async function renderFrame(vh: number): Promise<RenderFrame> {
-  if (renderer === "webgl") {
-    // Seam: when kicad-gal-glow's wasm viewer lands, dispatch to it here.
-    // Until then, fall back to the raster path so the viewer stays usable.
-    if (!(await webglAvailable())) {
-      renderer = "raster";
-      rendererSel.value = "raster";
-      setStatus("webgl backend not built yet — using raster");
-    }
-  }
-  return client.call<RenderFrame>("viewerRender", [vh]);
+/** Push the selected backend to the worker's viewer (rebuilds the scene). On
+ * webgl-context failure the worker throws at render time; we fall back then. */
+async function applyRenderer(vh: number): Promise<void> {
+  await client.call("viewerSetRenderer", [vh, renderer]);
 }
 
-/** Probe whether a WebGL viewer backend exists (it does not in the M3 raster
- * milestone; kept as the single switch point for the GL swap-in). */
-async function webglAvailable(): Promise<boolean> {
-  return false;
+/** Render one frame through the active renderer path. If the webgl backend
+ * fails (no GL context / shader compile), fall back to raster and retry once. */
+async function renderFrame(vh: number): Promise<RenderFrame> {
+  try {
+    return await client.call<RenderFrame>("viewerRender", [vh]);
+  } catch (e) {
+    if (renderer === "webgl") {
+      renderer = "raster";
+      rendererSel.value = "raster";
+      setStatus(`webgl backend failed (${e instanceof Error ? e.message : e}) — using raster`);
+      await client.call("viewerSetRenderer", [vh, "raster"]);
+      return client.call<RenderFrame>("viewerRender", [vh]);
+    }
+    throw e;
+  }
 }
 
 function paint(frame: RenderFrame): void {
@@ -113,6 +116,7 @@ async function openBoardBytes(bytes: Uint8Array, name: string): Promise<void> {
   boardHandle = await client.call<number>("parseBoardString", [text, name]);
   const [w, h] = canvasSize();
   viewerHandle = await client.call<number>("createViewer", [boardHandle, w, h]);
+  await applyRenderer(viewerHandle);
   await scheduleRender();
   const dt = Math.round(performance.now() - t0);
   emptyEl.style.display = "none";
@@ -224,6 +228,7 @@ themeSel.addEventListener("change", async () => {
 rendererSel.value = renderer;
 rendererSel.addEventListener("change", async () => {
   renderer = rendererSel.value === "webgl" ? "webgl" : "raster";
+  if (viewerHandle !== null) await applyRenderer(viewerHandle);
   void scheduleRender();
 });
 
@@ -273,6 +278,12 @@ const harness = {
   async createViewer(handle: number, w: number, h: number): Promise<number> {
     viewerHandle = await client.call<number>("createViewer", [handle, w, h]);
     return viewerHandle;
+  },
+  async setRenderer(vh: number, r: "raster" | "webgl"): Promise<void> {
+    await client.call("viewerSetRenderer", [vh, r]);
+  },
+  async rendererOf(vh: number): Promise<string> {
+    return client.call<string>("viewerRenderer", [vh]);
   },
   async applyScenario(vh: number, inputs: ScenarioInputs): Promise<void> {
     await client.call("viewerApplyScenario", [vh, inputs]);

@@ -209,11 +209,19 @@ const VFS_CODES: ReadonlySet<string> = new Set([
 ]);
 
 function toRpcError(e: unknown): { code: RpcErrorCode; message: string; data?: unknown } {
-  // kicad-wasm is expected to throw structured errors { code, message, data }
-  // (e.g. serialized VfsError); anything else becomes "internal".
-  if (typeof e === "object" && e !== null && "code" in e && "message" in e) {
-    const { code, message, data } = e as { code: string; message: string; data?: unknown };
-    if (VFS_CODES.has(code)) return { code: code as RpcErrorCode, message, data };
+  // kicad-wasm throws structured errors: VFS errors carry a `{ code, message }`
+  // whose code is in VFS_CODES; the ApiError type carries `{ kind, message,
+  // detail }`. Preserve the message in both cases (previously an ApiError's
+  // `kind` did not match `code`, so its message was lost as "[object Object]").
+  if (typeof e === "object" && e !== null && "message" in e) {
+    const o = e as { code?: string; kind?: string; message?: unknown; data?: unknown; detail?: unknown };
+    if (typeof o.code === "string" && VFS_CODES.has(o.code)) {
+      return { code: o.code as RpcErrorCode, message: String(o.message), data: o.data };
+    }
+    if (typeof o.message === "string") {
+      const msg = o.kind ? `${o.kind}: ${o.message}` : o.message;
+      return { code: "internal", message: msg, data: o.data ?? o.detail };
+    }
   }
   return { code: "internal", message: e instanceof Error ? e.message : String(e) };
 }

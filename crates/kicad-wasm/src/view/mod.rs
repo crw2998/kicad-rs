@@ -97,6 +97,9 @@ pub struct Viewer {
     /// Interactive per-GAL-layer visibility overrides (layer panel toggles),
     /// re-applied after any scene rebuild so they survive theme/size changes.
     layer_overrides: HashMap<i32, bool>,
+    /// Render backend: `false` ⇒ `RasterGal` (CPU, the byte-identity path);
+    /// `true` ⇒ `GlowGal` (WebGL2, wasm32-only — needs a live GL context).
+    webgl: bool,
     /// Lazily (re)built scene; invalidated by any config change.
     scene: Option<Scene>,
 }
@@ -129,8 +132,28 @@ impl Viewer {
             size,
             viewport: None,
             layer_overrides: HashMap::new(),
+            webgl: false,
             scene: None,
         })
+    }
+
+    /// Select the render backend. `webgl=true` swaps in the [`GlowGal`]
+    /// WebGL2 backend (wasm32-only) on the next scene build; `false` restores
+    /// the CPU `RasterGal`. Invalidates the current scene (the GAL is rebuilt).
+    pub fn set_renderer(&mut self, webgl: bool) {
+        if webgl != self.webgl {
+            self.webgl = webgl;
+            self.scene = None;
+        }
+    }
+
+    /// Which backend the last-built (or next) scene uses (`"raster"`/`"webgl"`).
+    pub fn renderer(&self) -> &'static str {
+        if self.webgl {
+            "webgl"
+        } else {
+            "raster"
+        }
     }
 
     /// Rebuild the prepared context (visible layers / elements / project can
@@ -240,7 +263,7 @@ impl Viewer {
 
     fn ensure_scene(&mut self) -> ApiResult<()> {
         if self.scene.is_none() {
-            let mut scene = Scene::build(&self.ctx, &self.resolved, self.size)?;
+            let mut scene = Scene::build(&self.ctx, &self.resolved, self.size, self.webgl)?;
             // Re-apply interactive layer-panel overrides after a rebuild.
             for (&layer, &vis) in &self.layer_overrides {
                 scene.view.set_layer_visible(layer, vis);
@@ -262,8 +285,7 @@ impl Viewer {
     pub fn render(&mut self) -> ApiResult<Frame> {
         self.ensure_scene()?;
         let scene = self.scene.as_mut().unwrap();
-        let pixmap = scene.draw_frame()?;
-        Ok(Frame { width: pixmap.width(), height: pixmap.height(), rgba: pixmap.data().to_vec() })
+        scene.draw_frame()
     }
 
     /// The board's enabled layers for the layers panel: (GAL layer id, display
@@ -299,9 +321,33 @@ impl Viewer {
     }
 }
 
+/// A backend-agnostic shared GAL handle (matches `kicad_view`'s `SharedGal`):
+/// the `View`/painter drive it as `dyn Gal`.
+type SharedGal = Rc<RefCell<dyn Gal>>;
+
+/// The concrete render backend behind a scene's `dyn Gal`. Kept alongside the
+/// trait object so the frame readback can call the backend-specific screenshot
+/// method (`RasterGal::screen_pixmap` vs `GlowGal::read_pixels`).
+enum Backend {
+    /// CPU raster (tiny-skia). The M1/M2/M3 byte-identity path.
+    Raster(Rc<RefCell<RasterGal>>),
+    /// WebGL2 (`kicad-gal-glow`), wasm32-only. Holds the `GlowGal` plus the
+    /// worker-owned `OffscreenCanvas` that backs its GL context (kept alive for
+    /// the scene's lifetime).
+    #[cfg(target_arch = "wasm32")]
+    Webgl {
+        gal: Rc<RefCell<kicad_gal_glow::GlowGal>>,
+        _canvas: web_sys::OffscreenCanvas,
+    },
+}
+
 /// The rebuildable render scene (GAL + painter + View + frame colors).
 struct Scene {
-    gal: Rc<RefCell<RasterGal>>,
+    /// The concrete backend (for readback + backend-specific construction).
+    backend: Backend,
+    /// The same GAL as a `dyn Gal` — every frame-protocol call goes through
+    /// this so the scene body is backend-agnostic.
+    gal: SharedGal,
     #[allow(dead_code)]
     painter: Rc<RefCell<PcbPainter>>,
     view: View,
@@ -315,7 +361,7 @@ struct Scene {
 
 impl Scene {
     /// The `render_board` setup, up to (not including) the zoom fit.
-    fn build(ctx: &Rc<BoardCtx>, resolved: &Resolved, size: (u32, u32)) -> ApiResult<Scene> {
+    fn build(ctx: &Rc<BoardCtx>, resolved: &Resolved, size: (u32, u32), webgl: bool) -> ApiResult<Scene> {
         let (grid_size, grid_show, grid_style, grid_width, grid_spacing, axes_enabled) = resolved.grid;
 
         let options = GalDisplayOptions {
@@ -334,19 +380,18 @@ impl Scene {
         };
 
         // EDA_DRAW_PANEL_GAL::onSize: GAL surface is client size + 1.
-        let mut raster = RasterGal::new(size.0 + 1, size.1 + 1, &options)
-            .map_err(|e| ApiError::engine(format!("create {}x{} surface: {e}", size.0 + 1, size.1 + 1)))?;
+        let (gal, backend) = build_gal(webgl, size, &options)?;
 
-        // Cairo roundp tie-breaking (see render.rs).
-        raster.conventions.odd_width_center_offset = 0.5;
-
-        raster.state_mut().grid_visibility = grid_show;
-        raster.state_mut().set_grid_size(grid_size);
-        raster.state_mut().set_grid_origin(Vector2D::new(
-            f64::from(ctx.board.design_settings.grid_origin.x),
-            f64::from(ctx.board.design_settings.grid_origin.y),
-        ));
-        raster.set_cursor_enabled(false);
+        {
+            let mut g = gal.borrow_mut();
+            g.state_mut().grid_visibility = grid_show;
+            g.state_mut().set_grid_size(grid_size);
+            g.state_mut().set_grid_origin(Vector2D::new(
+                f64::from(ctx.board.design_settings.grid_origin.x),
+                f64::from(ctx.board.design_settings.grid_origin.y),
+            ));
+            g.set_cursor_enabled(false);
+        }
 
         // --- Painter ---
         let mut painter = PcbPainter::new();
@@ -377,11 +422,13 @@ impl Scene {
         let axes_color = resolved.theme.get_color(LAYER_GRID_AXES);
         let cursor_color = resolved.theme.get_color(LAYER_CURSOR);
 
-        raster.state_mut().grid_color = grid_color;
-        raster.state_mut().axes_color = axes_color;
-        raster.set_cursor_color(cursor_color);
+        {
+            let mut g = gal.borrow_mut();
+            g.state_mut().grid_color = grid_color;
+            g.state_mut().axes_color = axes_color;
+            g.set_cursor_color(cursor_color);
+        }
 
-        let gal = Rc::new(RefCell::new(raster));
         let painter = Rc::new(RefCell::new(painter));
 
         // --- View (PCB_VIEW ctor + PCB_DRAW_PANEL_GAL ctor) ---
@@ -429,6 +476,7 @@ impl Scene {
         let document_extents = board_document_extents(ctx);
 
         Ok(Scene {
+            backend,
             gal,
             painter,
             view,
@@ -472,7 +520,7 @@ impl Scene {
     /// size. Marks the view fully dirty first so repeated frames (pan/zoom loop)
     /// re-render correctly; idempotent on the first (naturally all-dirty) frame,
     /// so byte-identity with `render_board`'s single frame is preserved.
-    fn draw_frame(&mut self) -> ApiResult<tiny_skia::Pixmap> {
+    fn draw_frame(&mut self) -> ApiResult<Frame> {
         self.view.mark_dirty();
         self.view.mark_target_dirty(RenderTarget::Cached);
         self.view.mark_target_dirty(RenderTarget::Noncached);
@@ -505,12 +553,125 @@ impl Scene {
             g.end_drawing();
         }
 
-        let g = self.gal.borrow();
-        let pixmap = g.screen_pixmap();
-        let rect = tiny_skia::IntRect::from_xywh(0, 0, self.size.0, self.size.1)
-            .ok_or_else(|| ApiError::engine("bad crop rect"))?;
-        pixmap.clone_rect(rect).ok_or_else(|| ApiError::engine("crop failed"))
+        self.readback()
     }
+
+    /// Read the presented frame back to straight-alpha RGBA8 cropped to the
+    /// client size. The GAL surface is `(w+1, h+1)` (EDA_DRAW_PANEL_GAL onSize),
+    /// so both backends crop the extra row/column off the top-left origin.
+    fn readback(&self) -> ApiResult<Frame> {
+        let (w, h) = self.size;
+        match &self.backend {
+            Backend::Raster(r) => {
+                let g = r.borrow();
+                let pixmap = g.screen_pixmap();
+                let rect = tiny_skia::IntRect::from_xywh(0, 0, w, h)
+                    .ok_or_else(|| ApiError::engine("bad crop rect"))?;
+                let cropped = pixmap.clone_rect(rect).ok_or_else(|| ApiError::engine("crop failed"))?;
+                Ok(Frame { width: w, height: h, rgba: cropped.data().to_vec() })
+            }
+            #[cfg(target_arch = "wasm32")]
+            Backend::Webgl { gal, .. } => {
+                let g = gal.borrow();
+                // read_pixels is RGBA8, top-row-first, full (w+1)×(h+1) surface.
+                let full = g.read_pixels();
+                let (full_w, _full_h) = g.screen_size();
+                let rgba = crop_rgba(&full, full_w as u32, w, h);
+                Ok(Frame { width: w, height: h, rgba })
+            }
+        }
+    }
+}
+
+/// Build the render GAL + its concrete backend. Raster is always available;
+/// the WebGL2 backend is wasm32-only (it needs a live GL context from a
+/// worker-owned `OffscreenCanvas`).
+fn build_gal(webgl: bool, size: (u32, u32), options: &GalDisplayOptions) -> ApiResult<(SharedGal, Backend)> {
+    // EDA_DRAW_PANEL_GAL::onSize: GAL surface is client size + 1.
+    let (w, h) = (size.0 + 1, size.1 + 1);
+
+    if webgl {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let (gal, canvas) = build_glow(w, h, options)?;
+            let shared: SharedGal = gal.clone();
+            return Ok((shared, Backend::Webgl { gal, _canvas: canvas }));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = options;
+            return Err(ApiError::engine(
+                "webgl renderer needs a GL context (wasm32/OffscreenCanvas only); use raster natively",
+            ));
+        }
+    }
+
+    let mut raster = RasterGal::new(w, h, options)
+        .map_err(|e| ApiError::engine(format!("create {w}x{h} surface: {e}")))?;
+    // Cairo roundp tie-breaking (see render.rs) — raster-only.
+    raster.conventions.odd_width_center_offset = 0.5;
+    let raster = Rc::new(RefCell::new(raster));
+    let shared: SharedGal = raster.clone();
+    Ok((shared, Backend::Raster(raster)))
+}
+
+/// Construct a [`GlowGal`] over a fresh worker-owned `OffscreenCanvas` WebGL2
+/// context. Context attributes match `API.md §2` (`alpha:false, antialias:false,
+/// depth/stencil:true, preserveDrawingBuffer:true` — AA is done by GlowGal).
+#[cfg(target_arch = "wasm32")]
+fn build_glow(
+    w: u32,
+    h: u32,
+    options: &GalDisplayOptions,
+) -> ApiResult<(Rc<RefCell<kicad_gal_glow::GlowGal>>, web_sys::OffscreenCanvas)> {
+    use wasm_bindgen::JsCast;
+
+    let canvas = web_sys::OffscreenCanvas::new(w, h)
+        .map_err(|e| ApiError::engine(format!("OffscreenCanvas({w},{h}): {e:?}")))?;
+
+    let opts = js_sys::Object::new();
+    for (k, v) in [
+        ("alpha", false),
+        ("antialias", false),
+        ("depth", true),
+        ("stencil", true),
+        ("preserveDrawingBuffer", true),
+    ] {
+        let _ = js_sys::Reflect::set(
+            &opts,
+            &wasm_bindgen::JsValue::from_str(k),
+            &wasm_bindgen::JsValue::from_bool(v),
+        );
+    }
+
+    let ctx = canvas
+        .get_context_with_context_options("webgl2", &opts)
+        .map_err(|e| ApiError::engine(format!("getContext(webgl2): {e:?}")))?
+        .ok_or_else(|| ApiError::engine("WebGL2 not available (getContext returned null)"))?;
+    let webgl2: web_sys::WebGl2RenderingContext = ctx
+        .dyn_into()
+        .map_err(|_| ApiError::engine("getContext did not return a WebGl2RenderingContext"))?;
+
+    let gal = kicad_gal_glow::GlowGal::from_webgl2_context(webgl2, w as i32, h as i32, options)
+        .map_err(|e| ApiError::engine(format!("GlowGal::new: {e}")))?;
+    Ok((Rc::new(RefCell::new(gal)), canvas))
+}
+
+/// Crop a row-major top-left-origin RGBA8 buffer of width `full_w` down to
+/// `w×h` (drop the extra +1 row/column of the GAL surface).
+#[cfg(target_arch = "wasm32")]
+fn crop_rgba(full: &[u8], full_w: u32, w: u32, h: u32) -> Vec<u8> {
+    let src_row = (full_w * 4) as usize;
+    let dst_row = (w * 4) as usize;
+    let mut out = vec![0u8; dst_row * h as usize];
+    for y in 0..h as usize {
+        let s = y * src_row;
+        let d = y * dst_row;
+        if s + dst_row <= full.len() {
+            out[d..d + dst_row].copy_from_slice(&full[s..s + dst_row]);
+        }
+    }
+    out
 }
 
 /// `PCB_BASE_FRAME::GetDocumentExtents( false )` + the page fallback.
