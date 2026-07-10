@@ -11,6 +11,7 @@ kicad-math = { workspace = true }
 kicad-settings = { workspace = true }
 kicad-pcb = { workspace = true }
 kicad-core = { workspace = true }
+kicad-eda = { workspace = true } # [create hook]
 kicad-gal = { workspace = true }
 kicad-view = { workspace = true }
 kicad-pcb-painter = { workspace = true }

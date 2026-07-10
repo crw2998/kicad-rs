@@ -417,8 +417,22 @@ impl BoardStackup {
     }
 
     /// `BOARD_STACKUP::FormatBoardStackup( OUTPUTFORMATTER*, const BOARD* )`
-    /// (`board_stackup.cpp:778`) — the `(stackup ...)` block of `(setup)`.
+    /// (`board_stackup.cpp:778`) — the `(stackup ...)` block of `(setup)`,
+    /// at the current (master) file format version.
     pub fn format_board_stackup(&self, f: &mut dyn kicad_sexpr::richio::OutputFormatter) {
+        self.format_board_stackup_as_version(f, crate::board::SEXPR_BOARD_FILE_VERSION);
+    }
+
+    /// [`format_board_stackup`](Self::format_board_stackup) gated on a target
+    /// file format version: `spec_frequency` / `dielectric_model`
+    /// (frequency-dependent dielectric models, format 20260511) are omitted
+    /// for older targets. (KiCad 9's stackup parser skips unknown tokens by
+    /// design, but a faithful downgrade does not emit them at all.)
+    pub fn format_board_stackup_as_version(
+        &self,
+        f: &mut dyn kicad_sexpr::richio::OutputFormatter,
+        target_version: i32,
+    ) {
         use kicad_eda::kicad_io_utils::format_bool;
         use kicad_eda::units_fmt::format_internal_units;
         use kicad_sexpr::format_double_2_str;
@@ -489,7 +503,11 @@ impl BoardStackup {
                     ));
                 }
 
-                if item.has_spec_freq_value() && item.has_material_value(idx) {
+                // Frequency-dependent dielectric models: format 20260511.
+                if target_version >= 20260511
+                    && item.has_spec_freq_value()
+                    && item.has_material_value(idx)
+                {
                     f.write_str(&format!(
                         "(spec_frequency {})",
                         format_double_2_str(prms.spec_freq)

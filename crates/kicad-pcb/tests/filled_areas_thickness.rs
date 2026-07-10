@@ -30,9 +30,11 @@ const KICAD9: i32 = 20241229; // a pre-V10 version
 /// A filled F.Cu pour with a real 10x10 mm square outline (a zone with no
 /// corners is dropped by the parser, so the outline matters for round-trips).
 fn filled_copper_pour() -> Zone {
-    let mut z = Zone::default();
-    z.layer_set = Lset::from_layers(&[PcbLayerId::FCu]);
-    z.is_filled = true;
+    let mut z = Zone {
+        layer_set: Lset::from_layers(&[PcbLayerId::FCu]),
+        is_filled: true,
+        ..Zone::default()
+    };
     z.poly.new_outline();
     for (x, y) in [(0, 0), (10, 0), (10, 10), (0, 10)] {
         z.poly.append(Vector2I::new(x * MM, y * MM));
@@ -41,9 +43,11 @@ fn filled_copper_pour() -> Zone {
 }
 
 fn f_cu_rule_area() -> Zone {
-    let mut z = Zone::default();
-    z.layer_set = Lset::from_layers(&[PcbLayerId::FCu]);
-    z.is_rule_area = true;
+    let mut z = Zone {
+        layer_set: Lset::from_layers(&[PcbLayerId::FCu]),
+        is_rule_area: true,
+        ..Zone::default()
+    };
     z.poly.new_outline();
     for (x, y) in [(20, 0), (30, 0), (30, 10), (20, 10)] {
         z.poly.append(Vector2I::new(x * MM, y * MM));
@@ -52,9 +56,7 @@ fn f_cu_rule_area() -> Zone {
 }
 
 fn board_with(zones: Vec<Zone>) -> Board {
-    let mut b = Board::default();
-    b.zones = zones;
-    b
+    Board { zones, ..Board::default() }
 }
 
 /// The native V10 save omits the token (matching KiCad V10, where non-stroked

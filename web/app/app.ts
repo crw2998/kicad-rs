@@ -311,11 +311,284 @@ const harness = {
   },
 };
 
+// ---- follow mode (`pcbui serve --watch`) -----------------------------------
+//
+// `?follow=1` (the default when served by `pcbui serve`): connect the WS on the
+// same origin, and on every pushed board frame re-parse + re-render it while
+// PRESERVING the current viewport (fit only on the very first board). The view
+// stays fully read-only — this only ever *loads* boards the server sends.
+
+interface FollowMeta {
+  type: "board";
+  name: string;
+  sha: string;
+  tag: string | null;
+  ts: number;
+  seq: number;
+  bytes: number;
+}
+
+const followMode = qs.get("follow") === "1";
+
+const followBar = document.getElementById("follow-bar");
+const followConn = document.getElementById("follow-conn");
+const followName = document.getElementById("follow-name");
+const followTag = document.getElementById("follow-tag");
+const followTime = document.getElementById("follow-time");
+const followToggle = el<HTMLButtonElement>("follow-toggle");
+
+/**
+ * Load a pushed board, preserving the current viewport. A pushed board is a
+ * brand-new worker viewer (the engine is whole-board), so we read the outgoing
+ * viewport first and re-impose it — only the first board fits.
+ */
+async function applyFollowBoard(bytes: Uint8Array, name: string): Promise<void> {
+  let vp: number[] | null = null;
+  if (viewerHandle !== null) {
+    vp = await client.call<number[]>("viewerViewport", [viewerHandle]).catch(() => null);
+    await client.call("closeViewer", [viewerHandle]).catch(() => {});
+    viewerHandle = null;
+  }
+  const text = new TextDecoder().decode(bytes);
+  boardHandle = await client.call<number>("parseBoardString", [text, name]);
+  const [w, h] = canvasSize();
+  viewerHandle = await client.call<number>("createViewer", [boardHandle, w, h]);
+  await applyRenderer(viewerHandle);
+  await client.call("viewerSetTheme", [viewerHandle, themeSel.value, null]).catch(() => {});
+  // Preserve the prior viewport; a null vp (first board) leaves fit-on-render.
+  if (vp && vp.length === 3) {
+    await client.call("viewerSetViewport", [viewerHandle, vp[0], vp[1], vp[2]]);
+  }
+  await scheduleRender();
+  emptyEl.style.display = "none";
+  await refreshLayers();
+}
+
+class FollowController {
+  private ws: WebSocket | null = null;
+  private backoff = 500;
+  private pendingBytes: ArrayBuffer | null = null;
+  private latest: { bytes: Uint8Array; meta: FollowMeta } | null = null;
+  private applying = false;
+  private paused = false;
+  private pausedLatest: { bytes: Uint8Array; meta: FollowMeta } | null = null;
+
+  lastMeta: FollowMeta | null = null;
+  appliedSeq = 0;
+  connected = false;
+
+  private waiters: Array<{ minSeq: number; resolve: (m: FollowMeta) => void }> = [];
+  readonly ready: Promise<FollowMeta>;
+  private readyResolve!: (m: FollowMeta) => void;
+
+  constructor() {
+    this.ready = new Promise((res) => (this.readyResolve = res));
+  }
+
+  private wsUrl(): string {
+    const proto = location.protocol === "https:" ? "wss://" : "ws://";
+    return `${proto}${location.host}/ws`;
+  }
+
+  start(): void {
+    this.setConn("connecting…", "");
+    this.connect();
+    followToggle.addEventListener("click", () => this.setPaused(!this.paused));
+  }
+
+  private connect(): void {
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(this.wsUrl());
+    } catch {
+      this.scheduleReconnect();
+      return;
+    }
+    ws.binaryType = "arraybuffer";
+    this.ws = ws;
+    ws.onopen = () => {
+      this.connected = true;
+      this.backoff = 500;
+      this.setConn("live", "live");
+    };
+    ws.onmessage = (ev) => this.onMessage(ev);
+    ws.onclose = () => {
+      this.connected = false;
+      this.ws = null;
+      this.scheduleReconnect();
+    };
+    ws.onerror = () => {
+      try {
+        ws.close();
+      } catch {
+        /* ignore */
+      }
+    };
+  }
+
+  private scheduleReconnect(): void {
+    this.setConn(`reconnecting in ${Math.round(this.backoff / 100) / 10}s…`, "reconnecting");
+    setTimeout(() => this.connect(), this.backoff);
+    this.backoff = Math.min(this.backoff * 2, 8000);
+  }
+
+  private onMessage(ev: MessageEvent): void {
+    if (ev.data instanceof ArrayBuffer) {
+      this.pendingBytes = ev.data;
+      return;
+    }
+    if (typeof ev.data === "string") {
+      let meta: FollowMeta;
+      try {
+        meta = JSON.parse(ev.data) as FollowMeta;
+      } catch {
+        return;
+      }
+      if (meta.type !== "board" || !this.pendingBytes) return;
+      const bytes = new Uint8Array(this.pendingBytes);
+      this.pendingBytes = null;
+      this.lastMeta = meta;
+      if (this.paused) {
+        this.pausedLatest = { bytes, meta };
+        this.setConn("paused (buffering)", "paused");
+        return;
+      }
+      void this.deliver(bytes, meta);
+    }
+  }
+
+  private async deliver(bytes: Uint8Array, meta: FollowMeta): Promise<void> {
+    this.latest = { bytes, meta };
+    if (this.applying) return;
+    this.applying = true;
+    try {
+      while (this.latest) {
+        const { bytes: b, meta: m } = this.latest;
+        this.latest = null;
+        try {
+          await applyFollowBoard(b, m.name);
+          this.appliedSeq = m.seq;
+          this.updateStatus(m);
+          this.readyResolve(m); // idempotent; resolves on the first applied board
+          this.resolveWaiters();
+        } catch (e) {
+          setStatus(`follow apply error: ${e instanceof Error ? e.message : e}`);
+        }
+      }
+    } finally {
+      this.applying = false;
+    }
+  }
+
+  setPaused(p: boolean): void {
+    this.paused = p;
+    followToggle.textContent = p ? "Resume" : "Pause";
+    if (followBar) followBar.classList.toggle("paused", p);
+    if (!p && this.pausedLatest) {
+      const { bytes, meta } = this.pausedLatest;
+      this.pausedLatest = null;
+      void this.deliver(bytes, meta);
+    } else if (this.lastMeta) {
+      this.updateStatus(this.lastMeta);
+    }
+  }
+
+  private resolveWaiters(): void {
+    this.waiters = this.waiters.filter((w) => {
+      if (this.appliedSeq >= w.minSeq && this.lastMeta) {
+        w.resolve(this.lastMeta);
+        return false;
+      }
+      return true;
+    });
+  }
+
+  /** Resolve when a board with seq ≥ minSeq has been applied (e2e hook). */
+  waitForSeq(minSeq: number, timeoutMs = 10000): Promise<FollowMeta> {
+    if (this.appliedSeq >= minSeq && this.lastMeta) return Promise.resolve(this.lastMeta);
+    return new Promise((resolve, reject) => {
+      const w = { minSeq, resolve };
+      this.waiters.push(w);
+      setTimeout(() => {
+        const i = this.waiters.indexOf(w);
+        if (i >= 0) {
+          this.waiters.splice(i, 1);
+          reject(new Error(`follow: no push with seq≥${minSeq} within ${timeoutMs}ms`));
+        }
+      }, timeoutMs);
+    });
+  }
+
+  private setConn(text: string, cls: string): void {
+    if (followConn) followConn.textContent = text;
+    if (followBar) {
+      followBar.classList.remove("live", "reconnecting", "paused");
+      if (cls) followBar.classList.add(cls);
+    }
+  }
+
+  private updateStatus(m: FollowMeta): void {
+    if (followName) followName.textContent = m.name;
+    if (followTag) followTag.textContent = m.tag ?? "—";
+    if (followTime) followTime.textContent = new Date(m.ts).toLocaleTimeString();
+    this.setConn(this.paused ? "paused (buffering)" : "live", this.paused ? "paused" : "live");
+  }
+}
+
+const follow = followMode ? new FollowController() : null;
+
+if (follow) {
+  followBar?.classList.add("on");
+  emptyEl.textContent = "waiting for pcbui serve…";
+  // Read-only: hide the manual file-open control in follow mode.
+  const fileLabel = el<HTMLInputElement>("file").closest("label");
+  if (fileLabel instanceof HTMLElement) fileLabel.style.display = "none";
+  void ready.then(() => follow.start());
+}
+
+/** e2e follow test surface (harness/follow-view/e2e.mjs). */
+const followHarness = {
+  enabled: () => followMode,
+  state: () =>
+    follow
+      ? { connected: follow.connected, appliedSeq: follow.appliedSeq, meta: follow.lastMeta }
+      : null,
+  waitForSeq: (minSeq: number, timeoutMs?: number) =>
+    follow ? follow.waitForSeq(minSeq, timeoutMs) : Promise.reject(new Error("follow off")),
+  /** Render the CURRENTLY-loaded (WS-delivered) board via the byte-exact
+   * scenario path at (w,h) and return its RGBA — for byte-identity vs native
+   * `pcbui render`. Reuses the M3-proven applyScenario pipeline on the live
+   * viewer (sizes the surface to the native crop first). */
+  async renderScenario(
+    inputs: ScenarioInputs,
+    w: number,
+    h: number,
+  ): Promise<{ width: number; height: number; b64: string }> {
+    if (viewerHandle === null) throw new Error("no viewer");
+    await client.call("viewerSetCanvasSize", [viewerHandle, w, h]);
+    await client.call("viewerApplyScenario", [viewerHandle, inputs]);
+    const f = await client.call<RenderFrame>("viewerRender", [viewerHandle]);
+    return { width: f.width, height: f.height, b64: toB64(f.rgba) };
+  },
+  async viewport(): Promise<number[]> {
+    if (viewerHandle === null) throw new Error("no viewer");
+    return client.call<number[]>("viewerViewport", [viewerHandle]);
+  },
+  async pan(dx: number, dy: number): Promise<void> {
+    if (viewerHandle === null) throw new Error("no viewer");
+    await client.call("viewerPan", [viewerHandle, dx, dy]);
+    void scheduleRender();
+  },
+  setPaused: (p: boolean) => follow?.setPaused(p),
+};
+
 declare global {
   interface Window {
     kicadHarness: typeof harness;
     kicadClient: KicadClient;
+    kicadFollow: typeof followHarness;
   }
 }
 window.kicadHarness = harness;
 window.kicadClient = client;
+window.kicadFollow = followHarness;

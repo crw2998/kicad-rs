@@ -8,12 +8,25 @@
       :root { color-scheme: dark; }
       * { box-sizing: border-box; }
       html, body { margin: 0; height: 100%; font-family: system-ui, sans-serif; background: #1e1e1e; color: #ddd; }
-      #app { display: grid; grid-template-rows: auto 1fr; height: 100%; }
+      #app { display: grid; grid-template-rows: auto auto 1fr; height: 100%; }
       #toolbar { display: flex; gap: 12px; align-items: center; padding: 8px 12px; background: #262626; border-bottom: 1px solid #333; flex-wrap: wrap; }
       #toolbar button, #toolbar label.btn { background: #333; color: #ddd; border: 1px solid #444; border-radius: 4px; padding: 5px 10px; cursor: pointer; font-size: 13px; }
       #toolbar button:hover, #toolbar label.btn:hover { background: #3d3d3d; }
       #toolbar select { background: #333; color: #ddd; border: 1px solid #444; border-radius: 4px; padding: 4px; }
       #status { margin-left: auto; font-size: 12px; color: #999; }
+      /* follow mode (pcbui serve) */
+      #follow-bar { display: none; align-items: center; gap: 10px; padding: 6px 12px; background: #1b2b1b; border-bottom: 1px solid #2c3c2c; font-size: 12px; color: #bcd; flex-wrap: wrap; }
+      #follow-bar.on { display: flex; }
+      #follow-bar .dot { width: 9px; height: 9px; border-radius: 50%; background: #c66; flex: none; box-shadow: 0 0 4px rgba(0,0,0,.4); }
+      #follow-bar.live .dot { background: #4a9; }
+      #follow-bar.reconnecting .dot { background: #ca4; }
+      #follow-bar .field { color: #9ab; }
+      #follow-bar .field b { color: #dfe; font-weight: 600; }
+      #follow-bar .sep { color: #456; }
+      #follow-bar button { background: #2c3c2c; color: #cfe; border: 1px solid #3d5d3d; border-radius: 4px; padding: 3px 10px; cursor: pointer; font-size: 12px; }
+      #follow-bar button:hover { background: #365036; }
+      #follow-bar.paused { background: #33301b; border-bottom-color: #4a4326; }
+      #follow-bar.paused .dot { background: #ca4; }
       #main { display: grid; grid-template-columns: 1fr 220px; overflow: hidden; }
       #canvas-wrap { position: relative; overflow: hidden; background: #111; }
       #canvas { display: block; touch-action: none; cursor: grab; }
@@ -47,6 +60,17 @@
           </select>
         </label>
         <span id="status">booting…</span>
+      </div>
+      <div id="follow-bar">
+        <span class="dot"></span>
+        <span class="field" id="follow-conn">connecting…</span>
+        <span class="sep">|</span>
+        <span class="field">board <b id="follow-name">—</b></span>
+        <span class="sep">|</span>
+        <span class="field">tag <b id="follow-tag">—</b></span>
+        <span class="sep">|</span>
+        <span class="field">updated <b id="follow-time">—</b></span>
+        <button id="follow-toggle" title="Pause/resume following file changes">Pause</button>
       </div>
       <div id="main">
         <div id="canvas-wrap">

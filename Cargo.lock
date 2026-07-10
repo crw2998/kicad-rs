@@ -1072,6 +1072,7 @@ dependencies = [
  "kicad-core",
  "kicad-drc",
  "kicad-eda",
+ "kicad-font",
  "kicad-math",
  "kicad-pcb",
  "kicad-pcb-painter",
@@ -1518,6 +1519,7 @@ name = "pcbui"
 version = "0.1.0"
 dependencies = [
  "kicad-core",
+ "kicad-eda",
  "kicad-gal",
  "kicad-math",
  "kicad-pcb",

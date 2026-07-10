@@ -186,6 +186,31 @@ impl<'a> DimRef<'a> {
 // The writer
 // -------------------------------------------------------------------------
 
+/// KiCad 9's board file format version ("Expand User layers to arbitrary
+/// count") — the newest version a stock KiCad 9.0.x can open, and therefore
+/// the version a compat-targeted save writes (see
+/// [`save_board_to_string_preserving_version`]).
+pub const V9_BOARD_FILE_VERSION: i32 = 20241229;
+
+/// 20251028 "Stop writing netcodes": at/after this version items carry net
+/// *names* only; before it the file needs the numbered `(net N "NAME")` table
+/// after the header plus contextual numbered references (pad `(net N "NAME")`,
+/// zone `(net N) (net_name "NAME")`, track/via/shape `(net N)`).
+const NETCODES_DROPPED_VERSION: i32 = 20251028;
+
+/// 20250228 "ipc-4761 via protection features": at/after this version the
+/// setup + padstacks carry `(tenting (front yes)…)` / `(covering …)` /
+/// `(plugging …)` / `(capping …)` / `(filling …)`. Before it, only the bare
+/// tenting form exists (`(tenting front back)` / `(tenting none)`).
+const IPC4761_VIA_PROTECTION_VERSION: i32 = 20250228;
+
+/// 20250324 "Jumper pads": `duplicate_pad_numbers_are_jumpers` +
+/// `jumper_pad_groups` footprint tokens.
+const JUMPER_PADS_VERSION: i32 = 20250324;
+
+/// 20250801 "(island) -> (island yes/no)".
+const ISLAND_BOOL_VERSION: i32 = 20250801;
+
 /// The writer half of `PCB_IO_KICAD_SEXPR`.
 pub struct PcbIoKicadSexpr<'b> {
     out: StringFormatter,
@@ -234,6 +259,30 @@ impl<'b> PcbIoKicadSexpr<'b> {
             .and_then(|b| b.net_info.net_by_code(net_code))
             .map(|n| n.net_name.clone())
             .unwrap_or_default()
+    }
+
+    /// Pre-20251028 target: write numbered net references (and the header
+    /// net table) instead of the modern name-only form.
+    fn old_net_format(&self) -> bool {
+        self.target_version < NETCODES_DROPPED_VERSION
+    }
+
+    /// Pre-20250228 target: bare `(tenting front back)` form; no
+    /// covering/plugging/capping/filling tokens.
+    fn old_via_protection_format(&self) -> bool {
+        self.target_version < IPC4761_VIA_PROTECTION_VERSION
+    }
+
+    /// The KiCad-9 bare tenting form: `(tenting front back)` / `(tenting
+    /// front)` / `(tenting back)` / `(tenting none)`
+    /// (`pcb_io_kicad_sexpr.cpp` 9.0.2:590-599).
+    fn print_tenting_v9(&mut self, front: bool, back: bool) {
+        match (front, back) {
+            (true, true) => self.print("(tenting front back)"),
+            (true, false) => self.print("(tenting front)"),
+            (false, true) => self.print("(tenting back)"),
+            (false, false) => self.print("(tenting none)"),
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -359,7 +408,8 @@ impl<'b> PcbIoKicadSexpr<'b> {
         // Save the board physical stackup structure
         if dsn.has_stackup {
             let mut sf = StringFormatter::new();
-            dsn.stackup.format_board_stackup(&mut sf);
+            dsn.stackup
+                .format_board_stackup_as_version(&mut sf, self.target_version);
             self.print(sf.get_string());
         }
 
@@ -395,23 +445,30 @@ impl<'b> PcbIoKicadSexpr<'b> {
             dsn.allow_soldermask_bridges_in_fps,
         );
 
-        self.print(" (tenting ");
-        format_bool(&mut self.out, "front", dsn.tent_vias_front);
-        format_bool(&mut self.out, "back", dsn.tent_vias_back);
-        self.print(")");
+        if self.old_via_protection_format() {
+            // KiCad 9 form (9.0.2 formatSetup:590-599); covering/plugging/
+            // capping/filling did not exist before IPC-4761 support.
+            self.print(" ");
+            self.print_tenting_v9(dsn.tent_vias_front, dsn.tent_vias_back);
+        } else {
+            self.print(" (tenting ");
+            format_bool(&mut self.out, "front", dsn.tent_vias_front);
+            format_bool(&mut self.out, "back", dsn.tent_vias_back);
+            self.print(")");
 
-        self.print(" (covering ");
-        format_bool(&mut self.out, "front", dsn.cover_vias_front);
-        format_bool(&mut self.out, "back", dsn.cover_vias_back);
-        self.print(")");
+            self.print(" (covering ");
+            format_bool(&mut self.out, "front", dsn.cover_vias_front);
+            format_bool(&mut self.out, "back", dsn.cover_vias_back);
+            self.print(")");
 
-        self.print(" (plugging ");
-        format_bool(&mut self.out, "front", dsn.plug_vias_front);
-        format_bool(&mut self.out, "back", dsn.plug_vias_back);
-        self.print(")");
+            self.print(" (plugging ");
+            format_bool(&mut self.out, "front", dsn.plug_vias_front);
+            format_bool(&mut self.out, "back", dsn.plug_vias_back);
+            self.print(")");
 
-        format_bool(&mut self.out, "capping", dsn.cap_vias);
-        format_bool(&mut self.out, "filling", dsn.fill_vias);
+            format_bool(&mut self.out, "capping", dsn.cap_vias);
+            format_bool(&mut self.out, "filling", dsn.fill_vias);
+        }
 
         if !dsn.zone_layer_properties.is_empty() {
             self.print(" (zone_defaults");
@@ -567,6 +624,21 @@ impl<'b> PcbIoKicadSexpr<'b> {
         self.format_board_layers(board);
         self.format_setup(board);
         self.format_properties(board);
+        // Pre-20251028 targets carry the numbered net table
+        // (`formatNetInformation`, 9.0.2:681-691) — one `(net N "NAME")` per
+        // net, in net-code order. Codes come straight from `net_info` (the
+        // loader assigns/keeps them consecutive).
+        if self.old_net_format() {
+            let mut nets: Vec<(i32, String)> = board
+                .net_info
+                .iter()
+                .map(|n| (n.net_code, n.net_name.clone()))
+                .collect();
+            nets.sort_by_key(|(code, _)| *code);
+            for (code, name) in nets {
+                self.print(&format!("(net {} {})", code, quoted(&name)));
+            }
+        }
         self.format_variants(board);
     }
 
@@ -668,8 +740,11 @@ impl<'b> PcbIoKicadSexpr<'b> {
             self.format_generator(generator);
         }
 
-        // After writing all items, write the aggregated net chains section.
-        self.format_net_chains(board);
+        // After writing all items, write the aggregated net chains section
+        // (a 20260512 construct — never emitted for older targets).
+        if self.target_version >= 20260512 {
+            self.format_net_chains(board);
+        }
 
         // Save any embedded files. Consolidate the embedded models in
         // footprints into a single map to avoid duplicating the same model
@@ -1028,8 +1103,13 @@ impl<'b> PcbIoKicadSexpr<'b> {
         }
 
         if (self.ctl & CTL_OMIT_PAD_NETS) == 0 && shape.connected.net_code > 0 {
-            let name = self.net_name(shape.connected.net_code);
-            self.print(&format!("(net {})", quoted(&name)));
+            if self.old_net_format() {
+                // 9.0.2 format(PCB_SHAPE):1038-1039.
+                self.print(&format!("(net {})", shape.connected.net_code));
+            } else {
+                let name = self.net_name(shape.connected.net_code);
+                self.print(&format!("(net {})", quoted(&name)));
+            }
         }
 
         format_uuid(&mut self.out, &shape.item.uuid);
@@ -1311,30 +1391,33 @@ impl<'b> PcbIoKicadSexpr<'b> {
             self.print(")");
         }
 
-        format_bool(
-            &mut self.out,
-            "duplicate_pad_numbers_are_jumpers",
-            fp.duplicate_pad_numbers_are_jumpers,
-        );
+        // Jumper-pad tokens exist only from 20250324 on.
+        if self.target_version >= JUMPER_PADS_VERSION {
+            format_bool(
+                &mut self.out,
+                "duplicate_pad_numbers_are_jumpers",
+                fp.duplicate_pad_numbers_are_jumpers,
+            );
 
-        if !fp.jumper_pad_groups.is_empty() {
-            self.print("(jumper_pad_groups");
+            if !fp.jumper_pad_groups.is_empty() {
+                self.print("(jumper_pad_groups");
 
-            for group in &fp.jumper_pad_groups {
-                self.print("(");
+                for group in &fp.jumper_pad_groups {
+                    self.print("(");
 
-                // C++ std::set<wxString>: sorted member names.
-                let mut names: Vec<&String> = group.iter().collect();
-                names.sort();
+                    // C++ std::set<wxString>: sorted member names.
+                    let mut names: Vec<&String> = group.iter().collect();
+                    names.sort();
 
-                for pad_name in names {
-                    self.print(&format!("{} ", quoted(pad_name)));
+                    for pad_name in names {
+                        self.print(&format!("{} ", quoted(pad_name)));
+                    }
+
+                    self.print(")");
                 }
 
                 self.print(")");
             }
-
-            self.print(")");
         }
 
         // Format( &Reference() ) / Format( &Value() ) dispatch to the
@@ -1714,7 +1797,12 @@ impl<'b> PcbIoKicadSexpr<'b> {
         // Unconnected pad is default net so don't save it.
         if (self.ctl & CTL_OMIT_PAD_NETS) == 0 && pad.connected.net_code > 0 {
             let name = self.net_name(pad.connected.net_code);
-            self.print(&format!("(net {})", quoted(&name)));
+            if self.old_net_format() {
+                // 9.0.2 format(PAD):1616-1619: `(net N "NAME")`.
+                self.print(&format!("(net {} {})", pad.connected.net_code, quoted(&name)));
+            } else {
+                self.print(&format!("(net {})", quoted(&name)));
+            }
         }
 
         // Pin functions and types are closely related to nets.
@@ -1819,10 +1907,18 @@ impl<'b> PcbIoKicadSexpr<'b> {
         if pad.padstack.front_mask_props.has_solder_mask.is_some()
             || pad.padstack.back_mask_props.has_solder_mask.is_some()
         {
-            self.print(" (tenting ");
-            format_opt_bool(&mut self.out, "front", pad.padstack.front_mask_props.has_solder_mask);
-            format_opt_bool(&mut self.out, "back", pad.padstack.back_mask_props.has_solder_mask);
-            self.print(")");
+            if self.old_via_protection_format() {
+                // 9.0.2 formatTenting:1946-1956 (bare-token form).
+                let f = pad.padstack.front_mask_props.has_solder_mask.unwrap_or(false);
+                let b = pad.padstack.back_mask_props.has_solder_mask.unwrap_or(false);
+                self.print(" ");
+                self.print_tenting_v9(f, b);
+            } else {
+                self.print(" (tenting ");
+                format_opt_bool(&mut self.out, "front", pad.padstack.front_mask_props.has_solder_mask);
+                format_opt_bool(&mut self.out, "back", pad.padstack.back_mask_props.has_solder_mask);
+                self.print(")");
+            }
         }
 
         format_uuid(&mut self.out, &pad.item.uuid);
@@ -2646,36 +2742,47 @@ impl<'b> PcbIoKicadSexpr<'b> {
         if padstack.front_mask_props.has_solder_mask.is_some()
             || padstack.back_mask_props.has_solder_mask.is_some()
         {
-            self.print(" (tenting ");
-            format_opt_bool(&mut self.out, "front", padstack.front_mask_props.has_solder_mask);
-            format_opt_bool(&mut self.out, "back", padstack.back_mask_props.has_solder_mask);
-            self.print(")");
+            if self.old_via_protection_format() {
+                // 9.0.2 formatTenting:1946-1956 (bare-token form).
+                let f = padstack.front_mask_props.has_solder_mask.unwrap_or(false);
+                let b = padstack.back_mask_props.has_solder_mask.unwrap_or(false);
+                self.print(" ");
+                self.print_tenting_v9(f, b);
+            } else {
+                self.print(" (tenting ");
+                format_opt_bool(&mut self.out, "front", padstack.front_mask_props.has_solder_mask);
+                format_opt_bool(&mut self.out, "back", padstack.back_mask_props.has_solder_mask);
+                self.print(")");
+            }
         }
 
-        if padstack.drill.is_capped.is_some() {
-            format_opt_bool(&mut self.out, "capping", padstack.drill.is_capped);
-        }
+        // covering / plugging / capping / filling exist only from 20250228 on.
+        if !self.old_via_protection_format() {
+            if padstack.drill.is_capped.is_some() {
+                format_opt_bool(&mut self.out, "capping", padstack.drill.is_capped);
+            }
 
-        if padstack.front_mask_props.has_covering.is_some()
-            || padstack.back_mask_props.has_covering.is_some()
-        {
-            self.print(" (covering ");
-            format_opt_bool(&mut self.out, "front", padstack.front_mask_props.has_covering);
-            format_opt_bool(&mut self.out, "back", padstack.back_mask_props.has_covering);
-            self.print(")");
-        }
+            if padstack.front_mask_props.has_covering.is_some()
+                || padstack.back_mask_props.has_covering.is_some()
+            {
+                self.print(" (covering ");
+                format_opt_bool(&mut self.out, "front", padstack.front_mask_props.has_covering);
+                format_opt_bool(&mut self.out, "back", padstack.back_mask_props.has_covering);
+                self.print(")");
+            }
 
-        if padstack.front_mask_props.has_plugging.is_some()
-            || padstack.back_mask_props.has_plugging.is_some()
-        {
-            self.print(" (plugging ");
-            format_opt_bool(&mut self.out, "front", padstack.front_mask_props.has_plugging);
-            format_opt_bool(&mut self.out, "back", padstack.back_mask_props.has_plugging);
-            self.print(")");
-        }
+            if padstack.front_mask_props.has_plugging.is_some()
+                || padstack.back_mask_props.has_plugging.is_some()
+            {
+                self.print(" (plugging ");
+                format_opt_bool(&mut self.out, "front", padstack.front_mask_props.has_plugging);
+                format_opt_bool(&mut self.out, "back", padstack.back_mask_props.has_plugging);
+                self.print(")");
+            }
 
-        if padstack.drill.is_filled.is_some() {
-            format_opt_bool(&mut self.out, "filling", padstack.drill.is_filled);
+            if padstack.drill.is_filled.is_some() {
+                format_opt_bool(&mut self.out, "filling", padstack.drill.is_filled);
+            }
         }
 
         if padstack.mode != PadstackMode::Normal {
@@ -2713,8 +2820,13 @@ impl<'b> PcbIoKicadSexpr<'b> {
         }
 
         if (self.ctl & CTL_OMIT_PAD_NETS) == 0 {
-            let name = self.net_name(via.track.connected.net_code);
-            self.print(&format!("(net {})", quoted(&name)));
+            if self.old_net_format() {
+                // 9.0.2 format(PCB_TRACK):2441: `(net N)`.
+                self.print(&format!("(net {})", via.track.connected.net_code));
+            } else {
+                let name = self.net_name(via.track.connected.net_code);
+                self.print(&format!("(net {})", quoted(&name)));
+            }
         }
 
         format_uuid(&mut self.out, &via.track.item.uuid);
@@ -2799,8 +2911,13 @@ impl<'b> PcbIoKicadSexpr<'b> {
         }
 
         if (self.ctl & CTL_OMIT_PAD_NETS) == 0 {
-            let name = self.net_name(track.connected.net_code);
-            self.print(&format!("(net {})", quoted(&name)));
+            if self.old_net_format() {
+                // 9.0.2 format(PCB_TRACK):2441: `(net N)`.
+                self.print(&format!("(net {})", track.connected.net_code));
+            } else {
+                let name = self.net_name(track.connected.net_code);
+                self.print(&format!("(net {})", quoted(&name)));
+            }
         }
 
         format_uuid(&mut self.out, &track.item.uuid);
@@ -2814,7 +2931,17 @@ impl<'b> PcbIoKicadSexpr<'b> {
     fn format_zone(&mut self, zone: &Zone) {
         self.print("(zone");
 
-        if (self.ctl & CTL_OMIT_PAD_NETS) == 0
+        if self.old_net_format() {
+            // 9.0.2 format(ZONE):2455-2459: ALWAYS `(net N) (net_name "X")`,
+            // with a dummy 0/"" for rule areas and non-copper zones.
+            let has_no_net = zone.is_rule_area || !zone.is_on_copper_layer();
+            let (code, name) = if has_no_net {
+                (0, String::new())
+            } else {
+                (zone.connected.net_code.max(0), self.net_name(zone.connected.net_code))
+            };
+            self.print(&format!("(net {}) (net_name {})", code, quoted(&name)));
+        } else if (self.ctl & CTL_OMIT_PAD_NETS) == 0
             && zone.is_on_copper_layer()
             && !zone.is_rule_area
             && zone.connected.net_code > 0
@@ -3083,7 +3210,12 @@ impl<'b> PcbIoKicadSexpr<'b> {
                 };
 
                 if is_island {
-                    format_bool(&mut self.out, "island", true);
+                    if self.target_version < ISLAND_BOOL_VERSION {
+                        // Pre-20250801 bare form (9.0.2 format(ZONE):2656).
+                        self.print("(island)");
+                    } else {
+                        format_bool(&mut self.out, "island", true);
+                    }
                 }
 
                 let chain = fv.outline(ii).clone();
@@ -3234,12 +3366,15 @@ pub fn format_board_to_string(board: &Board) -> String {
 
 /// Like [`format_board_to_string`] but stamps `target_version` as the board
 /// file format version and gates version-sensitive serialization on it. Use a
-/// pre-V10 version (e.g. `20241229` for KiCad 9) to emit a downgraded board:
-/// the `(version ...)` header is lowered and non-rule zones regain their
-/// `(filled_areas_thickness no)` token, so an older KiCad reads the pour at its
-/// true clearance instead of re-inflating it. Note this only translates the
-/// *fill* representation; a fully KiCad-9-loadable board also needs the rest of
-/// the format down-conversion (net table, layer ids, setup tokens).
+/// pre-V10 version (e.g. `20241229` for KiCad 9) to emit a downgraded board
+/// that a stock KiCad 9.0.x `LoadBoard` opens: the `(version ...)` header is
+/// lowered; the numbered net table + contextual numbered net references
+/// replace the modern name-only form; setup/pad/via tenting regains the bare
+/// KiCad-9 form (and the IPC-4761 covering/plugging/capping/filling tokens are
+/// omitted); jumper-pad tokens and net chains are omitted; filled-polygon
+/// islands regain the bare `(island)` token; and non-rule zones regain their
+/// `(filled_areas_thickness no)` token so the pour is read at its true
+/// clearance instead of being re-inflated.
 pub fn format_board_to_string_as_version(board: &Board, target_version: i32) -> String {
     let mut io = PcbIoKicadSexpr::new(CTL_FOR_BOARD);
     io.board = Some(board);
@@ -3272,6 +3407,22 @@ pub fn save_board_to_string_as_version(board: &Board, target_version: i32) -> St
         &format_board_to_string_as_version(board, target_version),
         FormatMode::Normal,
     )
+}
+
+/// [`save_board_to_string`] targeting the format version the board was
+/// PARSED at, raised to [`V9_BOARD_FILE_VERSION`] when older — the mutating
+/// CLI save policy (`pcbui act` / `pcbui create`):
+///
+/// - A board loaded from a KiCad 9 file (version <= 20241229) is written back
+///   at 20241229, so the installed KiCad 9.0.2 can re-open it.
+/// - A board OLDER than 20241229 is upgraded to 20241229 — exactly what KiCad
+///   9.0.2 itself does on save (it always writes ITS OWN version).
+/// - A board already at a NEWER version (e.g. a master-format file written by
+///   this workspace's own tools) keeps that version; it was never readable by
+///   KiCad 9 and preserving it loses nothing.
+pub fn save_board_to_string_preserving_version(board: &Board) -> String {
+    let target = board.file_format_version_at_load.max(V9_BOARD_FILE_VERSION);
+    save_board_to_string_as_version(board, target)
 }
 
 /// `PCB_IO_KICAD_SEXPR::Format( FOOTPRINT )` with explicit control flags —

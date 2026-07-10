@@ -199,3 +199,223 @@ fn selection_by_type_and_kiid() {
     let by_id = kicad_pcb_tools::selection::by_kiids(&b, &[track(1).as_string()]);
     assert_eq!(by_id, vec![track(1)]);
 }
+
+// ---------------------------------------------------------------------------
+// create ops (kicad_pcb_tools::create) — add text/shapes/dimension/footprint,
+// set-text, group/ungroup, each with its undo round-trip.
+// ---------------------------------------------------------------------------
+
+mod create_ops {
+    use super::*;
+    use kicad_core::eda_units::EdaUnits;
+    use kicad_math::eda_angle::EdaAngle;
+    use kicad_math::vector2d::Vector2I;
+    use kicad_pcb::board::BoardDrawingItem;
+    use kicad_pcb::layer_ids::PcbLayerId;
+    use kicad_pcb::pcb_dimension::DimUnitsFormat;
+    use kicad_pcb_tools::create as cr;
+
+    fn session() -> EditorSession {
+        EditorSession::new(load())
+    }
+
+    #[test]
+    fn add_text_uses_layer_defaults_and_undoes() {
+        let mut s = session();
+        let before = s.with_board(|b| b.drawings.len());
+        let kiid = cr::add_text(
+            s.state(),
+            cr::TextSpec {
+                layer: PcbLayerId::FSilkS,
+                at: Vector2I::new(5_000_000, 6_000_000),
+                content: "HELLO".into(),
+                size: None,
+                thickness: None,
+                angle: EdaAngle::default(),
+                knockout: false,
+            },
+        );
+        // Present with the silk layer-class defaults (1.0 mm / 0.1 mm).
+        s.with_board(|b| {
+            let t = b
+                .drawings
+                .iter()
+                .find_map(|d| match d {
+                    BoardDrawingItem::Text(t) if t.item.uuid == kiid => Some(t),
+                    _ => None,
+                })
+                .expect("text added");
+            assert_eq!(t.text.text, "HELLO");
+            assert_eq!(t.item.layer, PcbLayerId::FSilkS);
+            assert_eq!(t.text.attrs.size, Vector2I::new(1_000_000, 1_000_000));
+            assert_eq!(t.text.attrs.stroke_width, 100_000);
+            assert_eq!(t.text.pos, Vector2I::new(5_000_000, 6_000_000));
+        });
+        assert_eq!(s.with_board(|b| b.drawings.len()), before + 1);
+        assert!(s.undo());
+        assert_eq!(s.with_board(|b| b.drawings.len()), before);
+    }
+
+    #[test]
+    fn add_shapes_each_kind() {
+        use kicad_eda::eda_shape::ShapeT;
+        let cases: Vec<(cr::ShapeGeom, ShapeT)> = vec![
+            (
+                cr::ShapeGeom::Line { start: Vector2I::new(0, 0), end: Vector2I::new(10, 0) },
+                ShapeT::Segment,
+            ),
+            (
+                cr::ShapeGeom::Rect { start: Vector2I::new(0, 0), end: Vector2I::new(10, 8) },
+                ShapeT::Rectangle,
+            ),
+            (
+                cr::ShapeGeom::Circle { center: Vector2I::new(5, 5), end: Vector2I::new(8, 5) },
+                ShapeT::Circle,
+            ),
+            (
+                cr::ShapeGeom::Arc {
+                    start: Vector2I::new(0, 0),
+                    mid: Vector2I::new(5, 5),
+                    end: Vector2I::new(10, 0),
+                },
+                ShapeT::Arc,
+            ),
+            (
+                cr::ShapeGeom::Poly {
+                    pts: vec![
+                        Vector2I::new(0, 0),
+                        Vector2I::new(10, 0),
+                        Vector2I::new(10, 10),
+                    ],
+                },
+                ShapeT::Poly,
+            ),
+        ];
+        for (geom, want) in cases {
+            let mut s = session();
+            let kiid = cr::add_shape(
+                s.state(),
+                cr::ShapeSpec { layer: PcbLayerId::FCu, geom, width: None, fill: false },
+            );
+            s.with_board(|b| {
+                let sh = b
+                    .drawings
+                    .iter()
+                    .find_map(|d| match d {
+                        BoardDrawingItem::Shape(sh) if sh.item.uuid == kiid => Some(sh),
+                        _ => None,
+                    })
+                    .expect("shape added");
+                assert_eq!(sh.shape.shape, want);
+                // Copper line-class default width (0.2 mm).
+                assert_eq!(sh.shape.stroke.width, 200_000);
+            });
+            assert!(s.undo());
+        }
+    }
+
+    #[test]
+    fn add_dimension_measures_and_composes_text() {
+        let mut s = session();
+        let kiid = cr::add_dim_aligned(
+            s.state(),
+            cr::DimSpec {
+                layer: PcbLayerId::DwgsUser,
+                start: Vector2I::new(0, 0),
+                end: Vector2I::new(25_000_000, 0),
+                units: EdaUnits::Mm,
+                units_format: DimUnitsFormat::BareSuffix,
+            },
+        );
+        s.with_board(|b| {
+            let d = b
+                .drawings
+                .iter()
+                .find_map(|d| match d {
+                    BoardDrawingItem::DimAligned(d) if d.dim.text.item.uuid == kiid => Some(d),
+                    _ => None,
+                })
+                .expect("dimension added");
+            assert_eq!(d.dim.measured_value, 25_000_000);
+            assert_eq!(d.dim.text.text.text, "25.0000 mm");
+        });
+        assert!(s.undo());
+    }
+
+    #[test]
+    fn set_text_content_modifies_and_undoes() {
+        let mut s = session();
+        let kiid = cr::add_text(
+            s.state(),
+            cr::TextSpec {
+                layer: PcbLayerId::FSilkS,
+                at: Vector2I::new(0, 0),
+                content: "ORIG".into(),
+                size: None,
+                thickness: None,
+                angle: EdaAngle::default(),
+                knockout: false,
+            },
+        );
+        assert_eq!(cr::set_text_content(s.state(), kiid, "RENAMED"), 1);
+        assert_eq!(
+            s.with_board(|b| b
+                .drawings
+                .iter()
+                .find_map(|d| match d {
+                    BoardDrawingItem::Text(t) if t.item.uuid == kiid => Some(t.text.text.clone()),
+                    _ => None,
+                })
+                .unwrap()),
+            "RENAMED"
+        );
+        assert!(s.undo()); // undo the set-text
+        assert_eq!(
+            s.with_board(|b| b
+                .drawings
+                .iter()
+                .find_map(|d| match d {
+                    BoardDrawingItem::Text(t) if t.item.uuid == kiid => Some(t.text.text.clone()),
+                    _ => None,
+                })
+                .unwrap()),
+            "ORIG"
+        );
+        // A non-text kiid is a no-op.
+        assert_eq!(cr::set_text_content(s.state(), track(1), "nope"), 0);
+    }
+
+    #[test]
+    fn group_then_ungroup_with_undo() {
+        let mut s = session();
+        let members = vec![track(1), track(2)];
+        let gid = cr::group(s.state(), &members, "grpA").expect("group created");
+        // Members carry the back-pointer; the group exists.
+        s.with_board(|b| {
+            assert_eq!(b.groups.len(), 1);
+            assert_eq!(b.groups[0].members.len(), 2);
+            let t1 = b.tracks.iter().find(|t| item::track_uuid(t) == track(1)).unwrap();
+            let g = match t1 {
+                TrackItem::Track(seg) => seg.item.group,
+                _ => None,
+            };
+            assert_eq!(g, Some(gid));
+        });
+        // Undo the group (whole-board snapshot step).
+        assert!(s.undo());
+        s.with_board(|b| assert_eq!(b.groups.len(), 0));
+
+        // Redo, then ungroup.
+        assert!(s.redo());
+        assert_eq!(cr::ungroup(s.state(), gid), 2);
+        s.with_board(|b| {
+            assert_eq!(b.groups.len(), 0);
+            let t1 = b.tracks.iter().find(|t| item::track_uuid(t) == track(1)).unwrap();
+            let g = match t1 {
+                TrackItem::Track(seg) => seg.item.group,
+                _ => None,
+            };
+            assert_eq!(g, None);
+        });
+    }
+}

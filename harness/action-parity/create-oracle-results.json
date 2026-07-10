@@ -1,0 +1,78 @@
+{
+  "accept": {
+    "pass": 8,
+    "total": 8
+  },
+  "twin": {
+    "pass": 7,
+    "total": 7
+  },
+  "cases": [
+    {
+      "kind": "text",
+      "accept": true,
+      "twin": true,
+      "notes": [
+        "size (1000000, 1000000)==(1000000, 1000000), thick 100000==100000"
+      ]
+    },
+    {
+      "kind": "line",
+      "accept": true,
+      "twin": true,
+      "notes": [
+        "shape=Line width 100000==100000"
+      ]
+    },
+    {
+      "kind": "rect",
+      "accept": true,
+      "twin": true,
+      "notes": [
+        "shape=Rect width 200000==200000",
+        "filled=True"
+      ]
+    },
+    {
+      "kind": "circle",
+      "accept": true,
+      "twin": true,
+      "notes": [
+        "shape=Circle width 50000==50000"
+      ]
+    },
+    {
+      "kind": "arc",
+      "accept": true,
+      "twin": true,
+      "notes": [
+        "shape=Arc width 100000==100000"
+      ]
+    },
+    {
+      "kind": "poly",
+      "accept": true,
+      "twin": true,
+      "notes": [
+        "shape=Polygon width 200000==200000",
+        "filled=True"
+      ]
+    },
+    {
+      "kind": "dimension",
+      "accept": true,
+      "twin": true,
+      "notes": [
+        "recomputed text='25.0000 mm', lineThk 100000==100000"
+      ]
+    },
+    {
+      "kind": "footprint",
+      "accept": true,
+      "twin": null,
+      "notes": [
+        "ref=C99 pads=2 pos=(40000000, 40000000)"
+      ]
+    }
+  ]
+}

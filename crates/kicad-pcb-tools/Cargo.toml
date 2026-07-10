@@ -10,6 +10,7 @@ description = "Port of pcbnew/tools + board_commit.cpp: BOARD_COMMIT, undo/redo,
 kicad-core = { workspace = true }
 kicad-math = { workspace = true }
 kicad-eda = { workspace = true }
+kicad-font = { workspace = true }
 kicad-pcb = { workspace = true }
 kicad-tool = { workspace = true }
 kicad-connectivity = { workspace = true }

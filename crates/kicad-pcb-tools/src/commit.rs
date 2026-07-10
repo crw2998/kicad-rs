@@ -125,7 +125,7 @@ impl CommitHost for BoardCommit {
         remove_stale_teardrops(&mut st, entries, &mut picks);
 
         if !self.flags.skip_undo && !picks.is_empty() {
-            st.record(UndoStep { message: message.to_string(), picks }, self.flags.append_undo);
+            st.record(UndoStep::items(message.to_string(), picks), self.flags.append_undo);
         }
 
         // Push side-effect train: rebuild connectivity where pcbnew does

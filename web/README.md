@@ -64,6 +64,46 @@ transaction (write-behind; the RPC reply is only posted after the flush
 commits). A "memory" tier (volatile) is the last resort and is also what the
 Node differential harness uses.
 
+## Follow mode (`pcbui serve` — live read-only viewer)
+
+`web/app` (the M3 canvas viewer) doubles as the **follow viewer** for
+`pcbui serve <board.kicad_pcb>`. An agent mutates the board on disk via the CLI
+(`pcbui act …`, `pcbr …`, or any external whole-file writer); a human watches a
+browser view that follows every change. The view is **read-only** — no editing,
+no kiapi/IPC; the whole board file is pushed and re-rendered.
+
+- **Activate:** `?follow=1` (the default `pcbui serve` redirects `/` to). The app
+  opens a WebSocket to `ws(s)://<host>/ws` on the same origin. The manual
+  file-open control is hidden; pan/zoom/fit/layers stay (view navigation, not
+  editing).
+- **On each push** (a binary board frame followed by a JSON meta frame — name,
+  sha, state tag, timestamp, seq), the app re-parses the bytes through the
+  existing worker viewer API (`parseBoardString` → `createViewer` →
+  `viewerRender`) and re-renders, **preserving the current viewport** (it reads
+  the outgoing `viewerViewport`, builds the new board's viewer, and re-imposes
+  `viewerSetViewport`; only the very first board fits). No new wasm methods were
+  added — the follow path is pure host glue over the M3 viewer seam.
+- **Status bar** (green bar) shows connection state (live / reconnecting /
+  paused), board name, state tag, and last-update time, with a **Pause/Resume**
+  toggle. Paused buffers the latest push and applies it on resume. The WS
+  reconnects with 0.5 s→8 s exponential backoff.
+- **Byte-exact proof:** the follow loop is verified end-to-end by
+  `harness/follow-view/e2e.mjs` — see that dir's README. The browser render of
+  the WS-delivered bytes is byte-identical to native `pcbui render` of the file
+  on disk (same M3 `applyScenario` path), for the initial board and after `act`,
+  `pcbr`, and raw-rewrite mutations, plus a viewport-preservation and a
+  torn-write proof.
+
+The server side (`pcbui serve`) is **std-only** (no tiny_http / tungstenite /
+notify / tokio): a hand-rolled `TcpListener` HTTP + RFC-6455 WebSocket (a
+concrete `TcpStream` splits cleanly with `try_clone()` for concurrent
+broadcast-write vs ping/close-read, which tiny_http's boxed `upgrade()` stream
+does not) and a polling file watcher (whole-file agents + temp+rename ⇒ polling
+by name is inherently atomic-write-safe; torn/incomplete writes are gated by a
+parse check, not timing). Rationale: pcbui must stay lean under a hard
+RAM/disk/build-time budget — the follow server adds **zero** external crates.
+See `tools/pcbui/src/serve.rs`.
+
 ## Type-checking
 
 `npx tsc --noEmit` (tsconfig included; no bundler assumed). Not run in this

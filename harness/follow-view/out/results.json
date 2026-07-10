@@ -1,0 +1,75 @@
+{
+  "pass": true,
+  "rows": [
+    {
+      "label": "initial",
+      "pass": true,
+      "mismatch": 0,
+      "maxd": 0,
+      "ms": 7679
+    },
+    {
+      "label": "act rotateCw push",
+      "pass": true,
+      "mismatch": "-",
+      "maxd": "tag=bright-river-53",
+      "ms": 2508
+    },
+    {
+      "label": "act rotateCw render",
+      "pass": true,
+      "mismatch": 0,
+      "maxd": 0,
+      "ms": 7387
+    },
+    {
+      "label": "pcbr fill push",
+      "pass": true,
+      "mismatch": "-",
+      "maxd": "sha=7163978c",
+      "ms": 4857
+    },
+    {
+      "label": "pcbr fill render",
+      "pass": true,
+      "mismatch": 0,
+      "maxd": 0,
+      "ms": 9271
+    },
+    {
+      "label": "raw rewrite push",
+      "pass": true,
+      "mismatch": "-",
+      "maxd": "sha=3a29e871",
+      "ms": 4682
+    },
+    {
+      "label": "raw rewrite render",
+      "pass": true,
+      "mismatch": 0,
+      "maxd": 0,
+      "ms": 9460
+    },
+    {
+      "label": "viewport preserved",
+      "pass": true,
+      "mismatch": "≡",
+      "maxd": "scale=2.589e+0",
+      "ms": 4692
+    },
+    {
+      "label": "torn-write safe",
+      "pass": true,
+      "mismatch": "1 push",
+      "maxd": "full≡",
+      "ms": 1124
+    },
+    {
+      "label": "torn-write settled render",
+      "pass": true,
+      "mismatch": 0,
+      "maxd": 0,
+      "ms": 7382
+    }
+  ]
+}

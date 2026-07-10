@@ -100,6 +100,16 @@ pub fn mint(board: &str, op: &str, args: &str) -> Option<String> {
     Some(tag)
 }
 
+/// The current HEAD tag from `<board>.history/tags.json`, if any. Reuses the
+/// shared index reader (do NOT fork pcbr's format) so `pcbui serve` reports the
+/// same state tag pcbr/`pcbui act --tag` mint.
+pub fn current_tag(board: &str) -> Option<String> {
+    load_index(board)
+        .get("head")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
 fn parent_of(board: &str, tag: &str) -> Option<String> {
     let p = history_dir(board).join(format!("{tag}.json"));
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?;

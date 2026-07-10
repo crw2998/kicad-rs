@@ -44,6 +44,24 @@ pub struct Pick {
 pub struct UndoStep {
     pub message: String,
     pub picks: Vec<Pick>,
+    /// For coarse whole-board steps (e.g. group/ungroup, which touch
+    /// `board.groups` — outside the per-item [`Pick`] machinery): the
+    /// `(pre_image, post_image)` full boards. `None` for ordinary item steps.
+    pub board_snapshot: Option<Box<BoardSnapshot>>,
+}
+
+impl UndoStep {
+    /// An ordinary per-item step (no whole-board snapshot).
+    pub fn items(message: String, picks: Vec<Pick>) -> Self {
+        UndoStep { message, picks, board_snapshot: None }
+    }
+}
+
+/// `(pre_image, post_image)` boards for a coarse whole-board undo step.
+#[derive(Clone)]
+pub struct BoardSnapshot {
+    pub before: Board,
+    pub after: Board,
 }
 
 /// The editing session state shared (as `Rc<RefCell<_>>`) by the tools.
@@ -95,13 +113,28 @@ impl EditorState {
         self.redo_stack.clear();
     }
 
+    /// Record a coarse whole-board undo level (group/ungroup) and clear redo.
+    pub fn record_board_snapshot(&mut self, message: &str, before: Board, after: Board) {
+        self.last_message = Some(message.to_string());
+        self.undo_stack.push(UndoStep {
+            message: message.to_string(),
+            picks: Vec::new(),
+            board_snapshot: Some(Box::new(BoardSnapshot { before, after })),
+        });
+        self.redo_stack.clear();
+    }
+
     /// `PCB_EDIT_FRAME` undo — restore the last committed level.
     pub fn undo(&mut self) -> bool {
         let Some(step) = self.undo_stack.pop() else {
             return false;
         };
-        for pick in step.picks.iter().rev() {
-            apply_reverse(&mut self.board, pick);
+        if let Some(snap) = &step.board_snapshot {
+            self.board = snap.before.clone();
+        } else {
+            for pick in step.picks.iter().rev() {
+                apply_reverse(&mut self.board, pick);
+            }
         }
         self.redo_stack.push(step);
         true
@@ -112,8 +145,12 @@ impl EditorState {
         let Some(step) = self.redo_stack.pop() else {
             return false;
         };
-        for pick in step.picks.iter() {
-            apply_forward(&mut self.board, pick);
+        if let Some(snap) = &step.board_snapshot {
+            self.board = snap.after.clone();
+        } else {
+            for pick in step.picks.iter() {
+                apply_forward(&mut self.board, pick);
+            }
         }
         self.undo_stack.push(step);
         true

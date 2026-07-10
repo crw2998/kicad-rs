@@ -3,10 +3,13 @@
 //! `kicad_tool::ToolManager`: load board, apply KIID selection, `RunAction`
 //! using KiCad's own action names, save; optional in-session undo round-trip.
 //!
-//! Board serialization is `kicad_pcb::save_board_to_string` (the canonical
-//! disk form). The action-parity oracle compares BOTH the recorded ground
-//! truth and our output after routing them through this same serializer +
-//! UUID-normalization, so systematic header/format differences cancel.
+//! Board serialization is `save_board_to_string_preserving_version` — the
+//! canonical disk form written back at the format version the input was
+//! PARSED at (raised to 20241229 when older), so the installed KiCad 9.0.2
+//! can always re-open what a mutating command writes. The action-parity
+//! oracle compares BOTH the recorded ground truth and our output after
+//! routing them through this same serializer + UUID-normalization, so
+//! systematic header/format differences cancel.
 
 use kicad_core::kiid::Kiid;
 use kicad_pcb_tools::EditorSession;
@@ -23,7 +26,8 @@ fn load_session(path: &str) -> EditorSession {
 }
 
 fn save_board(session: &EditorSession, path: &str) {
-    let text = session.with_board(kicad_pcb::pcb_io_kicad_sexpr::save_board_to_string);
+    let text = session
+        .with_board(kicad_pcb::pcb_io_kicad_sexpr::save_board_to_string_preserving_version);
     std::fs::write(path, text).unwrap_or_else(|e| die(&format!("write {path}: {e}")));
 }
 
@@ -158,16 +162,17 @@ pub fn cmd_act(args: &[String]) -> Result<(), String> {
         results.push((act.clone(), outcome.found, outcome.mutated));
     }
 
-    // Save the post-action board (to --out, else in-place when tagging).
+    // Save the post-action board: --out redirects, otherwise in place (a
+    // mutating command that exits 0 must have persisted its mutation —
+    // same convention as pcbr).
     let mutated_any = results.iter().any(|(_, _, m)| *m);
-    let saved_path = a.out.clone().or_else(|| a.tag.then(|| a.board.clone()));
-    if let Some(path) = &saved_path {
-        save_board(&session, path);
+    let saved_path = a.out.clone().unwrap_or_else(|| a.board.clone());
+    if mutated_any || a.out.is_some() {
+        save_board(&session, &saved_path);
         if a.tag {
-            crate::history::mint(path, &a.actions.join(","), &format!("items={}", a.items.len()));
+            crate::history::mint(&saved_path, &a.actions.join(","), &format!("items={}", a.items.len()));
         }
     }
-    let _ = mutated_any;
 
     if let Some(undo_out) = &a.undo_out {
         let count = a.undo_count.unwrap_or(n_ok.max(1));

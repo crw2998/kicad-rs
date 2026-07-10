@@ -50,9 +50,9 @@ or confirm Tier C is right:
 | `common.Groups.groupProperties` |  |  | N/A (not registered for the board frame) |  |
 | `common.Groups.selectNewGroupMember` |  |  | N/A (not registered for the board frame) |  |
 | `common.Interactive.addToGroup` | Add Items |  | N/A (not registered for the board frame) |  |
-| `common.Interactive.group` | Group Items |  | N/A (not registered for the board frame) |  |
+| `common.Interactive.group` | Group Items |  | N/A (not registered for the board frame) | capability: `pcbui create group --items K,…` (undo-capable; pcbnew accepts the grouped board) |
 | `common.Interactive.removeFromGroup` | Remove Items |  | N/A (not registered for the board frame) |  |
-| `common.Interactive.ungroup` | Ungroup Items |  | N/A (not registered for the board frame) |  |
+| `common.Interactive.ungroup` | Ungroup Items |  | N/A (not registered for the board frame) | capability: `pcbui create ungroup --item GROUP_KIID` |
 | `pcbnew.AlignAndDistribute.alignBottom` | Align to Bottom |  | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 1 oracle case(s) pass after+undo |
 | `pcbnew.AlignAndDistribute.alignCenterX` | Align to Horizontal Center |  | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 1 oracle case(s) pass after+undo |
 | `pcbnew.AlignAndDistribute.alignCenterY` | Align to Vertical Center |  | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 1 oracle case(s) pass after+undo |
@@ -95,15 +95,15 @@ or confirm Tier C is right:
 | `pcbnew.GlobalEdit.swapLayers` | Swap Layers... |  | N/A (dialog) | action-parity rig 2026-07-09: RunAction pops a modal dialog under Xvfb, blocking the IPC event loop -> no headless ground truth via the RunAction oracle (drive via staged UpdateItems/DeleteItems instead). See harness/action-parity/FEASIBILITY.md. |
 | `pcbnew.GlobalEdit.updateFootprint` | Update Footprint... |  | N/A (dialog) |  |
 | `pcbnew.GlobalEdit.updateFootprints` | Update Footprints from Library... |  | N/A (dialog) |  |
-| `pcbnew.InteractiveDrawing.alignedDimension` | Draw Aligned Dimensions |  | interactive-M5 |  |
+| `pcbnew.InteractiveDrawing.alignedDimension` | Draw Aligned Dimensions |  | interactive-M5 | capability: `pcbui create dimension` (create-oracle accept+twin-diff; pcbnew Update() recompute matches our serialized text) |
 | `pcbnew.InteractiveDrawing.applyDesignBlockLayout` | Apply Design Block Layout |  | N/A (not registered for the board frame) |  |
-| `pcbnew.InteractiveDrawing.arc` | Draw Arcs | `Ctrl+Shift+A` | interactive-M5 |  |
+| `pcbnew.InteractiveDrawing.arc` | Draw Arcs | `Ctrl+Shift+A` | interactive-M5 | capability: `pcbui create arc` (create-oracle accept+twin-diff) |
 | `pcbnew.InteractiveDrawing.arcPosture` | Switch Arc Posture | `/` | no-op-verified |  |
 | `pcbnew.InteractiveDrawing.barcode` | Add Barcode |  | N/A (not registered for the board frame) |  |
 | `pcbnew.InteractiveDrawing.bezier` | Draw Bezier Curve | `Ctrl+Shift+B` | interactive-M5 |  |
 | `pcbnew.InteractiveDrawing.centerDimension` | Draw Center Dimensions |  | interactive-M5 |  |
 | `pcbnew.InteractiveDrawing.changeDimensionArrows` | Switch Dimension Arrows |  | no-op-verified |  |
-| `pcbnew.InteractiveDrawing.circle` | Draw Circles | `Ctrl+Shift+C` | interactive-M5 |  |
+| `pcbnew.InteractiveDrawing.circle` | Draw Circles | `Ctrl+Shift+C` | interactive-M5 | capability: `pcbui create circle` (create-oracle accept+twin-diff) |
 | `pcbnew.InteractiveDrawing.closeOutline` | Close Outline |  | no-op-verified |  |
 | `pcbnew.InteractiveDrawing.copperThievingZone` | Draw Copper Thieving Zone |  | N/A (not registered for the board frame) |  |
 | `pcbnew.InteractiveDrawing.ddImportGraphics` |  |  | N/A (not registered for the board frame) |  |
@@ -112,10 +112,10 @@ or confirm Tier C is right:
 | `pcbnew.InteractiveDrawing.drawTable` | Draw Tables |  | interactive-M5 |  |
 | `pcbnew.InteractiveDrawing.ellipse` | Draw Ellipse |  | N/A (not registered for the board frame) |  |
 | `pcbnew.InteractiveDrawing.ellipseArc` | Draw Elliptical Arcs |  | N/A (not registered for the board frame) |  |
-| `pcbnew.InteractiveDrawing.graphicPolygon` | Draw Polygons | `Ctrl+Shift+P` | N/A (dialog) |  |
+| `pcbnew.InteractiveDrawing.graphicPolygon` | Draw Polygons | `Ctrl+Shift+P` | N/A (dialog) | capability: `pcbui create poly` (create-oracle accept+twin-diff) |
 | `pcbnew.InteractiveDrawing.incWidth` | Increase Line Width | `Ctrl++` | no-op-verified |  |
 | `pcbnew.InteractiveDrawing.leader` | Draw Leaders |  | interactive-M5 |  |
-| `pcbnew.InteractiveDrawing.line` | Draw Lines | `Ctrl+Shift+L` | interactive-M5 |  |
+| `pcbnew.InteractiveDrawing.line` | Draw Lines | `Ctrl+Shift+L` | interactive-M5 | capability: `pcbui create line` (create-oracle accept+twin-diff) |
 | `pcbnew.InteractiveDrawing.orthogonalDimension` | Draw Orthogonal Dimensions | `Ctrl+Shift+H` | interactive-M5 |  |
 | `pcbnew.InteractiveDrawing.placeCharacteristics` | Add Board Characteristics |  | N/A (dialog) |  |
 | `pcbnew.InteractiveDrawing.placeDesignBlock` | Place Design Block | `Shift+B` | N/A (not registered for the board frame) |  |
@@ -125,12 +125,12 @@ or confirm Tier C is right:
 | `pcbnew.InteractiveDrawing.placeReferenceImage` | Place Reference Images |  | N/A (dialog) |  |
 | `pcbnew.InteractiveDrawing.placeStackup` | Add Stackup Table |  | N/A (dialog) |  |
 | `pcbnew.InteractiveDrawing.radialDimension` | Draw Radial Dimensions |  | interactive-M5 |  |
-| `pcbnew.InteractiveDrawing.rectangle` | Draw Rectangles |  | interactive-M5 |  |
+| `pcbnew.InteractiveDrawing.rectangle` | Draw Rectangles |  | interactive-M5 | capability: `pcbui create rect` (create-oracle accept+twin-diff) |
 | `pcbnew.InteractiveDrawing.ruleArea` | Draw Rule Areas | `Ctrl+Shift+K` | N/A (dialog) |  |
 | `pcbnew.InteractiveDrawing.saveToLinkedDesignBlock` | Save to Linked Design Block |  | N/A (not registered for the board frame) |  |
 | `pcbnew.InteractiveDrawing.setAnchor` | Place the Footprint Anchor | `Ctrl+Shift+N` | no-op-verified |  |
 | `pcbnew.InteractiveDrawing.similarZone` | Add a Similar Zone | `Ctrl+Shift+.` | N/A (dialog) |  |
-| `pcbnew.InteractiveDrawing.text` | Draw Text | `Ctrl+Shift+T` | N/A (dialog) |  |
+| `pcbnew.InteractiveDrawing.text` | Draw Text | `Ctrl+Shift+T` | N/A (dialog) | capability: `pcbui create text` (dialog-bound; verified via create-oracle accept+twin-diff, see harness/action-parity/CAPABILITY-AUDIT.md) |
 | `pcbnew.InteractiveDrawing.textbox` | Draw Text Boxes |  | interactive-M5 |  |
 | `pcbnew.InteractiveDrawing.via` | Place Vias | `Ctrl+Shift+X` | interactive-M5 |  |
 | `pcbnew.InteractiveDrawing.zone` | Draw Filled Zones | `Alt+Z` | N/A (dialog) |  |
@@ -562,7 +562,7 @@ or confirm Tier C is right:
 | `pcbnew.EditorControl.lineModeOrthonal` | Line Modes |  | pending |  |
 | `pcbnew.EditorControl.lock` | Lock |  | verified-against-oracle | kicad-pcb-tools + `pcbui act`; 2 oracle case(s) pass after+undo |
 | `pcbnew.EditorControl.openNonKicadBoard` | Import Non-KiCad Board File... |  | pending |  |
-| `pcbnew.EditorControl.placeFootprint` | Place Footprints | `A` | pending |  |
+| `pcbnew.EditorControl.placeFootprint` | Place Footprints | `A` | pending | capability: `pcbui create footprint --lib …` (add a NEW footprint from a .pretty library; create-oracle accept, pcbnew LoadBoard + reference/pad/pos confirmed) |
 | `pcbnew.EditorControl.rescueAutosave` | Rescue |  | pending |  |
 | `pcbnew.EditorControl.setTerminalPad` | Set Terminal Pad |  | pending |  |
 | `pcbnew.EditorControl.showEeschema` | Switch to Schematic Editor |  | pending |  |
