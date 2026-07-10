@@ -1519,6 +1519,7 @@ name = "pcbui"
 version = "0.1.0"
 dependencies = [
  "kicad-core",
+ "kicad-drc",
  "kicad-eda",
  "kicad-gal",
  "kicad-math",

@@ -6,70 +6,91 @@
       "pass": true,
       "mismatch": 0,
       "maxd": 0,
-      "ms": 7679
+      "ms": 7558
     },
     {
       "label": "act rotateCw push",
       "pass": true,
       "mismatch": "-",
-      "maxd": "tag=bright-river-53",
-      "ms": 2508
+      "maxd": "tag=keen-falcon-46",
+      "ms": 2577
     },
     {
       "label": "act rotateCw render",
       "pass": true,
       "mismatch": 0,
       "maxd": 0,
-      "ms": 7387
+      "ms": 8110
+    },
+    {
+      "label": "highlight: mutated KIID in meta",
+      "pass": true,
+      "mismatch": "FP_A ✓",
+      "maxd": "1 changed",
+      "ms": 0
+    },
+    {
+      "label": "history: tag-list grew",
+      "pass": true,
+      "mismatch": "0→1",
+      "maxd": "head=keen-falcon-46",
+      "ms": 0
     },
     {
       "label": "pcbr fill push",
       "pass": true,
       "mismatch": "-",
       "maxd": "sha=7163978c",
-      "ms": 4857
+      "ms": 38724
     },
     {
       "label": "pcbr fill render",
       "pass": true,
       "mismatch": 0,
       "maxd": 0,
-      "ms": 9271
+      "ms": 9665
     },
     {
       "label": "raw rewrite push",
       "pass": true,
       "mismatch": "-",
       "maxd": "sha=3a29e871",
-      "ms": 4682
+      "ms": 4715
     },
     {
       "label": "raw rewrite render",
       "pass": true,
       "mismatch": 0,
       "maxd": 0,
-      "ms": 9460
+      "ms": 9810
     },
     {
       "label": "viewport preserved",
       "pass": true,
       "mismatch": "≡",
       "maxd": "scale=2.589e+0",
-      "ms": 4692
+      "ms": 5129
     },
     {
       "label": "torn-write safe",
       "pass": true,
       "mismatch": "1 push",
       "maxd": "full≡",
-      "ms": 1124
+      "ms": 1295
     },
     {
       "label": "torn-write settled render",
       "pass": true,
       "mismatch": 0,
       "maxd": 0,
-      "ms": 7382
+      "ms": 7574
+    },
+    {
+      "label": "drc request → markers",
+      "pass": true,
+      "mismatch": "8 viol / 5 located",
+      "maxd": "E3/W5",
+      "ms": 542
     }
   ]
 }

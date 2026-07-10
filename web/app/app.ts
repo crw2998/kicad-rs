@@ -318,6 +318,26 @@ const harness = {
 // PRESERVING the current viewport (fit only on the very first board). The view
 // stays fully read-only — this only ever *loads* boards the server sends.
 
+interface ChangedItem {
+  kiid: string;
+  x: number;
+  y: number;
+}
+
+interface FollowChanged {
+  added: ChangedItem[];
+  modified: ChangedItem[];
+  removed: ChangedItem[];
+}
+
+interface HistoryTag {
+  tag: string;
+  op: string;
+  args: string;
+  ts: number;
+  metrics: Record<string, unknown>;
+}
+
 interface FollowMeta {
   type: "board";
   name: string;
@@ -326,6 +346,30 @@ interface FollowMeta {
   ts: number;
   seq: number;
   bytes: number;
+  /** KIID diff vs the previous push (wave-2 changed-item highlight). */
+  changed?: FollowChanged | null;
+  /** Recent history tags, newest first (wave-2 read-only history panel). */
+  tags?: HistoryTag[];
+}
+
+interface DrcMarker {
+  x: number;
+  y: number;
+  /** 0 = error, 1 = warning, 2 = exclusion. */
+  severity: number;
+  sev: "error" | "warning" | "exclusion";
+  code: string;
+  message: string;
+  kiids: string[];
+}
+
+interface DrcFrame {
+  type: "drc";
+  count: number;
+  errors: number;
+  warnings: number;
+  markers: DrcMarker[];
+  error?: string;
 }
 
 const followMode = qs.get("follow") === "1";
@@ -336,6 +380,150 @@ const followName = document.getElementById("follow-name");
 const followTag = document.getElementById("follow-tag");
 const followTime = document.getElementById("follow-time");
 const followToggle = el<HTMLButtonElement>("follow-toggle");
+const followPanels = document.getElementById("follow-panels");
+const drcSummary = document.getElementById("drc-summary");
+const drcListEl = document.getElementById("drc-list");
+const drcCountBadge = document.getElementById("drc-count-badge");
+const historyListEl = document.getElementById("history-list");
+
+let highlightTimer: ReturnType<typeof setTimeout> | undefined;
+
+// ---- DRC overlay + list ----------------------------------------------------
+
+/** Inject the DRC marker overlay into the current viewer (world-IU positions). */
+async function applyDrcMarkers(markers: DrcMarker[]): Promise<void> {
+  if (viewerHandle === null) return;
+  const specs = markers
+    .filter((m) => Number.isFinite(m.x) && Number.isFinite(m.y))
+    .map((m) => ({ x: m.x, y: m.y, severity: m.severity }));
+  await client.call("viewerSetDrcMarkers", [viewerHandle, JSON.stringify(specs)]).catch(() => {});
+  void scheduleRender();
+}
+
+/** Center the viewer on a marker (keeps the current zoom) — "go to violation". */
+async function panToMarker(m: DrcMarker): Promise<void> {
+  if (viewerHandle === null) return;
+  const vp = await client.call<number[]>("viewerViewport", [viewerHandle]).catch(() => null);
+  const scale = vp && vp.length === 3 ? vp[0] : 0.02;
+  await client.call("viewerSetViewport", [viewerHandle, scale, m.x, m.y]).catch(() => {});
+  void scheduleRender();
+}
+
+function setDrcSummary(text: string): void {
+  if (drcSummary) drcSummary.textContent = text;
+}
+
+/** Update the status-bar DRC summary + the panel count badge. */
+function setDrcCounts(count: number, errors: number, warnings: number): void {
+  if (drcSummary) {
+    const cls = errors > 0 ? "err" : warnings > 0 ? "warn" : "ok";
+    const label = errors > 0 || warnings > 0 ? `${errors} err / ${warnings} warn` : "clean";
+    drcSummary.innerHTML = `DRC: <b class="${cls}">${count}</b> (${label})`;
+  }
+  if (drcCountBadge) drcCountBadge.textContent = count > 0 ? `(${count})` : "";
+}
+
+/** Render the DRC violation list (click a row → pan the viewer to it). */
+function renderDrcList(markers: DrcMarker[]): void {
+  if (!drcListEl) return;
+  drcListEl.textContent = "";
+  if (markers.length === 0) {
+    const d = document.createElement("div");
+    d.className = "muted";
+    d.textContent = "No DRC violations.";
+    drcListEl.append(d);
+    return;
+  }
+  for (const m of markers) {
+    const row = document.createElement("div");
+    row.className = `drc-item ${m.sev}`;
+    const sev = document.createElement("span");
+    sev.className = "sev";
+    sev.textContent = m.sev.slice(0, 4);
+    const msg = document.createElement("span");
+    msg.className = "msg";
+    msg.textContent = m.message || m.code;
+    msg.title = `${m.code}: ${m.message}`;
+    row.append(sev, msg);
+    row.addEventListener("click", () => void panToMarker(m));
+    drcListEl.append(row);
+  }
+}
+
+/** Apply a DRC result frame to the UI + the overlay. */
+function onDrcResult(frame: DrcFrame): void {
+  if (frame.error) {
+    setDrcSummary(`DRC error: ${frame.error}`);
+    return;
+  }
+  setDrcCounts(frame.count ?? frame.markers.length, frame.errors ?? 0, frame.warnings ?? 0);
+  renderDrcList(frame.markers ?? []);
+  void applyDrcMarkers(frame.markers ?? []);
+}
+
+/** Reset the DRC panel when the board changes (stale until the next run). */
+function clearDrcUi(): void {
+  setDrcSummary("");
+  if (drcCountBadge) drcCountBadge.textContent = "";
+  if (drcListEl) {
+    drcListEl.textContent = "";
+    const d = document.createElement("div");
+    d.className = "muted";
+    d.textContent = "Board changed — run DRC to refresh.";
+    drcListEl.append(d);
+  }
+}
+
+// ---- changed-item highlight ------------------------------------------------
+
+/** Flash the added/modified/removed items for ~3 s after a board push. */
+async function applyHighlight(changed: FollowChanged | null | undefined): Promise<void> {
+  if (viewerHandle === null || !changed) return;
+  const boxes: Array<{ x: number; y: number; kind: number }> = [];
+  for (const c of changed.added ?? []) boxes.push({ x: c.x, y: c.y, kind: 0 });
+  for (const c of changed.modified ?? []) boxes.push({ x: c.x, y: c.y, kind: 1 });
+  for (const c of changed.removed ?? []) boxes.push({ x: c.x, y: c.y, kind: 2 });
+  if (boxes.length === 0) return;
+  await client.call("viewerSetHighlight", [viewerHandle, JSON.stringify(boxes)]).catch(() => {});
+  void scheduleRender();
+  clearTimeout(highlightTimer);
+  highlightTimer = setTimeout(() => {
+    if (viewerHandle !== null) {
+      void client.call("viewerClearHighlight", [viewerHandle]).then(() => scheduleRender()).catch(() => {});
+    }
+  }, 3000);
+}
+
+// ---- history panel ---------------------------------------------------------
+
+/** Render the read-only history tag list (current tag highlighted). */
+function renderHistory(tags: HistoryTag[] | undefined, current: string | null): void {
+  if (!historyListEl) return;
+  historyListEl.textContent = "";
+  if (!tags || tags.length === 0) {
+    const d = document.createElement("div");
+    d.className = "muted";
+    d.textContent = "No tags yet.";
+    historyListEl.append(d);
+    return;
+  }
+  for (const t of tags) {
+    const row = document.createElement("div");
+    row.className = "hist-item" + (t.tag === current ? " current" : "");
+    const tag = document.createElement("span");
+    tag.className = "tag";
+    tag.textContent = t.tag;
+    const op = document.createElement("span");
+    op.className = "op";
+    op.textContent = t.op || "";
+    op.title = t.args ? `${t.op} — ${t.args}` : t.op;
+    const when = document.createElement("span");
+    when.className = "when";
+    when.textContent = t.ts ? new Date(t.ts * 1000).toLocaleTimeString() : "";
+    row.append(tag, op, when);
+    historyListEl.append(row);
+  }
+}
 
 /**
  * Load a pushed board, preserving the current viewport. A pushed board is a
@@ -376,7 +564,10 @@ class FollowController {
   lastMeta: FollowMeta | null = null;
   appliedSeq = 0;
   connected = false;
+  autoDrc = false;
+  lastDrc: DrcFrame | null = null;
 
+  private drcWaiters: Array<(f: DrcFrame) => void> = [];
   private waiters: Array<{ minSeq: number; resolve: (m: FollowMeta) => void }> = [];
   readonly ready: Promise<FollowMeta>;
   private readyResolve!: (m: FollowMeta) => void;
@@ -432,29 +623,73 @@ class FollowController {
     this.backoff = Math.min(this.backoff * 2, 8000);
   }
 
+  /** Send a control message to the server (read-only: DRC run / auto toggle). */
+  send(obj: unknown): void {
+    if (this.ws && this.connected) {
+      try {
+        this.ws.send(JSON.stringify(obj));
+      } catch {
+        /* ignore — reconnect will resend on next user action */
+      }
+    }
+  }
+
+  /** Ask the server to run DRC now; resolves with the next `drc` frame. */
+  requestDrc(timeoutMs = 20000): Promise<DrcFrame> {
+    this.send({ type: "drc" });
+    return new Promise((resolve, reject) => {
+      this.drcWaiters.push(resolve);
+      setTimeout(() => {
+        const i = this.drcWaiters.indexOf(resolve);
+        if (i >= 0) {
+          this.drcWaiters.splice(i, 1);
+          reject(new Error(`drc: no result within ${timeoutMs}ms`));
+        }
+      }, timeoutMs);
+    });
+  }
+
+  /** Toggle server-side auto-DRC (re-run on every board push). */
+  setAutoDrc(on: boolean): void {
+    this.autoDrc = on;
+    this.send({ type: "autodrc", on });
+  }
+
   private onMessage(ev: MessageEvent): void {
     if (ev.data instanceof ArrayBuffer) {
       this.pendingBytes = ev.data;
       return;
     }
-    if (typeof ev.data === "string") {
-      let meta: FollowMeta;
-      try {
-        meta = JSON.parse(ev.data) as FollowMeta;
-      } catch {
-        return;
-      }
-      if (meta.type !== "board" || !this.pendingBytes) return;
-      const bytes = new Uint8Array(this.pendingBytes);
-      this.pendingBytes = null;
-      this.lastMeta = meta;
-      if (this.paused) {
-        this.pausedLatest = { bytes, meta };
-        this.setConn("paused (buffering)", "paused");
-        return;
-      }
-      void this.deliver(bytes, meta);
+    if (typeof ev.data !== "string") return;
+    let msg: FollowMeta | DrcFrame;
+    try {
+      msg = JSON.parse(ev.data) as FollowMeta | DrcFrame;
+    } catch {
+      return;
     }
+    if (msg.type === "drc") {
+      this.onDrc(msg as DrcFrame);
+      return;
+    }
+    if (msg.type !== "board" || !this.pendingBytes) return;
+    const meta = msg as FollowMeta;
+    const bytes = new Uint8Array(this.pendingBytes);
+    this.pendingBytes = null;
+    this.lastMeta = meta;
+    if (this.paused) {
+      this.pausedLatest = { bytes, meta };
+      this.setConn("paused (buffering)", "paused");
+      return;
+    }
+    void this.deliver(bytes, meta);
+  }
+
+  private onDrc(frame: DrcFrame): void {
+    this.lastDrc = frame;
+    onDrcResult(frame);
+    const waiters = this.drcWaiters;
+    this.drcWaiters = [];
+    for (const r of waiters) r(frame);
   }
 
   private async deliver(bytes: Uint8Array, meta: FollowMeta): Promise<void> {
@@ -469,6 +704,12 @@ class FollowController {
           await applyFollowBoard(b, m.name);
           this.appliedSeq = m.seq;
           this.updateStatus(m);
+          // Wave-2: flash changed items, refresh the (read-only) history panel,
+          // and reset the DRC panel (stale until the next run — auto-DRC's push
+          // will repopulate it right after this board).
+          renderHistory(m.tags, m.tag);
+          if (!this.autoDrc) clearDrcUi();
+          void applyHighlight(m.changed);
           this.readyResolve(m); // idempotent; resolves on the first applied board
           this.resolveWaiters();
         } catch (e) {
@@ -539,10 +780,25 @@ const follow = followMode ? new FollowController() : null;
 
 if (follow) {
   followBar?.classList.add("on");
+  if (followPanels) followPanels.style.display = "block";
   emptyEl.textContent = "waiting for pcbui serve…";
   // Read-only: hide the manual file-open control in follow mode.
   const fileLabel = el<HTMLInputElement>("file").closest("label");
   if (fileLabel instanceof HTMLElement) fileLabel.style.display = "none";
+
+  // DRC button: request a run; the button disables until the result arrives.
+  const drcBtn = el<HTMLButtonElement>("drc-btn");
+  drcBtn.addEventListener("click", () => {
+    drcBtn.disabled = true;
+    setDrcSummary("DRC: running…");
+    follow.requestDrc().finally(() => {
+      drcBtn.disabled = false;
+    });
+  });
+  // Auto-DRC toggle.
+  const drcAuto = el<HTMLInputElement>("drc-auto");
+  drcAuto.addEventListener("change", () => follow.setAutoDrc(drcAuto.checked));
+
   void ready.then(() => follow.start());
 }
 
@@ -580,6 +836,17 @@ const followHarness = {
     void scheduleRender();
   },
   setPaused: (p: boolean) => follow?.setPaused(p),
+  // ---- wave-2 supervision surfaces (e2e) ----
+  /** Request a DRC run and resolve with the `{count, markers, …}` frame. */
+  requestDrc: (timeoutMs?: number) =>
+    follow ? follow.requestDrc(timeoutMs) : Promise.reject(new Error("follow off")),
+  /** The most recent DRC frame (or null). */
+  lastDrc: () => follow?.lastDrc ?? null,
+  setAutoDrc: (on: boolean) => follow?.setAutoDrc(on),
+  /** The changed-item diff from the last board push (wave-2 highlight). */
+  changed: () => follow?.lastMeta?.changed ?? null,
+  /** The recent history-tag list from the last board push. */
+  tags: () => follow?.lastMeta?.tags ?? [],
 };
 
 declare global {

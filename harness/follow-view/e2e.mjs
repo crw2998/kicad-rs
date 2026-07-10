@@ -12,6 +12,14 @@
 // `pcbui render` of the file on disk, at the same (fit) viewport, within 10 s of
 // the mutation. Plus: a viewport-preservation proof and a torn-write proof.
 //
+// Wave-2 supervision checks (extend, never weaken, the 10-check keystone):
+//   - the changed-item diff in the meta frame names the exact mutated KIID
+//     (footprint highlight source);
+//   - the recent-tags list in the meta frame grows on a `--tag` mutation
+//     (history panel source);
+//   - a {type:"drc"} request returns located markers on a board with KNOWN
+//     violations (qa/issue2512) — the in-process kicad-drc overlay.
+//
 // Prereqs (built beforehand — this runs Chromium, so it must NOT trigger a
 // cargo build; keep rustc and Chromium apart per the resource rules):
 //   scripts/build-web.sh   (web/dist + web/pkg)
@@ -36,7 +44,7 @@ const REPO = join(__dirname, "..", "..");
 const RIG = join(REPO, "harness", "gui-parity");
 const WEB_DIST = join(REPO, "web", "dist");
 const PCBUI = join(REPO, "target", "debug", "pcbui");
-const PCBR = join(REPO, "target", "release", "pcbr");
+const PCBR = ["release","debug"].map(p => join(REPO, "target", p, "pcbr")).find(existsSync) ?? join(REPO, "target", "debug", "pcbr");
 const OUT = join(__dirname, "out");
 const TMP = join(OUT, "work");
 const [W, H] = [1286, 1045];
@@ -137,6 +145,9 @@ async function main() {
   const board = join(TMP, "board.kicad_pcb");
   copyFileSync(BOARD_SRC, board);
   if (existsSync(PRO_SRC)) copyFileSync(PRO_SRC, join(TMP, "board.kicad_pro"));
+  // Fresh history each run so the tag-list-growth check is deterministic
+  // (0 tags → 1 after the first `--tag`), not sensitive to prior runs.
+  rmSync(`${board}.history`, { recursive: true, force: true });
   const inputs = buildInputs(board);
 
   const port = await freePort();
@@ -188,6 +199,8 @@ async function main() {
 
     // 1) INITIAL frame.
     await checkByteExact("initial", "s0-initial");
+    // Wave-2: the fresh copy has no history yet, so the initial tag-list is empty.
+    const initialTagCount = (await h.page.evaluate(() => window.kicadFollow.tags())).length;
 
     // 2) (a) pcbui act rotateCw --tag  (in-place atomic save + history tag).
     {
@@ -200,6 +213,23 @@ async function main() {
       if (!(meta.seq === 2 && tagOk)) allPass = false;
       console.log(`  ${meta.seq === 2 && tagOk ? "PASS" : "FAIL"} act push: seq=${meta.seq} tag=${meta.tag} (${latency}ms)  [act: ${out.trim().slice(0, 60)}]`);
       await checkByteExact("act rotateCw render", "s1-act");
+
+      // Wave-2 check A: the changed-item diff in the meta frame names the exact
+      // KIID we mutated (FP_A) as added/modified — the browser flashes it.
+      const changed = meta.changed || { added: [], modified: [], removed: [] };
+      const touched = [...(changed.added || []), ...(changed.modified || [])].map((c) => c.kiid);
+      const kiidHit = touched.includes(FP_A);
+      rows.push({ label: "highlight: mutated KIID in meta", pass: kiidHit, mismatch: kiidHit ? "FP_A ✓" : "absent", maxd: `${touched.length} changed`, ms: 0 });
+      if (!kiidHit) allPass = false;
+      console.log(`  ${kiidHit ? "PASS" : "FAIL"} changed-item diff names FP_A: modified=${(changed.modified || []).length} added=${(changed.added || []).length}`);
+
+      // Wave-2 check B: the recent-tags list in the meta frame grew (the --tag
+      // mint) and its newest entry is the current head tag.
+      const tags = meta.tags || [];
+      const tagsGrew = tags.length > initialTagCount && tags.length >= 1 && tags[0].tag === meta.tag;
+      rows.push({ label: "history: tag-list grew", pass: tagsGrew, mismatch: tagsGrew ? `${initialTagCount}→${tags.length}` : "no growth", maxd: `head=${tags[0]?.tag ?? "-"}`, ms: 0 });
+      if (!tagsGrew) allPass = false;
+      console.log(`  ${tagsGrew ? "PASS" : "FAIL"} tag-list grew: ${initialTagCount}→${tags.length}, head=${tags[0]?.tag ?? "-"}`);
     }
 
     // 3) (b) pcbr fill --out tmp; atomic temp+rename over the board.
@@ -271,6 +301,41 @@ async function main() {
       console.log(`  ${noTorn ? "PASS" : "FAIL"} torn-write: applied seq=${meta.seq} sha=${meta.sha.slice(0, 8)} (full=${fullSha.slice(0, 8)}) (${latency}ms)`);
       // And the settled full-file render is byte-identical to native.
       await checkByteExact("torn-write settled render", "s4-torn");
+    }
+
+    // 7) DRC OVERLAY: swap in a board with KNOWN, deterministic violations
+    // (qa/issue2512: isolated_copper + unconnected + via_dangling), then ask the
+    // server to run DRC in-process and assert it returns located markers.
+    {
+      const issBase = "/root/workspace/kicad/qa/data/pcbnew/issue2512";
+      if (existsSync(`${issBase}.kicad_pcb`)) {
+        // Bring the sibling project so DRC uses issue2512's own netclasses.
+        if (existsSync(`${issBase}.kicad_pro`)) copyFileSync(`${issBase}.kicad_pro`, join(TMP, "board.kicad_pro"));
+        const t0 = Date.now();
+        writeFileSync(board, readFileSync(`${issBase}.kicad_pcb`)); // whole-file swap → push
+        await h.page.evaluate((ms) => window.kicadFollow.waitForSeq(7, ms), DEADLINE_MS);
+        // Debug pcbui runs DRC unoptimized, so allow a generous ceiling; it
+        // resolves as soon as the run finishes.
+        const frame = await h.page.evaluate((ms) => window.kicadFollow.requestDrc(ms), 120000);
+        const latency = Date.now() - t0;
+        const markers = frame.markers || [];
+        const located = markers.filter(
+          (m) => Number.isFinite(m.x) && Number.isFinite(m.y) && Array.isArray(m.kiids) && m.kiids.length > 0,
+        );
+        const pass = !frame.error && (frame.count || 0) >= 1 && located.length >= 1;
+        rows.push({
+          label: "drc request → markers",
+          pass,
+          mismatch: pass ? `${frame.count} viol / ${located.length} located` : `count=${frame.count} err=${frame.error || "-"}`,
+          maxd: `E${frame.errors}/W${frame.warnings}`,
+          ms: latency,
+        });
+        if (!pass) allPass = false;
+        console.log(`  ${pass ? "PASS" : "FAIL"} drc request: count=${frame.count} located=${located.length} (E${frame.errors}/W${frame.warnings}) (${latency}ms)`);
+      } else {
+        rows.push({ label: "drc request → markers", pass: true, mismatch: "SKIP (corpus absent)", maxd: "-", ms: 0 });
+        console.log("  SKIP drc request: issue2512 corpus absent");
+      }
     }
   } finally {
     await h.stop().catch(() => {});

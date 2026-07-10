@@ -25,8 +25,32 @@
       #follow-bar .sep { color: #456; }
       #follow-bar button { background: #2c3c2c; color: #cfe; border: 1px solid #3d5d3d; border-radius: 4px; padding: 3px 10px; cursor: pointer; font-size: 12px; }
       #follow-bar button:hover { background: #365036; }
+      #follow-bar button:disabled { opacity: .5; cursor: default; }
       #follow-bar.paused { background: #33301b; border-bottom-color: #4a4326; }
       #follow-bar.paused .dot { background: #ca4; }
+      #follow-bar label.autodrc { display: inline-flex; align-items: center; gap: 4px; color: #9ab; cursor: pointer; }
+      #follow-bar label.autodrc input { accent-color: #4a9; }
+      #drc-summary b.err { color: #f77; }
+      #drc-summary b.warn { color: #fd6; }
+      #drc-summary b.ok { color: #6d9; }
+      /* follow side panels (DRC list + history) */
+      #panel .muted { color: #666; font-size: 12px; padding: 4px; }
+      .drc-list { display: flex; flex-direction: column; gap: 2px; }
+      .drc-item { display: flex; gap: 6px; align-items: baseline; padding: 4px 6px; border-radius: 3px; cursor: pointer; font-size: 12px; border-left: 3px solid #555; }
+      .drc-item:hover { background: #2f3b46; }
+      .drc-item.error { border-left-color: #e55; }
+      .drc-item.warning { border-left-color: #dc4; }
+      .drc-item.exclusion { border-left-color: #888; }
+      .drc-item .msg { flex: 1; color: #cdd; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .drc-item .sev { text-transform: uppercase; font-size: 9px; letter-spacing: .05em; color: #999; flex: none; }
+      #history-panel { margin-top: 6px; }
+      #history-panel > summary { cursor: pointer; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: #888; padding: 6px 4px; }
+      #history-panel .hist-note { font-style: italic; }
+      .hist-item { display: flex; gap: 6px; align-items: baseline; padding: 3px 6px; font-size: 12px; border-radius: 3px; }
+      .hist-item.current { background: #2f3b46; }
+      .hist-item .tag { color: #9cf; font-family: ui-monospace, monospace; }
+      .hist-item .op { color: #9ab; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .hist-item .when { color: #667; flex: none; }
       #main { display: grid; grid-template-columns: 1fr 220px; overflow: hidden; }
       #canvas-wrap { position: relative; overflow: hidden; background: #111; }
       #canvas { display: block; touch-action: none; cursor: grab; }
@@ -71,6 +95,10 @@
         <span class="sep">|</span>
         <span class="field">updated <b id="follow-time">—</b></span>
         <button id="follow-toggle" title="Pause/resume following file changes">Pause</button>
+        <span class="sep">|</span>
+        <button id="drc-btn" title="Run DRC on the current board">DRC</button>
+        <label class="autodrc" title="Re-run DRC on every board change"><input type="checkbox" id="drc-auto" /> auto</label>
+        <span class="field" id="drc-summary"></span>
       </div>
       <div id="main">
         <div id="canvas-wrap">
@@ -80,6 +108,15 @@
         <div id="panel">
           <h3>Layers</h3>
           <div id="layers"></div>
+          <div id="follow-panels" style="display: none">
+            <h3>DRC <span id="drc-count-badge"></span></h3>
+            <div id="drc-list" class="drc-list"><div class="muted">Run DRC to list violations.</div></div>
+            <details id="history-panel">
+              <summary>History (read-only)</summary>
+              <div class="muted hist-note">The agent owns mutation; this panel only observes.</div>
+              <div id="history-list"></div>
+            </details>
+          </div>
         </div>
       </div>
     </div>

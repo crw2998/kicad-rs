@@ -8,7 +8,9 @@
 //! kicad-* crates.
 
 mod act;
+mod board_diff; // [serve hook: changed-item diff]
 mod create; // [create hook]
+mod drc_overlay; // [serve hook: DRC marker run]
 mod history;
 mod render;
 mod render_sheet_ratsnest; // [sheet-ratsnest hook]

@@ -40,6 +40,26 @@ as a transferable `Uint8Array` for `putImageData`. Backend is `RasterGal` (CPU);
 the `renderer=raster|webgl` seam swaps in `kicad-gal-glow` (`View` already holds
 `Rc<RefCell<dyn Gal>>`) — see `harness/gui-parity/TREE-NOTES.md`.
 
+### Additive overlay API (supervision wave 2)
+
+Four **purely additive** `Session` methods drive the `pcbui serve` follow
+viewer's DRC + changed-item overlays. Each takes a JSON string of world-IU
+positions and mutates a shared `Rc<RefCell<Vec<…>>>` on the `Viewer`; the
+overlay `ViewItem`s (`DrcMarkerOverlay` / `HighlightOverlay`, drawn on
+`LAYER_GP_OVERLAY`) read that list each frame and **draw nothing while it is
+empty**, so the M3 scenario byte-identity path is untouched (the keystone still
+renders these viewers with empty overlays → identical pixels).
+
+| method | argument | effect |
+|---|---|---|
+| `viewerSetDrcMarkers(vh, json)` | `[{x,y,severity}]` (severity 0=err/1=warn/2=excl) | theme-colored downward-arrow markers at each violation locus |
+| `viewerClearDrcMarkers(vh)` | — | clear the marker overlay |
+| `viewerSetHighlight(vh, json)` | `[{x,y,kind}]` (kind 0=added/1=modified/2=removed) | bright/ghost boxes at changed items (client clears on a 3 s timer) |
+| `viewerClearHighlight(vh)` | — | clear the highlight overlay |
+
+No existing method or the scenario render path is modified; the overlays live on
+new `ViewItem`s + new shared fields on `Viewer` (`view/mod.rs`).
+
 ## v1 operations matrix
 
 Status legend: **done** = body implemented + differentially verified against a

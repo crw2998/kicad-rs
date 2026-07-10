@@ -33,14 +33,33 @@
 //!   - Hand-rolled SHA-1 + base64 (the WS accept key needs SHA-1, which `sha2`
 //!     does not provide); SHA-1 doubles as the board content id. `serde_json`
 //!     (already a pcbui dep) builds the meta frames + reads the history tag.
+//!
+//! ## Wave-2 supervision conveniences (still std-only transport)
+//!   - **DRC overlay.** A client can send `{type:"drc"}` (or enable
+//!     `{type:"autodrc",on:true}`, which re-runs on every board push). The run
+//!     uses the SAME in-process `kicad-drc` engine `pcbr drc` uses, on a
+//!     per-client single-slot background thread (`DrcWorker`) so pushes are
+//!     never blocked and no more than one run is ever queued; the result frame
+//!     `{type:"drc", markers:[…]}` streams back to that client (`drc_overlay`).
+//!   - **Changed-item diff.** Each accepted board is KIID-diffed against the
+//!     previous one (`board_diff`); the meta frame carries the added / modified
+//!     / removed items (with positions) so the browser can flash the change.
+//!   - **History tags.** The meta frame also carries the recent `.history` tag
+//!     list (read-only — the agent still owns mutation).
+//!
+//! These use workspace crates for the board *model* and DRC; the HTTP/WS
+//! transport and the DRC worker are std-only (threads + `Condvar`, no tokio).
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::board_diff::{self, BoardIndex};
+use crate::drc_overlay;
 
 const DEFAULT_PORT: u16 = 8321;
 const DEFAULT_HOST: &str = "127.0.0.1";
@@ -158,46 +177,143 @@ struct BoardState {
     tag: Option<String>,
     updated_ms: u64,
     seq: u64,
+    /// KIID diff vs the previous push (added/modified/removed with positions);
+    /// `Null` for the first board (no predecessor to diff against).
+    changed: serde_json::Value,
+    /// The most recent ~20 history tags (newest first) with op/ts/metrics.
+    tags: serde_json::Value,
 }
 
-/// One connected WebSocket client (write half + liveness).
+/// One connected WebSocket client (write half + liveness + DRC state).
 struct Client {
     tx: Arc<Mutex<TcpStream>>,
     alive: Arc<AtomicBool>,
+    /// Per-client auto-DRC toggle: when set, each board push queues a DRC run.
+    auto_drc: Arc<AtomicBool>,
+    /// This client's single-slot DRC worker thread (runs `kicad-drc` off the
+    /// push path; coalesces so no more than one run is ever queued).
+    drc: Arc<DrcWorker>,
 }
 
 /// Broadcast registry.
 struct Hub {
     clients: Mutex<Vec<Client>>,
+    /// The served board's on-disk path (for locating sibling project/rules on a
+    /// DRC run, and for the worker to read the current file if needed).
+    board_path: String,
 }
 
 impl Hub {
-    fn new() -> Self {
-        Hub { clients: Mutex::new(Vec::new()) }
+    fn new(board_path: String) -> Self {
+        Hub { clients: Mutex::new(Vec::new()), board_path }
     }
 
     fn add(&self, c: Client) {
         self.clients.lock().unwrap().push(c);
     }
 
-    /// Push the board (binary) + meta (text) to every live client; prune the dead.
+    /// Push the board (binary) + meta (text) to every live client; prune the
+    /// dead. Auto-DRC clients also get a DRC run queued with the new bytes.
     fn broadcast(&self, state: &BoardState) {
         let meta = meta_json(state);
         let mut clients = self.clients.lock().unwrap();
         clients.retain(|c| {
             if !c.alive.load(Ordering::Relaxed) {
+                c.drc.shutdown();
                 return false;
             }
             let ok = send_board(&c.tx, &state.bytes, &meta);
             if !ok {
                 c.alive.store(false, Ordering::Relaxed);
+                c.drc.shutdown();
+                return false;
             }
-            ok
+            if c.auto_drc.load(Ordering::Relaxed) {
+                c.drc.request(state.bytes.clone());
+            }
+            true
         });
     }
 
     fn client_count(&self) -> usize {
         self.clients.lock().unwrap().len()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-client DRC worker (single-slot, coalescing; std threads + condvar only)
+// ---------------------------------------------------------------------------
+
+/// A per-client background DRC runner. It holds a single "pending board bytes"
+/// slot: a new request overwrites it (so if a run is already in progress, only
+/// the LATEST board is run next — "never queue more than one run"), and the
+/// worker pushes the `{type:"drc", …}` result frame to the client when done.
+struct DrcWorker {
+    inner: Mutex<DrcInner>,
+    cv: Condvar,
+    tx: Arc<Mutex<TcpStream>>,
+    board_path: String,
+}
+
+struct DrcInner {
+    pending: Option<Vec<u8>>,
+    shutdown: bool,
+}
+
+impl DrcWorker {
+    fn spawn(tx: Arc<Mutex<TcpStream>>, board_path: String) -> Arc<DrcWorker> {
+        let w = Arc::new(DrcWorker {
+            inner: Mutex::new(DrcInner { pending: None, shutdown: false }),
+            cv: Condvar::new(),
+            tx,
+            board_path,
+        });
+        let wt = w.clone();
+        std::thread::spawn(move || wt.run());
+        w
+    }
+
+    /// Queue (or replace) the board to DRC-check. Coalescing: only the latest
+    /// board survives, so a burst of requests never backs up the worker.
+    fn request(&self, bytes: Vec<u8>) {
+        let mut g = self.inner.lock().unwrap();
+        if g.shutdown {
+            return;
+        }
+        g.pending = Some(bytes);
+        self.cv.notify_one();
+    }
+
+    fn shutdown(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.shutdown = true;
+        self.cv.notify_one();
+    }
+
+    fn run(&self) {
+        loop {
+            let bytes = {
+                let mut g = self.inner.lock().unwrap();
+                loop {
+                    if g.shutdown {
+                        return;
+                    }
+                    if let Some(b) = g.pending.take() {
+                        break b;
+                    }
+                    g = self.cv.wait(g).unwrap();
+                }
+            };
+            let frame = drc_overlay::run_frame(&bytes, &self.board_path);
+            let text = frame.to_string();
+            let mut s = match self.tx.lock() {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            if ws_write(&mut s, 0x1, text.as_bytes()).is_err() {
+                return; // client gone
+            }
+        }
     }
 }
 
@@ -217,8 +333,27 @@ fn meta_json(s: &BoardState) -> String {
         "ts": s.updated_ms,
         "seq": s.seq,
         "bytes": s.bytes.len(),
+        "changed": s.changed,
+        "tags": s.tags,
     })
     .to_string()
+}
+
+/// Serialize a KIID diff into the meta frame's `changed` object: three arrays
+/// of `{kiid, x, y}` (x/y in world internal units). Empty sections stay as empty
+/// arrays so the client can render "no change" without a null check.
+fn changed_json(diff: &board_diff::Diff) -> serde_json::Value {
+    let map = |items: &[board_diff::Changed]| -> Vec<serde_json::Value> {
+        items
+            .iter()
+            .map(|c| serde_json::json!({"kiid": c.kiid, "x": c.x, "y": c.y}))
+            .collect()
+    };
+    serde_json::json!({
+        "added": map(&diff.added),
+        "modified": map(&diff.modified),
+        "removed": map(&diff.removed),
+    })
 }
 
 /// Send one board update: the raw bytes (binary frame) then the meta (text
@@ -249,11 +384,14 @@ pub fn cmd_serve(args: &[String]) -> Result<(), String> {
         .unwrap_or("board.kicad_pcb")
         .to_string();
 
-    // Initial read + validate (a bad board here is a hard error).
+    // Initial read + parse (a bad board here is a hard error). The parsed board
+    // seeds the changed-item diff baseline.
     let bytes = std::fs::read(&board_path).map_err(|e| format!("read {}: {e}", board_path.display()))?;
-    validate_board(&bytes, &name).map_err(|e| format!("{}: {e}", board_path.display()))?;
+    let board = parse_board(&bytes, &name).map_err(|e| format!("{}: {e}", board_path.display()))?;
     let sha = sha1_hex(&bytes);
-    let tag = crate::history::current_tag(&board_path.display().to_string());
+    let path_str = board_path.display().to_string();
+    let tag = crate::history::current_tag(&path_str);
+    let tags = serde_json::json!(crate::history::recent_tags(&path_str, 20));
 
     let state = Arc::new(Mutex::new(BoardState {
         name: name.clone(),
@@ -262,9 +400,12 @@ pub fn cmd_serve(args: &[String]) -> Result<(), String> {
         tag,
         updated_ms: now_ms(),
         seq: 1,
+        changed: serde_json::Value::Null, // first board — no predecessor
+        tags,
     }));
-    let hub = Arc::new(Hub::new());
+    let hub = Arc::new(Hub::new(path_str.clone()));
     let web_dist = Arc::new(a.web_dist.clone());
+    let baseline_index = board_diff::index(&board);
 
     // Watcher thread.
     {
@@ -273,7 +414,7 @@ pub fn cmd_serve(args: &[String]) -> Result<(), String> {
         let path = board_path.clone();
         let name = name.clone();
         let poll = a.poll;
-        std::thread::spawn(move || watch_loop(&path, &name, state, hub, poll));
+        std::thread::spawn(move || watch_loop(&path, &name, state, hub, poll, baseline_index));
     }
 
     let listener = TcpListener::bind((a.host.as_str(), a.port))
@@ -306,11 +447,11 @@ pub fn cmd_serve(args: &[String]) -> Result<(), String> {
 // Watcher
 // ---------------------------------------------------------------------------
 
-/// True iff the bytes parse as a KiCad board (the torn/incomplete-write gate).
-fn validate_board(bytes: &[u8], name: &str) -> Result<(), String> {
-    kicad_pcb::load_board_bytes(bytes, name)
-        .map(|_| ())
-        .map_err(|e| format!("board parse failed: {e}"))
+/// Parse the bytes as a KiCad board (also the torn/incomplete-write gate — a
+/// half file fails to parse and is therefore never pushed). Returns the parsed
+/// board so the watcher can index it for the changed-item diff.
+fn parse_board(bytes: &[u8], name: &str) -> Result<kicad_pcb::board::Board, String> {
+    kicad_pcb::load_board_bytes(bytes, name).map_err(|e| format!("board parse failed: {e}"))
 }
 
 /// A file "signature": (mtime, len). Cheap change-detection without hashing.
@@ -326,15 +467,28 @@ fn stat_sig(path: &Path) -> Option<Sig> {
 /// Robustness (documented in the module header):
 ///  - `Sig` change detection is by-name, so temp+rename is followed naturally.
 ///  - identical content (same SHA, e.g. `touch`) is de-duped — no push.
-///  - a torn/incomplete write fails `validate_board`; we DON'T advance the
+///  - a torn/incomplete write fails `parse_board`; we DON'T advance the
 ///    signature, so the next poll retries once the full write lands (its `Sig`
 ///    changes) — a half file NEVER becomes a pushed frame.
 ///  - a stable-but-invalid file is read+parsed once then remembered as `bad_sig`
 ///    and skipped until it changes (no busy re-parse loop).
-fn watch_loop(path: &Path, name: &str, state: Arc<Mutex<BoardState>>, hub: Arc<Hub>, poll: Duration) {
+///
+/// On every accepted board it also (a) diffs the new board's KIID index against
+/// the previous one (changed-item highlight) and (b) refreshes the recent-tags
+/// list — both shipped in the meta frame.
+fn watch_loop(
+    path: &Path,
+    name: &str,
+    state: Arc<Mutex<BoardState>>,
+    hub: Arc<Hub>,
+    poll: Duration,
+    baseline_index: BoardIndex,
+) {
     let mut last_sig: Option<Sig> = stat_sig(path);
     let mut last_sha = state.lock().unwrap().sha.clone();
     let mut bad_sig: Option<Sig> = None;
+    let mut prev_index = baseline_index;
+    let path_str = path.display().to_string();
 
     loop {
         std::thread::sleep(poll);
@@ -354,14 +508,23 @@ fn watch_loop(path: &Path, name: &str, state: Arc<Mutex<BoardState>>, hub: Arc<H
             last_sig = Some(sig); // same content, different mtime; stop re-reading
             continue;
         }
-        if validate_board(&bytes, name).is_err() {
-            // Torn/incomplete: leave last_sig stale so we retry, but remember
-            // this exact (mtime,len) as bad to avoid a re-parse busy-loop if it
-            // stays put.
-            bad_sig = Some(sig);
-            continue;
-        }
-        let tag = crate::history::current_tag(&path.display().to_string());
+        let board = match parse_board(&bytes, name) {
+            Ok(b) => b,
+            Err(_) => {
+                // Torn/incomplete: leave last_sig stale so we retry, but remember
+                // this exact (mtime,len) as bad to avoid a re-parse busy-loop if
+                // it stays put.
+                bad_sig = Some(sig);
+                continue;
+            }
+        };
+        // Changed-item diff vs the previous accepted board.
+        let new_index = board_diff::index(&board);
+        let changed = changed_json(&board_diff::diff(&prev_index, &new_index));
+        prev_index = new_index;
+
+        let tag = crate::history::current_tag(&path_str);
+        let tags = serde_json::json!(crate::history::recent_tags(&path_str, 20));
         let snapshot = {
             let mut st = state.lock().unwrap();
             st.bytes = bytes;
@@ -369,6 +532,8 @@ fn watch_loop(path: &Path, name: &str, state: Arc<Mutex<BoardState>>, hub: Arc<H
             st.tag = tag;
             st.updated_ms = now_ms();
             st.seq += 1;
+            st.changed = changed;
+            st.tags = tags;
             st.clone()
         };
         hub.broadcast(&snapshot);
@@ -553,6 +718,8 @@ fn serve_ws(
 
     // Register + push the current board immediately.
     let alive = Arc::new(AtomicBool::new(true));
+    let auto_drc = Arc::new(AtomicBool::new(false));
+    let drc = DrcWorker::spawn(writer.clone(), hub.board_path.clone());
     let id = {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         NEXT.fetch_add(1, Ordering::Relaxed)
@@ -560,15 +727,23 @@ fn serve_ws(
     let snapshot = state.lock().unwrap().clone();
     let meta = meta_json(&snapshot);
     if !send_board(&writer, &snapshot.bytes, &meta) {
+        drc.shutdown();
         return Ok(()); // client vanished during the handshake
     }
-    hub.add(Client { tx: writer.clone(), alive: alive.clone() });
+    hub.add(Client {
+        tx: writer.clone(),
+        alive: alive.clone(),
+        auto_drc: auto_drc.clone(),
+        drc: drc.clone(),
+    });
     eprintln!("pcbui serve: client #{id} connected ({} total)", hub.client_count());
 
-    // Reader loop: honor ping/close; any error means the client is gone.
+    // Reader loop: honor ping/close + the (read-only-safe) client control
+    // messages {type:"drc"} / {type:"autodrc", on}. Any error means the client
+    // is gone. These commands only ever *read* the board — they never mutate it.
     loop {
         match ws_read_frame(&mut reader) {
-            Ok((0x8, _)) => break,       // close
+            Ok((0x8, _)) => break, // close
             Ok((0x9, payload)) => {
                 // ping → pong
                 let mut w = writer.lock().unwrap();
@@ -576,13 +751,44 @@ fn serve_ws(
                     break;
                 }
             }
-            Ok(_) => {} // client text/binary/pong — read-only server ignores
+            Ok((0x1, payload)) => handle_client_msg(&payload, state, &auto_drc, &drc),
+            Ok(_) => {} // client binary/pong — ignored
             Err(_) => break,
         }
     }
     alive.store(false, Ordering::Relaxed);
+    drc.shutdown();
     eprintln!("pcbui serve: client #{id} disconnected");
     Ok(())
+}
+
+/// Handle a client control message (a WS text frame). The follow viewer is
+/// read-only, so the only understood commands trigger a DRC run or toggle the
+/// per-client auto-DRC — both of which merely *read* the current board.
+fn handle_client_msg(
+    payload: &[u8],
+    state: &Arc<Mutex<BoardState>>,
+    auto_drc: &AtomicBool,
+    drc: &DrcWorker,
+) {
+    let Ok(text) = std::str::from_utf8(payload) else { return };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { return };
+    match v.get("type").and_then(|t| t.as_str()) {
+        Some("drc") => {
+            let bytes = state.lock().unwrap().bytes.clone();
+            drc.request(bytes);
+        }
+        Some("autodrc") => {
+            let on = v.get("on").and_then(serde_json::Value::as_bool).unwrap_or(false);
+            auto_drc.store(on, Ordering::Relaxed);
+            if on {
+                // Kick off one run immediately so enabling shows results now.
+                let bytes = state.lock().unwrap().bytes.clone();
+                drc.request(bytes);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// `base64( SHA1( key + MAGIC ) )` — the RFC 6455 handshake accept value.
@@ -798,10 +1004,10 @@ mod tests {
             eprintln!("skip: {demo} absent");
             return;
         };
-        assert!(validate_board(&full, "interf_u.kicad_pcb").is_ok());
+        assert!(parse_board(&full, "interf_u.kicad_pcb").is_ok());
         let half = &full[..full.len() / 2];
         assert!(
-            validate_board(half, "interf_u.kicad_pcb").is_err(),
+            parse_board(half, "interf_u.kicad_pcb").is_err(),
             "a half-written board must fail validation (never pushed)"
         );
     }
@@ -822,6 +1028,8 @@ mod tests {
             tag: Some("swift-otter-03".into()),
             updated_ms: 42,
             seq: 7,
+            changed: serde_json::json!({"added": [], "modified": [], "removed": []}),
+            tags: serde_json::json!([{"tag": "swift-otter-03", "op": "act"}]),
         };
         let v: serde_json::Value = serde_json::from_str(&meta_json(&s)).unwrap();
         assert_eq!(v["type"], "board");
@@ -830,5 +1038,21 @@ mod tests {
         assert_eq!(v["tag"], "swift-otter-03");
         assert_eq!(v["seq"], 7);
         assert_eq!(v["bytes"], 3);
+        assert!(v["changed"]["modified"].is_array());
+        assert_eq!(v["tags"][0]["tag"], "swift-otter-03");
+    }
+
+    #[test]
+    fn changed_json_shape() {
+        let diff = board_diff::Diff {
+            added: vec![board_diff::Changed { kiid: "a".into(), x: 10, y: 20 }],
+            modified: vec![],
+            removed: vec![board_diff::Changed { kiid: "r".into(), x: -1, y: -2 }],
+        };
+        let v = changed_json(&diff);
+        assert_eq!(v["added"][0]["kiid"], "a");
+        assert_eq!(v["added"][0]["x"], 10);
+        assert_eq!(v["removed"][0]["kiid"], "r");
+        assert!(v["modified"].as_array().unwrap().is_empty());
     }
 }

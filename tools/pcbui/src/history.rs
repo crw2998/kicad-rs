@@ -110,6 +110,37 @@ pub fn current_tag(board: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The most recent `n` tags (newest first) with their op + timestamp + metrics
+/// summary, read from `<board>.history/`. Used by `pcbui serve` to populate the
+/// read-only history panel. Missing sidecars degrade gracefully (op/ts blank).
+pub fn recent_tags(board: &str, n: usize) -> Vec<Value> {
+    let idx = load_index(board);
+    let order: Vec<String> = idx
+        .get("order")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let dir = history_dir(board);
+    order
+        .iter()
+        .rev()
+        .take(n)
+        .map(|tag| {
+            let sidecar: Value = std::fs::read_to_string(dir.join(format!("{tag}.json")))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| json!({}));
+            json!({
+                "tag": tag,
+                "op": sidecar.get("op").and_then(|v| v.as_str()).unwrap_or(""),
+                "args": sidecar.get("args").and_then(|v| v.as_str()).unwrap_or(""),
+                "ts": sidecar.get("ts").and_then(serde_json::Value::as_u64).unwrap_or(0),
+                "metrics": sidecar.get("metrics").cloned().unwrap_or_else(|| json!({})),
+            })
+        })
+        .collect()
+}
+
 fn parent_of(board: &str, tag: &str) -> Option<String> {
     let p = history_dir(board).join(format!("{tag}.json"));
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?;

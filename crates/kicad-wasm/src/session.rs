@@ -407,6 +407,81 @@ impl Session {
             Ok(RenderFrame { width: frame.width, height: frame.height, rgba: frame.rgba })
         }))
     }
+
+    // ---- wave-2 supervision overlays (additive) --------------------------
+
+    /// Inject the DRC marker overlay (follow viewer). `markers_json` is a JSON
+    /// array of `{ x, y, severity }` — `x`/`y` in world internal units (nm),
+    /// `severity` 0=error / 1=warning / 2=exclusion. Additive: the overlay draws
+    /// on top of the board without touching the byte-identity render path.
+    #[wasm_bindgen(js_name = viewerSetDrcMarkers)]
+    pub fn viewer_set_drc_markers(&self, viewer: ViewerHandle, markers_json: &str) -> Result<(), JsValue> {
+        let specs = parse_marker_specs(markers_json).map_err(|e| JsValue::from_str(&e))?;
+        out(self.viewers.with_mut(viewer, move |v| {
+            v.set_drc_markers(specs);
+            Ok(())
+        }))
+    }
+
+    /// Clear the DRC marker overlay.
+    #[wasm_bindgen(js_name = viewerClearDrcMarkers)]
+    pub fn viewer_clear_drc_markers(&self, viewer: ViewerHandle) -> Result<(), JsValue> {
+        out(self.viewers.with_mut(viewer, |v| {
+            v.clear_drc_markers();
+            Ok(())
+        }))
+    }
+
+    /// Inject the changed-item highlight overlay. `boxes_json` is a JSON array of
+    /// `{ x, y, kind }` — `x`/`y` in world IU, `kind` 0=added / 1=modified /
+    /// 2=removed (ghost). The client clears this on a timer (transient flash).
+    #[wasm_bindgen(js_name = viewerSetHighlight)]
+    pub fn viewer_set_highlight(&self, viewer: ViewerHandle, boxes_json: &str) -> Result<(), JsValue> {
+        let specs = parse_highlight_specs(boxes_json).map_err(|e| JsValue::from_str(&e))?;
+        out(self.viewers.with_mut(viewer, move |v| {
+            v.set_highlight(specs);
+            Ok(())
+        }))
+    }
+
+    /// Clear the changed-item highlight overlay.
+    #[wasm_bindgen(js_name = viewerClearHighlight)]
+    pub fn viewer_clear_highlight(&self, viewer: ViewerHandle) -> Result<(), JsValue> {
+        out(self.viewers.with_mut(viewer, |v| {
+            v.clear_highlight();
+            Ok(())
+        }))
+    }
+}
+
+/// Parse `[{x,y,severity}]` (world IU) into the viewer's marker specs.
+fn parse_marker_specs(json: &str) -> Result<Vec<crate::view::MarkerSpec>, String> {
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let arr = v.as_array().ok_or("markers must be a JSON array")?;
+    Ok(arr
+        .iter()
+        .map(|m| {
+            let x = m.get("x").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+            let y = m.get("y").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+            let sev = m.get("severity").and_then(serde_json::Value::as_u64).unwrap_or(0) as u8;
+            crate::view::MarkerSpec::new(x, y, sev)
+        })
+        .collect())
+}
+
+/// Parse `[{x,y,kind}]` (world IU) into the viewer's highlight specs.
+fn parse_highlight_specs(json: &str) -> Result<Vec<crate::view::HighlightSpec>, String> {
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let arr = v.as_array().ok_or("highlight boxes must be a JSON array")?;
+    Ok(arr
+        .iter()
+        .map(|m| {
+            let x = m.get("x").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+            let y = m.get("y").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+            let kind = m.get("kind").and_then(serde_json::Value::as_u64).unwrap_or(1) as u8;
+            crate::view::HighlightSpec::new(x, y, kind)
+        })
+        .collect())
 }
 
 /// Map the JS-facing [`ScenarioInputs`] DTO onto the view module's input struct.

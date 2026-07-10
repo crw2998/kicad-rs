@@ -28,7 +28,10 @@ use kicad_gal::{Gal, GalDisplayOptions, RasterGal, RenderTarget};
 use kicad_math::{Box2I, Vector2D, Vector2I};
 use kicad_pcb::board::Board;
 use kicad_pcb_painter::{draw_panel, BoardCtx, PcbPainter};
-use kicad_pcb_painter::gal_layers::{LAYER_CURSOR, LAYER_GRID, LAYER_GRID_AXES};
+use kicad_pcb_painter::gal_layers::{
+    LAYER_CURSOR, LAYER_DRC_ERROR, LAYER_DRC_EXCLUSION, LAYER_DRC_WARNING, LAYER_GP_OVERLAY,
+    LAYER_GRID, LAYER_GRID_AXES,
+};
 use kicad_settings::color4d::Color4d;
 use kicad_view::view::View;
 use kicad_view::view_item::ViewItem;
@@ -102,6 +105,42 @@ pub struct Viewer {
     webgl: bool,
     /// Lazily (re)built scene; invalidated by any config change.
     scene: Option<Scene>,
+    /// Wave-2 supervision: DRC marker overlay. Shared (`Rc<RefCell>`) so a live
+    /// update (`set_drc_markers`) needs no scene rebuild — the overlay ViewItem
+    /// reads this list each frame. Empty ⇒ draws nothing (byte-identity safe).
+    drc_markers: Rc<RefCell<Vec<MarkerSpec>>>,
+    /// Wave-2 supervision: changed-item highlight overlay (same shared-update
+    /// model as `drc_markers`).
+    highlight: Rc<RefCell<Vec<HighlightSpec>>>,
+}
+
+/// A DRC marker to overlay in the viewer (additive wave-2 supervision API).
+/// `pos` is in world internal units (nm); `severity` buckets the theme color.
+#[derive(Clone, Copy)]
+pub struct MarkerSpec {
+    pub pos: Vector2D,
+    /// 0 = error, 1 = warning, 2 = exclusion.
+    pub severity: u8,
+}
+
+impl MarkerSpec {
+    pub fn new(x: f64, y: f64, severity: u8) -> Self {
+        MarkerSpec { pos: Vector2D::new(x, y), severity }
+    }
+}
+
+/// A changed-item highlight box to overlay (additive wave-2). `pos` is world IU.
+#[derive(Clone, Copy)]
+pub struct HighlightSpec {
+    pub pos: Vector2D,
+    /// 0 = added, 1 = modified, 2 = removed (ghost box).
+    pub kind: u8,
+}
+
+impl HighlightSpec {
+    pub fn new(x: f64, y: f64, kind: u8) -> Self {
+        HighlightSpec { pos: Vector2D::new(x, y), kind }
+    }
 }
 
 impl Viewer {
@@ -134,7 +173,30 @@ impl Viewer {
             layer_overrides: HashMap::new(),
             webgl: false,
             scene: None,
+            drc_markers: Rc::new(RefCell::new(Vec::new())),
+            highlight: Rc::new(RefCell::new(Vec::new())),
         })
+    }
+
+    /// Replace the DRC marker overlay (wave-2 supervision). Live — no scene
+    /// rebuild: the overlay ViewItem reads the shared list on the next render.
+    pub fn set_drc_markers(&mut self, markers: Vec<MarkerSpec>) {
+        *self.drc_markers.borrow_mut() = markers;
+    }
+
+    /// Clear the DRC marker overlay.
+    pub fn clear_drc_markers(&mut self) {
+        self.drc_markers.borrow_mut().clear();
+    }
+
+    /// Replace the changed-item highlight overlay (wave-2 supervision). Live.
+    pub fn set_highlight(&mut self, specs: Vec<HighlightSpec>) {
+        *self.highlight.borrow_mut() = specs;
+    }
+
+    /// Clear the changed-item highlight overlay.
+    pub fn clear_highlight(&mut self) {
+        self.highlight.borrow_mut().clear();
     }
 
     /// Select the render backend. `webgl=true` swaps in the [`GlowGal`]
@@ -211,9 +273,16 @@ impl Viewer {
 
     /// Apply a full rig scenario in place (theme/display/layers/active/grid/
     /// cursor/AA/net-colors) and request a fit on the next render.
+    ///
+    /// A scenario apply is a full display RESET, so it also clears the wave-2
+    /// supervision overlays: this is the byte-identity render path (native
+    /// `pcbui render` has no overlays), and the M3/keystone contract is that a
+    /// scenario render is pixel-clean.
     pub fn apply_scenario(&mut self, inputs: &ScenarioInputs) -> ApiResult<()> {
         self.resolved = Resolved::from_inputs(inputs)?;
         self.viewport = None; // fit
+        self.drc_markers.borrow_mut().clear();
+        self.highlight.borrow_mut().clear();
         self.rebuild_ctx();
         Ok(())
     }
@@ -276,6 +345,17 @@ impl Viewer {
                 }
             }
             scene.compute_cursor(&self.resolved);
+            // Wave-2 supervision overlays: additive, theme-colored, drawn on the
+            // GP overlay layer. They draw nothing while their shared lists are
+            // empty (so scenario byte-identity is preserved), and re-attach here
+            // on every scene rebuild while referencing the SAME shared lists.
+            scene.view.add(Rc::new(DrcMarkerOverlay {
+                markers: self.drc_markers.clone(),
+                error: self.resolved.theme.get_color(LAYER_DRC_ERROR),
+                warning: self.resolved.theme.get_color(LAYER_DRC_WARNING),
+                exclusion: self.resolved.theme.get_color(LAYER_DRC_EXCLUSION),
+            }));
+            scene.view.add(Rc::new(HighlightOverlay { specs: self.highlight.clone() }));
             self.scene = Some(scene);
         }
         Ok(())
@@ -829,6 +909,108 @@ impl ViewItem for PlaceOriginItem {
             self.pos - Vector2D::new(0.0, scaled.y),
             self.pos + Vector2D::new(0.0, scaled.y),
         );
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+// --- wave-2 supervision overlays (additive) ------------------------------
+
+/// DRC marker overlay: a screen-constant downward triangle (pcbnew's
+/// `PCB_MARKER` arrow) at each violation locus, filled in the theme's
+/// LAYER_DRC_ERROR / _WARNING / _EXCLUSION color. Draws nothing when the shared
+/// list is empty, so it never perturbs a scenario render.
+struct DrcMarkerOverlay {
+    markers: Rc<RefCell<Vec<MarkerSpec>>>,
+    error: Color4d,
+    warning: Color4d,
+    exclusion: Color4d,
+}
+
+impl ViewItem for DrcMarkerOverlay {
+    fn view_bbox(&self) -> Box2I {
+        let mut bbox = Box2I::default();
+        bbox.set_maximum();
+        bbox
+    }
+    fn view_get_layers(&self) -> Vec<i32> {
+        vec![LAYER_GP_OVERLAY]
+    }
+    fn view_draw(&self, _layer: i32, view: &View) {
+        let markers = self.markers.borrow();
+        if markers.is_empty() {
+            return;
+        }
+        // Screen-constant marker size (like the origin markers: a screen-pixel
+        // vector mapped to world so it stays a fixed size on screen).
+        let s = view.to_world(Vector2D::new(13.0, 13.0), false);
+        let (hx, hy) = (s.x.abs(), s.y.abs());
+        let gal_rc = view.gal_rc();
+        let mut gal = gal_rc.borrow_mut();
+        for m in markers.iter() {
+            let color = match m.severity {
+                0 => self.error,
+                1 => self.warning,
+                _ => self.exclusion,
+            };
+            // Apex at the locus; base above it (world +y is down) → arrow points
+            // at the violation. Fill + a thin dark outline for contrast.
+            let apex = m.pos;
+            let tl = Vector2D::new(m.pos.x - hx, m.pos.y - hy * 2.0);
+            let tr = Vector2D::new(m.pos.x + hx, m.pos.y - hy * 2.0);
+            gal.set_is_fill(true);
+            gal.set_is_stroke(true);
+            gal.set_line_width(1.0);
+            gal.set_fill_color(color);
+            gal.set_stroke_color(Color4d::new(0.0, 0.0, 0.0, 0.9));
+            gal.draw_polygon_pointlist(&[apex, tl, tr]);
+        }
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// Changed-item highlight overlay: a screen-constant bright box at each
+/// added/modified item (green/cyan) or a dim ghost box at a removed item's old
+/// spot (gray). The client clears this on a timer so the flash is transient.
+struct HighlightOverlay {
+    specs: Rc<RefCell<Vec<HighlightSpec>>>,
+}
+
+impl ViewItem for HighlightOverlay {
+    fn view_bbox(&self) -> Box2I {
+        let mut bbox = Box2I::default();
+        bbox.set_maximum();
+        bbox
+    }
+    fn view_get_layers(&self) -> Vec<i32> {
+        vec![LAYER_GP_OVERLAY]
+    }
+    fn view_draw(&self, _layer: i32, view: &View) {
+        let specs = self.specs.borrow();
+        if specs.is_empty() {
+            return;
+        }
+        let s = view.to_world(Vector2D::new(16.0, 16.0), false);
+        let (hx, hy) = (s.x.abs(), s.y.abs());
+        let gal_rc = view.gal_rc();
+        let mut gal = gal_rc.borrow_mut();
+        gal.set_is_fill(false);
+        gal.set_is_stroke(true);
+        gal.set_line_width(2.0);
+        for h in specs.iter() {
+            let color = match h.kind {
+                0 => Color4d::new(0.30, 1.0, 0.45, 1.0), // added — green
+                1 => Color4d::new(0.40, 0.85, 1.0, 1.0), // modified — cyan
+                _ => Color4d::new(0.65, 0.65, 0.65, 0.7), // removed — ghost gray
+            };
+            gal.set_stroke_color(color);
+            let a = Vector2D::new(h.pos.x - hx, h.pos.y - hy);
+            let b = Vector2D::new(h.pos.x + hx, h.pos.y + hy);
+            gal.draw_rectangle(a, b);
+        }
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
