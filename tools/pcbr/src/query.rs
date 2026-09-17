@@ -133,6 +133,51 @@ pub fn dump(board_path: &str, net: &str, as_json: bool) {
         println!(
             "dump net {name} [{code}]: {segs} segment(s), {arcs} arc(s), {vias} via(s)"
         );
+        // notes.md F4 — the text form lists the geometry too (it used to print only
+        // the count line), one item per line in board order, mm to µm.
+        for it in &items {
+            println!("  {}", dump_item_line(it));
+        }
+    }
+}
+
+/// One `dump` geometry item (the `--json` `items` entry) as a text line:
+/// `segment F.Cu w=0.250 (x,y) -> (x,y) len=L`, `arc F.Cu w=.. (x,y) ~(x,y) -> (x,y)`,
+/// `via (x,y) d=.. F.Cu-B.Cu`.
+fn dump_item_line(it: &Value) -> String {
+    let pt = |k: &str| {
+        let a = &it[k];
+        format!("({:.3}, {:.3})", a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0))
+    };
+    let layer = it["layer"].as_str().unwrap_or("");
+    match it["kind"].as_str().unwrap_or("") {
+        "segment" => {
+            let (s, e) = (&it["start"], &it["end"]);
+            let len = ((e[0].as_f64().unwrap_or(0.0) - s[0].as_f64().unwrap_or(0.0)).powi(2)
+                + (e[1].as_f64().unwrap_or(0.0) - s[1].as_f64().unwrap_or(0.0)).powi(2))
+            .sqrt();
+            format!(
+                "segment {layer} w={:.3} {} -> {} len={len:.3}",
+                it["width_mm"].as_f64().unwrap_or(0.0),
+                pt("start"),
+                pt("end")
+            )
+        }
+        "arc" => format!(
+            "arc {layer} w={:.3} {} ~{} -> {}",
+            it["width_mm"].as_f64().unwrap_or(0.0),
+            pt("start"),
+            pt("mid"),
+            pt("end")
+        ),
+        "via" => format!(
+            "via {} d={:.3} {}-{}",
+            pt("at"),
+            it["diameter_mm"].as_f64().unwrap_or(0.0),
+            it["layers"][0].as_str().unwrap_or(""),
+            it["layers"][1].as_str().unwrap_or("")
+        ),
+        other => format!("{other} {it}"),
     }
 }
 

@@ -40,3 +40,6 @@ zip = { version = "2.4", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile = "3"
+# PNG decoding for the gerber-render regression test (tests/gerber_macro_render.rs).
+# Already in Cargo.lock (0.17.16, via tiny-skia's png-format): no new download.
+png = "0.17"

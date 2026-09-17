@@ -9,11 +9,12 @@
 //!
 //! GerbView internal units are 10 nm (`GERB_IU_PER_MM = 1e5`).
 //!
-//! NOTE(kicad parity / scope): aperture-macro (`%AM`) *flash geometry*
-//! (`am_primitive.cpp`) is not ported — macro definitions are consumed and
-//! macro flashes produce draw items whose polygon stays empty (they are
-//! skipped by the polygon conversion, and a warning message is recorded).
-//! None of the upstream pytest fixture files use aperture macros.
+//! Aperture macros (`%AM`) are parsed and evaluated by
+//! [`super::aperture_macro`]: the flash polygon of a macro aperture is built
+//! when its `%ADD` is read and cached in `DCode::polygon`. Unsupported
+//! primitives are reported in `messages` (never silently dropped). (This used
+//! to be unported — macro flashes rendered as nothing — which made every
+//! `RoundRect` SMD pad vanish from `gerber convert png`; notes.md F5.)
 
 use std::collections::BTreeMap;
 
@@ -62,7 +63,8 @@ pub struct DCode {
     pub rotation_deg: f64,
     pub in_use: bool,
     pub defined: bool,
-    /// `m_ApertType == APT_MACRO` with this macro name (geometry not ported).
+    /// `m_ApertType == APT_MACRO` with this macro name (its evaluated flash
+    /// geometry is cached in `polygon` at `%ADD` time).
     pub macro_name: Option<String>,
     /// Flash polygon cache (`m_Polygon`), filled by
     /// [`super::geometry::convert_shape_to_polygon`].
@@ -199,6 +201,8 @@ enum Interpol {
 pub struct GerberFileImage {
     pub items: Vec<GerberDrawItem>,
     pub aperture_list: BTreeMap<i32, DCode>,
+    /// `%AM` definitions by name.
+    pub aperture_macros: BTreeMap<String, super::aperture_macro::ApertureMacro>,
     pub messages: Vec<String>,
     pub file_name: String,
     pub is_excellon: bool,
@@ -446,6 +450,7 @@ impl GerberFileImage {
         GerberFileImage {
             items: Vec::new(),
             aperture_list: BTreeMap::new(),
+            aperture_macros: BTreeMap::new(),
             messages: Vec::new(),
             file_name: String::new(),
             is_excellon: false,
@@ -1270,33 +1275,30 @@ impl GerberFileImage {
             self.layer_negative = cur.peek() == b'C';
             cur.advance();
         } else if cmd == code(b'A', b'M') {
-            // Aperture macro: consume the definition; geometry not ported.
+            // Aperture macro: collect the body (line breaks are not significant
+            // in RS-274X) up to the closing '%', then parse it.
             let mut name = String::new();
             while cur.peek() != b'*' && !cur.at_line_end() {
                 name.push(cur.peek() as char);
                 cur.advance();
             }
-            // skip primitive lines until '%'
+            let mut body = String::new();
             loop {
-                if cur.peek() == b'*' {
-                    cur.advance();
+                if cur.at_line_end() {
+                    if !cur.next_line() {
+                        return false;
+                    }
+                    continue;
                 }
-                if cur.at_line_end() && !cur.next_line() {
-                    return false;
-                }
-                if cur.peek() == b'*' {
-                    cur.advance();
-                }
-                if cur.peek() == b'%' {
+                let c = cur.peek();
+                if c == b'%' {
                     break;
                 }
-                while !cur.at_line_end() && cur.peek() != b'*' {
-                    cur.advance();
-                }
+                body.push(c as char);
+                cur.advance();
             }
-            self.add_message(format!(
-                "RS274X: aperture macro {name}: macro flash geometry is not supported"
-            ));
+            let am = super::aperture_macro::ApertureMacro::parse(&name, &body);
+            self.aperture_macros.insert(name, am);
             return true; // cur points at '%' — let the caller consume it
         } else if cmd == code(b'A', b'D') {
             // AP_DEFINITION
@@ -1398,21 +1400,50 @@ impl GerberFileImage {
                         name.push(cur.peek() as char);
                         cur.advance();
                     }
+                    let mut params: Vec<f64> = Vec::new();
                     if cur.peek() == b',' {
                         cur.advance();
                         while !cur.at_line_end() && cur.peek() != b'*' {
-                            let _ = cur.read_double(false);
+                            let before = (cur.line, cur.col);
+                            params.push(cur.read_double(false));
                             while cur.peek() == b' ' {
                                 cur.advance();
                             }
                             if cur.peek() == b'X' || cur.peek() == b'x' {
                                 cur.advance();
+                            } else if (cur.line, cur.col) == before {
+                                // Unparsable character: skip it rather than spin.
+                                cur.advance();
                             }
                         }
                     }
+                    let polygon = match self.aperture_macros.get(&name) {
+                        Some(am) => {
+                            let mut warnings = Vec::new();
+                            let poly = am.build_polygon(&params, conv_scale, &mut warnings);
+                            for w in warnings {
+                                if !self.messages.contains(&w) {
+                                    self.add_message(w);
+                                }
+                            }
+                            if poly.outline_count() == 0 {
+                                self.add_message(format!(
+                                    "RS274X: aperture D{code_num} (macro {name}) has empty flash geometry"
+                                ));
+                            }
+                            poly
+                        }
+                        None => {
+                            self.add_message(format!(
+                                "RS274X: aperture D{code_num} uses undefined aperture macro {name}"
+                            ));
+                            ShapePolySet::new()
+                        }
+                    };
                     if let Some(dcode) = self.dcode_or_create(code_num) {
                         dcode.apert_type = ApertureT::Macro;
                         dcode.macro_name = Some(name);
+                        dcode.polygon = polygon;
                         dcode.defined = true;
                     }
                 }

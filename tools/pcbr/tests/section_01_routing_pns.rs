@@ -259,3 +259,122 @@ fn route_into_boxed_pad_is_honest_failure_with_no_phantom_copper() {
     assert_eq!(count(&after, "(segment"), segs0, "track count changed — phantom copper left behind");
     assert_eq!(count(&after, "(via"), vias0, "via count changed — phantom via left behind");
 }
+
+// ---------------------------------------------------------------------------
+// G1 — mutating commands must not silently corrupt copper. These assert the
+// FIXED contract and run by default (not `#[ignore]`d).
+// ---------------------------------------------------------------------------
+
+/// The `.history` dir pcbr keeps next to a board — its presence/contents show
+/// whether a command minted a tag (i.e. looked like a successful edit).
+fn history_listing(b: &Board) -> Vec<String> {
+    let dir = b.dir().join(format!("{BOARD}.history"));
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// D1b — `route` used to commit copper that SHORTS another net and report
+/// `status: connected`, exit 0. Fixture `noconn_short`: net SIG pads J1/J2 44 mm
+/// apart with a SOIC-8 (U1, all pads NO net) between them on the route's centre
+/// line (+ the smoke555 `.kicad_pro`: 0.2 mm track / 0.2 mm clearance). PNS lays
+/// a 44.331 mm route that touches U1.2 and U1.7 (conflicts 0 → 2, two
+/// `shorting_items`). CORRECT: the route is refused — non-zero exit,
+/// `status: refused_conflict`, nothing persisted (byte-identical board, no
+/// history tag), and `conflicts` unchanged.
+///
+/// Fails on the old code: it exited 0 with `status: connected` and wrote the
+/// shorting copper.
+#[test]
+fn route_that_adds_a_conflict_is_refused_and_commits_nothing() {
+    let b = Board::fixture("noconn_short");
+    assert_eq!(conflicts_count(&b), 0, "fixture sanity: the board starts clean");
+    let before = b.text();
+    let hist_before = history_listing(&b);
+
+    let run = pcbr_board(&b, "route", &["--from", "J1.1", "--to", "J2.1", "--json"]);
+    let v = run.json();
+    assert!(!run.ok(), "a conflict-creating route must exit non-zero; exit {} json {v}", run.status);
+    assert_eq!(v["status"], "refused_conflict", "json: {v}");
+    assert_eq!(v["completed"], serde_json::json!(false), "json: {v}");
+    assert_eq!(v["connected"], serde_json::json!(false), "json: {v}");
+    assert_eq!(v["copper_added"], serde_json::json!(false), "json: {v}");
+    assert_eq!(v["length_mm"].as_f64(), Some(0.0), "json: {v}");
+    assert!(
+        v["conflicts_added"].as_i64().unwrap_or(0) > 0,
+        "the refusal must report the measured conflict rise; json: {v}"
+    );
+    assert!(
+        v["new_conflicts"].as_array().is_some_and(|a| !a.is_empty()),
+        "the refusal must list the new collisions; json: {v}"
+    );
+    assert!(
+        v["reason"].as_str().unwrap_or_default().contains("--allow-conflicts"),
+        "the reason must be actionable (name the opt-out); json: {v}"
+    );
+
+    assert_eq!(b.text(), before, "a refused route must leave the board byte-identical");
+    assert_eq!(history_listing(&b), hist_before, "a refused route must mint no history tag");
+    assert_eq!(conflicts_count(&b), 0, "a refused route must not add conflicts");
+}
+
+/// D1b opt-out — `--allow-conflicts` is the explicit, KiCad-style
+/// "allow DRC violations" escape: the same route commits (exit 0, `connected`)
+/// but reports the conflict delta, and `conflicts` really rises. Fails on the old
+/// code (unknown flag → exit 2).
+#[test]
+fn route_allow_conflicts_commits_and_reports_the_delta() {
+    let b = Board::fixture("noconn_short");
+    let run = pcbr_board(&b, "route", &["--from", "J1.1", "--to", "J2.1", "--allow-conflicts", "--json"]);
+    assert!(run.ok(), "--allow-conflicts should commit; got exit {} / {}", run.status, run.out());
+    let v = run.json();
+    assert_eq!(v["status"], "connected", "json: {v}");
+    let added = v["conflicts_added"].as_i64().unwrap_or(0);
+    assert!(added > 0, "the committed route must report the conflicts it added; json: {v}");
+    assert!(run.stderr.contains("WARNING"), "an opted-in conflict must warn; stderr: {}", run.stderr);
+    assert_eq!(conflicts_count(&b), added, "conflicts should reflect the committed route");
+}
+
+/// D1b delta semantics — the guard measures a DELTA: conflicts the board already
+/// carries must never block an unrelated clean route. On `power_route`, a
+/// deliberate PWR via on SIG pad S1 (conflicts 0 → 2, placed with
+/// --allow-conflicts) then a clean PWR route P1→P2 far away must still connect
+/// (exit 0) and leave the count unchanged. Fails on the old code only through
+/// the unknown `--allow-conflicts` flag / missing delta fields — it guards
+/// against an absolute-count guard regressing in.
+#[test]
+fn route_is_not_refused_for_pre_existing_conflicts() {
+    let b = Board::fixture("power_route");
+    let via = pcbr_board(&b, "via", &["--at", "100,110", "--net", "PWR", "--allow-conflicts"]);
+    assert!(via.ok(), "setup: the deliberate short should be placed; got {}", via.out());
+    let pre = conflicts_count(&b);
+    assert!(pre > 0, "setup: the board should now carry a conflict (got {pre})");
+
+    let run = pcbr_board(&b, "route", &["--from", "P1.1", "--to", "P2.1", "--json"]);
+    let v = run.json();
+    assert!(run.ok(), "a clean route must not be refused for pre-existing conflicts; json: {v}");
+    assert_eq!(v["status"], "connected", "json: {v}");
+    assert_eq!(v["conflicts_added"].as_i64(), Some(0), "json: {v}");
+    assert_eq!(conflicts_count(&b), pre, "the clean route must not change the conflict count");
+}
+
+/// D3c — `route --from S1.1 --to S1.1` (a pad to ITSELF) used to report
+/// `status: connected`, exit 0, 0 mm laid, and mint a history tag. CORRECT: a
+/// clear error naming the problem, non-zero exit, board untouched, no tag.
+/// Fails on the old code (exit 0).
+#[test]
+fn route_from_a_pad_to_itself_is_an_error() {
+    let b = Board::fixture("power_route");
+    let before = b.text();
+    let run = pcbr_board(&b, "route", &["--from", "S1.1", "--to", "S1.1", "--json"]);
+    assert!(!run.ok(), "a self-route must exit non-zero; got exit {} / {}", run.status, run.out());
+    assert!(
+        run.out().contains("same pad"),
+        "the error must say source and target are the same pad; got {}",
+        run.out()
+    );
+    assert_eq!(b.text(), before, "a self-route must not touch the board");
+    assert!(history_listing(&b).is_empty(), "a self-route must mint no history tag");
+}

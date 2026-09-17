@@ -216,7 +216,7 @@ fn report_lock_state(board: &Board, as_json: bool) {
 mod tests {
     use super::*;
     use kicad_pcb::netinfo::NetinfoItem;
-    use kicad_pcb::pcb_track::{PcbTrack, PcbVia};
+    use kicad_pcb::pcb_track::PcbTrack;
     use kicad_math::vector2d::Vector2I;
 
     fn mm(v: f64) -> i32 {
@@ -245,10 +245,10 @@ mod tests {
 
     /// A `Via` at (x, y) on the given net code.
     fn via_net(x: f64, y: f64, net: i32) -> TrackItem {
-        let mut v = PcbVia::default();
-        v.track.start = Vector2I::new(mm(x), mm(y));
-        v.track.end = Vector2I::new(mm(x), mm(y));
-        v.track.connected.net_code = net;
+        // A real 0.6/0.3 through via. (`PcbVia::default()` alone is size 0 with an
+        // undefined drill, which the board-write guard now refuses to persist —
+        // notes.md E1; these tests exercise the lock flags, not via geometry.)
+        let v = crate::route::through_via(net, x, y, mm(0.6), mm(0.3));
         TrackItem::Via(Box::new(v))
     }
 

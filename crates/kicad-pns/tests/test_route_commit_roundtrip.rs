@@ -456,3 +456,57 @@ fn freeze_prevents_shove() {
         "frozen (locked) obstacle must be UNCHANGED (PNS walks around it)"
     );
 }
+
+/// notes.md E1 — `commit_routing` must land a via addition with the PNS via's
+/// OWN geometry. PNS shove relocates an existing via by cloning it at the pushed
+/// position, so a shoved via reaches the commit as an "addition"; it used to be
+/// materialized as a bare `PcbVia::default()` and saved as `(size 0)` with an
+/// undefined drill. Here a 0.5/0.24 through via is added to the root after the
+/// baseline (exactly the shape of a shove clone) and must round-trip through
+/// commit + save + reload at 0.5/0.24 spanning F.Cu..B.Cu.
+#[test]
+fn committed_via_keeps_pns_diameter_and_drill() {
+    use kicad_pns::pns_layerset::LayerRange;
+    use kicad_pns::pns_via::{Via, ViaType};
+
+    let mut board = load("phase0_two_pads.kicad_pcb");
+    let prepared = prepare_drc(&board, None, None, false).expect("prepare drc");
+    let (bw, iface) = build_from_board(&board, prepared);
+    let ccount = bw.copper_layer_count;
+    let uuid_map = bw.uuid_to_item.clone();
+    let mut router = make_router(bw, iface);
+    let baseline = root_items(&router);
+
+    let pos = Vector2I::new(mm(120.0), mm(105.0));
+    let via = Via::new(
+        pos,
+        LayerRange::new(0, ccount - 1),
+        mm(0.5),
+        mm(0.24),
+        Some(NetHandle(3)), // board net 2 (handles encode code + 1)
+        ViaType::Through,
+    );
+    let root = router.world().root();
+    router.world_mut().add_via(root, via);
+
+    let added = commit_routing(&mut board, router.world(), &baseline, &uuid_map, ccount);
+    assert_eq!(added, 1);
+
+    let text = save_board_to_string(&board);
+    let reloaded = parse_board_bytes(text.as_bytes(), "reloaded").expect("reload");
+    let vias: Vec<_> = reloaded
+        .tracks
+        .iter()
+        .filter_map(|t| match t {
+            TrackItem::Via(v) => Some(v),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(vias.len(), 1);
+    let v = vias[0];
+    assert_eq!(v.track.start, pos);
+    assert_eq!(v.width(kicad_pcb::PcbLayerId::FCu), mm(0.5), "via diameter lost:\n{text}");
+    assert_eq!(v.drill_value(), Some(mm(0.24)), "via drill lost:\n{text}");
+    assert_eq!(v.layer_pair(), (Some(kicad_pcb::PcbLayerId::FCu), Some(kicad_pcb::PcbLayerId::BCu)));
+    assert_eq!(v.track.connected.net_code, 2);
+}

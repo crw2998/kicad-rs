@@ -72,6 +72,125 @@ fn via_annular(via: &PcbVia, fallback_drill: i32) -> i32 {
     (diameter - drill) / 2
 }
 
+/// A via with no copper ring at all — diameter ≤ 0, an undefined drill, or a
+/// diameter ≤ its drill (notes.md E1/E2). It is unmanufacturable (a bare hole or
+/// nothing), and because its copper has zero (or negative) extent it collides
+/// with NOTHING, so clearance/short/hole-clearance checks and `conflicts` are
+/// blind to whatever it sits on. This is stricter than, and independent of, the
+/// DRC `via_diameter`/`annular_width` minimums (which a project can set to 0, and
+/// which `drc --quick` skips).
+#[derive(Debug, Clone)]
+pub(crate) struct DegenerateVia {
+    pub x_mm: f64,
+    pub y_mm: f64,
+    pub net: String,
+    /// Smallest padstack copper diameter across the via's shape layers (mm).
+    pub diameter_mm: f64,
+    /// The via's own drill (mm); `None` when undefined (≤ 0).
+    pub drill_mm: Option<f64>,
+}
+
+impl DegenerateVia {
+    pub(crate) fn to_json(&self) -> Value {
+        json!({
+            "x": self.x_mm, "y": self.y_mm, "net": self.net,
+            "diameter_mm": self.diameter_mm, "drill_mm": self.drill_mm,
+        })
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        let drill = self.drill_mm.map(|d| format!("{d:.3}")).unwrap_or_else(|| "undefined".into());
+        format!(
+            "({:.3}, {:.3}) net={} size={:.3} drill={}",
+            self.x_mm, self.y_mm, self.net, self.diameter_mm, drill
+        )
+    }
+}
+
+/// Every via on the board with no annular ring (see [`DegenerateVia`]). A
+/// linear scan of `board.tracks` — cheap enough to run on every write.
+pub(crate) fn degenerate_vias(board: &Board) -> Vec<DegenerateVia> {
+    let mut out = Vec::new();
+    for t in &board.tracks {
+        let TrackItem::Via(via) = t else { continue };
+        let diameter = via
+            .padstack
+            .unique_layers()
+            .into_iter()
+            .map(|l| via.padstack.size(l).x)
+            .min()
+            .unwrap_or(0)
+            .min(via.width(PcbLayerId::FCu));
+        let drill = via.drill_value();
+        let bad = diameter <= 0 || drill.map(|d| diameter <= d).unwrap_or(true);
+        if !bad {
+            continue;
+        }
+        let code = via.track.connected.net_code;
+        let net = board
+            .net_info
+            .iter()
+            .find(|n| n.net_code == code)
+            .map(|n| n.net_name.clone())
+            .unwrap_or_default();
+        out.push(DegenerateVia {
+            x_mm: iu_mm(via.track.start.x),
+            y_mm: iu_mm(via.track.start.y),
+            net,
+            diameter_mm: iu_mm(diameter.max(0)),
+            drill_mm: drill.map(iu_mm),
+        });
+    }
+    out
+}
+
+/// Why a degenerate via matters beyond its own DRC line (notes.md E2).
+pub(crate) const DEGENERATE_MASKING_NOTE: &str =
+    "vias with no annular ring (size 0 / diameter <= drill) have no copper extent, so clearance, \
+     short and hole-clearance checks cannot see what they overlap: DRC and conflict counts may be \
+     HIDING real violations around them. Repair with `edit-vias --to-netclass --undersized`, then \
+     `fill` and re-run `drc`.";
+
+/// Print the text-mode WARNING block for degenerate vias (no-op when none).
+pub(crate) fn print_degenerate_warning(bad: &[DegenerateVia]) {
+    if bad.is_empty() {
+        return;
+    }
+    println!("  WARNING: {} degenerate via(s) — {}", bad.len(), DEGENERATE_MASKING_NOTE);
+    for d in bad.iter().take(8) {
+        println!("    via {}", d.describe());
+    }
+    if bad.len() > 8 {
+        println!("    … {} more", bad.len() - 8);
+    }
+}
+
+/// The defence-in-depth write guard (notes.md E1): refuse to persist a board
+/// holding a [`DegenerateVia`]. Called by `route::write_board`, the single
+/// funnel every pcbr board write goes through, so no command — whatever path
+/// produced the via — can put a zero-size via on disk. Refusing (exit 2, nothing
+/// written) beats writing scrap; the message names each via and the repair.
+pub(crate) fn refuse_degenerate_vias(board: &Board, path: &str) {
+    let bad = degenerate_vias(board);
+    if bad.is_empty() {
+        return;
+    }
+    let shown: Vec<String> = bad.iter().take(8).map(DegenerateVia::describe).collect();
+    let more = if bad.len() > shown.len() {
+        format!("; … {} more", bad.len() - shown.len())
+    } else {
+        String::new()
+    };
+    die(&format!(
+        "refusing to write {path}: {} via(s) with no annular ring (diameter <= drill, e.g. size 0) — \
+         unmanufacturable, and invisible to clearance checks: {}{more}. Nothing was written. \
+         Repair with `pcbr edit-vias --board B --to-netclass --undersized` (or `pcbr via --board B \
+         --at X,Y --remove`), then `fill` + `drc`.",
+        bad.len(),
+        shown.join("; ")
+    ));
+}
+
 /// Set a via's diameter (and optionally drill) in place, the way `place_via` /
 /// `finalize_added_vias` stamp a via: both `track.width` and the padstack copper
 /// shape carry the diameter; the drill is set only when `new_drill` is `Some`.
@@ -114,10 +233,13 @@ pub fn edit_vias(cmd: EditViasCmd) {
     });
 
     // The "undersized" minimum: the fab profile's annular_min if `--fab`, else the
-    // board's own design-rule minimum.
+    // board's own design-rule minimum — including a `.kicad_pro` rules value
+    // (where `init --fab` / `rules --fab` persist it), exactly as DRC reads it.
     let annular_min = match cmd.fab {
         Some(name) => FabProfile::from_name(name).annular_min,
-        None => board.design_settings.vias_min_annular_width,
+        None => {
+            crate::fab_profiles::effective_board_settings(&board, project.as_ref()).vias_min_annular_width
+        }
     };
 
     let action = if cmd.to_netclass {

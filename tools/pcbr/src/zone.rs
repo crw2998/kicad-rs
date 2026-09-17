@@ -1,7 +1,8 @@
 //! `zone` — add a rectangular copper pour to the board.
 //!
 //! Constructs a `kicad_pcb::zone::Zone` carrying the named net's code on the
-//! requested copper layer, with a rectangular outline (the board's Edge.Cuts
+//! requested copper layer (any copper layer enabled on the board, inner layers
+//! included), with a rectangular outline (the board's Edge.Cuts
 //! bbox for `--full-board`, or the `--area x0,y0,x1,y1` rectangle), and pushes
 //! it onto `board.zones`. The pour starts UNFILLED — `fill` (the zone-filler)
 //! then pours copper into it. Clearance / min-width default to the board's
@@ -24,12 +25,134 @@ use crate::load::{die, load};
 use crate::route::{mm_to_iu, write_board};
 use crate::state_tag;
 
-/// F.Cu / B.Cu name → layer id (the only outer copper layers we pour on).
-fn copper_layer(name: &str) -> PcbLayerId {
-    match name {
-        "F.Cu" => PcbLayerId::FCu,
-        "B.Cu" => PcbLayerId::BCu,
-        other => die(&format!("--layer {other} not supported (use F.Cu or B.Cu)")),
+/// Resolve `--layer` to a copper layer that is ENABLED on this board: F.Cu, B.Cu
+/// or any inner layer (In1.Cu …) the board's copper stack actually has. The
+/// canonical name (`Lset::name_to_layer`) is accepted, as is a board-specific
+/// user layer name. `build_zone` is already layer-generic
+/// (`Lset::from_layers(&[layer])`), so this was the only thing stopping an inner
+/// plane; it used to accept only F.Cu/B.Cu. Errors (exit 2) distinguish an
+/// unknown name, a non-copper layer, and a copper layer this board doesn't have
+/// (e.g. In1.Cu on a 2-layer board), each listing the valid choices. [notes E8]
+fn copper_layer(board: &Board, name: &str) -> PcbLayerId {
+    let enabled_cu = board.enabled_layers().cu_stack();
+    let choices = enabled_cu
+        .iter()
+        .map(|l| board.layer_name(*l))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // `name_to_layer` maps an unrecognised name to the UNDEFINED sentinel (-1),
+    // not `None`; treat any negative id as unknown.
+    let layer = Lset::name_to_layer(name).filter(|l| l.as_i32() >= 0).or_else(|| {
+        enabled_cu
+            .iter()
+            .copied()
+            .find(|l| board.layer_name(*l) == name)
+    });
+    let Some(layer) = layer else {
+        die(&format!("--layer {name}: unknown layer (copper layers on this board: {choices})"))
+    };
+    if !layer.is_copper() {
+        die(&format!(
+            "--layer {name} is not a copper layer; a zone pours copper \
+             (copper layers on this board: {choices})"
+        ));
+    }
+    if !enabled_cu.contains(&layer) {
+        die(&format!(
+            "--layer {name} does not exist on this {}-copper-layer board \
+             (copper layers: {choices}); add inner layers with `pcbr relayer --layers N`",
+            board.copper_layer_count()
+        ));
+    }
+    layer
+}
+
+/// Inclusive mm-bbox test: do the rects overlap OR merely touch? Touching
+/// counts because the DRC's `test_zones_to_zones` collides outlines at
+/// clearance 0 (`crates/kicad-drc/src/providers/copper_clearance.rs`), so two
+/// same-net, equal-priority tiles that only share an edge still report
+/// `zones_intersect`.
+fn rects_touch(a: &Rect, b: &Rect) -> bool {
+    let (a, b) = (a.normalized(), b.normalized());
+    a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
+}
+
+/// The outline bbox (mm) of an existing zone.
+fn zone_rect(z: &Zone) -> Option<Rect> {
+    if z.poly.outline_count() == 0 {
+        return None;
+    }
+    let bb = z.poly.bbox(0);
+    Some(Rect::new(
+        crate::load::iu_mm(bb.get_x()),
+        crate::load::iu_mm(bb.get_y()),
+        crate::load::iu_mm(bb.get_right()),
+        crate::load::iu_mm(bb.get_bottom()),
+    ))
+}
+
+/// Existing board copper zones (not rule areas) on `net_code` + `layer` whose
+/// outline bbox touches/overlaps `rect`: `(index, priority)`.
+fn same_net_touching(board: &Board, net_code: i32, layer: PcbLayerId, rect: &Rect) -> Vec<(usize, u32)> {
+    board
+        .zones
+        .iter()
+        .enumerate()
+        .filter(|(_, z)| !z.is_rule_area && z.connected.net_code == net_code && z.layer_set.test(layer))
+        .filter(|(_, z)| zone_rect(z).map(|r| rects_touch(&r, rect)).unwrap_or(false))
+        .map(|(i, z)| (i, z.priority))
+        .collect()
+}
+
+/// Choose the new zone's priority. [notes E7]
+///
+/// The DRC (a faithful port of KiCad's) reports `zones_intersect` for two
+/// SAME-net zones on a layer whose outlines touch or overlap AND whose
+/// priorities are EQUAL; same-net zones of DIFFERENT priority are skipped
+/// (`copper_clearance.rs` `test_zones_to_zones`: `if same_net &&
+/// zone_a.priority != zone_b.priority { continue; }`). So a pour tiled from
+/// abutting `--area` rectangles at the default priority 0 can never pass.
+///
+/// - `--priority N` given: use it verbatim (a warning is printed if it still
+///   collides with a same-net zone at the same priority).
+/// - not given: priority 0, UNLESS the new rect touches/overlaps a same-net zone
+///   on this layer at priority 0 — then 1 + the highest priority of any same-net
+///   zone on this layer, so the new tile is distinct from every tile it could
+///   touch. This changes no copper for a tile that only abuts: the filler gives a
+///   same-net higher-priority zone control of its OWN outline
+///   (`zone_filler.rs` `subtract_higher_priority_zones`, knocking only that
+///   outline out of the lower zone's fill), and where tiles overlap the higher
+///   one's fill covers the knocked-out area with identical zone settings.
+///   A zone that touches nothing keeps priority 0, so the common single-pour
+///   board file is byte-identical to before.
+fn choose_priority(
+    board: &Board,
+    net_code: i32,
+    layer: PcbLayerId,
+    rect: &Rect,
+    explicit: Option<u32>,
+) -> (u32, bool, Vec<usize>) {
+    let touching = same_net_touching(board, net_code, layer, rect);
+    match explicit {
+        Some(p) => {
+            let clash: Vec<usize> =
+                touching.iter().filter(|(_, zp)| *zp == p).map(|(i, _)| *i).collect();
+            (p, false, clash)
+        }
+        None => {
+            if touching.iter().any(|(_, zp)| *zp == 0) {
+                let max = board
+                    .zones
+                    .iter()
+                    .filter(|z| !z.is_rule_area && z.connected.net_code == net_code && z.layer_set.test(layer))
+                    .map(|z| z.priority)
+                    .max()
+                    .unwrap_or(0);
+                (max + 1, true, Vec::new())
+            } else {
+                (0, false, Vec::new())
+            }
+        }
     }
 }
 
@@ -89,7 +212,8 @@ fn build_zone(board: &Board, net_code: i32, layer: PcbLayerId, rect: &Rect) -> Z
     z
 }
 
-/// `zone --board B --net NAME --layer F.Cu|B.Cu (--full-board | --area …)`.
+/// `zone --board B --net NAME --layer <copper layer> (--full-board | --area …)
+/// [--priority N]`.
 #[allow(clippy::too_many_arguments)]
 pub fn zone(
     board_path: &str,
@@ -97,6 +221,7 @@ pub fn zone(
     layer_name: &str,
     full_board: bool,
     area: Option<Rect>,
+    priority: Option<u32>,
     out: Option<&str>,
     as_json: bool,
 ) {
@@ -104,7 +229,7 @@ pub fn zone(
     // The shared net index: resolve `--net` and look up the name. [review A4]
     let index = crate::netindex::NetIndex::build(&board);
     let net_code = index.resolve(net_spec);
-    let layer = copper_layer(layer_name);
+    let layer = copper_layer(&board, layer_name);
 
     let rect = match (full_board, area) {
         (true, _) => board_edge_bbox(&board),
@@ -114,7 +239,18 @@ pub fn zone(
 
     let net_name = index.code_name(net_code);
 
-    let z = build_zone(&board, net_code, layer, &rect);
+    let (prio, prio_auto, clash) = choose_priority(&board, net_code, layer, &rect, priority);
+    if !clash.is_empty() {
+        eprintln!(
+            "zone: WARNING — --priority {prio} equals the priority of {} same-net {layer_name} \
+             zone(s) this area touches or overlaps; `drc` will report zones_intersect \
+             (same-net touching zones must have distinct priorities). Pick a different --priority.",
+            clash.len()
+        );
+    }
+
+    let mut z = build_zone(&board, net_code, layer, &rect);
+    z.priority = prio;
     board.zones.push(z);
 
     let dest = out.unwrap_or(board_path);
@@ -132,6 +268,8 @@ pub fn zone(
             "net_name": net_name,
             "layer": layer_name,
             "area_mm": [rect.x0, rect.y0, rect.x1, rect.y1],
+            "priority": prio,
+            "priority_auto": prio_auto,
             "zones_total": board.zones.len(),
             "out": dest,
         });
@@ -142,8 +280,13 @@ pub fn zone(
     } else {
         println!(
             "zone: added {layer_name} pour on net {net_code} [{net_name}] \
-             over ({:.2},{:.2})-({:.2},{:.2}) mm; run `pcbr fill` to pour copper. wrote {dest}",
-            rect.x0, rect.y0, rect.x1, rect.y1
+             over ({:.2},{:.2})-({:.2},{:.2}) mm, priority {prio}{}; run `pcbr fill` to pour copper. wrote {dest}",
+            rect.x0, rect.y0, rect.x1, rect.y1,
+            if prio_auto {
+                " (auto: touches a same-net zone on this layer)"
+            } else {
+                ""
+            },
         );
         if let Some(m) = &minted {
             println!("{}", state_tag::line(m));

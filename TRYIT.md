@@ -10,6 +10,23 @@ pushes. All mutation happens in the second terminal (the agent's side).
 
 ---
 
+## 0. Prerequisites (fresh VM only)
+
+Run the preflight first. It checks everything below and prints the exact fix for
+anything missing — rather than letting a build fail minutes in with an error that
+reads like a dependency bug:
+
+```bash
+scripts/check-env.sh
+```
+
+| Needs | Why | Fix |
+|---|---|---|
+| Rust ≥ 1.96 | apt's `rustc` is too old for this workspace | install rustup, then `export PATH="$HOME/.cargo/bin:$PATH"` |
+| a C compiler | without one the build dies ~2 min in with "linker `cc` not found" | `apt-get install gcc libc6-dev` |
+| KiCad footprint libraries | `pcbr init` resolves every footprint from them | `apt-get install kicad-footprints kicad-symbols` |
+| python3-cairosvg | `pcbr render --out X.png` rasterises through it | `apt-get install python3-cairosvg` |
+
 ## 1. Build (once)
 
 ```bash
@@ -20,7 +37,16 @@ scripts/build-web.sh
 
 # (b) the native tools (this box: one cargo at a time, no debuginfo)
 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo build -p pcbui -p pcbr -j1
+
+# (c) only for fab output: `pcbr gerbers`, `render-gerber` and `init --sch` shell
+#     out to it. The crate lives in crates/kicad-cli/ but the PACKAGE is
+#     kicad-cli-rs — `-p kicad-cli` fails, and cargo's similar-name hint points
+#     at the unrelated `kicad-core`.
+CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo build -p kicad-cli-rs -j1
 ```
+
+`kicad-cli-rs` lands next to `pcbr` in `target/debug/`, where `pcbr` finds it on
+its own — no extra `PATH` step.
 
 The binaries land in `target/debug/pcbui` and `target/debug/pcbr`. Put them on
 `PATH` for convenience:

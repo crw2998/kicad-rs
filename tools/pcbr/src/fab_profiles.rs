@@ -11,7 +11,9 @@
 //! constraint truth.
 //!
 //! Used by `drc --fab`, `status --fab`, `score --fab` (overwrite a *clone* of
-//! the board's mins before DRC) and `init --fab` (seed a new board fab-legal).
+//! the board's mins — and of the project's rules — before DRC), `init --fab`
+//! (seed a new board fab-legal, persisting the minimums into the `.kicad_pro`)
+//! and `rules --fab` (persist them for an existing board).
 
 use crate::load::die;
 use crate::route::mm_to_iu;
@@ -111,9 +113,273 @@ impl FabProfile {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The five minimums as KiCad PROJECT rules (notes.md E3 / E6)
+// ---------------------------------------------------------------------------
+//
+// KiCad persists `BOARD_DESIGN_SETTINGS`' DRC minimums in the PROJECT file, under
+// `board.design_settings.rules.*` — the `.kicad_pcb` `(setup)` block does not
+// carry them. The port reads them from there
+// (`kicad_drc::board_adapter::apply_project_design_settings`, which overlays the
+// project values onto the board's settings inside `prepare_drc`), and
+// `kicad_settings::project_file` round-trips the subtree. So "stamp the fab's
+// minimums onto the board" durably means writing these keys into the sibling
+// `.kicad_pro`.
+
+/// One fab minimum: its `.kicad_pro` rules key (the key
+/// `apply_project_design_settings` reads), the profile value and the matching
+/// `BoardDesignSettings` member.
+pub(crate) struct RuleKey {
+    pub key: &'static str,
+    pub profile: fn(&FabProfile) -> i32,
+    pub board: fn(&kicad_pcb::board_design_settings::BoardDesignSettings) -> i32,
+}
+
+/// The five minimums a `FabProfile` governs, in `apply_to` order.
+pub(crate) const RULE_KEYS: [RuleKey; 5] = [
+    RuleKey { key: "min_track_width", profile: |p| p.track_min_width, board: |b| b.track_min_width },
+    RuleKey { key: "min_clearance", profile: |p| p.clearance_min, board: |b| b.min_clearance },
+    RuleKey {
+        key: "min_via_annular_width",
+        profile: |p| p.annular_min,
+        board: |b| b.vias_min_annular_width,
+    },
+    RuleKey {
+        key: "min_through_hole_diameter",
+        profile: |p| p.hole_min,
+        board: |b| b.min_through_drill,
+    },
+    RuleKey { key: "min_via_diameter", profile: |p| p.via_min, board: |b| b.vias_min_size },
+];
+
+/// IU → mm. A single division yields the nearest double to the decimal (so
+/// 127_000 IU serializes as `0.127`), matching how the adapter reads it back
+/// (`(mm * 1e6).round()`).
+fn iu_to_mm(iu: i32) -> f64 {
+    iu as f64 / 1e6
+}
+
+/// The board's OWN effective minimums — the board design settings overlaid with
+/// the sibling project's `board.design_settings.rules` exactly as `prepare_drc`
+/// does. This is the constraint set plain `drc` gates against.
+pub(crate) fn effective_board_settings(
+    board: &kicad_pcb::board::Board,
+    project: Option<&serde_json::Value>,
+) -> kicad_pcb::board_design_settings::BoardDesignSettings {
+    let mut bds = board.design_settings.clone();
+    if let Some(doc) = project {
+        kicad_drc::board_adapter::apply_project_design_settings(&mut bds, doc);
+    }
+    bds
+}
+
+/// A minimum the profile sets LOWER than the board's own (so `--fab` is the more
+/// permissive gate for that constraint).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Relaxation {
+    pub key: &'static str,
+    pub board_mm: f64,
+    pub profile_mm: f64,
+}
+
+/// Which of the five minimums `profile` RELAXES relative to the board's own
+/// effective minimums (notes.md E3). A pure value diff — no second DRC run.
+pub(crate) fn relaxations(
+    profile: &FabProfile,
+    board: &kicad_pcb::board::Board,
+    project: Option<&serde_json::Value>,
+) -> Vec<Relaxation> {
+    let bds = effective_board_settings(board, project);
+    RULE_KEYS
+        .iter()
+        .filter_map(|k| {
+            let (b, p) = ((k.board)(&bds), (k.profile)(profile));
+            (p < b).then(|| Relaxation { key: k.key, board_mm: iu_to_mm(b), profile_mm: iu_to_mm(p) })
+        })
+        .collect()
+}
+
+/// Set the five `board.design_settings.rules` keys of a project document to the
+/// profile's values, creating the path as needed and leaving every other key of
+/// the document intact. Returns `(key, previous value, new value)` per key.
+pub(crate) fn set_rules_in_doc(
+    doc: &mut serde_json::Value,
+    profile: &FabProfile,
+) -> Vec<(&'static str, Option<f64>, f64)> {
+    use serde_json::{json, Map, Value};
+    if !doc.is_object() {
+        *doc = json!({});
+    }
+    let mut cur = doc;
+    for seg in ["board", "design_settings", "rules"] {
+        let obj = cur.as_object_mut().expect("object");
+        let next = obj.entry(seg).or_insert_with(|| Value::Object(Map::new()));
+        if !next.is_object() {
+            *next = Value::Object(Map::new());
+        }
+        cur = next;
+    }
+    let rules = cur.as_object_mut().expect("rules object");
+    RULE_KEYS
+        .iter()
+        .map(|k| {
+            let new = iu_to_mm((k.profile)(profile));
+            let old = rules.get(k.key).and_then(|v| v.as_f64());
+            rules.insert(k.key.to_string(), json!(new));
+            (k.key, old, new)
+        })
+        .collect()
+}
+
+/// The project document a `--fab` DRC gates against: a CLONE of the sibling
+/// project (or a bare document) with the profile's minimums written into its
+/// rules. `prepare_drc` applies project rules ON TOP of the board settings, so
+/// applying the profile only to the board clone (the old behaviour) was silently
+/// overridden for any minimum the project sets — the profile must go in here.
+pub(crate) fn project_with_profile(
+    project: Option<&serde_json::Value>,
+    profile: &FabProfile,
+) -> serde_json::Value {
+    let mut doc = project.cloned().unwrap_or_else(|| serde_json::json!({}));
+    set_rules_in_doc(&mut doc, profile);
+    doc
+}
+
+/// Persist `profile`'s minimums into the board's sibling `.kicad_pro` rules
+/// (creating the project if absent), preserving everything else in the file.
+/// Edits the raw JSON (like `netclass::seed_default_class_via`) rather than
+/// round-tripping through a typed model, so no unrelated key can be dropped.
+pub(crate) fn write_rules_to_project(
+    board_path: &str,
+    profile: &FabProfile,
+) -> Vec<(&'static str, Option<f64>, f64)> {
+    let project_path = crate::netclass::project_path_for(board_path);
+    let mut doc: serde_json::Value = if project_path.exists() {
+        let text = std::fs::read_to_string(&project_path)
+            .unwrap_or_else(|e| die(&format!("read {}: {e}", project_path.display())));
+        serde_json::from_str(&text)
+            .unwrap_or_else(|e| die(&format!("parse {}: {e}", project_path.display())))
+    } else {
+        serde_json::json!({ "meta": { "version": 3 } })
+    };
+    let changes = set_rules_in_doc(&mut doc, profile);
+    let out = serde_json::to_string_pretty(&doc)
+        .unwrap_or_else(|e| die(&format!("serialize {}: {e}", project_path.display())));
+    std::fs::write(&project_path, out + "\n")
+        .unwrap_or_else(|e| die(&format!("write {}: {e}", project_path.display())));
+    changes
+}
+
+/// `pcbr rules --board B [--fab PROFILE] [--json]` (notes.md E6).
+///
+/// Without `--fab`: report the board's effective DRC minimums (the five a fab
+/// profile governs) and where each comes from — the sibling `.kicad_pro`'s
+/// `board.design_settings.rules` or the built-in board default.
+///
+/// With `--fab PROFILE`: WRITE the profile's minimums into that project rules
+/// block (creating the `.kicad_pro` if absent, preserving every other key), so
+/// plain `drc`/`status`/`score`/`conflicts` gate at the fab's values from then on
+/// — the durable form of what `drc --fab` applies per run. Reports each
+/// constraint's previous and new value and whether the change relaxed it.
+/// The board file itself is not touched.
+pub(crate) fn rules_cmd(board_path: &str, fab: Option<&str>, as_json: bool) {
+    use serde_json::json;
+    let board = crate::load::load(board_path);
+    let project_path = crate::netclass::project_path_for(board_path);
+    let project = crate::netclass::load_sibling_project(board_path);
+    let before = effective_board_settings(&board, project.as_ref());
+    let in_project = |doc: Option<&serde_json::Value>, key: &str| {
+        doc.and_then(|d| d.pointer(&format!("/board/design_settings/rules/{key}")))
+            .and_then(|v| v.as_f64())
+            .is_some()
+    };
+
+    let profile = fab.map(FabProfile::from_name);
+    if let Some(p) = &profile {
+        write_rules_to_project(board_path, p);
+    }
+    let after_project = if profile.is_some() {
+        crate::netclass::load_sibling_project(board_path)
+    } else {
+        project.clone()
+    };
+    let after = effective_board_settings(&board, after_project.as_ref());
+
+    let rows: Vec<serde_json::Value> = RULE_KEYS
+        .iter()
+        .map(|k| {
+            let (old, new) = (iu_to_mm((k.board)(&before)), iu_to_mm((k.board)(&after)));
+            let source = if in_project(after_project.as_ref(), k.key) { "project" } else { "board default" };
+            let mut row = json!({ "constraint": k.key, "mm": new, "source": source });
+            if profile.is_some() {
+                row["previous_mm"] = json!(old);
+                row["relaxed"] = json!(new < old);
+            }
+            row
+        })
+        .collect();
+
+    if as_json {
+        let doc = json!({
+            "board": board_path,
+            "project": project_path.to_string_lossy(),
+            "fab": fab,
+            "written": profile.is_some(),
+            "rules": rows,
+        });
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+    } else {
+        match fab {
+            Some(name) => println!(
+                "rules: wrote fab profile '{name}' minimums to {} (board.design_settings.rules); plain `drc` now gates at them",
+                project_path.display()
+            ),
+            None => println!("rules: effective DRC minimums for {board_path}"),
+        }
+        for r in &rows {
+            let key = r["constraint"].as_str().unwrap_or("");
+            let mm = r["mm"].as_f64().unwrap_or(0.0);
+            let src = r["source"].as_str().unwrap_or("");
+            match r.get("previous_mm").and_then(|v| v.as_f64()) {
+                Some(prev) => {
+                    let tag = if r["relaxed"].as_bool() == Some(true) { "  (RELAXED)" } else { "" };
+                    println!("  {key:<26} {prev} -> {mm} mm{tag}");
+                }
+                None => println!("  {key:<26} {mm} mm  [{src}]"),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_rules_merges_and_preserves_other_keys() {
+        let mut doc = serde_json::json!({
+            "meta": {"version": 3},
+            "net_settings": {"classes": [{"name": "Default"}]},
+            "board": {"design_settings": {"rules": {"min_hole_to_hole": 0.25, "min_track_width": 0.2}}}
+        });
+        let changes = set_rules_in_doc(&mut doc, &FabProfile::jlcpcb());
+        let rules = &doc["board"]["design_settings"]["rules"];
+        assert_eq!(rules["min_track_width"], serde_json::json!(0.127));
+        assert_eq!(rules["min_through_hole_diameter"], serde_json::json!(0.2));
+        assert_eq!(rules["min_hole_to_hole"], serde_json::json!(0.25), "unrelated rule kept");
+        assert_eq!(doc["net_settings"]["classes"][0]["name"], "Default", "other subtree kept");
+        assert!(changes.contains(&("min_track_width", Some(0.2), 0.127)));
+    }
+
+    #[test]
+    fn relaxations_diff_board_vs_profile() {
+        let board = kicad_pcb::board::Board::default();
+        // Board defaults: track 0.2, clearance 0, annular 0.1, drill 0.3, via 0.5.
+        let r = relaxations(&FabProfile::jlcpcb(), &board, None);
+        let keys: Vec<_> = r.iter().map(|x| x.key).collect();
+        assert_eq!(keys, vec!["min_track_width", "min_through_hole_diameter", "min_via_diameter"]);
+        assert!(relaxations(&FabProfile::standard(), &board, None).is_empty());
+    }
 
     #[test]
     fn jlcpcb_values_in_iu() {

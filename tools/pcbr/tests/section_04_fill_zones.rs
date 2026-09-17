@@ -47,7 +47,8 @@ fn conflict_anchor_is_near_the_true_contact_point() {
     // copper-collision DRC to evaluate at all.
     let _ = pcbr_board(&b, "netclass", &["--class", "Default", "--clearance", "0.3", "--nets", "PWR,SIG"]);
     // Short the FAR end of the PWR track with a SIG via. The contact is (119,100).
-    let _ = pcbr_board(&b, "via", &["--at", "119,100", "--net", "SIG"]);
+    // Deliberate short: opt out of `via`'s conflict guard (D1d).
+    let _ = pcbr_board(&b, "via", &["--at", "119,100", "--net", "SIG", "--allow-conflicts"]);
 
     let v = pcbr_board(&b, "conflicts", &["--json"]).json();
     let contact = (119.0_f64, 100.0_f64);

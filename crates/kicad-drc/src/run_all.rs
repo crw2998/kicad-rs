@@ -773,8 +773,24 @@ fn net_msg(snap: &BoardSnapshot, net_code: i32, connected: bool) -> String {
 
 /// `BOARD_ITEM::LayerMaskDescribe` (simplified): the single layer, or the
 /// span of a multi-layer item.
+///
+/// Like the C++ it first restricts the item's layer set to the board's ENABLED
+/// layers and describes the COPPER layers when there are any: a through-hole
+/// pad's `LSET::AllCuMask()` (all 32 copper ids) otherwise read "F.Cu - In30.Cu"
+/// on a 2-layer board (id order puts In30.Cu last). The copper span runs in
+/// stack order (`CuStack`: F.Cu, inner…, B.Cu). The C++ phrases the multi-layer
+/// case differently ("… and others" / "all copper layers" — recalled, not
+/// checked against source); the port's "first - last" span form is kept.
 fn layer_mask_describe(snap: &BoardSnapshot, item: &crate::board_adapter::AdapterItem) -> String {
-    let layers: Vec<_> = item.layer_set.iter().collect();
+    let enabled = item.layer_set & snap.enabled_layers;
+    let copper = enabled.cu_stack();
+    let layers: Vec<_> = if !copper.is_empty() {
+        copper
+    } else if enabled.iter().next().is_some() {
+        enabled.iter().collect()
+    } else {
+        item.layer_set.iter().collect()
+    };
     match layers.len() {
         0 => snap.layer_name(item.layer),
         1 => snap.layer_name(layers[0]),

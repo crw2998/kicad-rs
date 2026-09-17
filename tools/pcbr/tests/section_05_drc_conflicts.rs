@@ -23,7 +23,9 @@ use common::*;
 fn shorted_close_nets() -> Board {
     let b = Board::fixture("close_nets");
     let _ = pcbr_board(&b, "netclass", &["--class", "Default", "--clearance", "0.2", "--nets", "N1,N2"]);
-    let _ = pcbr_board(&b, "via", &["--at", "101.1,100", "--net", "N1"]);
+    // The short is DELIBERATE, so opt out of `via`'s conflict guard (D1d), which
+    // otherwise (correctly) refuses a via that raises the conflict count.
+    let _ = pcbr_board(&b, "via", &["--at", "101.1,100", "--net", "N1", "--allow-conflicts"]);
     b
 }
 
@@ -33,9 +35,13 @@ fn shorted_close_nets() -> Board {
 /// count (or each clearly scope what it counts), so an agent need not reconcile
 /// two numbers by hand.
 ///
-/// Today, on the shared shorted board, `drc` counts 4 (the short, the pad↔pad
-/// clearance, and two `hole_clearance`) while `conflicts` counts 2 (it drops the
-/// hole items) — the two surfaces report different totals for the same board.
+/// On the shared shorted board `drc` counts 7 (the 4 inter-net collisions plus a
+/// `silk_overlap` warning, a `via_dangling` warning and an `unconnected_items`
+/// error) while `conflicts` counts 4. Both are right for what they count, so the
+/// fix is the second resolution this test names: EACH payload scopes its count
+/// explicitly (`scope`, same shape on both), and the equality is asserted where it
+/// is meaningful — `conflicts.count` equals `drc`'s count restricted to the DRC
+/// types `conflicts` declares (`Σ drc.by_type[t] for t in conflicts.scope.types`).
 #[test]
 #[ignore = "pcbr bug §5.1: drc and conflicts report different counts on one board"]
 fn drc_and_conflicts_agree_on_the_same_board() {
@@ -48,12 +54,37 @@ fn drc_and_conflicts_agree_on_the_same_board() {
         drc_n > 0 && conf_n > 0,
         "fixture sanity: both surfaces should see the short (drc {drc_n}, conflicts {conf_n})"
     );
-    assert_eq!(
-        drc_n, conf_n,
+
+    // Each surface states its scope explicitly, in the same shape.
+    let (ds, cs) = (&drc["scope"], &conf["scope"]);
+    assert!(
+        ds.is_object() && cs.is_object(),
         "drc and conflicts must report the same number of violations for one board \
-         (or scope their counts explicitly); drc={drc_n} conflicts={conf_n}. \
-         drc={drc} conflicts={conf}"
+         (or scope their counts explicitly); drc={drc_n} conflicts={conf_n} and at least one \
+         payload carries no `scope`. drc={drc} conflicts={conf}"
     );
+    assert_eq!(ds["types"], serde_json::Value::Null, "drc counts every DRC type: {ds}");
+    assert_eq!(ds["includes_unconnected"], serde_json::json!(true), "drc folds in unconnected_items: {ds}");
+    assert_eq!(cs["includes_unconnected"], serde_json::json!(false), "conflicts excludes unconnected_items: {cs}");
+    let conf_types: Vec<&str> = cs["types"]
+        .as_array()
+        .unwrap_or_else(|| panic!("conflicts must list the DRC types it counts: {cs}"))
+        .iter()
+        .map(|t| t.as_str().expect("type key"))
+        .collect();
+    assert!(!conf_types.contains(&"unconnected_items"), "{cs}");
+
+    // The equality, where it is meaningful: drc restricted to conflicts' declared
+    // scope counts exactly what conflicts counts.
+    let by_type = drc["by_type"].as_object().unwrap_or_else(|| panic!("drc must report by_type totals: {drc}"));
+    let drc_in_scope: i64 = conf_types.iter().map(|t| by_type.get(*t).and_then(|n| n.as_i64()).unwrap_or(0)).sum();
+    assert_eq!(
+        drc_in_scope, conf_n,
+        "drc restricted to conflicts' declared types {conf_types:?} must equal conflicts.count; \
+         drc={drc_n} (in scope {drc_in_scope}) conflicts={conf_n}. drc={drc} conflicts={conf}"
+    );
+    // And the by_type totals account for drc's whole count.
+    assert_eq!(by_type.values().filter_map(|n| n.as_i64()).sum::<i64>(), drc_n, "{drc}");
 }
 
 /// §5.2 — `drc` reports a located violation (the catalog's case: `tracks_crossing`)
@@ -131,7 +162,8 @@ fn shorting_conflict_anchor_is_near_the_contact() {
     let r = pcbr_board(&b, "route", &["--from", "P1.1", "--to", "P2.1", "--layer", "F.Cu"]);
     assert!(r.contains("CONNECTED"), "fixture sanity: PWR route should lay; got {}", r.out());
     let _ = pcbr_board(&b, "netclass", &["--class", "Default", "--clearance", "0.3", "--nets", "PWR,SIG"]);
-    let _ = pcbr_board(&b, "via", &["--at", "119,100", "--net", "SIG"]);
+    // Deliberate short: opt out of `via`'s conflict guard (D1d).
+    let _ = pcbr_board(&b, "via", &["--at", "119,100", "--net", "SIG", "--allow-conflicts"]);
 
     let v = pcbr_board(&b, "conflicts", &["--json"]).json();
     let contact = (119.0_f64, 100.0_f64);
@@ -329,4 +361,57 @@ fn section_05_tier_b_providers_fire_on_trailcam() {
         !q.iter().any(|v| v["type"] == "padstack" || v["type"] == "starved_thermal"),
         "--quick skips Tier B (footprint_checks + zone_connections)"
     );
+}
+
+/// D1d — `via` used to drill through another net's copper and report success:
+/// on `power_route` with a PWR track P1→P2 along y=100, a SIG via at (110,100)
+/// sits on the track (conflicts 0 → 1, `hole_clearance`) yet exited 0 and told
+/// the agent to `fill`. CORRECT (fixed contract, runs by default): the via is
+/// refused — non-zero exit, `placed:false` / `status: refused_conflict`, the board
+/// byte-identical, `conflicts` unchanged — while a via on clear board area on the
+/// same net is still placed. Fails on the old code (exit 0, via written).
+#[test]
+fn via_that_adds_a_conflict_is_refused() {
+    let b = Board::fixture("power_route");
+    let r = pcbr_board(&b, "route", &["--from", "P1.1", "--to", "P2.1"]);
+    assert!(r.ok(), "fixture sanity: the PWR route should lay; got {}", r.out());
+    assert_eq!(conflicts_count(&b), 0, "fixture sanity: clean before the via");
+    let before = b.text();
+
+    let run = pcbr_board(&b, "via", &["--at", "110,100", "--net", "SIG", "--json"]);
+    let v = run.json();
+    assert!(!run.ok(), "a via on another net's track must exit non-zero; json: {v}");
+    assert_eq!(v["placed"], serde_json::json!(false), "json: {v}");
+    assert_eq!(v["status"], "refused_conflict", "json: {v}");
+    assert!(v["conflicts_added"].as_i64().unwrap_or(0) > 0, "json: {v}");
+    assert_eq!(b.text(), before, "a refused via must leave the board byte-identical");
+    assert_eq!(conflicts_count(&b), 0, "a refused via must not add conflicts");
+
+    // Control: the same net's via on clear area still places.
+    let ok = pcbr_board(&b, "via", &["--at", "110,105", "--net", "SIG", "--json"]);
+    assert!(ok.ok(), "a clear via must still place; got {}", ok.out());
+    assert_eq!(ok.json()["placed"], serde_json::json!(true));
+    assert_eq!(conflicts_count(&b), 0);
+}
+
+/// D1d (pour-yield) — the conflict guard must NOT refuse a via of one net dropped
+/// inside another net's copper POUR: a refill knocks the pour back around the via,
+/// so it creates no conflict. On the `routed` board (GND pours on both layers), a
+/// +3V3 via at (50,50) sits in open pour clear of any other copper. CORRECT: it is
+/// placed (exit 0, `placed:true`, `conflicts_added:0`), and after `fill` the board
+/// still has 0 conflicts — the acceptance was right. Guards against a fast guard
+/// that treats stale/unrefilled pour copper as a collision.
+#[test]
+fn via_inside_another_nets_pour_is_accepted() {
+    let b = Board::fixture("routed");
+    let run = pcbr_board(&b, "via", &["--at", "50,50", "--net", "+3V3", "--json"]);
+    assert!(run.ok(), "a via inside a GND pour must be placed; got exit {} / {}", run.status, run.out());
+    let v = run.json();
+    assert_eq!(v["placed"], serde_json::json!(true), "json: {v}");
+    assert_eq!(v["conflicts_added"].as_i64(), Some(0), "json: {v}");
+    assert!(b.text().contains("(at 50 50)"), "the via must be written to the board");
+
+    let fill = pcbr_board(&b, "fill", &[]);
+    assert!(fill.ok(), "fill should succeed: {}", fill.out());
+    assert_eq!(conflicts_count(&b), 0, "after the pour re-knocks-out, the accepted via must add no conflict");
 }

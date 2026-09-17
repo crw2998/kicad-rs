@@ -55,6 +55,9 @@ struct Record {
     shoved: usize,
     /// `"F.Cu"` or `"F.Cu->B.Cu"` (the report layer `route_one` resolved).
     layer: String,
+    /// D4 — the straight-line pad-to-pad distance (the ratsnest edge length), the
+    /// denominator of the row's `detour_ratio`.
+    straight_mm: f64,
     /// The two pads this edge connects, for the single post-loop connectivity
     /// sweep that yields the REAL connected count. A `Connection` newtype rather
     /// than the nested `((usize,usize),(usize,usize))` tuple. [review A7]
@@ -66,7 +69,7 @@ impl Record {
     /// post-loop connectivity sweep (not the provisional per-route `self.status`),
     /// so the emitted `results` agree with the real outcome. [#1]
     fn to_json(&self, status: RouteStatus) -> Value {
-        json!({
+        let mut row = json!({
             "connection": self.connection,
             "net": self.net,
             "net_name": self.net_name,
@@ -76,7 +79,12 @@ impl Record {
             "vias": self.vias,
             "shoved": self.shoved,
             "layer": self.layer,
-        })
+        });
+        // D4 — `straight_mm`, `detour_ratio` (length_mm / straight_mm, null when
+        // nothing was kept) and `detour_excessive`, so an order-ruined wrap-around
+        // is visible per connection without rendering.
+        crate::route::detour(self.length_mm, self.straight_mm).put(&mut row);
+        row
     }
 }
 
@@ -245,6 +253,7 @@ fn run_edges(
             vias,
             shoved: result.shoved,
             layer,
+            straight_mm: e.len_mm,
             // The pad indices (carried on the ratsnest edge) for the single
             // post-loop connectivity sweep that yields the REAL connected count.
             pads: Connection::new(PadIdx::new(e.a.f, e.a.p), PadIdx::new(e.b.f, e.b.p)),
@@ -443,6 +452,13 @@ fn report(cmd: &str, board: &Board, records: &[Record], as_json: bool, minted: O
         .count();
     let length_mm_total: f64 = records.iter().map(|r| r.length_mm).sum();
     let vias_total: usize = records.iter().map(|r| r.vias).sum();
+    // D4 — the kept connections whose detour is egregious (see
+    // `route::DETOUR_FLAG_RATIO` / `DETOUR_FLAG_EXCESS_MM` for the threshold).
+    let detours: Vec<(&Record, crate::route::Detour)> = records
+        .iter()
+        .map(|r| (r, crate::route::detour(r.length_mm, r.straight_mm)))
+        .filter(|(_, d)| d.excessive)
+        .collect();
 
     if as_json {
         let results: Vec<Value> =
@@ -456,6 +472,7 @@ fn report(cmd: &str, board: &Board, records: &[Record], as_json: bool, minted: O
             "laid_not_connected": laid_not_connected,
             "length_mm_total": length_mm_total,
             "vias_total": vias_total,
+            "excessive_detours": detours.len(),
             "results": results,
         });
         if let Some(m) = minted {
@@ -469,6 +486,16 @@ fn report(cmd: &str, board: &Board, records: &[Record], as_json: bool, minted: O
              ({no_path} no-path / {no_copper} boxed-in / {laid_not_connected} laid-but-unjoined), \
              {length_mm_total:.1} mm, {vias_total} {via_word}"
         );
+        for (r, d) in &detours {
+            println!(
+                "  WARNING egregious detour: {} [{}] {:.1} mm laid for pads {:.1} mm apart ({:.2}x)",
+                r.connection,
+                r.net_name,
+                r.length_mm,
+                d.straight_mm,
+                d.ratio.unwrap_or(0.0)
+            );
+        }
         if let Some(m) = minted {
             println!("{}", state_tag::line(m));
         }
@@ -782,8 +809,41 @@ mod tests {
             vias,
             shoved: 0,
             layer: "F.Cu".into(),
+            straight_mm: 1.0,
             pads: Connection::new(PadIdx::new(0, 0), PadIdx::new(0, 0)),
         }
+    }
+
+    /// D4 — the detour computation and its flag threshold: ratio = laid / straight,
+    /// null when nothing was laid or the pads coincide; flagged only when BOTH the
+    /// ratio (>= 2.0) and the absolute excess (>= 3 mm) are exceeded.
+    #[test]
+    fn detour_ratio_and_flag() {
+        use crate::route::detour;
+        // The notes' order-ruined route: 57.16 mm for pads 13.66 mm apart.
+        let bad = detour(57.16, 13.66);
+        assert!((bad.ratio.unwrap() - 57.16 / 13.66).abs() < 1e-12);
+        assert!(bad.excessive, "4.18x / +43.5 mm must be flagged");
+        let json = {
+            let mut v = json!({});
+            bad.put(&mut v);
+            v
+        };
+        assert_eq!(json["detour_excessive"], json!(true));
+        assert_eq!(json["straight_mm"], json!(13.66));
+        // Its good first-on-empty-board route: 14.35 / 13.66 = 1.05x.
+        assert!(!detour(14.35, 13.66).excessive);
+        // A short link: 2.5x but only +1.5 mm of escape jog — not flagged.
+        let short = detour(2.5, 1.0);
+        assert_eq!(short.ratio, Some(2.5));
+        assert!(!short.excessive);
+        // Exactly at both thresholds -> flagged; just under the ratio -> not.
+        assert!(detour(6.0, 3.0).excessive);
+        assert!(!detour(5.99, 3.0).excessive);
+        // Nothing laid / coincident pads -> no ratio, never flagged.
+        assert_eq!(detour(0.0, 13.66).ratio, None);
+        assert_eq!(detour(3.0, 0.0).ratio, None);
+        assert!(!detour(0.0, 13.66).excessive);
     }
 
     /// The report rollup's per-record aggregates: the status breakdown

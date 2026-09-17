@@ -50,26 +50,68 @@ fn pad_end(board: &Board, f: usize, p: usize) -> PadEnd {
     }
 }
 
+/// A pad's CANONICAL identity key — `(refdes, pin)` — the stable order every
+/// ratsnest tie-break and edge orientation is keyed on (D1c). File order and hash
+/// order both vary for the same electrical board; the ref.pin names do not. It is
+/// the same `(refdes, pin)` lexicographic order `route` canonicalises a plain
+/// `--from/--to` pair by, so an emitted edge `a -> b` is already in `route`'s
+/// canonical direction.
+fn pad_key(board: &Board, (f, p): PadIx) -> (&str, &str) {
+    (board.footprints[f].reference(), board.footprints[f].pads[p].number.as_str())
+}
+
 /// Group a net's pads into the clusters they physically form (copper-connected).
+///
+/// DETERMINISM (D1c): the seed of each cluster used to come from
+/// `HashSet::iter().next()`, whose order is randomised per process, so the
+/// CLUSTER ORDER — and through Prim's root + first-wins ties, the chosen edges and
+/// their a/b orientation — changed between identical read-only calls. Seeds are
+/// now taken in canonical pad-key order (and each cluster's pads are kept in that
+/// order), so the clusters come out in a fixed order that depends only on the
+/// board's electrical content.
 fn cluster_pads(
+    board: &Board,
     data: &mut ConnectivityData,
     pads: &[(usize, usize)],
 ) -> Vec<Vec<(usize, usize)>> {
-    let mut remaining: HashSet<(usize, usize)> = pads.iter().copied().collect();
+    let mut ordered: Vec<PadIx> = pads.to_vec();
+    ordered.sort_by(|&x, &y| pad_key(board, x).cmp(&pad_key(board, y)).then(x.cmp(&y)));
+    let mut assigned: HashSet<PadIx> = HashSet::with_capacity(ordered.len());
     let mut clusters = Vec::new();
-    while let Some(&seed) = remaining.iter().next() {
+    for &seed in &ordered {
+        if assigned.contains(&seed) {
+            continue;
+        }
         let conn = data.connected_items(BoardItemRef::Pad(seed.0, seed.1), 0);
-        let in_cluster: Vec<(usize, usize)> = pads
+        let in_cluster: Vec<PadIx> = ordered
             .iter()
             .copied()
-            .filter(|&(f, p)| (f, p) == seed || conn.contains(&BoardItemRef::Pad(f, p)))
+            .filter(|&(f, p)| {
+                !assigned.contains(&(f, p))
+                    && ((f, p) == seed || conn.contains(&BoardItemRef::Pad(f, p)))
+            })
             .collect();
-        for fp in &in_cluster {
-            remaining.remove(fp);
-        }
+        assigned.extend(in_cluster.iter().copied());
         clusters.push(in_cluster);
     }
     clusters
+}
+
+/// Is candidate `(d, a, b)` strictly better than the incumbent `best`? Shorter
+/// distance wins; an EXACT distance tie (common on symmetric placements — the
+/// IU→mm conversion is exact for equal integer deltas) is broken by the canonical
+/// pad keys of the candidate pair (smaller key first, then the other end), never
+/// by iteration order. [D1c]
+fn better_pair(board: &Board, d: f64, a: PadIx, b: PadIx, best: Option<PadPairDist>) -> bool {
+    let Some((ba, bb, bd)) = best else { return true };
+    if d != bd {
+        return d < bd;
+    }
+    let canon = |x: PadIx, y: PadIx| {
+        let (kx, ky) = (pad_key(board, x), pad_key(board, y));
+        if kx <= ky { (kx, ky) } else { (ky, kx) }
+    };
+    canon(a, b) < canon(ba, bb)
 }
 
 /// The closest pad-pair between two clusters (for a short ratsnest line).
@@ -78,7 +120,7 @@ fn closest_pair(
     a: &[PadIx],
     b: &[PadIx],
 ) -> PadPairDist {
-    let mut best = (a[0], b[0], f64::INFINITY);
+    let mut best: Option<PadPairDist> = None;
     for &pa in a {
         let pca = pad_pos(board, pa.0, pa.1);
         for &pb in b {
@@ -86,16 +128,22 @@ fn closest_pair(
             let dx = iu_mm(pca.x - pcb.x);
             let dy = iu_mm(pca.y - pcb.y);
             let d = (dx * dx + dy * dy).sqrt();
-            if d < best.2 {
-                best = (pa, pb, d);
+            if better_pair(board, d, pa, pb, best) {
+                best = Some((pa, pb, d));
             }
         }
     }
-    best
+    best.unwrap_or((a[0], b[0], f64::INFINITY))
 }
 
 /// Prim's MST over clusters (closest-pair distance), one ratsnest edge per
 /// tree edge — the minimal set of connections that would join the net.
+///
+/// Deterministic (D1c): the root is `clusters[0]`, which `cluster_pads` makes
+/// the cluster holding the canonically-smallest pad; ties between candidate tree
+/// edges are broken by the canonical pad keys (`better_pair`), and each emitted
+/// edge is ORIENTED so `a` is the canonically-smaller pad. The edge set and every
+/// edge's direction therefore depend only on the board, not on hash or file order.
 fn mst_edges(board: &Board, net: i32, name: &str, clusters: &[Vec<(usize, usize)>]) -> Vec<RatEdge> {
     let n = clusters.len();
     let mut in_tree = vec![false; n];
@@ -113,7 +161,7 @@ fn mst_edges(board: &Board, net: i32, name: &str, clusters: &[Vec<(usize, usize)
                     continue;
                 }
                 let (pa, pb, d) = closest_pair(board, &clusters[i], &clusters[j]);
-                if best.map(|b| d < b.2).unwrap_or(true) {
+                if better_pair(board, d, pa, pb, best) {
                     best = Some((pa, pb, d));
                     best_j = j;
                 }
@@ -121,6 +169,7 @@ fn mst_edges(board: &Board, net: i32, name: &str, clusters: &[Vec<(usize, usize)
         }
         if let Some((pa, pb, d)) = best {
             in_tree[best_j] = true;
+            let (pa, pb) = if pad_key(board, pb) < pad_key(board, pa) { (pb, pa) } else { (pa, pb) };
             edges.push(RatEdge {
                 net,
                 net_name: name.to_string(),
@@ -153,7 +202,7 @@ pub fn ratsnest(board: &Board) -> Vec<RatEdge> {
         if pads.len() < 2 {
             continue;
         }
-        let clusters = cluster_pads(&mut data, pads);
+        let clusters = cluster_pads(board, &mut data, pads);
         if clusters.len() < 2 {
             continue;
         }
@@ -169,4 +218,61 @@ pub fn ratsnest(board: &Board) -> Vec<RatEdge> {
 pub fn connected(board: &Board, a: BoardItemRef, b: BoardItemRef) -> bool {
     let mut data = ConnectivityData::build(board);
     data.connected_items(a, 0).contains(&b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> Board {
+        let path = format!("{}/tests/fixtures/{name}.kicad_pcb", env!("CARGO_MANIFEST_DIR"));
+        let bytes = std::fs::read(&path).expect("fixture");
+        kicad_pcb::pcb_io_kicad_sexpr_parser::parse_board_bytes(&bytes, &path).expect("parse fixture")
+    }
+
+    /// `(net, a ref.pin, b ref.pin, len)` — an edge's identity, independent of
+    /// footprint indices.
+    fn sig(edges: &[RatEdge]) -> Vec<(String, String, String, String)> {
+        edges
+            .iter()
+            .map(|e| {
+                (
+                    e.net_name.clone(),
+                    format!("{}.{}", e.a.refdes, e.a.pin),
+                    format!("{}.{}", e.b.refdes, e.b.pin),
+                    format!("{:.6}", e.len_mm),
+                )
+            })
+            .collect()
+    }
+
+    /// D1c — the ratsnest depends only on the board's electrical content: the
+    /// same board with its footprints stored in REVERSE file order yields the same
+    /// edges, in the same order, with the same a/b orientation; repeated calls are
+    /// identical; and every edge is oriented canonically (a < b by ref.pin). Before
+    /// the fix cluster seeds came from `HashSet` iteration order, so neither held.
+    #[test]
+    fn ratsnest_is_canonical_and_file_order_independent() {
+        let board = fixture("partial");
+        let first = sig(&ratsnest(&board));
+        assert!(first.len() >= 10, "fixture sanity: partial has open connections ({})", first.len());
+        for _ in 0..5 {
+            assert_eq!(sig(&ratsnest(&board)), first, "repeated ratsnest calls must be identical");
+        }
+        let mut reversed = board.clone();
+        reversed.footprints.reverse();
+        assert_eq!(
+            sig(&ratsnest(&reversed)),
+            first,
+            "footprint file order must not change the ratsnest edges, order or orientation"
+        );
+        let edges = ratsnest(&board);
+        for e in &edges {
+            assert!(
+                (e.a.refdes.as_str(), e.a.pin.as_str()) < (e.b.refdes.as_str(), e.b.pin.as_str()),
+                "edge must be oriented a < b: {}.{} -> {}.{}",
+                e.a.refdes, e.a.pin, e.b.refdes, e.b.pin
+            );
+        }
+    }
 }

@@ -200,7 +200,10 @@ fn pad_net_name(board: &Board, f: usize, p: usize) -> String {
 /// copper, in stack order.
 fn pad_copper_layers(board: &Board, f: usize, p: usize) -> Vec<String> {
     use kicad_pcb::lset::Lset;
-    let ls = &board.footprints[f].pads[p].padstack.layer_set;
+    // notes.md E4 — only the board's ENABLED copper: a through-hole pad's layer
+    // set is `LSET::AllCuMask()` (all 32 copper ids), which listed
+    // F.Cu,In1.Cu,…,In30.Cu,B.Cu on a 2-layer board.
+    let ls = board.footprints[f].pads[p].padstack.layer_set & board.enabled_layers();
     ls.cu_stack()
         .into_iter()
         .filter(|&l| ls.test(l))
@@ -409,8 +412,11 @@ pub(crate) fn run_drc(board: &Board, fab: Option<&str>) -> Vec<kicad_drc::Resolv
 /// from — so a track legal under the board default class can violate under a
 /// tighter per-net class. The `fab` profile (B1) and the project compose: fab
 /// overrides the board's design-settings minimums on the clone first; the
-/// project's `net_settings` then supplies the per-class rules (a minimal
-/// `.kicad_pro` carries only `net_settings`, so it never clobbers the fab mins).
+/// project's `net_settings` then supplies the per-class rules. A project that
+/// ALSO carries `board.design_settings.rules` minimums (e.g. written by
+/// `init --fab` / `rules --fab`) would be applied on top by `prepare_drc` and
+/// clobber the fab mins, so the profile is written into a clone of the project's
+/// rules too (notes.md E3/E6) — `--fab` always gates at the profile.
 pub(crate) fn run_drc_with_project(
     board: &Board,
     fab: Option<&str>,
@@ -437,14 +443,20 @@ pub(crate) fn run_drc_result_with_project(
     let mask = Severity::Error as u32 | Severity::Warning as u32 | Severity::Exclusion as u32;
     // Apply a fab profile to a clone so the on-disk board keeps its own mins.
     let storage;
-    let target: &Board = match fab {
+    let project_storage: Option<Value>;
+    let (target, project): (&Board, Option<&Value>) = match fab {
         Some(name) => {
+            let profile = crate::fab_profiles::FabProfile::from_name(name);
             let mut b = board.clone();
-            crate::fab_profiles::FabProfile::from_name(name).apply_to(&mut b.design_settings);
+            profile.apply_to(&mut b.design_settings);
             storage = b;
-            &storage
+            // The project's rules overlay the board settings in `prepare_drc`;
+            // put the profile there as well so it is not silently overridden.
+            project_storage =
+                project.map(|p| crate::fab_profiles::project_with_profile(Some(p), &profile));
+            (&storage, project_storage.as_ref())
         }
-        None => board,
+        None => (board, project),
     };
     // Tier B `zone_connections` (STARVED_THERMAL) needs the zone filler's
     // inheritance-aware resolution + fill geometry, which `kicad-drc` cannot
@@ -520,6 +532,115 @@ fn detail_cap(limit: Option<usize>) -> usize {
     limit.unwrap_or(50)
 }
 
+/// The severity rank the detail rows are ordered by BEFORE the `--limit` cap
+/// (notes.md E10): Errors first, then Warnings, then anything else. The sort
+/// using it is STABLE, so rows keep DRC-engine order within one severity. Without
+/// this, 43 silk warnings emitted early could evict every `unconnected_items`
+/// error from a capped listing while the scalars still counted them.
+pub(crate) fn severity_rank(s: kicad_drc::drc_rule::Severity) -> u8 {
+    use kicad_drc::drc_rule::Severity;
+    match s {
+        Severity::Error => 0,
+        Severity::Warning => 1,
+        _ => 2,
+    }
+}
+
+/// The explicit reporting SCOPE of a `drc`/`conflicts` count (§5.1): what the
+/// `count` includes, so two surfaces that count different things say so in the
+/// payload instead of leaving an agent to reconcile two numbers by hand. Both
+/// commands emit the SAME shape:
+///
+/// * `counts` — a stable token: `all_violations` (drc) or
+///   `inter_net_copper_collisions` (conflicts).
+/// * `types` — the DRC type keys counted, or `null` for every type.
+/// * `includes_unconnected` — whether `unconnected_items` rows are in `count`.
+/// * `quick` / `region` — the check subset and tile the count was taken over.
+///
+/// So `conflicts.count == Σ drc.by_type[t] for t in conflicts.scope.types` on the
+/// same board (plain `drc`, no `--quick`/`--region`/`--fab`).
+pub(crate) fn scope_json(
+    counts: &str,
+    types: Option<&[&str]>,
+    includes_unconnected: bool,
+    quick: bool,
+    region: Option<Rect>,
+) -> Value {
+    json!({
+        "counts": counts,
+        "types": types.map(|t| json!(t)).unwrap_or(Value::Null),
+        "includes_unconnected": includes_unconnected,
+        "quick": quick,
+        "region": region.map(|Rect { x0, y0, x1, y1 }| json!([x0, y0, x1, y1])).unwrap_or(Value::Null),
+    })
+}
+
+/// §5.3 — anchor each `unconnected_items` violation at its two ratsnest endpoints.
+///
+/// The DRC connectivity provider (`kicad-drc` `report_unconnected`) emits one
+/// `unconnected_items` item per KiCad ratsnest edge but, lacking the node's parent
+/// item, attaches NO affected items — so `drc --json` gave `"at": []`, the text line
+/// had no `@ (x,y)`, and `--region` could never select one. The provider iterates
+/// `ConnectivityData::ratsnest_for_net(net).rn_edges` for net `1..net_count`, in
+/// order; we rebuild the same connectivity on the same board and walk the SAME
+/// sequence, pairing the i-th edge with the i-th unconnected item. The pairing is
+/// verified per item against the `(net NAME)` suffix of the item's message, and is
+/// abandoned entirely (items left unlocated, never mislocated) if the edge and
+/// item counts disagree. Each endpoint is described as the pad sitting at that
+/// ratsnest node (`Pad N of REF [NET]`), else as a bare ratsnest anchor.
+fn locate_unconnected(board: &Board, unconnected: &mut [kicad_drc::ResolvedViolation]) {
+    use kicad_connectivity::ConnectivityData;
+    if unconnected.is_empty() {
+        return;
+    }
+    let data = ConnectivityData::build(board);
+    let mut edges = Vec::new();
+    for net in 1..data.net_count() as i32 {
+        let Some(rn) = data.ratsnest_for_net(net) else { continue };
+        let name = data.net_name_for_code(net).map(str::to_string);
+        for e in &rn.rn_edges {
+            edges.push((net, name.clone(), rn.nodes[e.source].pos, rn.nodes[e.target].pos));
+        }
+    }
+    if edges.len() != unconnected.len() {
+        return;
+    }
+    let describe = |net: i32, name: &Option<String>, pos: kicad_math::vector2d::Vector2I| {
+        let net_label = name.clone().unwrap_or_default();
+        for (f, fp) in board.footprints.iter().enumerate() {
+            for (p, pad) in fp.pads.iter().enumerate() {
+                if pad.connected.net_code != net {
+                    continue;
+                }
+                let pp = pad_pos(board, f, p);
+                if (pp.x - pos.x).abs() <= 1 && (pp.y - pos.y).abs() <= 1 {
+                    return kicad_drc::report::AffectedItem {
+                        uuid: pad.item.uuid.as_string(),
+                        description: format!("Pad {} of {} [{net_label}]", pad.number, fp.reference()),
+                        pos: (iu_mm(pos.x), iu_mm(pos.y)),
+                    };
+                }
+            }
+        }
+        kicad_drc::report::AffectedItem {
+            uuid: String::new(),
+            description: format!("ratsnest anchor [{net_label}]"),
+            pos: (iu_mm(pos.x), iu_mm(pos.y)),
+        }
+    };
+    for (v, (net, name, a, b)) in unconnected.iter_mut().zip(&edges) {
+        if !v.affected.is_empty() {
+            continue;
+        }
+        if let Some(n) = name {
+            if !v.item.error_message().ends_with(&format!("(net {n})")) {
+                continue;
+            }
+        }
+        v.affected = vec![describe(*net, name, *a), describe(*net, name, *b)];
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn drc(
     board: &Board,
@@ -532,16 +653,24 @@ pub fn drc(
     quick: bool,
 ) {
     use kicad_drc::drc_rule::Severity;
-    let result = run_drc_result_with_project(board, fab, project, quick);
+    let mut result = run_drc_result_with_project(board, fab, project, quick);
+    // §5.3 — give each `unconnected_items` row its two ratsnest endpoints (the
+    // engine emits them unlocated), BEFORE the region filter so `--region` can
+    // select them too.
+    locate_unconnected(board, &mut result.unconnected);
     // Fold the `unconnected` (UNCONNECTED_ITEMS) section into the listing so a
     // clean copper DRC cannot hide missing connections — KiCad's DRC report
     // surfaces both. `conflicts`/`status` keep consuming `violations` only.
     let all: Vec<&kicad_drc::ResolvedViolation> =
         result.violations.iter().chain(result.unconnected.iter()).collect();
-    let violations: Vec<&kicad_drc::ResolvedViolation> = all
+    let mut violations: Vec<&kicad_drc::ResolvedViolation> = all
         .into_iter()
         .filter(|v| region.map(|r| violation_in_region(v, r)).unwrap_or(true))
         .collect();
+    // notes.md E10 — Errors before Warnings BEFORE the cap (stable within a
+    // severity), so a capped listing can never drop an error while showing a
+    // warning.
+    violations.sort_by_key(|v| severity_rank(v.severity));
     let count = violations.len();
     // §5.5 — split the headline into errors vs warnings so a board with only
     // Warnings does not read as "N violation(s)" (which hid the 0-errors fact).
@@ -552,8 +681,28 @@ pub fn drc(
     // same HONEST physical ratsnest `status` reports (so a floating GND pad is
     // surfaced here too, not masked).
     let unrouted = ratsnest(board).len();
+    // notes.md E2 — vias with no annular ring are invisible to every clearance
+    // check (and `--quick` skips the via-size check entirely), so the counts
+    // above may be masking real violations. Surfaced independently of the rules.
+    let degenerate = crate::vias::degenerate_vias(board);
+    // notes.md E3 — a cheap value diff (no second DRC run): which board minimums
+    // the fab profile loosens.
+    let relaxed = fab
+        .map(|name| {
+            crate::fab_profiles::relaxations(&crate::fab_profiles::FabProfile::from_name(name), board, project)
+        })
+        .unwrap_or_default();
     let cap = detail_cap(limit);
+    let shown_n = count.min(cap);
+    let truncated = shown_n < count;
     let shown = violations.iter().take(cap);
+    // Per-type totals over the FULL (uncapped) set, so a consumer can restrict
+    // the drc count to another surface's declared scope (§5.1) even when the
+    // listing is capped.
+    let mut by_type: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for v in &violations {
+        *by_type.entry(v.item.settings_key()).or_default() += 1;
+    }
 
     // §3.3 — annotate the CURRENT (HEAD) tag with the measured DRC breakdown
     // (a check mints no tag); report that tag alongside the result.
@@ -587,6 +736,14 @@ pub fn drc(
             "unrouted": unrouted,
             "unconnected": unrouted,
             "complete": unrouted == 0,
+            // notes.md E10 — the listing is capped at `limit` rows (errors first);
+            // `shown` rows are in `violations`, `truncated` says whether any were
+            // left out. `count`/`errors`/`warnings`/`by_type` are always totals.
+            "shown": shown_n,
+            "truncated": truncated,
+            "limit": cap,
+            "by_type": by_type,
+            "scope": scope_json("all_violations", None, true, quick, region),
             "violations": arr,
         });
         if let Some(Rect { x0, y0, x1, y1 }) = region {
@@ -594,6 +751,17 @@ pub fn drc(
         }
         if let Some(name) = fab {
             doc["fab"] = json!(name);
+            // notes.md E3 — the profile REPLACES the board's minimums; list each
+            // one it loosens (board value vs profile value) so `--fab`'s pass is
+            // never mistaken for a plain `drc` pass. Empty = no relaxation.
+            doc["fab_relaxes"] = json!(relaxed
+                .iter()
+                .map(|r| json!({ "constraint": r.key, "board_mm": r.board_mm, "profile_mm": r.profile_mm }))
+                .collect::<Vec<_>>());
+        }
+        if !degenerate.is_empty() {
+            doc["degenerate_vias"] = json!(degenerate.iter().map(|d| d.to_json()).collect::<Vec<_>>());
+            doc["degenerate_vias_warning"] = json!(crate::vias::DEGENERATE_MASKING_NOTE);
         }
         if let Some(t) = &current {
             doc["tag"] = json!(t);
@@ -611,6 +779,27 @@ pub fn drc(
             " (no .kicad_pro project — board-default netclass rules in effect)".to_string()
         };
         println!("drc{scope}{gate}: {errors} error(s), {warnings} warning(s){rules}");
+        // §5.1 — state what the count covers (conflicts counts a subset).
+        println!(
+            "  scope: {} DRC rule types{} + unconnected_items{} (conflicts counts only the \
+             inter-net copper collision types)",
+            if quick { "the --quick clearance/connectivity subset of" } else { "all" },
+            if region.is_some() { " in region" } else { "" },
+            if region.is_some() { " in region" } else { "" },
+        );
+        if let (Some(name), false) = (fab, relaxed.is_empty()) {
+            let list: Vec<String> = relaxed
+                .iter()
+                .map(|r| format!("{} {} -> {} mm", r.key, r.board_mm, r.profile_mm))
+                .collect();
+            println!(
+                "  NOTE: --fab {name} RELAXES the board's own minimums ({}); this gate is looser than \
+                 plain `drc` for those, so passing it does not imply a plain `drc` pass. To make the \
+                 profile the board's own rules: `pcbr rules --board B --fab {name}`.",
+                list.join(", ")
+            );
+        }
+        crate::vias::print_degenerate_warning(&degenerate);
         for v in shown {
             let msg = if v.comment.is_empty() {
                 v.item.error_message()
@@ -625,6 +814,12 @@ pub fn drc(
                 .map(|a| format!(" @ ({:.3}, {:.3})", a.pos.0, a.pos.1))
                 .unwrap_or_default();
             println!("  [{:?}] {} — {}{loc}", v.severity, v.item.settings_key(), msg);
+        }
+        if truncated {
+            println!(
+                "  … {} more not shown: listed {shown_n} of {count} (errors first; --limit N to change)",
+                count - shown_n
+            );
         }
         if let Some(t) = &current {
             println!("current: {t}");

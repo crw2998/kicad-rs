@@ -74,8 +74,21 @@ fn status_json_by_net_is_keyed_by_name_with_counts() {
 ///
 /// Correct: the green gates should surface incompleteness. The assertable proxy:
 /// `drc --json` (a primary "is the board OK" gate) should carry the unrouted /
-/// unconnected count so a clean DRC cannot hide an incomplete board. Today
-/// `drc --json` is only `{count, violations}` — no completeness signal.
+/// unconnected count so a clean DRC cannot hide an incomplete board.
+///
+/// TEST MAINTENANCE (G4): this test used to precondition on `drc --json` count == 0
+/// ("green"). That setup assumption went stale when the product was FIXED further:
+/// `drc` now folds one `unconnected_items` error per missing connection into its
+/// count (metrics.rs `drc`), and the default (full) DRC gained silk/padstack/
+/// annular/starved-thermal checks that fire on this fixture — so full `drc` on the
+/// filled `partial` board reads 93 (25 unconnected_items + 68 others), never 0.
+/// The scenario the section cares about is "a COPPER-clean board that is
+/// incomplete", so the precondition is now taken on exactly that: `drc --quick`
+/// (the clearance/connectivity subset a routing loop gates on) has NO violation
+/// other than `unconnected_items`, and `conflicts` is 0. The property assertions
+/// are strengthened, not loosened: `unrouted`/`unconnected` must EQUAL the open
+/// connection count, `complete` must be false, and the gate itself must not read
+/// green (each missing connection is an `unconnected_items` error in `count`).
 #[test]
 #[ignore = "pcbr bug §6.5: green gates (drc/conflicts/netcheck) don't reflect 25 unrouted connections"]
 fn green_gates_reflect_incompleteness() {
@@ -88,20 +101,48 @@ fn green_gates_reflect_incompleteness() {
         routed < connections,
         "precondition: partial fixture should be incomplete; got {routed}/{connections}"
     );
+    let unrouted = (connections - routed) as i64;
 
-    // Yet drc + conflicts both report clean — the gates are all "green".
-    let drc = pcbr_board(&b, "drc", &["--json"]).json();
-    assert_eq!(drc["count"].as_i64(), Some(0), "precondition: drc should be 0 (green)");
+    // Yet its copper is clean: the quick (clearance/connectivity) DRC finds nothing
+    // but the missing connections, and conflicts is 0 — the gates an agent's
+    // routing loop watches are "green" on copper.
+    let quick = pcbr_board(&b, "drc", &["--quick", "--json", "--limit", "1000"]).json();
+    let copper_findings: Vec<&serde_json::Value> = quick["violations"]
+        .as_array()
+        .expect("drc --json violations")
+        .iter()
+        .filter(|v| v["type"] != "unconnected_items")
+        .collect();
+    assert!(
+        copper_findings.is_empty(),
+        "precondition: quick drc should be copper-clean (only unconnected_items); got {copper_findings:?}"
+    );
     assert_eq!(conflicts_count(&b), 0, "precondition: conflicts should be 0 (green)");
 
-    // A green DRC must not be able to hide an incomplete board: drc --json should
-    // expose the unrouted count so the gate reflects completeness.
-    let unrouted = (connections - routed) as i64;
-    let exposes = drc.get("unconnected").or_else(|| drc.get("unrouted")).is_some();
-    assert!(
-        exposes,
-        "drc --json reports clean ({{count:0}}) on a board with {unrouted} unrouted \
-         connections and carries no completeness field — a 'green' gate hides an \
-         incomplete board. drc --json should expose the unconnected/unrouted count. Got: {drc}"
-    );
+    // A copper-clean DRC must not be able to hide an incomplete board: both the
+    // quick and the full drc --json expose the exact unrouted count, say the board
+    // is not complete, and do not read green.
+    for (label, drc) in [("quick", quick.clone()), ("full", pcbr_board(&b, "drc", &["--json"]).json())] {
+        let exposes = drc.get("unconnected").or_else(|| drc.get("unrouted")).is_some();
+        assert!(
+            exposes,
+            "{label} drc --json on a board with {unrouted} unrouted connections carries no \
+             completeness field — a 'green' gate hides an incomplete board. Got: {drc}"
+        );
+        assert_eq!(drc["unrouted"].as_i64(), Some(unrouted), "{label} drc unrouted must equal the open connections: {drc}");
+        assert_eq!(drc["unconnected"].as_i64(), Some(unrouted), "{label}: {drc}");
+        assert_eq!(drc["complete"], serde_json::json!(false), "{label} drc must say incomplete: {drc}");
+        assert!(
+            drc["count"].as_i64().unwrap_or(0) >= unrouted && drc["errors"].as_i64().unwrap_or(0) >= unrouted,
+            "{label} drc must not read green on an incomplete board (each missing connection is an \
+             error in count): {drc}"
+        );
+    }
+    let unconnected_items = quick["violations"]
+        .as_array()
+        .expect("drc --json violations")
+        .iter()
+        .filter(|v| v["type"] == "unconnected_items" && v["severity"] == "Error")
+        .count() as i64;
+    assert_eq!(unconnected_items, unrouted, "one unconnected_items error per open connection: {quick}");
 }

@@ -951,6 +951,74 @@ fn track_item_uuid(t: &TrackItem) -> String {
     }
 }
 
+/// The board via for a PNS via landing in [`commit_routing`] — the inverse of
+/// [`sync_via`] (the `PNS_KICAD_IFACE::createBoardItem` VIA branch). It carries
+/// the PNS via's OWN geometry: type, layer span, drill, unconnected-layer mode
+/// and padstack diameter(s).
+///
+/// This matters because a via can reach the commit as an "addition" without
+/// being new copper: PNS shove relocates an existing via by cloning it at the
+/// pushed position (`SHOVE::pushOrShoveVia`), so the clone is absent from the
+/// pre-route baseline. Materializing additions as a bare `PcbVia::default()`
+/// (undefined drill, zero diameter) — the previous behaviour — turned every
+/// shoved via into a `(size 0)` via on the saved board.
+fn board_via_from_pns(v: &Via, net: i32, ccount: i32) -> Box<PcbVia> {
+    use kicad_pcb::padstack::UnconnectedLayerMode as PM;
+    use kicad_pcb::pcb_track::ViaType as PVT;
+
+    let via_type = match v.via_type() {
+        ViaType::Blind => PVT::Blind,
+        ViaType::Buried => PVT::Buried,
+        ViaType::MicroVia => PVT::Microvia,
+        ViaType::Through | ViaType::NotDefined => PVT::Through,
+    };
+    let mut via = Box::new(PcbVia { via_type, ..Default::default() });
+    via.track.start = v.pos();
+    via.track.end = v.pos();
+    via.track.connected.net_code = net;
+
+    let layers = v.base.layers;
+    let top = PcbLayerId::from_i32(board_layer_from_pns_layer(layers.start(), ccount))
+        .unwrap_or(PcbLayerId::FCu);
+    let bottom = PcbLayerId::from_i32(board_layer_from_pns_layer(layers.end(), ccount))
+        .unwrap_or(PcbLayerId::BCu);
+    via.padstack.drill.start = Some(top);
+    via.padstack.drill.end = Some(bottom);
+    via.padstack.drill.size = Vector2I::new(v.drill(), v.drill());
+    via.padstack.unconnected_layer_mode = match v.unconnected_layer_mode() {
+        UnconnectedLayerMode::KeepAll => PM::KeepAll,
+        UnconnectedLayerMode::RemoveAll => PM::RemoveAll,
+        UnconnectedLayerMode::RemoveExceptStartAndEnd => PM::RemoveExceptStartAndEnd,
+        UnconnectedLayerMode::StartEndOnly => PM::StartEndOnly,
+    };
+
+    let d_top = v.diameter(layers.start());
+    via.track.width = d_top;
+    match v.stack_mode() {
+        StackMode::Normal => {
+            via.padstack.copper_layer_mut(PcbLayerId::FCu).shape.size = Vector2I::new(d_top, d_top);
+        }
+        StackMode::FrontInnerBack => {
+            via.padstack.mode = PadstackMode::FrontInnerBack;
+            let inner = if ccount > 2 { v.diameter(1) } else { d_top };
+            let d_bot = v.diameter(ccount - 1);
+            via.padstack.copper_layer_mut(PcbLayerId::FCu).shape.size = Vector2I::new(d_top, d_top);
+            via.padstack.copper_layer_mut(PcbLayerId::In1Cu).shape.size = Vector2I::new(inner, inner);
+            via.padstack.copper_layer_mut(PcbLayerId::BCu).shape.size = Vector2I::new(d_bot, d_bot);
+        }
+        StackMode::Custom => {
+            via.padstack.mode = PadstackMode::Custom;
+            for pl in layers.start()..=layers.end() {
+                if let Some(bl) = PcbLayerId::from_i32(board_layer_from_pns_layer(pl, ccount)) {
+                    let d = v.diameter(pl);
+                    via.padstack.copper_layer_mut(bl).shape.size = Vector2I::new(d, d);
+                }
+            }
+        }
+    }
+    via
+}
+
 /// `CommitRouting` — reconcile a completed route into the board.
 ///
 /// The router merges the placer's geometry into the world ROOT on a successful
@@ -968,7 +1036,6 @@ pub fn commit_routing(
     uuid_to_item: &HashMap<String, ItemId>,
     ccount: i32,
 ) -> usize {
-    use kicad_pcb::pcb_track::ViaType as PVT;
     let root = world.root();
     let baseline: std::collections::HashSet<ItemId> = synced.iter().copied().collect();
     let now: Vec<ItemId> = world.index_items(root);
@@ -1023,11 +1090,7 @@ pub fn commit_routing(
             }
             ItemView::Via(v) => {
                 let net = net_code_of_handle(v.base.net).max(0);
-                let mut via = Box::new(PcbVia { via_type: PVT::Through, ..Default::default() });
-                via.track.start = v.pos();
-                via.track.end = v.pos();
-                via.track.connected.net_code = net;
-                board.tracks.push(TrackItem::Via(via));
+                board.tracks.push(TrackItem::Via(board_via_from_pns(v, net, ccount)));
                 count += 1;
             }
             _ => {}

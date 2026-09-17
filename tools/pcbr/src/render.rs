@@ -183,12 +183,19 @@ pub fn render_svg(board: &Board, opts: &RenderOpts) -> String {
 }
 
 /// Draw each copper zone's FILLED pour as one SVG `<polygon>` per filled island
-/// (the post-fill `filled_polys_list`), per drawn copper layer. The pour is the
-/// island OUTLINE (`polygon[0]`); inner holes (thermal antipads / cutouts) are
-/// left visually filled — fine for a routing-judgment view where the point is
-/// "is there copper here?". Filled faintly in the layer colour so the pour is
-/// visible (§10.1) without hiding the tracks/pads drawn on top. A pour on the
-/// focused net is tinted hotter so a `--net GND` render highlights the GND pour.
+/// (the post-fill `filled_polys_list`), per drawn copper layer. Filled faintly in
+/// the layer colour so the pour is visible (§10.1) without hiding the
+/// tracks/pads drawn on top. A pour on the focused net is tinted hotter so a
+/// `--net GND` render highlights the GND pour.
+///
+/// Holes: a filled polygon is stored FRACTURED — KiCad's `filled_polygon` has no
+/// separate hole list (the parser builds outline-only polygons and the filler
+/// calls `fracture`), so every antipad/cutout is joined to the outer boundary by
+/// a zero-width KEYHOLE slit traversed out and back along the same coordinates.
+/// Filling that single outline (`polygon[0]`) already renders the holes as holes
+/// (the slit encloses zero area). It must NOT be stroked: a stroke draws every
+/// slit as a visible line — phantom full-board "traces" at the pad pitch
+/// (notes.md F7). So the pour is fill-only; its edge reads from the fill contrast.
 fn draw_zones(s: &mut String, board: &Board, want_layer: &impl Fn(PcbLayerId) -> bool, hl_net: Option<i32>) {
     for zone in &board.zones {
         let hot = hl_net == Some(zone.connected.net_code);
@@ -214,7 +221,7 @@ fn draw_zones(s: &mut String, board: &Board, want_layer: &impl Fn(PcbLayerId) ->
                 }
                 let _ = write!(
                     s,
-                    r##"<polygon points="{pts}" fill="{col}" fill-opacity="{opacity}" stroke="{col}" stroke-width="0.05" stroke-opacity="0.5"/>"##
+                    r##"<polygon points="{pts}" fill="{col}" fill-opacity="{opacity}"/>"##
                 );
             }
         }

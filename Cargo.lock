@@ -840,6 +840,7 @@ dependencies = [
  "kicad-settings",
  "kicad-zone-filler",
  "natord",
+ "png 0.17.16",
  "serde",
  "serde_json",
  "tempfile",

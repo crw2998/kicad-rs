@@ -106,7 +106,9 @@ fn undo_count_walks_back_to_baseline() {
 fn remove_single_via_is_supported() {
     let b = Board::fixture("routed");
     // Place a stray GND via, then try to remove just that one via.
-    let placed = pcbr_board(&b, "via", &["--at", "30,30", "--net", "GND"]);
+    // (30,30) lands on U3 pad 22, so this stray via shorts; opt out of `via`'s
+    // conflict guard (D1d) — the point of this test is removing it again.
+    let placed = pcbr_board(&b, "via", &["--at", "30,30", "--net", "GND", "--allow-conflicts"]);
     assert!(placed.ok(), "via placement should succeed; got: {}", placed.out());
 
     // Try the natural surfaces for removing a single via.
@@ -331,4 +333,35 @@ fn net_copper_items(b: &Board, name: &str) -> usize {
         }
     }
     count
+}
+
+/// E9 — `rip --net` used to delete the net's VIAS along with its tracks, reported
+/// only as one "removed N track item(s)" total (an agent lost a 31-via GND stitch
+/// this way). CORRECT (fixed contract, runs by default): `rip --net` removes the
+/// segments/arcs but KEEPS the vias, reporting `tracks_removed`, `vias_removed`
+/// and `vias_kept` separately; `--include-vias` removes them too. Fails on the old
+/// code (both vias deleted; no split fields).
+#[test]
+fn rip_net_keeps_vias_unless_asked_and_counts_them_separately() {
+    let b = Board::fixture("power_route");
+    assert!(pcbr_board(&b, "route", &["--from", "P1.1", "--to", "P2.1"]).ok());
+    assert!(pcbr_board(&b, "via", &["--at", "105,95", "--net", "PWR"]).ok());
+    assert!(pcbr_board(&b, "via", &["--at", "115,95", "--net", "PWR"]).ok());
+    assert_eq!(net_copper_items(&b, "PWR"), 3, "setup: 1 segment + 2 vias on PWR");
+
+    let r = pcbr_board(&b, "rip", &["--net", "PWR", "--json"]);
+    assert!(r.ok(), "rip should succeed: {}", r.out());
+    let v = r.json();
+    assert_eq!(v["tracks_removed"].as_i64(), Some(1), "json: {v}");
+    assert_eq!(v["vias_removed"].as_i64(), Some(0), "json: {v}");
+    assert_eq!(v["vias_kept"].as_i64(), Some(2), "json: {v}");
+    assert_eq!(v["removed"].as_i64(), Some(1), "`removed` is the total actually deleted; json: {v}");
+    let text = b.text();
+    assert_eq!(text.matches("(segment").count(), 0, "the PWR segment must be gone");
+    assert_eq!(text.matches("(via").count(), 2, "rip --net must keep the net's vias by default");
+
+    let r2 = pcbr_board(&b, "rip", &["--net", "PWR", "--include-vias"]);
+    assert!(r2.ok(), "rip --include-vias should succeed: {}", r2.out());
+    assert!(r2.stdout.contains("2 via(s)"), "text report must count vias separately: {}", r2.stdout);
+    assert_eq!(b.text().matches("(via").count(), 0, "--include-vias removes the vias too");
 }

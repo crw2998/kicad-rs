@@ -4,9 +4,10 @@
 //!   1. Parse the `.net` (or shell `kicad-cli-rs sch export netlist` for a
 //!      `--sch`) → components {ref,value,footprint} + nets {code,name,nodes}.
 //!   2. For each component, load `<fp-dir>/<LIB>.pretty/<NAME>.kicad_mod` via
-//!      `parse_footprint_bytes`, stamp its reference + value, drop it on a grid,
-//!      and add it to the board. UNRESOLVED footprint ids are collected, not
-//!      skipped silently.
+//!      `parse_footprint_bytes`, stamp its reference + value, seed-place it
+//!      INSIDE the outline (`seed_positions`: row-major packing of the parts'
+//!      bboxes; overflow is reported, not silent), and add it to the board.
+//!      UNRESOLVED footprint ids are collected, not skipped silently.
 //!   3. Append each net to `board.net_info` and write every node's net code
 //!      onto the matching pad (`footprint.ref == node.ref`,
 //!      `pad.number == node.pin`). Nodes that don't resolve to a pad are
@@ -220,6 +221,10 @@ struct InitReport {
     nets: usize,
     pads_assigned: usize,
     nodes_unmatched: Vec<String>, // "REF.PIN (net NAME)" — no pad matched
+    /// Refs the seeder could NOT fit inside the `--outline` (their bbox still
+    /// leaves the outline after packing) — the outline is too small for the
+    /// parts; reported loudly instead of silently seeding off-board. [notes B2]
+    seed_offboard: Vec<String>,
 }
 
 /// Seed the board's default routing dimension from a fab profile so a fresh
@@ -252,6 +257,84 @@ fn seed_fab_dimensions(board: &mut Board, profile: &crate::fab_profiles::FabProf
     if !bds.vias_dimensions_list.contains(&via) {
         bds.vias_dimensions_list.push(via);
     }
+}
+
+/// Edge inset (mm) between the outline and the seeded parts' bboxes.
+const SEED_EDGE_MM: f64 = 1.0;
+/// Bbox-to-bbox gaps (mm) tried in order: the first that fits every part inside
+/// the outline wins, so a roomy outline gets a legible spread and a tight one
+/// still packs in. The last entry is used (with overflow reported) otherwise.
+const SEED_GAPS_MM: [f64; 3] = [2.0, 1.0, 0.25];
+
+/// The seed ORIGIN (IU) for each parsed footprint (still at the library origin),
+/// packed row-major ("shelf" packing, tallest first) INSIDE the
+/// `w_mm × h_mm` outline drawn at (0,0): each part's own pad+graphics bbox
+/// (`place::footprint_bbox`, the same extent `place-check` tests for `offboard`)
+/// is laid left-to-right with a gap, wrapping to a new row when the next part
+/// would cross the right edge.
+///
+/// This replaces a fixed 12.7 mm grid from a fixed 10 mm origin that ignored the
+/// outline, so any board small relative to its part count started with parts
+/// off the edge (`init --outline 40x30` on a 9-part netlist put R2/R3/U1 at
+/// y=35.4). When even the tightest gap cannot fit the parts, the overflow rows
+/// continue below the outline and `build_board` reports those refs. [notes B2]
+fn seed_positions(fps: &[Footprint], w_mm: f64, h_mm: f64) -> Vec<(i32, i32)> {
+    let boxes: Vec<crate::geom::Rect> = fps.iter().map(crate::place::footprint_bbox).collect();
+    let (x_min, y_min) = (SEED_EDGE_MM, SEED_EDGE_MM);
+    let (x_max, y_max) = (w_mm - SEED_EDGE_MM, h_mm - SEED_EDGE_MM);
+
+    // Pack TALLEST first ("next-fit decreasing height" shelves — each row is as
+    // tall as its first part, so later, shorter parts waste little height); ties
+    // keep the incoming ref order, so the seed stays deterministic.
+    let mut order: Vec<usize> = (0..fps.len()).collect();
+    order.sort_by(|&a, &b| {
+        boxes[b]
+            .height()
+            .partial_cmp(&boxes[a].height())
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
+
+    let pack = |gap: f64| -> (Vec<(f64, f64)>, bool) {
+        let mut out = vec![(0.0, 0.0); boxes.len()];
+        let (mut cx, mut cy, mut row_h) = (x_min, y_min, 0.0f64);
+        let mut fits = true;
+        for &i in &order {
+            let (b, fp) = (&boxes[i], &fps[i]);
+            let (bw, bh) = (b.width(), b.height());
+            if cx > x_min && cx + bw > x_max {
+                cx = x_min;
+                cy += row_h + gap;
+                row_h = 0.0;
+            }
+            // Origin such that the bbox's top-left lands on the cursor. The bbox
+            // is measured with the footprint at its current (library) origin.
+            let ox = cx + (iu_mm(fp.pos.x) - b.x0);
+            let oy = cy + (iu_mm(fp.pos.y) - b.y0);
+            if cx + bw > x_max || cy + bh > y_max {
+                fits = false;
+            }
+            out[i] = (ox, oy);
+            cx += bw + gap;
+            row_h = row_h.max(bh);
+        }
+        (out, fits)
+    };
+
+    let mut chosen = None;
+    for gap in SEED_GAPS_MM {
+        let (pos, fits) = pack(gap);
+        let last = gap == SEED_GAPS_MM[SEED_GAPS_MM.len() - 1];
+        if fits || last {
+            chosen = Some(pos);
+            break;
+        }
+    }
+    chosen
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(x, y)| (mm_to_iu(x), mm_to_iu(y)))
+        .collect()
 }
 
 fn build_board(
@@ -290,17 +373,12 @@ fn build_board(
     let mut no_footprint = Vec::new();
     let mut resolved = 0usize;
 
-    // --- footprints, laid out on a simple grid (sorted by ref for stability) ---
-    // Spacing is generous (12.7 mm) so even un-refined seed placement doesn't
-    // overlap; `autoplace` re-flows afterwards anyway.
-    let cols = ((netlist.components.len() as f64).sqrt().ceil() as usize).max(1);
-    let spacing = mm_to_iu(12.7);
-    let margin = mm_to_iu(10.0);
-
+    // --- footprints: resolve + parse first, then seed-place them INSIDE the
+    // outline (see `seed_positions`). Sorted by ref for a stable, legible layout.
     let mut comps: Vec<&crate::netlist::Comp> = netlist.components.iter().collect();
     comps.sort_by(|a, b| a.reference.cmp(&b.reference));
 
-    let mut grid_i = 0usize;
+    let mut parsed: Vec<Footprint> = Vec::new();
     for comp in comps {
         let Some(lib_id) = comp.footprint.as_deref().filter(|s| !s.is_empty()) else {
             no_footprint.push(comp.reference.clone());
@@ -332,12 +410,17 @@ fn build_board(
         set_reference(&mut fp, &comp.reference);
         set_value(&mut fp, &comp.value);
         set_fpid(&mut fp, lib_id);
+        parsed.push(fp);
+    }
 
-        let col = (grid_i % cols) as i32;
-        let row = (grid_i / cols) as i32;
-        move_footprint_to(&mut fp, margin + col * spacing, margin + row * spacing);
-        grid_i += 1;
-
+    let targets = seed_positions(&parsed, w_mm, h_mm);
+    let mut seed_offboard = Vec::new();
+    for (mut fp, (x, y)) in parsed.into_iter().zip(targets) {
+        move_footprint_to(&mut fp, x, y);
+        let b = crate::place::footprint_bbox(&fp);
+        if b.x0 < 0.0 || b.y0 < 0.0 || b.x1 > w_mm || b.y1 > h_mm {
+            seed_offboard.push(fp.reference().to_string());
+        }
         board.footprints.push(fp);
         resolved += 1;
     }
@@ -387,6 +470,7 @@ fn build_board(
         nets: nets_added,
         pads_assigned,
         nodes_unmatched,
+        seed_offboard,
     };
     (board, report)
 }
@@ -460,6 +544,14 @@ pub fn init(
             iu_mm(profile.via_size),
             iu_mm(profile.via_drill),
         );
+        // Durable fab MINIMUMS (notes.md E6). `seed_fab_dimensions` /
+        // `apply_to` above only change the in-memory board; KiCad keeps the DRC
+        // minimums in the project's `board.design_settings.rules` (read back by
+        // `kicad_drc::board_adapter::apply_project_design_settings`), so write
+        // them there — otherwise plain `drc` gates at the built-in defaults and a
+        // board built for the fab can never pass it. Merges into the project the
+        // via seed just wrote; nothing else in it is touched.
+        crate::fab_profiles::write_rules_to_project(out, &profile);
     }
 
     let minted = state_tag::mint(out, "init", &format!("{} component(s)", report.components));
@@ -477,6 +569,8 @@ pub fn init(
             "nets": report.nets,
             "pads": report.pads_assigned,
             "nodes_unmatched": report.nodes_unmatched,
+            "outline_mm": [w_mm, h_mm],
+            "seed_offboard": report.seed_offboard,
         });
         state_tag::put(&mut doc, &minted);
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
@@ -506,6 +600,18 @@ pub fn init(
                 println!("    {n}");
             }
         }
+    }
+    // The outline cannot hold the parts even tightly packed: say so on stderr in
+    // both modes (stdout stays parseable JSON), naming the refs left outside, so
+    // an agent does not trust a seed that `place-check` will flag as offboard.
+    if !report.seed_offboard.is_empty() {
+        eprintln!(
+            "init: WARNING — {} part(s) do not fit inside the {w_mm}x{h_mm} mm outline and were \
+             seeded OUTSIDE it: {}. Enlarge --outline or re-place them (place-check lists them \
+             as offboard).",
+            report.seed_offboard.len(),
+            report.seed_offboard.join(", ")
+        );
     }
 
     // Loud non-zero exit on any silent-error class so callers/CI notice.

@@ -219,6 +219,24 @@ connectivity measurement (v3.1 note) were the two things this drove out.
   exported, footprint-placed, net-assigned board; the full `init` consumes a flat
   `.net` (reusing `kicad-netlist`) and adds the board-population + library layer.
 
+**Reading a step's result — exit codes, never a pipeline's.** `pcbr` reports
+failure through its exit status (e.g. `restore` exits 2 on an unknown or evicted
+tag, with a clear message and the board untouched). The idiom
+`pcbr … 2>&1 | head -4; echo $?` throws that away: `$?` is **`head`'s** status,
+always 0. In a field test this made one agent file "`restore` fails but exits 0"
+as its #1 bug — it isn't one — and, worse, its rollback loop read every failed
+restore as a success and stacked bad routes onto the board. Drive `pcbr` with
+`set -o pipefail`, or redirect to a file and check `$?` directly:
+
+```bash
+set -o pipefail                        # a pipeline now fails when pcbr does
+pcbr status --board b.kicad_pcb --json > status.json
+rc=$?; [ "$rc" -eq 0 ] || { echo "status failed ($rc)"; cat status.json; }
+```
+
+Keep stderr out of any stdout you parse as JSON: `2>&1` folds progress lines into
+it, which cost a second agent two round trips in the same test.
+
 ---
 
 ## Multi-placement + subagents

@@ -37,6 +37,43 @@ cargo test -p pcbr --test section_05_drc_conflicts -- --ignored   # one section
 | `partial` | rvC sonnet base, 76/101 — camera + SD nets still open | routing / autoroute |
 | `power_route` | synthetic 4-pad board: net PWR (J1↔J2), SIG (J3↔J4), ~20 mm apart | deterministic route/via |
 | `close_nets` | synthetic 2-pad board: nets N1, N2 1.1 mm apart | clearance / shorts |
+| `noconn_short` | net SIG pads J1/J2 44 mm apart with a no-net SOIC-8 (U1, from smoke555) on the route line, + smoke555 `.kicad_pro` (0.2 mm track/clearance) | `route` conflict guard (D1b) |
+| `keepout_probe` | ESP32-C3-WROOM-02 (U1 at 40,35, antenna keepout at (26,16.9)-(54,27.9)) + R1/R2 whose net X crosses the antenna; built by the fixed `init`+`place` from `keepout_probe.net` | footprint keepouts follow their part (E5) |
+| `keepout_stranded` | same netlist/placement built by the PRE-fix pcbr: keepout stranded at library-local (-14,-18.1)-(14,-7.1) | `place-check` stranded-keepout detection (E5) |
+| `via_shove` (+ `.kicad_pro`) | PD-trigger history snapshot, net DP ripped, CC1/DM vias at Sig 0.5/0.24 beside the DP corridor | a same-layer DP route that SHOVES a via (E1 root cause) |
+| `pdtrigger` (+ `.kicad_pro`) | the delivered PD-trigger board: 0.18 mm tracks / 0.24 mm drills (jlcpcb-legal, below board defaults), project without `rules`, THT header JP1 | `drc --fab` relax report + project precedence (E3), `rules --fab` (E6), pad layer text (E4) |
+| `footprints/` + `blinky.net`, `two_0603.net`, `keepout_probe.net` | a 7-footprint `--fp-dir` (stock KiCad libs) and small netlists, so `init` tests need no system library | `init` seeding (B2), tiled/inner pours (E7/E8), `place-check` kinds (C2) |
+
+`section_14_zones_placement.rs` is a regression (not repro) target like §13: its tests run by default and
+assert the fixed behaviour for notes.md E5/E7/E8/B2/C2 (each fails on the pre-fix binary).
+
+`section_15_fab_via_integrity.rs` is likewise a default-run regression target, for notes.md E1 (shoved via
+keeps its size; the board-write guard refuses vias with no annular ring), E2 (`drc --quick`/`conflicts`
+list degenerate vias), E3 (`drc --fab` reports relaxed constraints and is not overridden by project rules),
+E4 (THT pad layers limited to enabled copper) and E6 (`init --fab`/`rules --fab` persist the minimums in
+the `.kicad_pro`). Each fails on the pre-fix binary.
+
+`section_16_reporting_contract.rs` is a default-run regression target for G4 — determinism and the
+machine-readable reporting contract: notes.md D1c (`ratsnest` identical across repeated calls, edges
+oriented a < b), E10 (`drc`/`conflicts` list errors before warnings before the `--limit` cap and report
+`shown`/`truncated`/`limit`), D2 (every key `autoroute --help`'s `Reports {…}` names exists in the JSON),
+F4 (text `dump` lists the geometry), D3b (`route --dry-run` reports the computed length/segments/vias),
+D3d (`route` reports per-waypoint `visited`/`distance_mm`/`tolerance_mm` + `waypoints_dropped`) and D4
+(`route` + every `autoroute` row report `straight_mm`/`detour_ratio`/`detour_excessive`). Each fails on
+the pre-G4 binary.
+
+`section_17_render_fab_views.rs` is a default-run regression target for G5 — rendering and fab views:
+notes.md F7 (`render` fills pour polygons without stroking their keyhole seams), F1 (`render --out X.png`
+and `route --suggest --out X.png` refuse up front, exit 2, writing nothing, when no cairosvg rasteriser is
+found — simulated with an empty `PATH` and a `python3 -S` shim, no test hook) and F3 (`render-gerber`
+help/output state the one-PNG-per-layer contract; empty layers are skipped and reported). F5 (aperture-macro
+flashes rasterised) is tested next to the rasteriser in `crates/kicad-cli/tests/gerber_macro_render.rs`.
+Each fails on the pre-G5 binaries.
+
+G4 test maintenance: §5.1 now asserts the explicit-scope resolution its own message names (both payloads
+carry `scope`; `conflicts.count` equals `drc`'s `by_type` summed over `conflicts.scope.types`), and §6.5's
+stale "full drc count == 0" precondition (full `drc` now folds in `unconnected_items` and runs Tier A/B
+checks) is taken on the copper-only `drc --quick` subset instead, with stronger completeness assertions.
 
 `trailcam.net` is copied next to every fixture (for `netcheck --net trailcam.net`).
 
@@ -115,6 +152,26 @@ and the row below, NOT a test.
 | 11.1 | rules silently depend on sibling `.kicad_pro` | **repro** | `drc_signals_which_netclass_rules_are_in_effect` |
 | 11.2 | test temp-file PID collision | skip | pcbr unit-test harness, not the CLI |
 | 12 | no point-query / net-geometry dump / zone enumeration / remove-via | **repro** | `point_query_…`, `dump_net_segment_…`, `enumerate_zones_…`, `remove_a_single_via_…` |
+
+### G1 — mutating commands must not silently corrupt copper (fixed; tests run by default)
+
+| id | item | test fn (section file) |
+|---|---|---|
+| D1b | `route` committed conflict-creating copper and reported `connected` / exit 0 | `route_that_adds_a_conflict_is_refused_and_commits_nothing`, `route_allow_conflicts_commits_and_reports_the_delta`, `route_is_not_refused_for_pre_existing_conflicts` (§01) |
+| D1d | `via` placed on another net's copper and reported success | `via_that_adds_a_conflict_is_refused`, `via_inside_another_nets_pour_is_accepted` (§05) |
+| D3c | `route --from X --to X` reported `connected` / exit 0 | `route_from_a_pad_to_itself_is_an_error` (§01) |
+| E9 | `rip --net` silently deleted the net's vias | `rip_net_keeps_vias_unless_asked_and_counts_them_separately` (§08) |
+
+The guard is the FAST local form of the refilled whole-board conflict delta (same DRC on
+the edit's neighbourhood, pours ignored). It is cross-validated against the slow refilled
+delta by unit tests in `src/conflicts.rs`: `fast_guard_matches_refilled_delta_on_small_fixtures`
+(62 via placements, runs by default) and `fast_guard_matches_refilled_delta_on_routed_board`
+(11 cases on `routed`, `#[ignore]`d — ~13 min in a debug build).
+
+Because `route`/`via` now refuse a mutation that raises the conflict count, repro tests
+that build a DELIBERATE short with `via` (§4.3, §5.1/§5.3/§5.7 shared setup, §5.4, §8.7)
+pass `--allow-conflicts` in their setup step so they still exercise the scenario they
+were written for (no assertion changed).
 
 **Totals: 39 reproductions — every section test is a red repro that FAILS today.**
 The already-fixed items (9) and the observational / non-reproducible items are **documented** in

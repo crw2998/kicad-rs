@@ -22,8 +22,16 @@ use serde_json::json;
 use crate::load::die;
 use crate::util::kicad_cli;
 
-/// Run a `kicad-cli-rs` subcommand, dying with its stderr on failure.
-fn run_cli(args: &[&str]) {
+/// Run a `kicad-cli-rs` subcommand, dying with its stderr on failure. Returns
+/// the stderr of a SUCCESSFUL run (kicad-cli-rs reports non-fatal reader /
+/// rasteriser warnings there) so a caller can pass them on instead of
+/// swallowing them.
+fn run_cli(args: &[&str]) -> String {
+    try_cli(args).unwrap_or_else(|e| die(&e))
+}
+
+/// `run_cli` without the exit: `Err` carries the failure report.
+fn try_cli(args: &[&str]) -> Result<String, String> {
     let cli = kicad_cli();
     let output = Command::new(&cli)
         .args(args)
@@ -32,7 +40,7 @@ fn run_cli(args: &[&str]) {
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         let out = String::from_utf8_lossy(&output.stdout);
-        die(&format!(
+        return Err(format!(
             "kicad-cli-rs {} failed ({}):\n{}{}",
             args.join(" "),
             output.status,
@@ -40,6 +48,7 @@ fn run_cli(args: &[&str]) {
             err
         ));
     }
+    Ok(String::from_utf8_lossy(&output.stderr).into_owned())
 }
 
 /// List the files in `dir` (filenames only), sorted.
@@ -64,9 +73,9 @@ pub fn gerbers(board_path: &str, out_dir: &str, drill: bool, as_json: bool) {
     let before: std::collections::HashSet<String> =
         list_dir(Path::new(out_dir)).into_iter().collect();
 
-    run_cli(&["pcb", "export", "gerbers", "--output", out_dir, board_path]);
+    let _ = run_cli(&["pcb", "export", "gerbers", "--output", out_dir, board_path]);
     if drill {
-        run_cli(&["pcb", "export", "drill", "--output", out_dir, board_path]);
+        let _ = run_cli(&["pcb", "export", "drill", "--output", out_dir, board_path]);
     }
 
     // Report the files this run produced (new since `before`) plus the full set.
@@ -153,13 +162,21 @@ pub fn render_gerber(dir: &str, out_png: &str, as_json: bool) {
     let stem = out_png.strip_suffix(".png").unwrap_or(out_png);
 
     let mut written: Vec<String> = Vec::new();
+    // Non-fatal rasteriser warnings (e.g. an unsupported aperture-macro
+    // primitive), per layer. These used to be dropped with the child's stderr,
+    // which is how every SMD pad could vanish from the render silently (F5).
+    let mut warnings: Vec<String> = Vec::new();
+    // Layers whose gerber has no draw items (e.g. B_Cu of a single-sided board):
+    // kicad-cli-rs refuses to rasterise an empty image, which used to abort the
+    // whole command. Skip and report them instead.
+    let mut empty: Vec<String> = Vec::new();
     for layer in STACK {
         let Some(gbr) = find_gerber(dir_path, layer.needle) else {
             continue;
         };
         let png = format!("{stem}.{}.png", layer.needle);
         let fg = format!("#{}", layer.color);
-        run_cli(&[
+        let result = try_cli(&[
             "gerber",
             "convert",
             "png",
@@ -173,26 +190,46 @@ pub fn render_gerber(dir: &str, out_png: &str, as_json: bool) {
             &png,
             gbr.to_str().unwrap(),
         ]);
+        let stderr = match result {
+            Ok(stderr) => stderr,
+            Err(e) if e.contains("Gerber file contains no draw items") => {
+                empty.push(layer.needle.to_string());
+                continue;
+            }
+            Err(e) => die(&e),
+        };
         let size = std::fs::metadata(&png).map(|m| m.len()).unwrap_or(0);
         if size == 0 {
             die(&format!("render-gerber produced an empty PNG at {png}"));
+        }
+        for line in stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let w = format!("{}: {line}", layer.needle);
+            eprintln!("render-gerber: WARNING {w}");
+            warnings.push(w);
         }
         written.push(png);
     }
 
     if written.is_empty() {
         die(&format!(
-            "no copper/outline gerbers (F_Cu/B_Cu/Edge_Cuts) found in {dir}"
+            "no non-empty copper/outline gerbers (F_Cu/B_Cu/Edge_Cuts) found in {dir}{}",
+            if empty.is_empty() { String::new() } else { format!(" (empty: {})", empty.join(", ")) }
         ));
     }
 
     if as_json {
-        let doc = json!({ "pngs": written });
+        let doc = json!({ "pngs": written, "empty_layers": empty, "warnings": warnings });
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
-        println!("render-gerber: wrote {} per-layer PNG(s):", written.len());
+        println!(
+            "render-gerber: wrote {} per-layer PNG(s) (one per layer; {out_png} itself is not written):",
+            written.len()
+        );
         for p in &written {
             println!("  {p}");
+        }
+        if !empty.is_empty() {
+            println!("render-gerber: skipped empty layer(s) (no draw items): {}", empty.join(", "));
         }
     }
 }

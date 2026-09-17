@@ -99,7 +99,8 @@ fn visit_shape_points(s: &mut kicad_eda::eda_shape::EdaShape, f: &mut impl FnMut
 }
 
 /// Apply `xform` (translate or rotate) to a whole footprint: `fp.pos`, every
-/// pad, every graphic, every field. Polygon shapes are routed through a
+/// pad, every graphic, every field, and every footprint-owned zone (keepout /
+/// rule area). Polygon shapes are routed through a
 /// matching `poly_xform` (move_by / rotate) because their points are not
 /// `&mut`-addressable one at a time.
 fn transform_footprint(
@@ -124,6 +125,22 @@ fn transform_footprint(
 
     for field in fp.fields.iter_mut() {
         xform(&mut field.text.text.pos);
+    }
+
+    // Footprint-owned zones (`m_zones`: rule areas / keepouts, and any copper
+    // zone a library footprint carries). Their outlines are stored ABSOLUTE on
+    // the board exactly like pads, so they must follow the part — the C++
+    // `FOOTPRINT::Move`/`Rotate` move every `m_zones` child with the footprint
+    // (UNVERIFIED against C++ source; the PNS port syncs `fp.zones` in board
+    // coordinates, `pns_board_iface.rs:172`, and the DRC tests them where they
+    // lie). Before this, a keepout stayed wherever the part was first seeded:
+    // a phantom `items_not_allowed` near the origin, and NO protection at the
+    // part's real location. [notes E5]
+    for zone in fp.zones.iter_mut() {
+        poly_xform(&mut zone.poly);
+        for fill in zone.filled_polys_list.values_mut() {
+            poly_xform(fill);
+        }
     }
 }
 
@@ -168,7 +185,7 @@ fn find_footprint(board: &Board, refdes: &str) -> Option<usize> {
 /// over/under-approximation noted wherever it is used. Pads contribute their
 /// half-size extent; graphics (`add_shape`, which covers `Poly`) contribute
 /// their points. [review A1]
-fn footprint_bbox(fp: &Footprint) -> Rect {
+pub(crate) fn footprint_bbox(fp: &Footprint) -> Rect {
     use kicad_pcb::padstack::ALL_LAYERS;
     let mut b = Rect::empty();
     for pad in &fp.pads {
@@ -531,30 +548,189 @@ fn segments_cross(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) ->
         && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
 }
 
-pub fn place_check(board_path: &str, as_json: bool) {
-    let board = load(board_path);
+/// Per-footprint extents used to CLASSIFY a `place-check` overlap: the whole
+/// bbox (pads + all graphics — the historical overlap trigger), each pad's own
+/// box, and the courtyard extent (F.CrtYd/B.CrtYd graphics only; `None` when
+/// the footprint draws no courtyard). [notes C2]
+struct FpExtents {
+    refdes: String,
+    all: Rect,
+    /// One box per pad (the same half-size extent `footprint_bbox` uses). Kept
+    /// per pad, not unioned, so a small part sitting BETWEEN a connector's pad
+    /// rows is not misreported as a pad collision.
+    pads: Vec<Rect>,
+    courtyard: Option<Rect>,
+}
 
-    // --- bboxes per footprint ---
-    let boxes: Vec<(String, Rect)> = board
-        .footprints
-        .iter()
-        .map(|fp| (fp.reference().to_string(), footprint_bbox(fp)))
-        .collect();
+fn footprint_extents(fp: &Footprint) -> FpExtents {
+    use kicad_pcb::padstack::ALL_LAYERS;
+    let mut pads = Vec::with_capacity(fp.pads.len());
+    for pad in &fp.pads {
+        let props = pad.padstack.copper_layer(ALL_LAYERS);
+        let hw = iu_mm(props.shape.size.x) / 2.0;
+        let hh = iu_mm(props.shape.size.y) / 2.0;
+        let (x, y) = (iu_mm(pad.pos.x), iu_mm(pad.pos.y));
+        pads.push(Rect::new(x - hw, y - hh, x + hw, y + hh));
+    }
+    let mut crtyd = Rect::empty();
+    for g in &fp.drawings {
+        if let FootprintGraphicItem::Shape(s) = g {
+            if matches!(s.item.layer, PcbLayerId::FCrtYd | PcbLayerId::BCrtYd) {
+                crtyd.add_shape(&s.shape);
+            }
+        }
+    }
+    FpExtents {
+        refdes: fp.reference().to_string(),
+        all: footprint_bbox(fp),
+        pads,
+        courtyard: crtyd.valid().then_some(crtyd),
+    }
+}
 
-    // --- overlaps: every footprint pair whose bbox intersects ---
-    let mut overlaps: Vec<Value> = Vec::new();
-    for i in 0..boxes.len() {
-        for j in (i + 1)..boxes.len() {
-            let area = boxes[i].1.overlap_area(&boxes[j].1);
-            if area > 0.0 {
-                overlaps.push(json!({
-                    "a": boxes[i].0,
-                    "b": boxes[j].0,
-                    "area_mm2": (area * 1000.0).round() / 1000.0,
+/// Penetration depth (mm) of two rects: the SMALLER of the x/y overlap spans,
+/// i.e. how far one part must move (along the better axis) to clear the other.
+/// `None` when they do not overlap with positive area.
+fn overlap_depth(a: &Rect, b: &Rect) -> Option<f64> {
+    let ix = a.x1.min(b.x1) - a.x0.max(b.x0);
+    let iy = a.y1.min(b.y1) - a.y0.max(b.y0);
+    (ix > 0.0 && iy > 0.0).then(|| ix.min(iy))
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+/// Gap (mm) between two rects; 0 when they touch or overlap.
+fn rect_gap(a: &Rect, b: &Rect) -> f64 {
+    let dx = (a.x0 - b.x1).max(b.x0 - a.x1).max(0.0);
+    let dy = (a.y0 - b.y1).max(b.y0 - a.y1).max(0.0);
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn poly_rect(poly: &kicad_math::shape_poly_set::ShapePolySet) -> Rect {
+    let bb = poly.bbox(0);
+    Rect::new(
+        iu_mm(bb.get_x()),
+        iu_mm(bb.get_y()),
+        iu_mm(bb.get_right()),
+        iu_mm(bb.get_bottom()),
+    )
+}
+
+/// Footprint-owned zones (keepouts / rule areas) STRANDED by a pre-fix `pcbr`.
+///
+/// Before footprint zones were transformed with their part, `init` left every
+/// footprint zone at its LIBRARY-LOCAL coordinates and `place` never moved it,
+/// so on such a board the zone still sits where it would be if the part were at
+/// (0,0), rotation 0. That gives a precise test that needs no library lookup:
+/// a zone is stranded when it lies OUTSIDE its footprint's pad+graphics bbox
+/// AND re-reading its outline as library-local (rotate by the footprint's
+/// orientation, translate by its position — exactly the transform it missed)
+/// brings it at least `STRANDED_GAIN_MM` closer to the footprint.
+///
+/// A plain "outside the footprint bbox" test is not enough: scanning the 210
+/// stock KiCad footprints that carry zones (447 zones), correctly placed by
+/// `init`, 4 zones legitimately lie just outside their part's bbox (e.g. an
+/// antenna keepout beyond the module outline); none of them gets closer when
+/// re-transformed, so the gain test rejects them. A footprint at the origin with
+/// no rotation cannot be told apart — but there the stranded and correct
+/// positions coincide, so nothing is wrong. Stranded keepouts raise phantom
+/// `items_not_allowed` DRC errors where they lie and protect nothing where the
+/// part is. [notes E5]
+pub(crate) fn stranded_keepouts(board: &Board) -> Vec<Value> {
+    const STRANDED_GAIN_MM: f64 = 1.0;
+    let mut out = Vec::new();
+    for fp in &board.footprints {
+        if fp.zones.is_empty() {
+            continue;
+        }
+        let fb = footprint_bbox(fp);
+        for (zi, z) in fp.zones.iter().enumerate() {
+            if z.poly.outline_count() == 0 {
+                continue;
+            }
+            let zr = poly_rect(&z.poly);
+            let gap_now = rect_gap(&zr, &fb);
+            if gap_now <= 0.0 {
+                continue;
+            }
+            let mut as_local = z.poly.clone();
+            as_local.rotate(fp.orientation, Vector2I::new(0, 0));
+            as_local.move_by(fp.pos);
+            let lr = poly_rect(&as_local);
+            let gap_local = rect_gap(&lr, &fb);
+            if gap_local + STRANDED_GAIN_MM < gap_now {
+                out.push(json!({
+                    "ref": fp.reference(),
+                    "zone_index": zi,
+                    "rule_area": z.is_rule_area,
+                    "zone_bbox_mm": [round3(zr.x0), round3(zr.y0), round3(zr.x1), round3(zr.y1)],
+                    "footprint_bbox_mm": [round3(fb.x0), round3(fb.y0), round3(fb.x1), round3(fb.y1)],
+                    "expected_bbox_mm": [round3(lr.x0), round3(lr.y0), round3(lr.x1), round3(lr.y1)],
                 }));
             }
         }
     }
+    out
+}
+
+pub fn place_check(board_path: &str, as_json: bool) {
+    let board = load(board_path);
+
+    // --- extents per footprint ---
+    let ext: Vec<FpExtents> = board.footprints.iter().map(footprint_extents).collect();
+    let boxes: Vec<(String, Rect)> = ext.iter().map(|e| (e.refdes.clone(), e.all)).collect();
+
+    // --- overlaps: every footprint pair whose bbox intersects ---
+    //
+    // The TRIGGER is unchanged (whole pad+graphics bbox, positive area). What is
+    // new is the diagnosis: each pair names WHAT collides, most severe first —
+    //   "pads"      a pad box of one part overlaps a pad box of the other
+    //               (copper very likely collides);
+    //   "courtyard" the courtyards overlap (what `drc` reports as
+    //               courtyards_overlap) but the pad extents do not;
+    //   "graphics"  only silk/fab/other graphics overlap — neither courtyards
+    //               nor pad extents collide (usually benign).
+    // plus `overlap_mm`, the penetration depth of that collision (move a part
+    // by this much along the better axis to clear it). [notes C2]
+    let mut overlaps: Vec<Value> = Vec::new();
+    for i in 0..ext.len() {
+        for j in (i + 1)..ext.len() {
+            let (a, b) = (&ext[i], &ext[j]);
+            let area = a.all.overlap_area(&b.all);
+            if area > 0.0 {
+                // Deepest pad-box vs pad-box overlap between the two parts.
+                let pads = a
+                    .pads
+                    .iter()
+                    .flat_map(|pa| b.pads.iter().filter_map(move |pb| overlap_depth(pa, pb)))
+                    .fold(None, |m: Option<f64>, d| Some(m.map_or(d, |m| m.max(d))));
+                let crtyd = match (&a.courtyard, &b.courtyard) {
+                    (Some(ca), Some(cb)) => overlap_depth(ca, cb),
+                    _ => None,
+                };
+                let all = overlap_depth(&a.all, &b.all).unwrap_or(0.0);
+                let (kind, depth) = match (pads, crtyd) {
+                    (Some(d), _) => ("pads", d),
+                    (None, Some(d)) => ("courtyard", d),
+                    (None, None) => ("graphics", all),
+                };
+                overlaps.push(json!({
+                    "a": a.refdes,
+                    "b": b.refdes,
+                    "kind": kind,
+                    "overlap_mm": round3(depth),
+                    "courtyard_overlap_mm": crtyd.map(round3),
+                    "pads_overlap_mm": pads.map(round3),
+                    "area_mm2": round3(area),
+                }));
+            }
+        }
+    }
+
+    // --- stranded footprint keepouts (see `stranded_keepouts`) ---
+    let stranded = stranded_keepouts(&board);
 
     // --- offboard: footprints whose bbox leaves the Edge.Cuts outline ---
     let outline = board_outline_bbox(&board);
@@ -592,11 +768,12 @@ pub fn place_check(board_path: &str, as_json: bool) {
             "ratsnest_len_mm": (ratsnest_len_mm * 1000.0).round() / 1000.0,
             "crossings": crossings,
             "outline_present": outline.is_some(),
+            "stranded_keepouts": stranded,
         });
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
         println!(
-            "place-check: {} overlap pair(s), {} offboard, rats {:.3} mm, {} crossings{}",
+            "place-check: {} overlap pair(s), {} offboard, rats {:.3} mm, {} crossings{}{}",
             overlaps.len(),
             offboard.len(),
             ratsnest_len_mm,
@@ -606,15 +783,22 @@ pub fn place_check(board_path: &str, as_json: bool) {
             } else {
                 ""
             },
+            if stranded.is_empty() {
+                String::new()
+            } else {
+                format!(", {} STRANDED keepout(s)", stranded.len())
+            },
         );
         if !overlaps.is_empty() {
             let pairs: Vec<String> = overlaps
                 .iter()
                 .map(|o| {
                     format!(
-                        "{}~{}",
+                        "{}~{} ({} overlap {:.3} mm)",
                         o["a"].as_str().unwrap_or("?"),
-                        o["b"].as_str().unwrap_or("?")
+                        o["b"].as_str().unwrap_or("?"),
+                        o["kind"].as_str().unwrap_or("?"),
+                        o["overlap_mm"].as_f64().unwrap_or(0.0),
                     )
                 })
                 .collect();
@@ -622,6 +806,24 @@ pub fn place_check(board_path: &str, as_json: bool) {
         }
         if !offboard.is_empty() {
             println!("  offboard: {}", offboard.join(", "));
+        }
+        for z in &stranded {
+            let zb: Vec<f64> = z["zone_bbox_mm"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
+                .unwrap_or_default();
+            println!(
+                "  STRANDED keepout: {}'s {} lies outside {} at ({:.2},{:.2})-({:.2},{:.2}) mm, \
+                 still at library-local coordinates (left behind by an older pcbr placement); \
+                 it raises phantom DRC errors there and does NOT protect the part's real region",
+                z["ref"].as_str().unwrap_or("?"),
+                if z["rule_area"].as_bool().unwrap_or(false) { "rule area" } else { "zone" },
+                z["ref"].as_str().unwrap_or("?"),
+                zb.first().copied().unwrap_or(0.0),
+                zb.get(1).copied().unwrap_or(0.0),
+                zb.get(2).copied().unwrap_or(0.0),
+                zb.get(3).copied().unwrap_or(0.0),
+            );
         }
     }
 }

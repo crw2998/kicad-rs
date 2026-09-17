@@ -107,8 +107,10 @@ pub fn convert_shape_to_polygon(dcode: &mut DCode) {
             }
         }
         ApertureT::Macro => {
-            // NOTE(kicad parity / scope): aperture-macro flash geometry is not
-            // ported (am_primitive.cpp); the polygon stays empty.
+            // The macro's flash polygon was evaluated from its `%ADD`
+            // parameters when the aperture was defined (image.rs ->
+            // aperture_macro.rs) and cached in `dcode.polygon`: keep it.
+            return;
         }
     }
 
