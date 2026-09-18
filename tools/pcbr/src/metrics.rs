@@ -221,50 +221,158 @@ pub fn locate_ref(board: &Board, refdes: &str, pin: &str, as_json: bool) {
     let net = pad_net_name(board, f, p);
     let layers = pad_copper_layers(board, f, p);
     let layer = layers.join(",");
+    // H3.1 — the unique form of the pad this spec RESOLVED to, so a caller who
+    // asked for the ambiguous `J1.S1` is told it got `J1.S1#1`.
+    let pad_ref = crate::load::pad_ref_string(board, f, p);
     if as_json {
         let doc = json!({
-            "ref": refdes, "pin": pin, "x": x, "y": y,
+            "ref": refdes, "pin": pin, "pad_ref": pad_ref, "x": x, "y": y,
             "net": net, "layer": layer, "layers": layers,
         });
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
-        println!("{refdes}.{pin} at ({x:.3}, {y:.3}) mm  net={net} layer={layer}");
+        println!("{pad_ref} at ({x:.3}, {y:.3}) mm  net={net} layer={layer}");
     }
 }
 
-/// §7.6 — `locate --ref U4` (whole footprint, no `.pin`): enumerate the
-/// footprint's pads with each pad's position, net and layer.
+/// Every board layer a pad occupies (copper AND technical: paste, mask, silk),
+/// restricted to the layers the board enables. [H2.6] The copper-only list left
+/// a paste-only / NPTH pad's `layer` field EMPTY, which read as "unknown".
+fn pad_all_layers(board: &Board, f: usize, p: usize) -> Vec<String> {
+    use kicad_pcb::lset::Lset;
+    let ls = board.footprints[f].pads[p].padstack.layer_set & board.enabled_layers();
+    ls.iter().map(Lset::name).collect()
+}
+
+/// A pad's `PAD_ATTRIB` as the `.kicad_pcb` spells it. [H2.6]
+fn pad_type_name(pad: &kicad_pcb::pad::Pad) -> &'static str {
+    use kicad_pcb::padstack::PadAttrib;
+    match pad.attribute {
+        PadAttrib::Pth => "thru_hole",
+        PadAttrib::Smd => "smd",
+        PadAttrib::Conn => "connect",
+        PadAttrib::Npth => "np_thru_hole",
+    }
+}
+
+/// §7.6 — `locate --ref U4` (whole footprint, no `.pin`): the footprint's
+/// PLACEMENT (origin, rotation, side, courtyard + overall extents) and its pads.
+///
+/// [H2.6] The placement block is new. `locate` used to report pads only, so an
+/// agent planning a fan-out — which needs to know where the part's origin is,
+/// which way it is turned, and how much room its courtyard claims — had to
+/// parse the `.kicad_pcb` itself. The pad rows are also self-explanatory now:
+/// every row carries its `type` (smd / thru_hole / np_thru_hole / connect) and
+/// its FULL layer list, so a paste-only thermal pad or an NPTH mounting hole no
+/// longer shows up as a row with an empty pin, net and layer.
 pub fn locate_footprint(board: &Board, refdes: &str, as_json: bool) {
     let f = board
         .footprints
         .iter()
         .position(|fp| fp.reference() == refdes)
         .unwrap_or_else(|| die(&format!("no footprint {refdes}")));
+    let fp = &board.footprints[f];
+
     let mut pads = Vec::new();
-    for p in 0..board.footprints[f].pads.len() {
+    for p in 0..fp.pads.len() {
+        let pad = &fp.pads[p];
         let pos = pad_pos(board, f, p);
         let (x, y) = (iu_mm(pos.x), iu_mm(pos.y));
-        let pin = board.footprints[f].pads[p].number.clone();
+        let pin = pad.number.clone();
         let net = pad_net_name(board, f, p);
-        let layers = pad_copper_layers(board, f, p);
+        let cu = pad_copper_layers(board, f, p);
+        let all = pad_all_layers(board, f, p);
         pads.push(json!({
-            "pin": pin, "x": x, "y": y, "net": net, "layer": layers.join(","),
+            "pin": pin,
+            // H3.1 — the UNIQUE reference for this pad (`J1.S1#2` when the
+            // footprint has four pads numbered `S1`): what `route --from/--to`
+            // must be given to address THIS pad rather than the first match.
+            "ref": crate::load::pad_ref_string(board, f, p),
+            "x": x,
+            "y": y,
+            "net": net,
+            // `layer` stays the COPPER list (§7.5's contract); `layers` is every
+            // layer the pad occupies and `copper` says whether it carries any.
+            "layer": cu.join(","),
+            "layers": all,
+            "copper": !cu.is_empty(),
+            "type": pad_type_name(pad),
+            "rotation": pad.padstack.orientation.as_degrees(),
         }));
     }
+
+    // --- placement: origin, rotation, side, courtyard, overall extent ---
+    let (ox, oy) = (iu_mm(fp.pos.x), iu_mm(fp.pos.y));
+    let rot = fp.orientation.as_degrees();
+    let side = if fp.is_flipped() { "back" } else { "front" };
+    let bbox = crate::place::footprint_bbox(fp);
+    let rect4 = |r: &crate::geom::Rect| {
+        json!([
+            (r.x0 * 1000.0).round() / 1000.0,
+            (r.y0 * 1000.0).round() / 1000.0,
+            (r.x1 * 1000.0).round() / 1000.0,
+            (r.y1 * 1000.0).round() / 1000.0
+        ])
+    };
+    let crtyd = crate::place::footprint_courtyard_rect(fp);
+    let crtyd_json = crtyd.as_ref().map(rect4).unwrap_or(Value::Null);
+
     if as_json {
-        let doc = json!({ "ref": refdes, "pads": pads });
+        let doc = json!({
+            "ref": refdes,
+            "footprint": fp.fpid.format(),
+            "at": [ox, oy],
+            "rotation": rot,
+            "side": side,
+            "courtyard_mm": crtyd_json,
+            "bbox_mm": rect4(&bbox),
+            "pads": pads,
+        });
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
-        println!("{refdes}: {} pad(s)", pads.len());
+        println!(
+            "{refdes} {}: origin ({ox:.3}, {oy:.3}) mm  rot {rot:.1}°  side {side}  {} pad(s)",
+            fp.fpid.format(),
+            pads.len()
+        );
+        match &crtyd {
+            Some(c) => println!(
+                "  courtyard ({:.3}, {:.3})-({:.3}, {:.3}) mm  {:.3} x {:.3} mm",
+                c.x0, c.y0, c.x1, c.y1, c.width(), c.height()
+            ),
+            None => println!("  courtyard: none drawn (drc reports missing_courtyard)"),
+        }
+        println!(
+            "  extent    ({:.3}, {:.3})-({:.3}, {:.3}) mm  (pads + graphics)",
+            bbox.x0, bbox.y0, bbox.x1, bbox.y1
+        );
         for pad in &pads {
+            let pin = pad["pin"].as_str().unwrap_or("");
+            // H3.1 — print the UNIQUE form so a duplicated number (`S1` x4) reads
+            // as `J1.S1#1` … `J1.S1#4` and can be pasted straight into `route`.
+            let uniq = pad["ref"].as_str().unwrap_or("");
+            let pin_txt = if pin.is_empty() {
+                "(unnumbered)".to_string()
+            } else {
+                uniq.strip_prefix(refdes).unwrap_or(uniq).to_string()
+            };
+            let net = pad["net"].as_str().unwrap_or("");
+            let net_txt = if net.is_empty() { "(none)" } else { net };
+            let layers = pad["layers"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(","))
+                .unwrap_or_default();
+            let layers_txt = if layers.is_empty() { "(none)".to_string() } else { layers };
             println!(
-                "  {}.{} at ({:.3}, {:.3}) mm  net={} layer={}",
+                "  {}{} at ({:.3}, {:.3}) mm  type={} net={} layers={}{}",
                 refdes,
-                pad["pin"].as_str().unwrap_or(""),
+                pin_txt,
                 pad["x"].as_f64().unwrap_or(0.0),
                 pad["y"].as_f64().unwrap_or(0.0),
-                pad["net"].as_str().unwrap_or(""),
-                pad["layer"].as_str().unwrap_or(""),
+                pad["type"].as_str().unwrap_or(""),
+                net_txt,
+                layers_txt,
+                if pad["copper"].as_bool().unwrap_or(false) { "" } else { "  (no copper)" },
             );
         }
     }
@@ -513,17 +621,79 @@ fn violation_in_region(v: &kicad_drc::ResolvedViolation, region: Rect) -> bool {
 /// located-anchor shape `conflicts --json` exposes — so a `drc --json` item is
 /// localizable (§5.3) and the text line can carry an `@ (x,y)` (§5.2). Empty
 /// when the violation carries no positioned items.
-fn drc_affected_json(v: &kicad_drc::ResolvedViolation) -> Vec<Value> {
+fn drc_affected_json(v: &kicad_drc::ResolvedViolation, owners: &OwnerIndex) -> Vec<Value> {
     v.affected
         .iter()
         .map(|a| {
             json!({
-                "what": a.description,
+                "what": owners.label(a),
                 "x": (a.pos.0 * 1000.0).round() / 1000.0,
                 "y": (a.pos.1 * 1000.0).round() / 1000.0,
             })
         })
         .collect()
+}
+
+/// uuid → "which footprint owns this graphic/text", for the silk violations
+/// whose only description the DRC engine can give is `Graphic on F.Silkscreen`
+/// (`kicad_drc::run_all::board_item_description`, the KiCad
+/// `GetItemDescription` port — left untouched, so its parity is untouched).
+/// Agents had to identify an overlapping reference designator from its
+/// COORDINATES; now the row says which part it belongs to, which is also the
+/// `--ref` that `pcbr text` takes.
+///
+/// The suffix is bracketed (`… [R20 reference]`), NOT " of R20", so it can never
+/// be confused with the engine's own `Pad 1 of JP1 …` phrasing.
+#[derive(Default)]
+pub(crate) struct OwnerIndex {
+    by_uuid: std::collections::HashMap<String, String>,
+}
+
+impl OwnerIndex {
+    pub(crate) fn build(board: &Board) -> OwnerIndex {
+        use kicad_pcb::footprint::FootprintGraphicItem;
+        let mut by_uuid = std::collections::HashMap::new();
+        for fp in &board.footprints {
+            let r = fp.reference();
+            if r.is_empty() {
+                continue;
+            }
+            for f in &fp.fields {
+                let kind = if f.is_reference() {
+                    "reference"
+                } else if f.is_value() {
+                    "value"
+                } else {
+                    "field"
+                };
+                by_uuid.insert(f.text.item.uuid.as_string(), format!("{r} {kind}"));
+            }
+            for g in &fp.drawings {
+                let id = match g {
+                    FootprintGraphicItem::Shape(s) => s.item.uuid,
+                    FootprintGraphicItem::Text(t) => t.item.uuid,
+                    _ => continue,
+                };
+                by_uuid.insert(id.as_string(), format!("{r} graphic"));
+            }
+        }
+        OwnerIndex { by_uuid }
+    }
+
+    /// ` [R20 reference]` when this item belongs to a footprint and the
+    /// engine's own description does not already name one; empty otherwise.
+    fn owner_suffix(&self, a: &kicad_drc::report::AffectedItem) -> String {
+        match self.by_uuid.get(&a.uuid) {
+            Some(owner) if !a.description.contains(" of ") => format!(" [{owner}]"),
+            _ => String::new(),
+        }
+    }
+
+    /// The affected item's description, with its owning footprint appended when
+    /// the engine's description does not already name one.
+    fn label(&self, a: &kicad_drc::report::AffectedItem) -> String {
+        format!("{}{}", a.description, self.owner_suffix(a))
+    }
 }
 
 /// The `--limit` cap applied to the detail rows of `drc`/`conflicts` (§5.7):
@@ -692,6 +862,9 @@ pub fn drc(
             crate::fab_profiles::relaxations(&crate::fab_profiles::FabProfile::from_name(name), board, project)
         })
         .unwrap_or_default();
+    // Which footprint owns each graphic/text item, so a silk violation names its
+    // part instead of only a coordinate. [H1.5]
+    let owners = OwnerIndex::build(board);
     let cap = detail_cap(limit);
     let shown_n = count.min(cap);
     let truncated = shown_n < count;
@@ -723,7 +896,7 @@ pub fn drc(
                     "comment": v.comment,
                     "type": v.item.settings_key(),
                     "message": v.item.error_message(),
-                    "at": drc_affected_json(v),
+                    "at": drc_affected_json(v, &owners),
                 })
             })
             .collect();
@@ -813,7 +986,18 @@ pub fn drc(
                 .first()
                 .map(|a| format!(" @ ({:.3}, {:.3})", a.pos.0, a.pos.1))
                 .unwrap_or_default();
-            println!("  [{:?}] {} — {}{loc}", v.severity, v.item.settings_key(), msg);
+            // `[R20 reference]` on a silk violation, so the text line names the
+            // part to fix (`pcbr text --ref R20 …`) and not only a coordinate.
+            // Taken from whichever affected item HAS an owner: a
+            // silk_edge_clearance pairs the Edge.Cuts graphic (no owner) with
+            // the offending silk. [H1.5]
+            let owner = v
+                .affected
+                .iter()
+                .map(|a| owners.owner_suffix(a))
+                .find(|s| !s.is_empty())
+                .unwrap_or_default();
+            println!("  [{:?}] {} — {}{loc}{owner}", v.severity, v.item.settings_key(), msg);
         }
         if truncated {
             println!(

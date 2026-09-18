@@ -18,6 +18,10 @@ kicad-drc = { workspace = true }
 kicad-zone-filler = { workspace = true }
 kicad-pns = { workspace = true }
 serde_json = { workspace = true }
+# [H2.7] SIGPIPE -> SIG_DFL so `pcbr … | head` exits quietly instead of
+# panicking with "failed printing to stdout: Broken pipe" (see `main`).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 # Friction-reproduction integration suite (tests/section_*.rs) copies a fixture

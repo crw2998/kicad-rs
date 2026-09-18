@@ -1511,6 +1511,7 @@ dependencies = [
  "kicad-pns",
  "kicad-settings",
  "kicad-zone-filler",
+ "libc",
  "serde_json",
  "tempfile",
 ]

@@ -295,6 +295,159 @@ pub fn zone(
 }
 
 // ---------------------------------------------------------------------------
+// zone --remove / --set-priority  [H1.4]
+//
+// `zone` could only ADD. An agent whose obsolete +5V zone sat at priority 0 and
+// lost its outline to the GND pour had no way to delete it (it stayed in the
+// file as dead data, filling empty) and no way to raise its priority, so they
+// added a priority-6 DUPLICATE instead. Both are now edits, selected either by
+// `--index N` (the index `zones` prints) or, when it is unambiguous, by
+// `--net`/`--layer`.
+// ---------------------------------------------------------------------------
+
+/// A human label for one zone, for the selector's error messages.
+fn zone_label(board: &Board, i: usize) -> String {
+    let z = &board.zones[i];
+    let idx = crate::netindex::NetIndex::build(board);
+    let net = if z.connected.net_code > 0 {
+        idx.code_name(z.connected.net_code)
+    } else {
+        "<no net>".to_string()
+    };
+    let layers: Vec<String> = z
+        .layer_set
+        .cu_stack()
+        .into_iter()
+        .filter(|&l| z.layer_set.test(l))
+        .map(Lset::name)
+        .collect();
+    format!(
+        "#{i} net={net} layers={} priority={}",
+        layers.join(","),
+        z.priority
+    )
+}
+
+/// Resolve the zone an edit names: `--index N`, else the unique zone matching
+/// `--net` and/or `--layer`. Ambiguity is an error naming every candidate — a
+/// delete must never guess.
+fn select_zone(
+    board: &Board,
+    index: Option<usize>,
+    net_spec: Option<&str>,
+    layer_name: Option<&str>,
+) -> usize {
+    if let Some(i) = index {
+        if i >= board.zones.len() {
+            die(&format!(
+                "zone --index {i}: the board has {} zone(s) (0..{}); `pcbr zones --board B` lists them",
+                board.zones.len(),
+                board.zones.len().saturating_sub(1)
+            ));
+        }
+        return i;
+    }
+    if net_spec.is_none() && layer_name.is_none() {
+        die("zone --remove / --set-priority needs --index N (see `pcbr zones`) or --net/--layer");
+    }
+    let want_code = net_spec.map(|n| crate::netindex::NetIndex::build(board).resolve(n));
+    let want_layer = layer_name.map(|n| copper_layer(board, n));
+    let hits: Vec<usize> = (0..board.zones.len())
+        .filter(|&i| {
+            let z = &board.zones[i];
+            want_code.map(|c| z.connected.net_code == c).unwrap_or(true)
+                && want_layer.map(|l| z.layer_set.test(l)).unwrap_or(true)
+        })
+        .collect();
+    match hits.len() {
+        0 => die("zone: no zone matches that --net/--layer selector (`pcbr zones --board B` lists them)"),
+        1 => hits[0],
+        _ => die(&format!(
+            "zone: that --net/--layer selector matches {} zones — name one with --index:\n  {}",
+            hits.len(),
+            hits.iter()
+                .map(|&i| zone_label(board, i))
+                .collect::<Vec<_>>()
+                .join("\n  ")
+        )),
+    }
+}
+
+/// `zone --remove` / `zone --set-priority N`: delete a zone, or change an
+/// existing zone's fill priority, WITHOUT re-creating it. [H1.4]
+pub fn zone_edit(
+    board_path: &str,
+    index: Option<usize>,
+    net_spec: Option<&str>,
+    layer_name: Option<&str>,
+    remove: bool,
+    set_priority: Option<u32>,
+    out: Option<&str>,
+    as_json: bool,
+) {
+    let mut board = load(board_path);
+    if board.zones.is_empty() {
+        die("zone: the board has no zones to edit");
+    }
+    let i = select_zone(&board, index, net_spec, layer_name);
+    let label = zone_label(&board, i);
+    let was_filled = board.zones[i].is_filled;
+
+    let (verb, detail) = if remove {
+        board.zones.remove(i);
+        ("removed", String::new())
+    } else {
+        let p = set_priority.expect("zone_edit called with neither --remove nor --set-priority");
+        let before = board.zones[i].priority;
+        board.zones[i].priority = p;
+        // A priority change invalidates the stored fill: what each zone owns
+        // where they overlap is decided at FILL time.
+        board.zones[i].is_filled = false;
+        board.zones[i].filled_polys_list.clear();
+        ("priority", format!(" {before} -> {p}"))
+    };
+
+    let dest = out.unwrap_or(board_path);
+    let in_place = out.is_none();
+    if in_place {
+        state_tag::seed_baseline(board_path);
+    }
+    write_board(&board, dest);
+    let minted = in_place.then(|| {
+        state_tag::mint(
+            board_path,
+            if remove { "zone-remove" } else { "zone-priority" },
+            &format!("zone={label}"),
+        )
+    });
+
+    if as_json {
+        let mut doc = json!({
+            "action": if remove { "remove" } else { "set-priority" },
+            "index": i,
+            "zone": label,
+            "priority": set_priority,
+            "zones_total": board.zones.len(),
+            "refill_needed": remove || was_filled,
+            "out": dest,
+        });
+        if let Some(m) = &minted {
+            state_tag::put(&mut doc, m);
+        }
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+    } else {
+        if remove {
+            println!("zone: {verb} zone {label}; {} zone(s) left. Run `pcbr fill` to re-pour. wrote {dest}", board.zones.len());
+        } else {
+            println!("zone: {verb}{detail} on zone {label} (fill cleared). Run `pcbr fill` to re-pour. wrote {dest}");
+        }
+        if let Some(m) = &minted {
+            println!("{}", state_tag::line(m));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Zone-connections DRC input builder (host side of the Tier B
 // `zone_connections` / STARVED_THERMAL provider)
 // ---------------------------------------------------------------------------

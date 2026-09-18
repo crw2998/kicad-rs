@@ -70,17 +70,51 @@ fn layer_from_name(name: &str) -> Option<PcbLayerId> {
     kicad_pcb::lset::Lset::name_to_layer(name).filter(|l| l.is_copper())
 }
 
+/// A pad's absolute rotation in DEGREES (`PAD::GetOrientation()`): the value
+/// the `.kicad_pcb` stores on the pad, which already includes the footprint's
+/// orientation. [H2.2]
+fn pad_rotation_deg(pad: &kicad_pcb::pad::Pad) -> f64 {
+    pad.padstack.orientation.as_degrees()
+}
+
+/// An SVG `transform="rotate(...)"` attribute that reproduces KiCad's rotation
+/// of `deg` about `(cx,cy)`, or `""` when the angle is (near) zero.
+///
+/// KiCad's `RotatePoint` maps `(x,y) → (y·sinθ + x·cosθ, y·cosθ − x·sinθ)`
+/// (`trigo.rs:163`) — a rotation by **−θ** in the SVG/screen convention, both
+/// working in the same Y-DOWN space. So the SVG angle is the negated KiCad
+/// angle: at θ=90 KiCad gives `(x,y)→(y,−x)`, and `rotate(-90)` gives
+/// `(x·0 − y·(−1), x·(−1) + y·0) = (y,−x)`. [H2.2]
+fn svg_rotate(deg: f64, cx: f64, cy: f64) -> String {
+    if deg.abs() < 1e-9 {
+        return String::new();
+    }
+    format!(r##" transform="rotate({:.4} {cx:.3} {cy:.3})""##, -deg)
+}
+
 fn pad_size_mm(board: &Board, f: usize, p: usize) -> (PadShape, f64, f64) {
     let props = board.footprints[f].pads[p].padstack.copper_layer(ALL_LAYERS);
     (props.shape.shape, iu_mm(props.shape.size.x), iu_mm(props.shape.size.y))
 }
 
-/// The board's draw extent (mm): every pad's full-size box plus every track
-/// segment, falling back to a 10 mm unit box for an empty board. (Render bounds
-/// pads by their FULL size — not half-extent — so a pad never clips the view.)
-/// [review A1]
+/// The board's draw extent (mm): the BOARD OUTLINE (Edge.Cuts) unioned with
+/// every pad's full-size box and every track segment, falling back to a 10 mm
+/// unit box for an empty board. (Render bounds pads by their FULL size — not
+/// half-extent — so a pad never clips the view.) [review A1]
+///
+/// [H2.3] The outline used to be left out, so the default view cropped to the
+/// PARTS: on a 50×35 board whose parts span y 6.3…34.5 the viewBox started at
+/// y = 4.3 and the whole top edge fell outside the picture. Agents reported
+/// "the 40×30 outline never appears" and "the top 6.7 mm is missing, including
+/// the antenna keepout area" — and the tool's own placement workflow tells them
+/// to LOOK at this picture. Edge.Cuts is drawn either way; now it is also
+/// BOUNDED. `--area` still crops deliberately (it bypasses this entirely).
 fn board_bbox(board: &Board) -> Rect {
     let mut b = Rect::empty();
+    if let Some(edge) = Rect::from_edge_cuts(board) {
+        b.union_point(edge.x0, edge.y0);
+        b.union_point(edge.x1, edge.y1);
+    }
     for (f, fp) in board.footprints.iter().enumerate() {
         for (p, _) in fp.pads.iter().enumerate() {
             let pos = pad_pos(board, f, p);
@@ -249,12 +283,29 @@ fn draw_tracks(s: &mut String, board: &Board, want_layer: &impl Fn(PcbLayerId) -
                 );
             }
             TrackItem::Via(v) => {
-                let r = iu_mm(v.track.width).max(0.2) / 2.0;
+                // [H2.1] A via's drawn size is its PADSTACK diameter
+                // (`PCB_VIA::GetWidth(layer)`), not the inherited PCB_TRACK
+                // `width` — which is the routing track width (0.2 mm on a
+                // typical board) and made every 0.6 mm via render "tiny". The
+                // hole (`GetDrillValue`) is drawn as a lighter core so the
+                // annular ring is visible at a glance.
+                let (top, _bot) = v.layer_pair();
+                let dia = iu_mm(v.width(top.unwrap_or(PcbLayerId::FCu)));
+                let r = dia.max(0.1) / 2.0;
                 let (x, y) = (iu_mm(v.track.start.x), iu_mm(v.track.start.y));
                 let _ = write!(
                     s,
                     r##"<circle cx="{x:.3}" cy="{y:.3}" r="{r:.3}" fill="#7f8c8d" stroke="#333" stroke-width="0.04"/>"##
                 );
+                if let Some(drill) = v.drill_value() {
+                    let dr = iu_mm(drill).max(0.0) / 2.0;
+                    if dr > 0.0 && dr < r {
+                        let _ = write!(
+                            s,
+                            r##"<circle cx="{x:.3}" cy="{y:.3}" r="{dr:.3}" fill="#fbfbf8" fill-opacity="0.9"/>"##
+                        );
+                    }
+                }
             }
             _ => {}
         }
@@ -289,7 +340,17 @@ fn draw_pads(
                     .map(|(a, b)| (f, p) == a || (f, p) == b)
                     .unwrap_or(false);
             let col = if hot { "#e67e22" } else { layer_color(front) };
+            // [H2.2] Honour the pad's ROTATION. `pad.padstack.orientation` is
+            // the pad's ABSOLUTE angle on the board (the sexpr parser stores
+            // the file's `(at x y ANGLE)` verbatim, and `place`'s
+            // `rotate_footprint` bumps it with the part), so it already folds
+            // the footprint orientation and any per-pad angle together.
+            // Un-rotated axis-aligned rects drew a 270° USB-C connector as one
+            // solid bar and a rotated SOIC as a shorted block — the board file
+            // and the gerbers were right, only the picture lied.
+            let rot = pad_rotation_deg(pad);
             match shape {
+                // A circle is rotation-invariant.
                 PadShape::Circle => {
                     let _ = write!(
                         s,
@@ -298,18 +359,30 @@ fn draw_pads(
                     );
                 }
                 _ => {
+                    // rect / roundrect / oval / trapezoid / chamfered / custom:
+                    // drawn as the pad's size box (oval gets full end radii),
+                    // rotated about the pad centre.
+                    let rx = if matches!(shape, PadShape::Oval) {
+                        w.min(h).max(0.1) / 2.0
+                    } else {
+                        0.1
+                    };
                     let _ = write!(
                         s,
-                        r##"<rect x="{:.3}" y="{:.3}" width="{:.3}" height="{:.3}" rx="0.1" fill="{col}" opacity="0.9"/>"##,
-                        x - w / 2.0, y - h / 2.0, w.max(0.1), h.max(0.1)
+                        r##"<rect x="{:.3}" y="{:.3}" width="{:.3}" height="{:.3}" rx="{rx:.3}" fill="{col}" opacity="0.9"{}/>"##,
+                        x - w / 2.0, y - h / 2.0, w.max(0.1), h.max(0.1),
+                        svg_rotate(rot, x, y)
                     );
                 }
             }
             if opts.refs && p == 0 {
+                // Clear the pad's ROTATED extent, not its unrotated height.
+                let t = rot.to_radians();
+                let half = (w * t.sin().abs() + h * t.cos().abs()) / 2.0;
                 let _ = write!(
                     s,
                     r##"<text x="{:.3}" y="{:.3}" font-size="0.9" fill="#222" text-anchor="middle">{}</text>"##,
-                    x, y - h / 2.0 - 0.3, esc(fp.reference())
+                    x, y - half - 0.3, esc(fp.reference())
                 );
             }
         }

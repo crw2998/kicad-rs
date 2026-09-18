@@ -506,7 +506,11 @@ fn drc_for_track(track: &PcbTrack) -> DrcItem {
         layer_set: lset_single(track.item.layer),
         net_code: Some(track.connected.net_code),
         width: Some(track.width),
-        is_connected: track.connected.net_code > 0,
+        // H3.6 — `BOARD_CONNECTED_ITEM`-ness, matching the DRC snapshot
+        // (`board_adapter` sets this true for every track/arc/via/pad); a
+        // net-0 item that is not `is_connected` fails `hasExactNetclass()` and
+        // silently drops the router to the board-minimum clearance.
+        is_connected: true,
         on_copper_layer: true,
         ..Default::default()
     }
@@ -532,7 +536,8 @@ fn drc_for_via(via: &PcbVia, ccount: i32) -> DrcItem {
         net_code: Some(via.track.connected.net_code),
         via_kind: Some(pcb_via_kind(via)),
         has_hole: true,
-        is_connected: via.track.connected.net_code > 0,
+        // H3.6 — see `drc_for_track`.
+        is_connected: true,
         on_copper_layer: true,
         ..Default::default()
     }
@@ -553,7 +558,8 @@ fn drc_for_pad(pad: &Pad) -> DrcItem {
         pad_kind: Some(pad_kind),
         has_hole: pad.padstack.drill.size.x > 0,
         local_clearance: pad.local_clearance(),
-        is_connected: pad.connected.net_code > 0,
+        // H3.6 — see `drc_for_track`.
+        is_connected: true,
         on_copper_layer: true,
         ..Default::default()
     }
@@ -609,6 +615,14 @@ pub struct BoardRuleResolver {
     prepared: PreparedDrc,
     records: Rc<HashMap<u64, BoardItemRecord>>,
     net_names: Rc<HashMap<i32, String>>,
+    /// H3.6 — board net code → the effective netclass names the DRC snapshot
+    /// resolved for that net (`["Default"]`, or a composite class's
+    /// constituents). Router-CREATED items (the head line being placed, every
+    /// assembled `LINE` — `World::assemble_line` clears the parent — and
+    /// router-made vias) have no board record to read a class off, so without
+    /// this they evaluated with EMPTY `netclass_names` and the engine fell back
+    /// to the board minimum.
+    netclass_by_code: Rc<HashMap<i32, Vec<String>>>,
     copper_layer_count: i32,
     clearance_epsilon: i32,
     clearance_cache: RefCell<HashMap<(u64, u64, bool), i32>>,
@@ -619,12 +633,14 @@ impl BoardRuleResolver {
         prepared: PreparedDrc,
         records: Rc<HashMap<u64, BoardItemRecord>>,
         net_names: Rc<HashMap<i32, String>>,
+        netclass_by_code: Rc<HashMap<i32, Vec<String>>>,
         copper_layer_count: i32,
     ) -> BoardRuleResolver {
         BoardRuleResolver {
             prepared,
             records,
             net_names,
+            netclass_by_code,
             copper_layer_count,
             clearance_epsilon: 0,
             clearance_cache: RefCell::new(HashMap::new()),
@@ -636,10 +652,33 @@ impl BoardRuleResolver {
         self.records.get(&parent.id)
     }
 
+    /// The netclass names a net code resolves to, falling back to the class the
+    /// DRC snapshot gives an item whose net name it does not know (`Default`) —
+    /// see `BoardSnapshot::build`'s netclass fixup, which classes EVERY
+    /// connected item, net 0 included.
+    fn netclass_names_for(&self, net_code: i32) -> Vec<String> {
+        self.netclass_by_code
+            .get(&net_code)
+            .cloned()
+            .or_else(|| self.netclass_by_code.get(&0).cloned())
+            .unwrap_or_else(|| vec!["Default".to_string()])
+    }
+
     fn drc_item_for(&self, item: &ItemView<'_>) -> DrcItem {
         match self.record_of(item) {
             Some(r) => r.drc.clone(),
-            None => transient_drc(item, self.copper_layer_count),
+            None => {
+                // H3.6 — attribute the transient item from its NET, exactly as
+                // the DRC snapshot attributes the committed copper, so the
+                // routed net's own class clearance binds while the line is
+                // being placed instead of only after it is committed.
+                let mut drc = transient_drc(item, self.copper_layer_count);
+                let code = net_code_of_handle(item.net());
+                drc.is_connected = true;
+                drc.net_name = Some(self.net_names.get(&code).cloned().unwrap_or_default());
+                drc.netclass_names = self.netclass_names_for(code);
+                drc
+            }
         }
     }
 }
@@ -905,17 +944,48 @@ pub fn build_from_board(board: &Board, prepared: PreparedDrc) -> (BoardWorld, Bo
     // item stays "Default" and the parity-locked replays are unaffected.
     let mut records: HashMap<u64, BoardItemRecord> = (*probe.records).clone();
     let snapshot = &prepared.snapshot;
+    // H3.6 — the attribution the class rules are matched on is `netclass_names`
+    // AND `is_connected`: `A.hasExactNetclass('X')` returns false for an item
+    // that is not `is_connected`, whatever its class names say (pcbexpr's
+    // `hasExactNetclass`). PNS's own `drc_for_*` set `is_connected =
+    // net_code > 0`, while the DRC snapshot sets it TRUE for every connected-item
+    // class (track/arc/via/pad) regardless of net — so a NO-NET pad was
+    // `Default`-classed for `drc`/`conflicts` and classless for the router,
+    // which then fell through to the board minimum (0.127 mm on a JLCPCB board)
+    // where the net class says 0.200 mm. Copy the snapshot's full attribution,
+    // not just the names, so the router enforces the clearance the DRC that
+    // judges its output will demand. The pad/footprint clearance OVERRIDES come
+    // along for the same reason (`eval_rules`' local-override fast path).
     for record in records.values_mut() {
         if let Some(&idx) = snapshot.item_by_uuid.get(&record.uuid) {
-            record.drc.netclass_names = snapshot.items[idx].drc.netclass_names.clone();
+            let src = &snapshot.items[idx].drc;
+            record.drc.netclass_names = src.netclass_names.clone();
+            record.drc.is_connected = src.is_connected;
+            record.drc.net_name = src.net_name.clone();
+            record.drc.clearance_override = src.clearance_override;
+            record.drc.clearance_override_source = src.clearance_override_source.clone();
         }
     }
     let records = Rc::new(records);
+
+    // Net code → effective netclass names, harvested from the SAME snapshot
+    // attribution, for items the router creates (which have no board record).
+    let mut netclass_by_code: HashMap<i32, Vec<String>> = HashMap::new();
+    for item in &snapshot.items {
+        if !item.drc.is_connected || item.drc.netclass_names.is_empty() {
+            continue;
+        }
+        netclass_by_code
+            .entry(item.net_code)
+            .or_insert_with(|| item.drc.netclass_names.clone());
+    }
+    let netclass_by_code = Rc::new(netclass_by_code);
 
     let resolver: Rc<dyn RuleResolver> = Rc::new(BoardRuleResolver::new(
         prepared,
         records.clone(),
         net_names.clone(),
+        netclass_by_code,
         ccount,
     ));
 

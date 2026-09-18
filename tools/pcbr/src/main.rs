@@ -12,8 +12,9 @@
 //!   pcbr locate   --board B (--ref R.1 | --at x,y)
 //!   pcbr drc      --board B [--region x0,y0,x1,y1] [--json]
 //!   pcbr route    --board B --from R.1 --to C.2 [--layer F.Cu] [--width W]
-//!                 [--waypoints "x,y;x,y"] [--via-at "x,y"] [--dry-run]
-//!                 [--out FILE] [--json]
+//!                 [--waypoints "x,y;x,y"] [--waypoint-leg from|middle|to]
+//!                 [--via-at "x,y"] [--dry-run] [--out FILE] [--json]
+//!                 (--from/--to take R.PIN, R.PIN#N or R.PIN@x,y)
 //!   pcbr rip      --board B (--net N [--include-vias] | --connection R.1-C.2) [--out FILE] [--json]
 //!   pcbr undo     --board B [--json]
 //!   pcbr fill     --board B [--out FILE] [--json]
@@ -40,6 +41,7 @@ mod fab_profiles;
 mod fill;
 mod freeze;
 mod geom;
+mod identity;
 mod init;
 mod islands;
 mod load;
@@ -59,6 +61,7 @@ mod route;
 mod score;
 mod state_tag;
 mod suggest;
+mod text_edit;
 mod util;
 mod vias;
 mod zone;
@@ -120,6 +123,13 @@ usage:
                   Render to FILE.svg or FILE.png. A .png is rasterised via an
                   intermediate sibling .svg; --no-sidecar deletes that .svg after
                   the PNG is written, leaving only the requested image.
+                  The default view bounds the BOARD OUTLINE (Edge.Cuts) together
+                  with the pads and tracks, so the whole board edge is always in
+                  frame; --area x0,y0,x1,y1 overrides it for a deliberate crop.
+                  Pads are drawn at their real ROTATION (a 90°/270° connector or
+                  SOIC shows separate pads, not one bar) and vias at their
+                  padstack DIAMETER with the drill hole knocked out — not at the
+                  track width.
                   PNG output REQUIRES cairosvg (a `cairosvg` executable, or the
                   python3 module: apt-get install python3-cairosvg); without it
                   render exits 2 before writing anything. .svg needs nothing.
@@ -139,13 +149,29 @@ usage:
                   smallest ref.pin) and the same orientation — `a` is the
                   lexicographically smaller (ref, pad), which is also `route`'s
                   canonical direction. Equal-length ties break on ref.pin, never
-                  on hash or file order.
+                  on hash or file order. A pad whose NUMBER is shared with
+                  another pad of the same footprint (four USB-C shields all
+                  numbered S1, a tact switch's two `1`s) is named `S1#2` — the
+                  form `route --from/--to` addresses exactly that pad with.
   pcbr locate   --board B (--ref R.N | --ref R | --at x,y) [--json]
                   --ref R.N locates a single pad and reports its position, NET
-                  and LAYER; --ref R (no .pin) enumerates the whole footprint's
-                  pads. --at x,y reports the copper OCCUPANT at the point (the via
-                  or trace segment covering it, with net + layer — `items`), plus
-                  the nearest pad as context.
+                  and LAYER; --ref R (no .pin) reports the footprint's PLACEMENT
+                  — {footprint (lib id), at:[x,y] (its origin), rotation (deg),
+                  side (front|back), courtyard_mm:[x0,y0,x1,y1] (null when the
+                  part draws none), bbox_mm (pads+graphics)} — and then every
+                  pad. Each pad row carries {pin, x, y, net, layer (COPPER
+                  layers), layers (EVERY layer it occupies), copper (bool), type
+                  (smd|thru_hole|np_thru_hole|connect), rotation, ref}, so a
+                  paste-only thermal pad or an NPTH mounting hole reads as what
+                  it is instead of a row with empty fields. `ref` is the UNIQUE
+                  reference for that pad — `J1.S1#3` when the footprint has
+                  several pads sharing a number — and is what `route --from/--to`
+                  (and `rip --connection`) must be given to address it. --ref
+                  also accepts those forms: `J1.S1#3`, or `J1.S1@x,y` for the
+                  pad numbered S1 nearest that mm point. --at x,y reports the
+                  copper OCCUPANT at the point (the via or trace segment covering
+                  it, with net + layer — `items`), plus the nearest pad as
+                  context.
   pcbr drc      --board B [--region x0,y0,x1,y1] [--fab PROFILE] [--quick]
                 [--limit N] [--json]
                   Run DRC and report the violations: every rule type (errors AND
@@ -183,7 +209,8 @@ usage:
                   track-width/annular/hole/via/text dimensional checks) so a
                   dense routing loop can self-check fast; full set is the default.
   pcbr route    --board B --from R.1 --to C.2 [--layer F.Cu] [--width W_mm]
-                [--waypoints \"x,y;x,y\"] [--via-at \"x,y\"] [--via2-at \"x,y\"]
+                [--waypoints \"x,y;x,y\"] [--waypoint-leg from|middle|to]
+                [--via-at \"x,y\"] [--via2-at \"x,y\"]
                 [--via-size D_mm] [--via-drill d_mm] [--allow-conflicts]
                 [--suggest] [--dry-run] [--out FILE] [--json]
                   Route from-pad to to-pad with PNS shove. On a completing
@@ -197,12 +224,29 @@ usage:
                   detour_ratio (length_mm / straight_mm; null if nothing laid)
                   and detour_excessive (ratio >= 2.0 AND >= 3 mm longer — an
                   egregious wrap-around, also a text WARNING). With --waypoints
-                  or --suggest it adds waypoints:[{x,y,visited,distance_mm,
-                  tolerance_mm}] + waypoints_dropped: a waypoint is visited when
-                  the copper this route laid passes within one track width
-                  (tolerance_mm) of it. The router may abandon a hint it cannot
-                  honour and still connect — waypoints_dropped > 0 (text:
-                  NOT VISITED) says so.
+                  or --suggest it adds waypoints:[{x,y,leg,layer,visited,
+                  distance_mm,tolerance_mm}] + waypoints_dropped: a waypoint is
+                  visited when the copper this route laid ON THAT LEG'S LAYER
+                  passes within one track width (tolerance_mm) of it — a trace
+                  that runs under the point on the OTHER side of the board is
+                  not a visit. The router may abandon a hint it cannot honour and
+                  still connect — waypoints_dropped > 0 (text: NOT VISITED) says
+                  so.
+                  WAYPOINT LEGS: a route is 1, 2 or 3 fixed legs and a waypoint
+                  steers exactly ONE of them:
+                    same-layer (both pads on the routed layer, no via)
+                      -> one leg; every waypoint steers it.
+                    cross-layer (pads on different layers, ONE via)
+                      -> leg 'from' (pad -> via, source layer) and leg 'to'
+                         (via -> pad, target layer). DEFAULT: from.
+                    dip (--layer names a layer neither pad exposes, TWO vias)
+                      -> legs 'from' (pad -> via1, outer), 'middle' (via1 ->
+                         via2, on --layer) and 'to' (via2 -> pad, outer).
+                         DEFAULT: middle.
+                  --waypoint-leg from|middle|to picks the leg explicitly; a leg
+                  this route does not have is REFUSED (exit 2) with the legs it
+                  does have. Each reported waypoint carries the leg and the layer
+                  its visit was measured on.
                   CONFLICT GUARD: a route that connects but RAISES the
                   inter-net conflict count (short/clearance against another
                   net's copper, incl. no-net pads) is NOT committed: status
@@ -214,6 +258,18 @@ usage:
                   carries conflicts_added, shorts_added and new_conflicts
                   ([{type,message,at:[{what,x,y}]}]).
                   --from and --to must be two different pads (same pad = error).
+                  PAD REFERENCES: real footprints carry several pads sharing one
+                  number (a SOT-223 tab and pin 2 are both `2`; a USB-C's four
+                  shields are all `S1`; a tact switch has two `1`s). A bare
+                  R.PIN takes the FIRST such pad and WARNS, naming every
+                  candidate. Address one exactly with `J1.S1#2` (the 2nd pad
+                  numbered S1, 1-based, board order) or `J1.S1@3.25,20.68` (the
+                  one nearest that mm point). `locate --ref J1` and `ratsnest`
+                  print pads in this same form, so a name can be pasted
+                  straight back in. Two pads that merely SHARE a number are two
+                  different pads: `route --from SW2.1#1 --to SW2.1#2` routes the
+                  link the ratsnest asks for. Same suffix works for
+                  `locate --ref` and `rip --connection`.
                   When the two pads are on opposite outer copper layers
                   (F.Cu/B.Cu) the route bridges them with a through via:
                   routes the source side, drops a via, routes the target side.
@@ -222,7 +278,16 @@ usage:
                   F.Cu pads routed on B.Cu), --via-at pins the FROM-side dip via
                   and --via2-at pins the TO-side dip via — pin BOTH to escape a
                   congested fan-out where the source FFC row AND the destination
-                  pad row are each fine-pitch. --suggest runs a cheap grid A* first to
+                  pad row are each fine-pitch. A via flag that CANNOT apply to
+                  this route's shape is REFUSED (exit 2) with the reason —
+                  --via-at on a same-layer route (which plants no via), or
+                  --via2-at on a cross-layer route (which plants exactly one) —
+                  never silently ignored.
+                  DUPLICATE VIAS: a via the route would plant on an existing
+                  same-net via at the same point REUSES that via instead of
+                  stacking a second drill; the count is reported as vias_reused
+                  (text: \"reused N existing same-net via(s)\"). `via --at` on an
+                  occupied point is refused. --suggest runs a cheap grid A* first to
                   propose waypoints that steer the route around obstacles (a
                   HINT — empty if a direct shot is clear); reports
                   suggested_waypoints. With --out FILE.png|svg it also writes
@@ -234,6 +299,7 @@ usage:
                   override for this route.
   pcbr autoroute --board B [--max-len MM] [--nets N1,N2] [--except N1,N2]
                 [--clean] [--layer F.Cu] [--width W_mm] [--region x0,y0,x1,y1]
+                [--dip-layers K] [--rip-up K] [--max-detour R] [--order short|long]
                 [--progress] [--out FILE] [--json]
                   Greedily route the board's still-needed connections with no
                   agent in the loop: take the ratsnest, keep the ones passing
@@ -248,18 +314,56 @@ usage:
                   --except skips the named nets (e.g. a poured GND); --clean keeps
                   a route only if it adds no inter-net SHORT (default: no new
                   conflict of any kind).
+                  USES EVERY COPPER LAYER THE BOARD HAS. A connection its home
+                  layer will not take (and one that only routes as an egregious
+                  wrap-around) is retried as a DIP -- pad -> via -> other layer ->
+                  via -> pad -- onto the --dip-layers K EMPTIEST other copper
+                  layers (default 2; 0 disables, leaving the old single-layer
+                  pass). On a 4-layer board that is In1.Cu/In2.Cu, the inner
+                  copper the board was paid for; on a 2-layer board it is B.Cu.
+                  The shortest candidate wins. The dip vias are placed at the
+                  nearest point beside the pad that does not short anything, so a
+                  fine-pitch part (USB-C, QFN, FFC) no longer forces the whole
+                  route to be thrown away.
+                  RIP-UP AND RETRY: after the greedy pass, each still-stuck
+                  connection may RIP up to --rip-up K already-committed
+                  connections whose copper lies across its corridor (default 3;
+                  0 disables), route itself, and put the ripped ones back. The
+                  transaction is KEPT only if it strictly gained -- the stuck
+                  connection is joined AND every ripped connection came back --
+                  and added no inter-net conflict; otherwise the board is
+                  restored exactly. It can only raise the connected count.
+                  COST: the retries are extra router passes. Measured on the H4
+                  benchmark (2 cores, debug build), rp2040 94 connections:
+                  --dip-layers 0 --rip-up 0 -> 77 connected / 0 vias / 249 s;
+                  --rip-up 0 -> 81 / 12 vias / 583 s; defaults -> 82 / 12 / 1027 s.
+                  Use --rip-up 0 when the pass is on the clock; --dip-layers 0
+                  --rip-up 0 is the fastest pass there is (and still ~2x faster
+                  than the pre-H4 loop, which re-ran a whole-board DRC per route).
+                  --max-detour R refuses to KEEP a connection routed longer than
+                  R x its straight-line pad distance (and >= 3 mm longer) on every
+                  layer tried: status skipped_detour, no copper, so a gross
+                  wrap-around is left for the agent instead of eating the corridor
+                  the rest of the board needs. Without it every connecting route
+                  is kept (detours are reported, not refused).
+                  --order short|long picks the commit order (default short,
+                  shortest-first). MEASURED: order redistributes WHICH
+                  connections succeed much more than it changes the total.
                   Reports {attempted, connected, unconnected, no_path, no_copper,
-                  laid_not_connected, length_mm_total, vias_total,
+                  laid_not_connected, refused_conflict, unroutable,
+                  skipped_detour, length_mm_total, vias_total,
                   excessive_detours, results:[{connection, net, net_name, status,
                   reason, length_mm, vias, shoved, layer, straight_mm,
                   detour_ratio, detour_excessive}]}. connected = attempted pad
-                  pairs actually joined after the pass (unconnected = attempted -
-                  connected, split into no_path / no_copper (boxed-in) /
-                  laid_not_connected). detour_ratio = length_mm / straight_mm (null
+                  pairs actually joined after the pass; unconnected = attempted -
+                  connected, and the six buckets SUM to it (no row falls through).
+                  detour_ratio = length_mm / straight_mm (null
                   for a connection that kept no copper); detour_excessive (>= 2.0x
                   AND >= 3 mm longer) is counted in excessive_detours and printed
                   as a text WARNING — routing order can wall off a corridor, so a
-                  late connection may wrap the board. Snapshots before an in-place
+                  late connection may wrap the board. A row that kept no copper
+                  reports length_mm 0 / vias 0 and a reason that MATCHES its
+                  status. Snapshots before an in-place
                   write.
   pcbr route-net --board B --net NAME [--order mst] [--width W_mm]
                 [--region x0,y0,x1,y1] [--out FILE] [--json]
@@ -267,7 +371,11 @@ usage:
                   --net, shortest-first). --order mst (route the ratsnest's MST
                   edges) is the default and only order. --region (mm) further
                   restricts it to connections wholly inside the tile. Same report
-                  shape as autoroute. Snapshots before an in-place write.
+                  shape as autoroute, and the same defaults: a blocked connection
+                  is retried as a via dip onto the 2 emptiest other copper layers,
+                  and up to 3 blocking connections may be ripped up and re-routed
+                  to free it (both only ever raise the connected count).
+                  Snapshots before an in-place write.
   pcbr via      --board B --at X,Y --net NAME|CODE [--via-size D_mm]
                 [--via-drill d_mm] [--allow-conflicts] [--json]
                   Drop ONE through via at (X,Y) mm carrying net NAME. A
@@ -290,13 +398,41 @@ usage:
                   is accepted. --allow-conflicts places it anyway (with a
                   warning). JSON: placed, status, conflicts_added, shorts_added,
                   new_conflicts.
-  pcbr rip      --board B (--net NAME|CODE [--include-vias] | --connection R.1-C.2)
-                [--out FILE] [--json]
+                  DUPLICATE DRILLS: a free-standing via at a point that ALREADY
+                  carries one is refused (exit 2) — two holes at the same
+                  coordinate cannot be manufactured. Use `via --at X,Y --remove`
+                  first. (A via ON a pad is a deliberate pad stitch and is
+                  allowed; `drc` flags any co-located holes as
+                  holes_co_located.) `route` never stacks either: a via it would
+                  plant on an existing SAME-NET via reuses it (vias_reused).
+  pcbr rip      --board B (--net NAME|CODE [--include-vias] | --connection R.1-C.2
+                [--keep-orphans]) [--out FILE] [--json]
                   --net removes the net's track segments and arcs but KEEPS its
                   vias (often hand-placed GND stitches); --include-vias removes
                   the vias too. Reports tracks_removed / vias_removed / vias_kept
                   separately (plus the `removed` total). --connection removes only
-                  the copper (tracks AND vias) on that A-B leg's path.
+                  the copper (tracks AND vias) on that A-B leg's path, then SWEEPS
+                  UP the fragments it orphaned (a stub whose only neighbour was on
+                  the path, and whose free end is not on a pad) and reports
+                  orphans_removed — a leftover stub is a DRC unconnected_items
+                  error that `status` counts as 0 unconnected. The sweep only
+                  touches ends this rip freed, so copper that was already dangling
+                  (e.g. a track ending inside a pour) is left alone;
+                  --keep-orphans disables it.
+  pcbr remove-track --board B --at X,Y [--layer L] [--net NAME|CODE] [--json]
+                  Delete the SINGLE track/arc segment under (X,Y) mm — also
+                  `untrack`, and the segment-level twin of `via --remove`. The
+                  point must lie ON the copper (within the segment's half-width,
+                  min 0.1 mm); --layer picks between stacked segments and --net
+                  restricts the candidates, so a click can never take a
+                  neighbouring net's trace. The nearest match wins (ties: the
+                  lowest track index, so repeats are deterministic). Use it to
+                  clear an orphan stub `rip` could not (a DRC unconnected_items
+                  error `status` reports as 0 unconnected) instead of hand-editing
+                  the .kicad_pcb. `pcbr dump --net N` lists every segment's
+                  endpoints to pick a point from. Reports {removed, kind, at, net,
+                  layer, width_mm, length_mm, start, end}. Snapshots; run `fill`
+                  after to re-pour.
   pcbr via      --board B --at X,Y --remove [--net NAME|CODE] [--json]
                   Remove the SINGLE via nearest (X,Y) — the inverse of `via`
                   placement (also `remove-via`/`unvia`). With --net only that
@@ -388,21 +524,37 @@ usage:
   pcbr list     --board B [--json]
                   Enumerate the board's refs (footprints, with pad counts) and
                   nets (with pad counts) — the discovery surface, so an agent can
-                  find what to route/locate without grepping the file.
+                  find what to route/locate without grepping the file. The TEXT
+                  form prints each entry as `NAME(pads)`; `--json` gives
+                  {refs:[{ref,pads}], nets:[{net,pads}], ref_count, net_count}.
   pcbr dump     --board B --net NAME|CODE [--json]
                   Dump a net's LAID copper geometry: every segment/arc/via on it,
                   with mm endpoints, width and layer (the intended-vs-actual path
                   agents hand-parsed). Text: a count line, then one line per item
-                  (`segment L w=W (x,y) -> (x,y) len=..`, `arc ..`, `via (x,y) d=..
-                  F.Cu-B.Cu`). JSON: {net, code, segments, arcs, vias (COUNTS),
-                  items:[{kind, start/mid/end|at, width_mm|diameter_mm,
-                  layer|layers}] (the geometry)}. Distinct from `ratsnest --net`,
-                  which lists only the UNCONNECTED edges.
+                  (`segment L w=W (x,y) -> (x,y) len=..`, `arc ..`, `via (x,y)
+                  d=DIA drill=DRILL F.Cu-B.Cu`). A via's `diameter_mm` is its
+                  PADSTACK copper diameter and `drill_mm` its hole (both as the
+                  board file states them, e.g. 0.6/0.3) — NOT the track width it
+                  connects. `drill=netclass` means the via stores no explicit
+                  drill and inherits the net class's. JSON: {net, code, segments,
+                  arcs, vias (COUNTS), items:[{kind, start/mid/end|at,
+                  width_mm|diameter_mm, drill_mm, layer|layers}] (the geometry)}.
+                  Distinct from `ratsnest --net`, which lists only the
+                  UNCONNECTED edges.
   pcbr zones    --board B [--json]
                   Enumerate the board's zones / filled pours (read-only): each
-                  zone's net, layer set, fill state and per-layer filled-polygon
-                  islands (for GND-island point-in-polygon checks). Distinct from
-                  `zone`, which ADDS a pour.
+                  zone's index, net, layer set, priority, rule_area flag, fill
+                  state and per-layer fill polygons. The `index` is the handle
+                  `zone --index N --remove|--set-priority P` takes. Distinct from
+                  `zone`, which ADDS/EDITS a pour.
+                  `filled_polygons` is a GEOMETRY count: KiCad stores a fill
+                  FRACTURED, so one contiguous pour is normally split into
+                  several simple polygons (a healthy GND plane routinely shows
+                  3, 6 or 25 of them). It is NOT the electrical island count and
+                  says nothing about the pour being shattered — for that run
+                  `pcbr islands --net NAME`, which clusters the fill polygons
+                  with the net's pads/tracks/vias and reports separate REGIONS
+                  and STRANDED pads.
   pcbr zone     --board B --net NAME|CODE --layer F.Cu|In1.Cu|..|B.Cu
                 (--full-board | --area x0,y0,x1,y1) [--priority N] [--out FILE]
                 [--json]
@@ -420,6 +572,35 @@ usage:
                   from abutting --area rectangles passes DRC. Reports {priority,
                   priority_auto}. The pour starts unfilled; run `fill` to pour
                   copper. Snapshots.
+  pcbr zone     --board B (--index N | --net NAME|CODE [--layer L])
+                (--remove | --set-priority P) [--out FILE] [--json]
+                  EDIT an existing zone instead of adding one: --remove deletes
+                  it (an obsolete pour left in the file is dead data that still
+                  fills, and there was no way to delete one), --set-priority P
+                  changes its fill priority IN PLACE, no delete-and-recreate —
+                  the fix when a pour loses its outline to a same-layer zone at a
+                  higher priority. Select by --index N (the index `pcbr zones`
+                  prints) or by --net/--layer when that matches exactly ONE zone;
+                  an ambiguous selector is an error listing the candidates.
+                  Either edit CLEARS the stored fill, so run `pcbr fill`
+                  afterwards. Reports {action, index, zone, priority,
+                  zones_total, refill_needed}. Snapshots.
+  pcbr text     --board B --ref R|R*|A,B [--field reference|value|both]
+                (--at X,Y | --offset dx,dy) [--rot DEG] [--hide|--show]
+                [--out FILE] [--json]
+                  Move / rotate / hide a footprint's REFERENCE (default) or
+                  VALUE text — the fix for silk overlaps, which `drc` reports as
+                  \"Graphic on F.Silkscreen\" warnings and which moving the PART
+                  would otherwise be the only way to clear. --at X,Y is an
+                  absolute board position (single footprint only); --offset
+                  dx,dy places the text that far from the footprint ORIGIN in
+                  board space (works for a batch); --rot DEG sets the absolute
+                  text angle; --hide/--show toggle visibility — a hidden field
+                  leaves the silkscreen entirely, so its silk violations go with
+                  it (DRC skips invisible text, as KiCad does). --ref takes one
+                  refdes, a comma list, or a `*` glob (`R*`, `*`), so a whole
+                  board's refdes silk can be moved or hidden in one call.
+                  Reports {changed, fields:[{ref,field,from,to}]}. Snapshots.
   pcbr set-zone-connect --board B --ref <FP.pad>
                 --mode inherited|none|thermal|solid|tht-thermal
                 [--net NAME|CODE] [--out FILE] [--json]
@@ -452,13 +633,26 @@ usage:
                   DRC errors, track length, vias, and a composite quality. --fab
                   PROFILE scores DRC errors against that fabrication profile.
   pcbr place    --board B (--ref R --at X,Y [--rot DEG] [--side top|bottom]
-                [--lock] | --from FILE.json) [--out FILE] [--json]
+                [--lock] | --from FILE.json) [--rip-copper | --keep-copper]
+                [--out FILE] [--json]
                   Move footprint R so its ORIGIN lands at (X,Y) mm (optional
                   absolute --rot). Translates every child (pads + silk + fields
                   + the footprint's own keepout/rule-area zones) so the
                   footprint stays intact; --rot rotates them about the origin.
                   --from applies a JSON batch
                   [{\"ref\":\"U1\",\"x\":..,\"y\":..,\"rot\":..}]. Snapshots first.
+                  COPPER CONTRACT: copper does NOT move with the part. If any
+                  moved part carries copper (a track/arc END or a via CENTRE on
+                  one of its pads), place REFUSES by default — status
+                  refused_carries_copper, nothing written, exit 2 — because the
+                  tracks would stay behind, possibly crossing another net's pad
+                  and SHORTING the board while `status` still read routed.
+                  --rip-copper rips those nets' track/arc copper first and then
+                  moves (vias are KEPT, as `rip --net` keeps them; re-route the
+                  nets after). --keep-copper moves anyway, leaving the copper
+                  where it is, with a stderr WARNING and copper_left in the
+                  report — check `conflicts` afterwards. Reports {moved, count,
+                  copper_nets, copper_ripped, vias_kept, copper_left}.
   pcbr autoplace --board B --strategy grid [--out place.json] [--json]
                   A naive SEED placement: unstack parts onto a grid (sorted by
                   refdes, row-major, ~spacing from the largest bbox + margin,
@@ -468,24 +662,45 @@ usage:
                   names a file to ALSO write the placement JSON (the --from
                   format) to; the board is still written to --board either way.
                   The grid strategy is deterministic (no --seed). Not a finish.
-  pcbr place-check --board B [--json]
+                  PRE-ROUTE ONLY: autoplace moves EVERY part, so on a board that
+                  already carries copper it is refused (exit 2, nothing written)
+                  — it would leave every track behind. Rip first, or move parts
+                  one at a time with `place --rip-copper`.
+  pcbr place-check --board B [--allow-overhang MM] [--allow-offboard R1,J1]
+                [--json]
                   Placement quality — the cheap, PRE-ROUTE routability check; run
                   it in the placement loop (see PLACEMENT WORKFLOW below). Reports
-                  {overlaps (footprint pad+graphics bbox overlap pairs, each with
-                  kind = pads | courtyard | graphics — what collides, most severe
-                  first: pad boxes, else courtyards (what drc calls
-                  courtyards_overlap), else only silk/fab graphics — plus
-                  overlap_mm (penetration depth: move a part this far to clear),
-                  courtyard_overlap_mm, pads_overlap_mm, area_mm2), offboard
-                  (parts outside the outline), ratsnest_len_mm (total unrouted
-                  length, a routability proxy), crossings (ratsnest crossings, a
-                  congestion proxy), stranded_keepouts (footprint keepout/rule
-                  areas still at library-local coordinates, outside their own
-                  footprint — left behind by an older pcbr that did not move them
-                  with the part; they cause phantom items_not_allowed DRC errors
-                  and protect nothing; expected_bbox_mm is where they belong)}. Keep
-                  overlaps + offboard at 0 and minimize ratsnest_len_mm +
-                  crossings BEFORE routing.
+                  {overlaps (real footprint collisions, each with kind = pads |
+                  courtyard | bbox — what collides, most severe first: pad boxes,
+                  else the courtyard POLYGONS (the same poly-vs-poly test drc's
+                  courtyards_overlap uses, so the two AGREE — a T- or L-shaped
+                  module courtyard is not its bounding box), else, only when a
+                  part draws NO courtyard for drc to test, the pad+graphics boxes
+                  — plus overlap_mm (penetration depth: move a part this far to
+                  clear), courtyard_overlap_mm, courtyard_overlap_area_mm2,
+                  pads_overlap_mm, area_mm2), graphic_overlaps (pairs whose SILK
+                  or fab graphics touch but whose copper and courtyards do not —
+                  informational, NOT counted in overlaps, because it is not a
+                  placement error), offboard (refs whose geometry leaves the
+                  Edge.Cuts outline), offboard_items (per ref: the worst
+                  offending item and every one of them — {what (pad R1.2 /
+                  courtyard / graphics), side (which board edge), overhang_mm,
+                  bbox_mm}, so you can move the part by exactly that much),
+                  offboard_allowed (the same rows for parts accepted by
+                  --allow-overhang / --allow-offboard), ratsnest_len_mm (total
+                  unrouted length, a routability proxy), crossings (ratsnest
+                  crossings, a congestion proxy), stranded_keepouts (footprint
+                  keepout/rule areas still at library-local coordinates, outside
+                  their own footprint — left behind by an older pcbr that did not
+                  move them with the part; they cause phantom items_not_allowed
+                  DRC errors and protect nothing; expected_bbox_mm is where they
+                  belong)}. Keep overlaps + offboard at 0 and minimize
+                  ratsnest_len_mm + crossings BEFORE routing.
+                  --allow-overhang MM accepts any part hanging at most MM mm off
+                  the edge; --allow-offboard R1,J1 accepts those refs by any
+                  amount (a deliberate board-edge connector). Accepted parts move
+                  from offboard to offboard_allowed — still reported, so the
+                  decision stays visible, but no longer blocking 0.
   pcbr partition --board B [--grid NxM] [--by-cluster] [--spine-nets G,V]
                 [--out plan.json] [--json]
                   Suggest a spatial clustering of the ratsnest for parallel
@@ -577,8 +792,10 @@ PLACEMENT WORKFLOW — place, CHECK, SEE, then route:
          any parts collide? does a net have no escape corridor out of its pad? The
          picture reveals congestion the numbers miss; an agent should view it.
     4. Iterate 1-3 until place-check is clean and the render looks routable, THEN
-         route. Re-placing AFTER routing rips the moved nets' copper, so converge
-         on the placement first.
+         route. Copper does NOT follow a part: once a part is routed, `place`
+         refuses to move it unless you pass --rip-copper (rip the moved nets'
+         track copper, then re-route them) or --keep-copper (move it and own the
+         consequences). Converge on the placement BEFORE you route.
   For routed boards, render the copper layers to inspect the result:
   `render --board B --layers F.Cu,In1.Cu,In2.Cu,B.Cu --refs` (each layer a distinct
   colour; inner-layer traces are drawn, not just vias).";
@@ -703,7 +920,39 @@ fn hoist_subcommand(argv: Vec<String>) -> Vec<String> {
     }
 }
 
+/// Restore the DEFAULT disposition of `SIGPIPE` before anything prints. [H2.7]
+///
+/// The Rust runtime sets `SIGPIPE` to `SIG_IGN` at startup, so a write to a
+/// closed stdout returns `EPIPE` instead of killing the process — and
+/// `println!` turns that `EPIPE` into a **panic**:
+///
+/// ```text
+/// $ pcbr dump --board B --net GND | head -4
+/// thread 'main' panicked at library/std/src/io/stdio.rs:1166:9:
+/// failed printing to stdout: Broken pipe (os error 32)
+/// …exit 101
+/// ```
+///
+/// Paging long output through `head` is a reflex, and three of the routing
+/// agents hit this repeatedly and read the stack trace as a pcbr crash. Every
+/// standard CLI (`yes`, `ls`, `seq`, `find`) dies quietly on `SIGPIPE` instead;
+/// restoring `SIG_DFL` is the canonical way for a Rust CLI to do the same, and
+/// it covers EVERY write path (`println!`, `print!`, `write!`, the JSON dump)
+/// rather than one call site at a time.
+#[cfg(unix)]
+fn quiet_on_closed_stdout() {
+    // SAFETY: `signal(2)` with SIG_DFL is async-signal-safe and is called once,
+    // before any thread is spawned or any output is written.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+#[cfg(not(unix))]
+fn quiet_on_closed_stdout() {}
+
 fn main() {
+    quiet_on_closed_stdout();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     // §7.1 — tolerate a flag BEFORE the subcommand (`pcbr --board B status`):
     // the agents naturally wrote the global `--board` first. The subcommand is
@@ -746,6 +995,7 @@ fn main() {
         "islands" => cmd_islands(rest),
         "zone" => cmd_zone(rest),
         "set-zone-connect" => cmd_set_zone_connect(rest),
+        "text" => cmd_text(rest),
         "gerbers" => cmd_gerbers(rest),
         "render-gerber" => cmd_render_gerber(rest),
         "score" => cmd_score(rest),
@@ -762,6 +1012,7 @@ fn main() {
         "dump" => cmd_dump(rest),
         "zones" => cmd_zones(rest),
         "remove-via" | "unvia" => cmd_remove_via(rest),
+        "remove-track" | "untrack" => cmd_remove_track(rest),
         "edit-vias" => cmd_edit_vias(rest),
         "-h" | "--help" | "help" => println!("{USAGE}"),
         other => {
@@ -875,6 +1126,8 @@ fn resolve_connection(
     let pad = |rp: &str| {
         let (refdes, pin) =
             split_ref_pin(rp).unwrap_or_else(|| die(&format!("bad ref.pin: {rp}")));
+        // H3.1 — say so when the ref.pin matched several pads of that footprint.
+        load::warn_if_ambiguous(board, "--connection", rp);
         find_pad(board, refdes, pin).unwrap_or_else(|| die(&format!("no pad {rp}")))
     };
     (pad(a), pad(b))
@@ -1043,6 +1296,8 @@ fn cmd_locate(rest: &[String]) {
         // footprint.
         match split_ref_pin(rp) {
             Some((refdes, pin)) if find_pad(&board, refdes, pin).is_some() => {
+                // H3.1 — name the alternatives when the ref.pin is ambiguous.
+                load::warn_if_ambiguous(&board, "--ref", rp);
                 metrics::locate_ref(&board, refdes, pin, as_json);
             }
             _ => metrics::locate_footprint(&board, rp, as_json),
@@ -1089,8 +1344,8 @@ fn cmd_route(rest: &[String]) {
     let args = Args::parse(
         rest,
         &[
-            "board", "from", "to", "layer", "width", "waypoints", "via-at", "via2-at",
-            "via-size", "via-drill", "out",
+            "board", "from", "to", "layer", "width", "waypoints", "waypoint-leg", "via-at",
+            "via2-at", "via-size", "via-drill", "out",
         ],
         &["dry-run", "suggest", "json", "allow-conflicts"],
     );
@@ -1125,6 +1380,7 @@ fn cmd_route(rest: &[String]) {
         out: args.get("out"),
         as_json: args.has("json"),
         suggest: args.has("suggest"),
+        waypoint_leg: args.get("waypoint-leg"),
         allow_conflicts: args.has("allow-conflicts"),
     });
 }
@@ -1132,7 +1388,10 @@ fn cmd_route(rest: &[String]) {
 fn cmd_autoroute(rest: &[String]) {
     let args = Args::parse(
         rest,
-        &["board", "max-len", "nets", "except", "layer", "width", "region", "out"],
+        &[
+            "board", "max-len", "nets", "except", "layer", "width", "region", "out",
+            "dip-layers", "rip-up", "max-detour", "order",
+        ],
         &["json", "clean", "progress"],
     );
     let max_len = args
@@ -1142,6 +1401,27 @@ fn cmd_autoroute(rest: &[String]) {
         .get("width")
         .map(|w| w.parse::<f64>().unwrap_or_else(|_| die("bad --width number")));
     let region = args.get("region").map(parse_area);
+    // H4 — the effort/quality policy. Defaults ON: a stuck connection is retried
+    // as a via dip onto the two emptiest copper layers, and up to 3 blocking
+    // connections may be ripped up and re-routed to free it.
+    let usize_arg = |name: &str, default: usize| {
+        args.get(name)
+            .map(|v| v.parse::<usize>().unwrap_or_else(|_| die(&format!("bad --{name} number"))))
+            .unwrap_or(default)
+    };
+    let policy = autoroute::Policy {
+        clean: args.has("clean"),
+        dip_layers: usize_arg("dip-layers", autoroute::DEFAULT_DIP_LAYERS),
+        rip_up: usize_arg("rip-up", autoroute::DEFAULT_RIP_UP),
+        max_detour: args.get("max-detour").map(|v| {
+            let r = v.parse::<f64>().unwrap_or_else(|_| die("bad --max-detour number"));
+            if r < 1.0 {
+                die("--max-detour must be >= 1.0 (a ratio of routed length to straight-line distance)");
+            }
+            r
+        }),
+    };
+    let order = args.get("order").map(autoroute::Order::parse).unwrap_or(autoroute::Order::Short);
     // §9.1 — `--progress` is an opt-in observability flag: a backgrounded run's
     // stdout is otherwise empty until the end-of-run summary, so we announce the
     // pass has STARTED on stderr (which the harness flushes live) before the
@@ -1161,6 +1441,8 @@ fn cmd_autoroute(rest: &[String]) {
         region,
         out: args.get("out"),
         as_json: args.has("json"),
+        policy,
+        order,
     });
 }
 
@@ -1272,13 +1554,26 @@ fn pad_at(board: &kicad_pcb::board::Board, x: f64, y: f64) -> bool {
 }
 
 fn cmd_rip(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "net", "connection", "out"], &["json", "include-vias"]);
+    let args = Args::parse(
+        rest,
+        &["board", "net", "connection", "out"],
+        &["json", "include-vias", "keep-orphans"],
+    );
     let board_path = args.req("board");
     // Load ONCE and hand the loaded board to the rip routine so it does not parse
     // the file a second time. [review cmd_rip double-parse]
     let board = load(board_path);
     match (args.get("net"), args.get("connection")) {
         (Some(n), None) => {
+            // `--keep-orphans` belongs to the `--connection` sweep; accepting it
+            // silently on `--net` would be a no-op flag (the footgun this CLI
+            // rejects everywhere else).
+            if args.has("keep-orphans") {
+                die(
+                    "rip --keep-orphans applies to --connection only; --net removes the whole \
+                     net's track copper and leaves no orphans to sweep",
+                );
+            }
             let idx = netindex::NetIndex::build(&board);
             let code = idx.resolve(n);
             // A numeric --net resolves to a code that may have no name; fall back
@@ -1309,11 +1604,15 @@ fn cmd_rip(rest: &[String]) {
                 .unwrap_or_else(|| die("--connection wants R1.1-C2.2"));
             let (ar, ap) = split_ref_pin(a).unwrap_or_else(|| die(&format!("bad ref.pin: {a}")));
             let (br, bp) = split_ref_pin(b).unwrap_or_else(|| die(&format!("bad ref.pin: {b}")));
+            // H3.1 — a ref.pin that matches several pads names which one it took.
+            load::warn_if_ambiguous(&board, "--connection", a);
+            load::warn_if_ambiguous(&board, "--connection", b);
             route::rip_connection(
                 board,
                 board_path,
                 route::RefPin::new(ar, ap),
                 route::RefPin::new(br, bp),
+                args.has("keep-orphans"),
                 args.get("out"),
                 args.has("json"),
             );
@@ -1462,8 +1761,8 @@ fn cmd_islands(rest: &[String]) {
 fn cmd_zone(rest: &[String]) {
     let args = Args::parse(
         rest,
-        &["board", "net", "layer", "area", "priority", "out"],
-        &["full-board", "json"],
+        &["board", "net", "layer", "area", "priority", "set-priority", "index", "out"],
+        &["full-board", "remove", "json"],
     );
     let area = args.get("area").map(parse_area);
     let priority = args.get("priority").map(|p| {
@@ -1471,6 +1770,34 @@ fn cmd_zone(rest: &[String]) {
             .parse::<u32>()
             .unwrap_or_else(|_| load::die(&format!("--priority wants a non-negative integer (got {p})")))
     });
+    // H1.4 — the EDIT forms (delete a zone / re-prioritise an existing one) take
+    // a selector instead of an outline, so they branch before the ADD path.
+    let set_priority = args.get("set-priority").map(|p| {
+        p.trim().parse::<u32>().unwrap_or_else(|_| {
+            load::die(&format!("--set-priority wants a non-negative integer (got {p})"))
+        })
+    });
+    if args.has("remove") || set_priority.is_some() {
+        if args.has("remove") && set_priority.is_some() {
+            load::die("zone: --remove and --set-priority contradict each other; pick one");
+        }
+        let index = args.get("index").map(|i| {
+            i.trim()
+                .parse::<usize>()
+                .unwrap_or_else(|_| load::die(&format!("--index wants a zone index (got {i})")))
+        });
+        zone::zone_edit(
+            args.req("board"),
+            index,
+            args.get("net"),
+            args.get("layer"),
+            args.has("remove"),
+            set_priority,
+            args.get("out"),
+            args.has("json"),
+        );
+        return;
+    }
     zone::zone(
         args.req("board"),
         args.req("net"),
@@ -1481,6 +1808,31 @@ fn cmd_zone(rest: &[String]) {
         args.get("out"),
         args.has("json"),
     );
+}
+
+/// `text` — move / rotate / hide a footprint's reference or value text, the
+/// missing remedy for silk overlaps. [H1.5]
+fn cmd_text(rest: &[String]) {
+    let args = Args::parse(
+        rest,
+        &["board", "ref", "field", "at", "offset", "rot", "out"],
+        &["hide", "show", "json"],
+    );
+    let rot = args
+        .get("rot")
+        .map(|r| r.parse::<f64>().unwrap_or_else(|_| die("bad --rot number (degrees)")));
+    text_edit::text(text_edit::TextCmd {
+        board_path: args.req("board"),
+        refs: args.req("ref"),
+        field: args.get("field"),
+        at: args.get("at"),
+        offset: args.get("offset"),
+        rot,
+        hide: args.has("hide"),
+        show: args.has("show"),
+        out: args.get("out"),
+        as_json: args.has("json"),
+    });
 }
 
 fn cmd_set_zone_connect(rest: &[String]) {
@@ -1519,7 +1871,7 @@ fn cmd_place(rest: &[String]) {
     let args = Args::parse(
         rest,
         &["board", "ref", "at", "rot", "from", "side", "out"],
-        &["lock", "json"],
+        &["lock", "rip-copper", "keep-copper", "json"],
     );
     let rot = args
         .get("rot")
@@ -1532,6 +1884,8 @@ fn cmd_place(rest: &[String]) {
         args.get("from"),
         args.get("side"),
         args.has("lock"),
+        args.has("rip-copper"),
+        args.has("keep-copper"),
         args.get("out"),
         args.has("json"),
     );
@@ -1552,8 +1906,28 @@ fn cmd_autoplace(rest: &[String]) {
 }
 
 fn cmd_place_check(rest: &[String]) {
-    let args = Args::parse(rest, &["board"], &["json"]);
-    place::place_check(args.req("board"), args.has("json"));
+    let args = Args::parse(rest, &["board", "allow-overhang", "allow-offboard"], &["json"]);
+    // [H2.5] A deliberate board-edge overhang can be accepted, by amount or by
+    // ref, so the placement loop can actually drive `offboard` to 0.
+    let opts = place::PlaceCheckOpts {
+        allow_overhang_mm: args
+            .get("allow-overhang")
+            .map(|s| {
+                s.parse::<f64>()
+                    .unwrap_or_else(|_| die(&format!("bad --allow-overhang: {s} (want mm)")))
+            })
+            .unwrap_or(0.0),
+        allow_offboard: args
+            .get("allow-offboard")
+            .map(|s| {
+                s.split(',')
+                    .map(|r| r.trim().to_string())
+                    .filter(|r| !r.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
+    place::place_check(args.req("board"), &opts, args.has("json"));
 }
 
 fn cmd_partition(rest: &[String]) {
@@ -1661,6 +2035,20 @@ fn cmd_remove_via(rest: &[String]) {
     route::remove_via(
         args.req("board"),
         args.req("at"),
+        args.get("net"),
+        args.has("json"),
+    );
+}
+
+/// `remove-track` — delete ONE track/arc segment by point (+ optional layer /
+/// net), the `remove-via` precedent applied to the other half of the copper.
+/// [H1.3]
+fn cmd_remove_track(rest: &[String]) {
+    let args = Args::parse(rest, &["board", "at", "layer", "net"], &["json"]);
+    route::remove_track(
+        args.req("board"),
+        args.req("at"),
+        args.get("layer"),
         args.get("net"),
         args.has("json"),
     );

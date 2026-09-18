@@ -277,24 +277,36 @@ fn history_listing(b: &Board) -> Vec<String> {
 }
 
 /// D1b — `route` used to commit copper that SHORTS another net and report
-/// `status: connected`, exit 0. Fixture `noconn_short`: net SIG pads J1/J2 44 mm
-/// apart with a SOIC-8 (U1, all pads NO net) between them on the route's centre
-/// line (+ the smoke555 `.kicad_pro`: 0.2 mm track / 0.2 mm clearance). PNS lays
-/// a 44.331 mm route that touches U1.2 and U1.7 (conflicts 0 → 2, two
-/// `shorting_items`). CORRECT: the route is refused — non-zero exit,
+/// `status: connected`, exit 0. CORRECT: the route is refused — non-zero exit,
 /// `status: refused_conflict`, nothing persisted (byte-identical board, no
 /// history tag), and `conflicts` unchanged.
 ///
 /// Fails on the old code: it exited 0 with `status: connected` and wrote the
 /// shorting copper.
+///
+/// SETUP CHANGED BY H3.6 (no assertion changed). This used to drive the
+/// `noconn_short` fixture (net SIG pads J1/J2 44 mm apart with a no-net SOIC-8
+/// on the centre line), where PNS laid a 44.331 mm route straight THROUGH U1.2
+/// and U1.7. That short was itself a symptom of H3.6: PNS evaluated a no-net pad
+/// and its own head line with EMPTY netclass attribution, so the clearance
+/// resolver fell through to the board minimum instead of the `Default` class —
+/// the router simply did not see the pads. With the attribution fixed the router
+/// routes cleanly AROUND them (that is now asserted by
+/// `section_20`'s `router_clears_a_no_net_pad_by_the_net_class_clearance`), so
+/// the guard needs a conflict PNS still produces: a via pinned by `--via-at`
+/// goes exactly where it is told, and here it is told to land on SIG pad S1.1.
 #[test]
 fn route_that_adds_a_conflict_is_refused_and_commits_nothing() {
-    let b = Board::fixture("noconn_short");
+    let b = Board::fixture("power_route");
     assert_eq!(conflicts_count(&b), 0, "fixture sanity: the board starts clean");
     let before = b.text();
     let hist_before = history_listing(&b);
 
-    let run = pcbr_board(&b, "route", &["--from", "J1.1", "--to", "J2.1", "--json"]);
+    let run = pcbr_board(
+        &b,
+        "route",
+        &["--from", "P1.1", "--to", "P2.1", "--layer", "B.Cu", "--via-at", "100,110", "--json"],
+    );
     let v = run.json();
     assert!(!run.ok(), "a conflict-creating route must exit non-zero; exit {} json {v}", run.status);
     assert_eq!(v["status"], "refused_conflict", "json: {v}");
@@ -326,8 +338,15 @@ fn route_that_adds_a_conflict_is_refused_and_commits_nothing() {
 /// code (unknown flag → exit 2).
 #[test]
 fn route_allow_conflicts_commits_and_reports_the_delta() {
-    let b = Board::fixture("noconn_short");
-    let run = pcbr_board(&b, "route", &["--from", "J1.1", "--to", "J2.1", "--allow-conflicts", "--json"]);
+    let b = Board::fixture("power_route");
+    let run = pcbr_board(
+        &b,
+        "route",
+        &[
+            "--from", "P1.1", "--to", "P2.1", "--layer", "B.Cu", "--via-at", "100,110",
+            "--allow-conflicts", "--json",
+        ],
+    );
     assert!(run.ok(), "--allow-conflicts should commit; got exit {} / {}", run.status, run.out());
     let v = run.json();
     assert_eq!(v["status"], "connected", "json: {v}");

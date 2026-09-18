@@ -94,6 +94,63 @@ pub(crate) struct Connection {
     pub(crate) to: PadIdx,
 }
 
+/// H3.2 — which LEG of a route a `--waypoints` hint steers.
+///
+/// A route is one, two or three fixed legs depending on its shape (see
+/// [`RouteShape`]), and a waypoint can only steer ONE of them. Before this the
+/// choice was implicit and undocumented — the FROM-side leg for a cross-layer
+/// route, the MIDDLE leg for a dip — so an agent that meant "run the B.Cu leg
+/// round this obstacle" got a doubled-back spur on the F.Cu source leg instead,
+/// reported as `connected` with `waypoints_dropped: 0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RouteLeg {
+    /// The leg that starts at the `--from` pad (the ONLY leg of a same-layer route).
+    From,
+    /// The between-the-vias leg of a dip route (`--layer` naming a layer neither
+    /// pad exposes). Does not exist on same-layer or cross-layer routes.
+    Middle,
+    /// The leg that ends at the `--to` pad. Does not exist on a same-layer route.
+    To,
+}
+
+impl RouteLeg {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            RouteLeg::From => "from",
+            RouteLeg::Middle => "middle",
+            RouteLeg::To => "to",
+        }
+    }
+
+    /// Parse a `--waypoint-leg` value.
+    pub(crate) fn parse(s: &str) -> Option<RouteLeg> {
+        match s {
+            "from" | "source" => Some(RouteLeg::From),
+            "middle" | "mid" | "dip" => Some(RouteLeg::Middle),
+            "to" | "target" => Some(RouteLeg::To),
+            _ => None,
+        }
+    }
+
+    /// The mirrored leg for the reversed (`to`→`from`) retry.
+    fn reversed(self) -> RouteLeg {
+        match self {
+            RouteLeg::From => RouteLeg::To,
+            RouteLeg::Middle => RouteLeg::Middle,
+            RouteLeg::To => RouteLeg::From,
+        }
+    }
+}
+
+/// One `--waypoints` hint: a mm point plus the leg it steers (resolved from
+/// `--waypoint-leg`, else the route shape's documented default).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Waypoint {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) leg: RouteLeg,
+}
+
 impl Connection {
     pub(crate) fn new(from: PadIdx, to: PadIdx) -> Connection {
         Connection { from, to }
@@ -225,7 +282,7 @@ pub(crate) fn set_track_net(t: &mut TrackItem, code: i32) {
     }
 }
 
-fn track_uuid(t: &TrackItem) -> String {
+pub(crate) fn track_uuid(t: &TrackItem) -> String {
     match t {
         TrackItem::Track(x) => x.item.uuid.as_string(),
         TrackItem::Arc(x) => x.track.item.uuid.as_string(),
@@ -523,6 +580,13 @@ pub(crate) enum RouteStatus {
     /// "allow DRC violations" option), the single `route` command does not commit
     /// it; `--allow-conflicts` is the explicit opt-in. Nothing is persisted.
     RefusedConflict,
+    /// H4 — the batch DID find a route that joins the pads, but its length
+    /// exceeded the caller's `autoroute --max-detour RATIO` budget on every layer
+    /// tried, so the copper was rolled back and the connection left for the agent
+    /// to route deliberately. A gross detour is worse than a gap: it eats the
+    /// corridor every later connection needs and is the copper agents ripped out
+    /// by hand. Nothing is persisted; only `autoroute` can produce it.
+    SkippedDetour,
 }
 
 impl RouteStatus {
@@ -535,6 +599,7 @@ impl RouteStatus {
             RouteStatus::CommittedNotConnected => "committed_not_connected",
             RouteStatus::Unroutable => "unroutable",
             RouteStatus::RefusedConflict => "refused_conflict",
+            RouteStatus::SkippedDetour => "skipped_detour",
         }
     }
 }
@@ -560,6 +625,10 @@ pub(crate) struct RouteResult {
     /// Count of synced (baseline) world items the router shoved aside, i.e.
     /// baseline items no longer present at the post-route world root.
     pub(crate) shoved: usize,
+    /// H3.4 — vias this route would have STACKED on an existing same-net via at
+    /// the same point, and which were dropped in favour of reusing that via
+    /// (0 for a route that planted only fresh holes).
+    pub(crate) vias_reused: usize,
     /// A short, ACTIONABLE explanation matched to `status` (what the agent
     /// should try next). Empty only for a fresh `Connected`-via-`new` result
     /// before `with_reason` runs, which never escapes this module.
@@ -587,6 +656,7 @@ impl RouteResult {
             segments,
             vias,
             shoved,
+            vias_reused: 0,
             reason: reason_for(status, length_mm),
         }
     }
@@ -610,6 +680,7 @@ impl RouteResult {
             segments: 0,
             vias: 0,
             shoved: 0,
+            vias_reused: 0,
             reason,
         }
     }
@@ -632,6 +703,8 @@ fn route_status_rank(s: RouteStatus) -> u8 {
         // Only produced by the post-selection conflict guard in `route`, never by
         // `route_one`, so it never takes part in the direction comparison.
         RouteStatus::RefusedConflict => 0,
+        // Only produced by `autoroute`'s detour budget, never by `route_one`.
+        RouteStatus::SkippedDetour => 0,
     }
 }
 
@@ -661,6 +734,11 @@ fn reason_for(status: RouteStatus, length_mm: f64) -> String {
         // Built at the guard with the measured delta; generic fallback only.
         RouteStatus::RefusedConflict => "the route would add an inter-net conflict \
              (short/clearance) — not committed."
+            .to_string(),
+        // Built at the `autoroute` detour guard with the measured ratio; generic
+        // fallback only.
+        RouteStatus::SkippedDetour => "a route exists but is longer than the \
+             --max-detour budget — not committed; route it deliberately."
             .to_string(),
     }
 }
@@ -720,7 +798,9 @@ pub(crate) struct RouteRequest<'a> {
     pub(crate) to: RefPin<'a>,
     pub(crate) layer: &'a str,
     pub(crate) width_iu: Option<i32>,
-    pub(crate) waypoints: &'a [(f64, f64)],
+    /// `--waypoints`, each already assigned to the leg it steers (H3.2). Each
+    /// `run_route*` path hands a leg only the waypoints tagged for it.
+    pub(crate) waypoints: &'a [Waypoint],
     pub(crate) via_at: Option<(f64, f64)>,
     /// `--via2-at`: pins the TO-side dip via (via2) in the [via-at dip] path, the
     /// companion to `via_at` (which pins the FROM-side via1). Lets a congested
@@ -838,7 +918,7 @@ impl RouteCtx {
         pns_layer: i32,
         start_anchor: Vector2I,
         start_id: ItemId,
-        waypoints_mm: &[(f64, f64)],
+        waypoints_mm: &[Waypoint],
         end: Vector2I,
         end_id: Option<ItemId>,
     ) -> Result<(), RouteResult> {
@@ -854,8 +934,8 @@ impl RouteCtx {
         }
         // Waypoints steer the route: move to each, then an intermediate (non-final,
         // non-committing) fix_route to plant the head there as a hint.
-        for &(x, y) in waypoints_mm {
-            let wp = Vector2I::new(mm_to_iu(x), mm_to_iu(y));
+        for w in waypoints_mm {
+            let wp = Vector2I::new(mm_to_iu(w.x), mm_to_iu(w.y));
             self.router.r#move(wp, None);
             self.router.fix_route(wp, None, false, false);
         }
@@ -907,6 +987,15 @@ impl RouteCtx {
         if finalize_vias {
             finalize_added_vias(board, &before_uuids, self.via_diameter, self.via_drill);
         }
+        // H3.4 — never STACK a drill. Routing a second dip into an existing
+        // same-net via (or pinning `--via2-at` on a spot that already carries
+        // one) used to add a second via at the identical coordinate: an
+        // unmanufacturable duplicate drill that `conflicts` cannot see (the pair
+        // is same-net, so the clearance/hole checks short-circuit) and that
+        // nothing warned about. The existing via is REUSED instead — it is the
+        // same net at the same point with the same span, so dropping the
+        // newcomer changes no connectivity — and the count is reported.
+        let vias_reused = drop_stacked_vias(board, &before_uuids);
 
         let (length_mm, segments, vias) = account_additions(board, &before_uuids);
         let copper_added = segments > 0 || vias > 0;
@@ -928,7 +1017,9 @@ impl RouteCtx {
         } else {
             RouteStatus::NoCopper
         };
-        RouteResult::new(status, length_mm, segments, vias, shoved)
+        let mut r = RouteResult::new(status, length_mm, segments, vias, shoved);
+        r.vias_reused = vias_reused;
+        r
     }
 }
 
@@ -938,6 +1029,34 @@ fn pad_idx(board: &Board, p: RefPin) -> PadIdx {
     let (f, pi) = find_pad(board, p.refdes, p.pin)
         .unwrap_or_else(|| die(&format!("no pad {p}")));
     PadIdx::new(f, pi)
+}
+
+/// Split a cross-layer route's waypoints into (source-side leg, target-side leg).
+/// `Middle` cannot occur (`route` refuses it for this shape) but is folded into
+/// the source leg rather than dropped, so nothing is ever silently discarded.
+fn split_waypoints_two(wps: &[Waypoint]) -> (Vec<Waypoint>, Vec<Waypoint>) {
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    for &w in wps {
+        match w.leg {
+            RouteLeg::To => b.push(w),
+            _ => a.push(w),
+        }
+    }
+    (a, b)
+}
+
+/// Split a dip route's waypoints into (from-side outer, middle/dip, to-side outer).
+fn split_waypoints_three(wps: &[Waypoint]) -> (Vec<Waypoint>, Vec<Waypoint>, Vec<Waypoint>) {
+    let (mut a, mut m, mut b) = (Vec::new(), Vec::new(), Vec::new());
+    for &w in wps {
+        match w.leg {
+            RouteLeg::From => a.push(w),
+            RouteLeg::Middle => m.push(w),
+            RouteLeg::To => b.push(w),
+        }
+    }
+    (a, m, b)
 }
 
 /// Route a SAME-LAYER connection: both pads expose `layer` (the resolved routing
@@ -951,7 +1070,10 @@ fn run_route(board: &mut Board, req: &RouteRequest, layer: &str) -> RouteResult 
     };
     let pns_layer = pns_layer_for(layer, ctx.ccount);
 
-    // One leg: from pad -> to pad on the requested layer.
+    // One leg: from pad -> to pad on the requested layer. A same-layer route has
+    // exactly ONE leg, so every waypoint steers it whatever leg it was tagged
+    // with (`route` refuses a `--waypoint-leg` that names a leg this shape does
+    // not have, so nothing can be silently dropped here). [H3.2]
     if let Err(no_path) = ctx.route_leg(
         pns_layer,
         ctx.from_anchor,
@@ -963,6 +1085,59 @@ fn run_route(board: &mut Board, req: &RouteRequest, layer: &str) -> RouteResult 
         return no_path;
     }
     ctx.finish(board, req, false)
+}
+
+/// H3.4 — how close two vias must be to count as the SAME hole (0.001 mm, i.e.
+/// 1000 IU). `--via-at`/`--via2-at` are given in mm with 3-decimal precision and
+/// the placer rounds to IU, so an exact `==` would miss a re-pin of the same
+/// point; anything further apart is a deliberate second hole (and would show up
+/// as a `hole_to_hole` conflict if it were too close to drill).
+const VIA_SAME_POINT_IU: i32 = 1_000;
+
+/// H3.4 — remove every via this route ADDED that lands on an already-present via
+/// of the SAME net at the same point (and any duplicate among the route's own new
+/// vias), and return how many were dropped. Electrically a no-op — both are
+/// through vias on one net at one coordinate — so connectivity is unchanged while
+/// the board keeps ONE drill. A coincident via on ANOTHER net is left alone: that
+/// is a genuine clearance/hole violation and belongs to the conflict guard, which
+/// refuses the route and says why.
+fn drop_stacked_vias(
+    board: &mut Board,
+    before_uuids: &std::collections::HashSet<String>,
+) -> usize {
+    // Existing (pre-route) vias, as (net, position).
+    let mut kept: Vec<(i32, Vector2I)> = board
+        .tracks
+        .iter()
+        .filter_map(|t| match t {
+            TrackItem::Via(v) if before_uuids.contains(&track_uuid(t)) => {
+                Some((v.track.connected.net_code, v.track.start))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let same = |a: Vector2I, b: Vector2I| {
+        (a.x - b.x).abs() <= VIA_SAME_POINT_IU && (a.y - b.y).abs() <= VIA_SAME_POINT_IU
+    };
+    let mut dropped = 0usize;
+    let all = std::mem::take(&mut board.tracks);
+    let mut out: Vec<TrackItem> = Vec::with_capacity(all.len());
+    for t in all {
+        let is_new_via = matches!(&t, TrackItem::Via(_)) && !before_uuids.contains(&track_uuid(&t));
+        if is_new_via {
+            let TrackItem::Via(v) = &t else { unreachable!() };
+            let (net, pos) = (v.track.connected.net_code, v.track.start);
+            if kept.iter().any(|&(n, p)| n == net && same(p, pos)) {
+                dropped += 1;
+                continue;
+            }
+            kept.push((net, pos));
+        }
+        out.push(t);
+    }
+    board.tracks = out;
+    dropped
 }
 
 /// `commit_routing` used to materialize new vias as `PcbVia::default()` —
@@ -1067,25 +1242,43 @@ fn run_route_cross_layer(
     // toward the source (keeps the hole out of the SMD pad copper).
     let via_pt = match req.via_at {
         Some((x, y)) => Vector2I::new(mm_to_iu(x), mm_to_iu(y)),
-        None => via_near_target(ctx.from_anchor, ctx.to_anchor),
+        // beside `to`, toward `from` — at the nearest point that does not short.
+        None => clear_via_point(
+            board,
+            req.project,
+            from_pad_net(board, req.from),
+            ctx.to_anchor,
+            ctx.from_anchor,
+            ctx.via_diameter,
+            ctx.via_drill,
+        ),
     };
 
     // Two legs joined by a via: from pad -> via point (source layer), plant a
     // through via, via point -> to pad (target layer). Switching the active layer
     // to the target side before leg 2 keeps it off F.Cu (the placer's layer is
     // otherwise sticky at F.Cu, which would leave the B.Cu pad unconnected).
+    //
+    // H3.2 — waypoints steer the leg they were tagged for: `--waypoint-leg from`
+    // (the DEFAULT here) the source-side leg, `--waypoint-leg to` the post-via
+    // target-side leg. Before this every waypoint went to the source leg, so a
+    // hint meant for the B.Cu half became a doubled-back F.Cu spur.
+    let (wp_from, wp_to) = split_waypoints_two(req.waypoints);
+    // H4 — the via is planted BEFORE the first leg so that leg ends on a real
+    // item rather than a bare coordinate (see `run_route_via_inner`).
+    let via_id = ctx.plant_via(board, req.from, via_pt);
     if let Err(no_path) = ctx.route_leg(
         from_pns,
         ctx.from_anchor,
         ctx.from_id,
-        req.waypoints,
+        &wp_from,
         via_pt,
-        None,
+        Some(via_id),
     ) {
         return no_path;
     }
-    let via_id = ctx.plant_via(board, req.from, via_pt);
-    if let Err(no_path) = ctx.route_leg(to_pns, via_pt, via_id, &[], ctx.to_anchor, Some(ctx.to_id))
+    if let Err(no_path) =
+        ctx.route_leg(to_pns, via_pt, via_id, &wp_to, ctx.to_anchor, Some(ctx.to_id))
     {
         return no_path;
     }
@@ -1142,9 +1335,19 @@ fn run_route_via_inner(
     // `--via-at` pins the FROM-side via (via1) — route FROM the congested pad and
     // drop its dip via into an open gap, instead of the default 1 mm hop that can
     // wedge it between fine-pitch pads (e.g. an FFC's 0.5 mm pad row).
+    let net_for_vias = from_pad_net(board, req.from);
     let via1_pt = match req.via_at {
         Some((x, y)) => Vector2I::new(mm_to_iu(x), mm_to_iu(y)),
-        None => via_near_target(ctx.to_anchor, ctx.from_anchor), // beside `from`, toward `to`
+        // beside `from`, toward `to` — at the nearest point that does not short.
+        None => clear_via_point(
+            board,
+            req.project,
+            net_for_vias,
+            ctx.from_anchor,
+            ctx.to_anchor,
+            ctx.via_diameter,
+            ctx.via_drill,
+        ),
     };
     // via2 (the TO-side via) defaults to a short hop off `to`; `--via2-at` pins it,
     // so a congested LANDING (e.g. the destination pad sits in a fine-pitch row, or
@@ -1152,26 +1355,58 @@ fn run_route_via_inner(
     // can now be pinned independently.
     let via2_pt = match req.via2_at {
         Some((x, y)) => Vector2I::new(mm_to_iu(x), mm_to_iu(y)),
-        None => via_near_target(ctx.from_anchor, ctx.to_anchor), // beside `to`, toward `from`
+        // beside `to`, toward `from` — tested against a board that ALREADY holds
+        // via1, so the two dip vias never land on top of each other.
+        None => {
+            let mut with_via1 = board.clone();
+            with_via1.tracks.push(TrackItem::Via(Box::new(through_via(
+                net_for_vias,
+                iu_mm(via1_pt.x),
+                iu_mm(via1_pt.y),
+                ctx.via_diameter,
+                ctx.via_drill,
+            ))));
+            clear_via_point(
+                &with_via1,
+                req.project,
+                net_for_vias,
+                ctx.to_anchor,
+                ctx.from_anchor,
+                ctx.via_diameter,
+                ctx.via_drill,
+            )
+        }
     };
 
     // Three legs joined by two through vias: from pad -> via1 (outer), via1 ->
     // via2 (the decongesting INNER leg; `--waypoints` apply here), via2 -> to pad
     // (outer). Each leg starts ON the prior via, inheriting the connection's net.
+    // H3.2 — a dip has THREE legs; a waypoint steers the one it was tagged for.
+    // `--waypoint-leg middle` (the DEFAULT here) is the between-the-vias dip leg,
+    // `from` / `to` the two outer pad-escape legs.
+    let (wp_from, wp_mid, wp_to) = split_waypoints_three(req.waypoints);
+    // H4 — plant BOTH vias into the world BEFORE routing any leg, so every leg
+    // ends ON A REAL ITEM (`end_id = Some(via)`) instead of at a bare coordinate.
+    // Routing to a bare point lets the placer stop short of it — `fix_route`
+    // still returns true, the commit lands a stub that never reaches the hole,
+    // and the dip reports `committed_not_connected` with copper on the board.
+    // That was the automatic dip's dominant failure mode, and therefore why
+    // `autoroute`'s layer retry produced nothing. The vias are on the route's own
+    // net, so they are a connectable target for the placer, not an obstacle.
+    let via1_id = ctx.plant_via(board, req.from, via1_pt);
+    let via2_id = ctx.plant_via(board, req.from, via2_pt);
     if let Err(no_path) =
-        ctx.route_leg(outer_pns, ctx.from_anchor, ctx.from_id, &[], via1_pt, None)
+        ctx.route_leg(outer_pns, ctx.from_anchor, ctx.from_id, &wp_from, via1_pt, Some(via1_id))
     {
         return no_path;
     }
-    let via1_id = ctx.plant_via(board, req.from, via1_pt);
-
-    if let Err(no_path) = ctx.route_leg(inner_pns, via1_pt, via1_id, req.waypoints, via2_pt, None) {
+    if let Err(no_path) =
+        ctx.route_leg(inner_pns, via1_pt, via1_id, &wp_mid, via2_pt, Some(via2_id))
+    {
         return no_path;
     }
-    let via2_id = ctx.plant_via(board, req.from, via2_pt);
-
     if let Err(no_path) =
-        ctx.route_leg(outer_pns, via2_pt, via2_id, &[], ctx.to_anchor, Some(ctx.to_id))
+        ctx.route_leg(outer_pns, via2_pt, via2_id, &wp_to, ctx.to_anchor, Some(ctx.to_id))
     {
         return no_path;
     }
@@ -1194,17 +1429,27 @@ fn run_route_via_inner(
     let result = ctx.finish(board, req, true);
 
     // Escape repair: only when the route laid copper but the two pads are not yet
-    // connected. A pinned via (`--via-at` for via1 / `--via2-at` for via2) can sit
-    // far enough off its pad that the placer's in-pad stub did not reach it. Lay a
-    // direct outer-layer segment for each pinned-and-far side so connectivity chains
-    // pad → escape → via1 → inner → via2 → escape → pad. The agent pinned the via
-    // into an open gap precisely so this short escape is clear; the caller verifies
-    // with `conflicts` and undoes a bad pin. [via-at dip escape]
+    // connected. A dip via can sit far enough off its pad that the placer's in-pad
+    // stub did not reach it — with `--via-at`/`--via2-at` because the agent pinned
+    // it several mm away, and (H4) with the AUTO 1 mm hop because the pad is boxed
+    // in and the placer would only walk a stub inside the pad keep-in. Lay a direct
+    // outer-layer segment for the side(s) that fell short, so connectivity chains
+    // pad → escape → via1 → inner → via2 → escape → pad.
+    //
+    // H4 — the repair used to be gated on the via having been PINNED, so the whole
+    // automatic dip path (every `autoroute` retry) could only ever report
+    // `committed_not_connected` when a pad escape fell short: that is exactly why
+    // `autoroute` laid 0 vias on a 2-layer board and no inner copper on a 4-layer
+    // one. It now tries the from-side escape, the to-side escape, then both, and
+    // keeps the FIRST combination that actually joins the pads — the cheapest
+    // repair, never more copper than the connection needs. Nothing is kept unless
+    // connectivity says it worked, and the caller's conflict guard (`route`'s
+    // `--allow-conflicts` gate, `autoroute`'s per-connection back-out) still
+    // refuses an escape that would collide with another net.
     if matches!(result.status, RouteStatus::CommittedNotConnected) {
         let from_ix = pad_idx(board, req.from);
         let to_ix = pad_idx(board, req.to);
-        let mut added: Vec<(f64, f64)> = Vec::new(); // (length_mm, _) per escape laid
-        let mut push_escape = |board: &mut Board, a: Vector2I, b: Vector2I| {
+        let push_escape = |board: &mut Board, a: Vector2I, b: Vector2I| -> f64 {
             let mut seg = kicad_pcb::pcb_track::PcbTrack {
                 start: a,
                 end: b,
@@ -1215,33 +1460,108 @@ fn run_route_via_inner(
             seg.item.uuid = kicad_core::kiid::Kiid::new();
             seg.connected.net_code = net_code;
             board.tracks.push(TrackItem::Track(seg));
-            added.push((iu_mm(b.x - a.x).hypot(iu_mm(b.y - a.y)), 0.0));
+            iu_mm(b.x - a.x).hypot(iu_mm(b.y - a.y))
         };
-        if req.via_at.is_some() {
-            push_escape(board, from_anchor, via1_pt); // from → via1
-        }
-        if req.via2_at.is_some() {
-            push_escape(board, via2_pt, to_anchor); // via2 → to
-        }
-
-        if !added.is_empty() && pads_connected(board, from_ix, to_ix) {
-            // Re-account so the report reflects the added escape segment(s).
-            let extra_len: f64 = added.iter().map(|(l, _)| *l).sum();
-            return RouteResult::new(
-                RouteStatus::Connected,
-                result.length_mm + extra_len,
-                result.segments + added.len(),
-                result.vias,
-                result.shoved,
-            );
-        }
-        // The escape(s) did not close it — drop the speculative segments back off.
-        for _ in 0..added.len() {
-            board.tracks.pop();
+        // (from-side, to-side) — cheapest repair first, both sides last.
+        for (do_from, do_to) in [(true, false), (false, true), (true, true)] {
+            let mut extra_len = 0.0;
+            let mut n = 0usize;
+            if do_from {
+                extra_len += push_escape(board, from_anchor, via1_pt); // from → via1
+                n += 1;
+            }
+            if do_to {
+                extra_len += push_escape(board, via2_pt, to_anchor); // via2 → to
+                n += 1;
+            }
+            if pads_connected(board, from_ix, to_ix) {
+                // Re-account so the report reflects the added escape segment(s).
+                let mut repaired = RouteResult::new(
+                    RouteStatus::Connected,
+                    result.length_mm + extra_len,
+                    result.segments + n,
+                    result.vias,
+                    result.shoved,
+                );
+                repaired.vias_reused = result.vias_reused;
+                return repaired;
+            }
+            // This combination did not close it — drop the speculative segments.
+            for _ in 0..n {
+                board.tracks.pop();
+            }
         }
     }
 
     result
+}
+
+/// H4 — pick a CLEAR landing spot for an automatically-placed dip/cross-layer
+/// via: a point beside `anchor`, hopped toward `toward`, at which dropping the
+/// via adds NO inter-net conflict.
+///
+/// Why this exists: the fixed "1 mm toward the other pad" hop
+/// ([`via_near_target`]) lands inside the neighbouring pad row of any fine-pitch
+/// part (a USB-C receptacle, a QFN, an FFC), so the dip connected the pads but
+/// the via shorted or violated clearance — and every guarded caller then threw
+/// the whole route away. On the H4 benchmark that was the single largest cause
+/// of `autoroute` never using a second layer: on pdtrigger 14 of the 21 dip
+/// attempts connected and were refused purely for via-placement conflicts.
+///
+/// The search is a small deterministic lattice — hops of 1.0/1.75/2.5 mm along
+/// the line, each with 0/±0.9 mm of perpendicular offset, nearest-and-straightest
+/// first — tested with the same fast local guard `via` and `route` use. The first
+/// clean point wins; if none is clean the historic 1 mm hop is returned unchanged,
+/// so a caller that tolerates conflicts behaves exactly as before. Candidates
+/// past half the pad-to-pad span are skipped so the via never lands beyond the
+/// midpoint.
+fn clear_via_point(
+    board: &Board,
+    project: Option<&Value>,
+    net_code: i32,
+    anchor: Vector2I,
+    toward: Vector2I,
+    diameter: i32,
+    drill: i32,
+) -> Vector2I {
+    let fallback = via_near_target(toward, anchor);
+    let dx = (toward.x - anchor.x) as f64;
+    let dy = (toward.y - anchor.y) as f64;
+    let span = (dx * dx + dy * dy).sqrt();
+    if span < 1.0 {
+        return fallback;
+    }
+    let (ux, uy) = (dx / span, dy / span);
+    let (nx, ny) = (-uy, ux);
+    // ONE probe board, reused: the candidate via is the last track item and only
+    // its position moves between candidates. Cloning the whole board per
+    // candidate is the kind of cost that turns a retry into a runtime problem.
+    let mut probe = board.clone();
+    probe.tracks.push(TrackItem::Via(Box::new(through_via(
+        net_code, 0.0, 0.0, diameter, drill,
+    ))));
+    let via_ix = probe.tracks.len() - 1;
+    for hop_mm in [1.0_f64, 1.75, 2.5] {
+        let hop = mm_to_iu(hop_mm) as f64;
+        if hop > span * 0.5 {
+            break;
+        }
+        for perp_mm in [0.0_f64, 0.9, -0.9] {
+            let perp = mm_to_iu(perp_mm) as f64;
+            let p = Vector2I::new(
+                anchor.x + (ux * hop + nx * perp) as i32,
+                anchor.y + (uy * hop + ny * perp) as i32,
+            );
+            if let TrackItem::Via(v) = &mut probe.tracks[via_ix] {
+                v.track.start = p;
+                v.track.end = p;
+            }
+            if !crate::conflicts::ConflictDelta::measure(board, &probe, project).increased() {
+                return p;
+            }
+        }
+    }
+    fallback
 }
 
 /// Default via location for a cross-layer route: a short hop (~1 mm, but no
@@ -1469,6 +1789,156 @@ pub fn remove_via(board_path: &str, at: &str, net: Option<&str>, as_json: bool) 
     }
 }
 
+// ---------------------------------------------------------------------------
+// remove-track [H1.3] — deleting ONE segment
+// ---------------------------------------------------------------------------
+
+/// Perpendicular distance (mm) from `(x, y)` to the segment `a`–`b` (mm).
+fn point_seg_dist_mm(x: f64, y: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let (dx, dy) = (bx - ax, by - ay);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 <= f64::EPSILON {
+        0.0
+    } else {
+        (((x - ax) * dx + (y - ay) * dy) / len2).clamp(0.0, 1.0)
+    };
+    (x - (ax + t * dx)).hypot(y - (ay + t * dy))
+}
+
+/// The geometry of a track/arc for the point query: `(start, end, width, layer)`
+/// in mm/IU. An arc is approximated by its start→mid→end chord pair (the query
+/// only needs "is the click on this item").
+fn track_geometry(t: &TrackItem) -> Option<(Vec<(f64, f64)>, f64, PcbLayerId, i32)> {
+    match t {
+        TrackItem::Track(x) => Some((
+            vec![
+                (iu_mm(x.start.x), iu_mm(x.start.y)),
+                (iu_mm(x.end.x), iu_mm(x.end.y)),
+            ],
+            iu_mm(x.width),
+            x.item.layer,
+            x.connected.net_code,
+        )),
+        TrackItem::Arc(x) => Some((
+            vec![
+                (iu_mm(x.track.start.x), iu_mm(x.track.start.y)),
+                (iu_mm(x.mid.x), iu_mm(x.mid.y)),
+                (iu_mm(x.track.end.x), iu_mm(x.track.end.y)),
+            ],
+            iu_mm(x.track.width),
+            x.track.item.layer,
+            x.track.connected.net_code,
+        )),
+        // Vias are `remove-via`'s business, not `remove-track`'s.
+        TrackItem::Via(_) => None,
+    }
+}
+
+/// §H1.3 — remove the SINGLE track/arc segment under a point, the `remove-via`
+/// precedent applied to the other half of the copper.
+///
+/// `rip --connection` can leave orphan fragments (agents saw a 0.127 mm and a
+/// 0.07 mm stub inside a pad); a leftover stub is a DRC `unconnected_items`
+/// error while `status` reports 0 unconnected, and with no command to delete one
+/// segment an agent had to hand-edit the `.kicad_pcb`. This deletes exactly one:
+/// the segment whose body is nearest `(x, y)`, optionally filtered by `--layer`
+/// (so two stacked segments on F.Cu/B.Cu are distinguishable) and `--net`.
+/// Ties resolve to the lowest track index, so repeated calls are deterministic.
+/// The point must be within the segment's own half-width (min 0.1 mm) — a click
+/// off the copper is an error, never a guess. Snapshots before the write.
+pub fn remove_track(
+    board_path: &str,
+    at: &str,
+    layer: Option<&str>,
+    net: Option<&str>,
+    as_json: bool,
+) {
+    let mut board = load(board_path);
+    let (x, y) = at
+        .split_once(',')
+        .and_then(|(a, b)| Some((a.trim().parse::<f64>().ok()?, b.trim().parse::<f64>().ok()?)))
+        .unwrap_or_else(|| die("--at wants X,Y in mm"));
+
+    let want_layer = layer.map(|name| {
+        kicad_pcb::lset::Lset::name_to_layer(name)
+            .filter(|l| l.as_i32() >= 0)
+            .unwrap_or_else(|| die(&format!("--layer {name}: unknown layer")))
+    });
+    let want_code = net.map(|n| crate::netindex::NetIndex::build(&board).resolve(n));
+
+    let mut best: Option<(usize, f64)> = None;
+    for (i, t) in board.tracks.iter().enumerate() {
+        let Some((pts, width, lay, code)) = track_geometry(t) else { continue };
+        if want_layer.map(|l| l != lay).unwrap_or(false) {
+            continue;
+        }
+        if want_code.map(|c| c != code).unwrap_or(false) {
+            continue;
+        }
+        let d = pts
+            .windows(2)
+            .map(|w| point_seg_dist_mm(x, y, w[0].0, w[0].1, w[1].0, w[1].1))
+            .fold(f64::INFINITY, f64::min);
+        let tol = (width / 2.0).max(0.1);
+        if d <= tol && best.map(|b| d < b.1).unwrap_or(true) {
+            best = Some((i, d));
+        }
+    }
+
+    let Some((idx_rm, dist)) = best else {
+        die(&format!(
+            "remove-track: no track/arc segment at ({x:.3}, {y:.3}){}{} (the point must lie ON \
+             the copper — `pcbr dump --net N` lists every segment's endpoints)",
+            layer.map(|l| format!(" on {l}")).unwrap_or_default(),
+            net.map(|n| format!(" on net '{n}'")).unwrap_or_default(),
+        ));
+    };
+
+    let (pts, width, lay, code) = track_geometry(&board.tracks[idx_rm]).unwrap();
+    let length: f64 = pts.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum();
+    let removed_net = crate::netindex::NetIndex::build(&board).code_name(code);
+    let layer_name = kicad_pcb::lset::Lset::name(lay);
+    let kind = if matches!(board.tracks[idx_rm], TrackItem::Arc(_)) { "arc" } else { "segment" };
+
+    state_tag::seed_baseline(board_path);
+    board.tracks.remove(idx_rm);
+    write_board(&board, board_path);
+    let minted = state_tag::mint(
+        board_path,
+        "remove-track",
+        &format!("net={removed_net} at={x:.3},{y:.3}"),
+    );
+
+    if as_json {
+        let mut doc = json!({
+            "removed": 1,
+            "kind": kind,
+            "at": [x, y],
+            "net": removed_net,
+            "code": code,
+            "layer": layer_name,
+            "width_mm": width,
+            "length_mm": length,
+            "start": [pts[0].0, pts[0].1],
+            "end": [pts[pts.len() - 1].0, pts[pts.len() - 1].1],
+            "dist_mm": dist,
+        });
+        state_tag::put(&mut doc, &minted);
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+    } else {
+        println!(
+            "remove-track: removed 1 {kind} on net '{removed_net}' [{layer_name}] \
+             ({:.3},{:.3})->({:.3},{:.3}) len={length:.3} mm w={width:.3} mm \
+             ({dist:.3} mm from the point)",
+            pts[0].0,
+            pts[0].1,
+            pts[pts.len() - 1].0,
+            pts[pts.len() - 1].1,
+        );
+        println!("{}", state_tag::line(&minted));
+    }
+}
+
 /// `--waypoints "x,y;x,y"` → [(x,y), ...] in mm.
 fn parse_waypoints(s: &str) -> Vec<(f64, f64)> {
     s.split(';')
@@ -1540,36 +2010,117 @@ fn pad_outer_layer(board: &Board, p: RefPin, wanted: &str) -> Option<String> {
 /// than `die`ing, so a batch caller (`autoroute`/`route-net`) records this one
 /// connection and keeps the routes it already laid. [review C1]
 pub(crate) fn route_one(board: &mut Board, req: &RouteRequest) -> (RouteResult, String) {
-    // Resolve each pad to the outer copper layer we'll route it on. `req.layer`
+    let shape = match route_shape(board, req.from, req.to, req.layer) {
+        Ok(s) => s,
+        Err(reason) => return (RouteResult::unroutable(reason), req.layer.to_string()),
+    };
+
+    let result = match &shape {
+        // Same home pads, dipped middle leg: home → via → req.layer → via → home.
+        RouteShape::Dip { outer, inner } => run_route_via_inner(board, req, outer, inner),
+        // Cross-layer: route both sides and drop a through via to bridge them.
+        RouteShape::CrossLayer { from, to } => run_route_cross_layer(board, req, from, to),
+        // Same-layer: the original single-layer path, unchanged. (Both pads
+        // expose it; it may differ from `req.layer` if neither pad was on the
+        // requested side.)
+        RouteShape::SameLayer { layer } => run_route(board, req, layer),
+    };
+
+    (result, shape.report_layer())
+}
+
+/// H3.2 / H3.3 — the SHAPE a `route` request resolves to: how many legs it has,
+/// which layer each runs on, and therefore how many vias it plants and which
+/// via-position flags can apply. `route_one` dispatches on it and the `route`
+/// command validates the CLI flags against it BEFORE anything is committed, so a
+/// `--via-at` / `--via2-at` / `--waypoint-leg` that cannot apply is refused with
+/// a reason instead of being silently ignored.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RouteShape {
+    /// Both pads expose one copper layer and that is where the route runs: ONE
+    /// leg, NO via.
+    SameLayer { layer: String },
+    /// The pads are on different copper layers: TWO legs joined by ONE through
+    /// via (`--via-at` pins it; there is no second via to pin).
+    CrossLayer { from: String, to: String },
+    /// Both pads share an outer layer but `--layer` names a different enabled
+    /// copper layer: THREE legs joined by TWO through vias (`--via-at` pins the
+    /// from-side via1, `--via2-at` the to-side via2).
+    Dip { outer: String, inner: String },
+}
+
+impl RouteShape {
+    /// The human report string (`F.Cu`, `F.Cu->B.Cu`, `F.Cu->In1.Cu->F.Cu`).
+    fn report_layer(&self) -> String {
+        match self {
+            RouteShape::SameLayer { layer } => layer.clone(),
+            RouteShape::CrossLayer { from, to } => format!("{from}->{to}"),
+            RouteShape::Dip { outer, inner } => format!("{outer}->{inner}->{outer}"),
+        }
+    }
+
+    /// How many through vias this shape plants.
+    pub(crate) fn via_count(&self) -> usize {
+        match self {
+            RouteShape::SameLayer { .. } => 0,
+            RouteShape::CrossLayer { .. } => 1,
+            RouteShape::Dip { .. } => 2,
+        }
+    }
+
+    /// The leg an unqualified `--waypoints` hint steers, and the layer that leg
+    /// runs on. DOCUMENTED CONTRACT (H3.2):
+    ///
+    /// * same-layer — the only leg, on the routed layer;
+    /// * cross-layer — the FROM-side leg, on the from-pad's layer (pass
+    ///   `--waypoint-leg to` for the post-via leg);
+    /// * dip — the MIDDLE (between-the-vias) leg, on the dip layer (pass
+    ///   `--waypoint-leg from`/`to` for the outer pad-escape legs).
+    pub(crate) fn default_waypoint_leg(&self) -> RouteLeg {
+        match self {
+            RouteShape::SameLayer { .. } => RouteLeg::From,
+            RouteShape::CrossLayer { .. } => RouteLeg::From,
+            RouteShape::Dip { .. } => RouteLeg::Middle,
+        }
+    }
+
+    /// The copper layer a given leg runs on, or `None` when this shape has no
+    /// such leg.
+    pub(crate) fn leg_layer(&self, leg: RouteLeg) -> Option<&str> {
+        match (self, leg) {
+            (RouteShape::SameLayer { layer }, RouteLeg::From) => Some(layer),
+            (RouteShape::SameLayer { .. }, _) => None,
+            (RouteShape::CrossLayer { from, .. }, RouteLeg::From) => Some(from),
+            (RouteShape::CrossLayer { to, .. }, RouteLeg::To) => Some(to),
+            (RouteShape::CrossLayer { .. }, RouteLeg::Middle) => None,
+            (RouteShape::Dip { outer, .. }, RouteLeg::From | RouteLeg::To) => Some(outer),
+            (RouteShape::Dip { inner, .. }, RouteLeg::Middle) => Some(inner),
+        }
+    }
+}
+
+/// Resolve the [`RouteShape`] of a connection without routing it: which copper
+/// layer each pad is reachable on (preferring `req_layer`) and whether that makes
+/// the route a single leg, a cross-layer via bridge, or a dip. `Err` carries the
+/// STRUCTURAL miss message (a pad on no enabled copper layer / no such pad).
+pub(crate) fn route_shape(
+    board: &Board,
+    from: RefPin,
+    to: RefPin,
+    req_layer: &str,
+) -> Result<RouteShape, String> {
+    // Resolve each pad to the outer copper layer we'll route it on. `req_layer`
     // is the preferred side; a pad that doesn't expose it falls back to the
     // side it IS on (which is what triggers a cross-layer route + via). A pad on
     // no enabled copper layer (or that doesn't exist) is structurally unroutable.
-    let from_layer = match pad_outer_layer(board, req.from, req.layer) {
-        Some(l) => l,
-        None => {
-            return (
-                RouteResult::unroutable(format!(
-                    "pad {} is on no enabled copper layer; cannot route it",
-                    req.from
-                )),
-                req.layer.to_string(),
-            )
-        }
-    };
-    let to_layer = match pad_outer_layer(board, req.to, req.layer) {
-        Some(l) => l,
-        None => {
-            return (
-                RouteResult::unroutable(format!(
-                    "pad {} is on no enabled copper layer; cannot route it",
-                    req.to
-                )),
-                req.layer.to_string(),
-            )
-        }
-    };
+    let from_layer = pad_outer_layer(board, from, req_layer)
+        .ok_or_else(|| format!("pad {from} is on no enabled copper layer; cannot route it"))?;
+    let to_layer = pad_outer_layer(board, to, req_layer)
+        .ok_or_else(|| format!("pad {to} is on no enabled copper layer; cannot route it"))?;
 
-    let cross_layer = from_layer != to_layer;
+    if from_layer != to_layer {
+        return Ok(RouteShape::CrossLayer { from: from_layer, to: to_layer });
+    }
     // Dip: both pads sit on the SAME home layer, but the agent asked to route on a
     // DIFFERENT enabled copper layer (which neither SMD pad exposes, so
     // `pad_outer_layer` fell back to the home layer). Drop two through vias and run
@@ -1578,33 +2129,13 @@ pub(crate) fn route_one(board: &mut Board, req: &RouteRequest) -> (RouteResult, 
     // its own. This covers BOTH an INNER layer (4-layer In{n}.Cu) AND B.Cu (the
     // 2-layer SMD→SMD crossing: F.Cu → via → B.Cu → via → F.Cu), which is what lets
     // a 2-layer board route the connections that won't fit on F.Cu.
-    let req_layer_enabled = kicad_pcb::lset::Lset::name_to_layer(req.layer)
+    let req_layer_enabled = kicad_pcb::lset::Lset::name_to_layer(req_layer)
         .map(|l| l.is_copper() && board.enabled_layers().test(l))
         .unwrap_or(false);
-    let dip = !cross_layer && req_layer_enabled && from_layer != req.layer;
-
-    let result = if dip {
-        // Same home pads, dipped middle leg: home → via → req.layer → via → home.
-        run_route_via_inner(board, req, &from_layer, req.layer)
-    } else if cross_layer {
-        // Cross-layer: route both sides and drop a through via to bridge them.
-        run_route_cross_layer(board, req, &from_layer, &to_layer)
-    } else {
-        // Same-layer: the original single-layer path, unchanged. (`from_layer`
-        // == `to_layer`; both pads expose it. Route on the resolved side, which
-        // may differ from `req.layer` if neither pad was on the requested side.)
-        run_route(board, req, &from_layer)
-    };
-
-    let report_layer = if dip {
-        format!("{from_layer}->{}->{from_layer}", req.layer)
-    } else if cross_layer {
-        format!("{from_layer}->{to_layer}")
-    } else {
-        from_layer.to_string()
-    };
-
-    (result, report_layer)
+    if req_layer_enabled && from_layer != req_layer {
+        return Ok(RouteShape::Dip { outer: from_layer, inner: req_layer.to_string() });
+    }
+    Ok(RouteShape::SameLayer { layer: from_layer })
 }
 
 // ---------------------------------------------------------------------------
@@ -1689,6 +2220,13 @@ pub(crate) struct WaypointVisit {
     pub(crate) distance_mm: Option<f64>,
     pub(crate) tolerance_mm: f64,
     pub(crate) visited: bool,
+    /// H3.2 — the leg this hint steered (`from` / `middle` / `to`).
+    pub(crate) leg: &'static str,
+    /// H3.2 — the copper layer that leg runs on. `visited` is measured ONLY
+    /// against copper on this layer: a trace passing UNDER the waypoint on the
+    /// other side of the board is not a visit, and reporting it as one is how a
+    /// doubled-back spur came back as `waypoints_dropped: 0`.
+    pub(crate) layer: String,
 }
 
 /// Distance (mm) from `(x, y)` to the segment `a`→`b` (IU endpoints).
@@ -1703,27 +2241,53 @@ fn dist_to_seg_mm(a: Vector2I, b: Vector2I, x: f64, y: f64) -> f64 {
 /// Measure each waypoint against the copper `board` holds on `net` that is NOT in
 /// `before_uuids` (i.e. what this route added; shoved other-net copper is ignored).
 /// Arcs are measured against their start→mid→end polyline.
+///
+/// H3.2 — the measurement is now LAYER-AWARE: each waypoint carries the leg it
+/// steered, and only copper on THAT leg's layer counts. A track running under the
+/// waypoint on the other side of the board is not a visit; reporting it as one is
+/// exactly how a route that laid a doubled-back spur on the wrong leg came back
+/// as `connected` with `waypoints_dropped: 0`. A VIA counts on every layer it
+/// spans, because it genuinely is copper on the leg's layer.
 pub(crate) fn waypoint_visits(
     board: &Board,
     before_uuids: &std::collections::HashSet<String>,
     net: i32,
-    waypoints: &[(f64, f64)],
+    waypoints: &[Waypoint],
+    shape: &RouteShape,
 ) -> Vec<WaypointVisit> {
     waypoints
         .iter()
-        .map(|&(x, y)| {
+        .map(|&Waypoint { x, y, leg }| {
+            let layer_name = shape
+                .leg_layer(leg)
+                .unwrap_or_else(|| shape.leg_layer(shape.default_waypoint_leg()).unwrap_or("F.Cu"))
+                .to_string();
+            let want = kicad_pcb::lset::Lset::name_to_layer(&layer_name);
             let mut best: Option<(f64, f64)> = None; // (distance, tolerance)
             for t in &board.tracks {
                 if track_net(t) != net || before_uuids.contains(&track_uuid(t)) {
                     continue;
                 }
                 let (d, tol) = match t {
-                    TrackItem::Track(seg) => (dist_to_seg_mm(seg.start, seg.end, x, y), iu_mm(seg.width)),
-                    TrackItem::Arc(a) => (
-                        dist_to_seg_mm(a.track.start, a.mid, x, y).min(dist_to_seg_mm(a.mid, a.track.end, x, y)),
-                        iu_mm(a.track.width),
-                    ),
+                    TrackItem::Track(seg) => {
+                        if want.is_some_and(|l| seg.item.layer != l) {
+                            continue;
+                        }
+                        (dist_to_seg_mm(seg.start, seg.end, x, y), iu_mm(seg.width))
+                    }
+                    TrackItem::Arc(a) => {
+                        if want.is_some_and(|l| a.track.item.layer != l) {
+                            continue;
+                        }
+                        (
+                            dist_to_seg_mm(a.track.start, a.mid, x, y)
+                                .min(dist_to_seg_mm(a.mid, a.track.end, x, y)),
+                            iu_mm(a.track.width),
+                        )
+                    }
                     TrackItem::Via(v) => {
+                        // A THROUGH via (the only kind `route` plants) is copper
+                        // on every copper layer, so it counts for any leg.
                         let c = v.track.start;
                         (((iu_mm(c.x) - x).powi(2) + (iu_mm(c.y) - y).powi(2)).sqrt(), iu_mm(v.track.width))
                     }
@@ -1739,6 +2303,8 @@ pub(crate) fn waypoint_visits(
                 distance_mm: best.map(|(d, _)| d),
                 tolerance_mm,
                 visited: best.map(|(d, t)| d <= t).unwrap_or(false),
+                leg: leg.as_str(),
+                layer: layer_name,
             }
         })
         .collect()
@@ -1777,6 +2343,10 @@ pub struct RouteCmd<'a> {
     pub out: Option<&'a str>,
     pub as_json: bool,
     pub suggest: bool,
+    /// `--waypoint-leg from|middle|to` (H3.2): which LEG of a multi-leg route the
+    /// `--waypoints` hints steer. `None` uses the route shape's documented
+    /// default ([`RouteShape::default_waypoint_leg`]).
+    pub waypoint_leg: Option<&'a str>,
     /// `--allow-conflicts`: commit a connecting route even if it RAISES the
     /// board's inter-net conflict count (the explicit opt-in, mirroring KiCad's
     /// mark-obstacles + "allow DRC violations"). The delta is still measured and
@@ -1800,25 +2370,13 @@ pub fn route(cmd: RouteCmd) {
         out,
         as_json,
         suggest,
+        waypoint_leg,
         allow_conflicts,
     } = cmd;
     let (from_ref, from_pin) = split_ref_pin(from_spec)
         .unwrap_or_else(|| die(&format!("bad --from ref.pin: {from_spec}")));
     let (to_ref, to_pin) =
         split_ref_pin(to_spec).unwrap_or_else(|| die(&format!("bad --to ref.pin: {to_spec}")));
-    // D3c — a route from a pad to ITSELF is not a connection: PNS "reaches" the
-    // target instantly, lays 0 mm, and the pads are trivially "connected", which
-    // used to come back as `status: connected`, exit 0 (and even minted a tag) —
-    // an agent looping on exit codes saw a success for doing nothing. Reject it
-    // up front, before anything is loaded or written.
-    if from_ref == to_ref && from_pin == to_pin {
-        die(&format!(
-            "route: --from and --to are the same pad ({from_spec}); a route needs two \
-             different pads. (If {from_ref} has several pads sharing the number \
-             '{from_pin}', `route` cannot address them separately by ref.pin — tie them \
-             with a zone or a `via` instead.)"
-        ));
-    }
     // F1 — `--suggest --out X.png` renders AFTER the route is committed; without
     // a rasteriser that used to commit the copper, write a stray .svg and then exit
     // non-zero. Check up front instead, before anything is loaded or written.
@@ -1828,6 +2386,12 @@ pub fn route(cmd: RouteCmd) {
     let from = RefPin::new(from_ref, from_pin);
     let to = RefPin::new(to_ref, to_pin);
     let layer_name = layer.unwrap_or("F.Cu");
+    let requested_leg = match waypoint_leg {
+        Some(s) => Some(RouteLeg::parse(s).unwrap_or_else(|| {
+            die(&format!("bad --waypoint-leg '{s}' (want from, middle or to)"))
+        })),
+        None => None,
+    };
     // An explicit `--width` wins; `None` lets the routed net's class width (or
     // the 0.25 mm default) apply inside `route_one`.
     let width_iu = width_mm.map(mm_to_iu);
@@ -1857,9 +2421,85 @@ pub fn route(cmd: RouteCmd) {
     };
 
     let mut board = load(board_path);
+
+    // H3.1 — a `ref.pin` that matches SEVERAL pads (a SOT-223's tab and pin 2 are
+    // both `2`, a USB-C's four shields are all `S1`, a tact switch has two `1`s)
+    // used to resolve to the first one silently, so an agent could route 11 mm to
+    // the wrong pad and read a clean `connected`. Say which pad was chosen and
+    // what the alternatives are; `J1.S1#2` / `J1.S1@3.25,20.68` name one exactly.
+    crate::load::warn_if_ambiguous(&board, "--from", from_spec);
+    crate::load::warn_if_ambiguous(&board, "--to", to_spec);
+
+    // D3c — a route from a pad to ITSELF is not a connection: PNS "reaches" the
+    // target instantly, lays 0 mm, and the pads are trivially "connected", which
+    // used to come back as `status: connected`, exit 0 (and even minted a tag) —
+    // an agent looping on exit codes saw a success for doing nothing. Reject it,
+    // before anything is written.
+    //
+    // H3.1 — the test is now on the RESOLVED pads, not the spec strings: two pads
+    // that merely SHARE a number (`SW2.1#1` and `SW2.1#2`, the two halves of a
+    // tact switch that the ratsnest and DRC require to be joined) are two
+    // different pads and route normally.
+    let from_ix = find_pad(&board, from.refdes, from.pin);
+    let to_ix = find_pad(&board, to.refdes, to.pin);
+    if from_ix.is_some() && from_ix == to_ix {
+        let refdes = from.refdes;
+        let (number, _) = crate::load::split_pad_selector(from.pin);
+        let n = crate::load::find_pads(&board, refdes, number).len();
+        let hint = if n > 1 {
+            format!(
+                " ({refdes} has {n} pads numbered '{number}' — address them separately as \
+                 '{refdes}.{number}#1' … '{refdes}.{number}#{n}', or by coordinate with \
+                 '{refdes}.{number}@x,y'; `locate --ref {refdes}` lists them.)"
+            )
+        } else {
+            String::new()
+        };
+        die(&format!(
+            "route: --from and --to resolve to the same pad ({from_spec} == {to_spec}); \
+             a route needs two different pads.{hint}"
+        ));
+    }
+
     // Net classes are project-scoped — load the sibling `.kicad_pro` so the
     // routed net's class clearance (shove) and width bind.
     let project = crate::netclass::load_sibling_project(board_path);
+
+    // H3.2 / H3.3 — resolve the route's SHAPE (how many legs, which layers, how
+    // many vias) BEFORE committing anything, so a via-position or waypoint-leg
+    // flag that cannot apply to this shape is refused with a reason instead of
+    // being silently ignored. A structural pad miss is left to `route_one`, which
+    // reports it as `unroutable`.
+    // A pad that does not resolve leaves the shape unknown: fall back to the
+    // requested layer and SKIP the flag validation, so `route_one` gets to report
+    // the structural miss (`unroutable`) rather than a confusing flag refusal.
+    let resolved_shape = route_shape(&board, from, to, layer_name);
+    let shape = resolved_shape
+        .clone()
+        .unwrap_or(RouteShape::SameLayer { layer: layer_name.to_string() });
+    if resolved_shape.is_ok() {
+        validate_via_flags(&shape, via_at.is_some(), via2_at.is_some(), layer_name);
+    }
+    let wp_leg = match requested_leg {
+        Some(l) if resolved_shape.is_ok() => {
+            if shape.leg_layer(l).is_none() {
+                die(&format!(
+                    "route: --waypoint-leg {} does not apply to this route: it is a {} \
+                     ({}), whose leg(s) are {}. Waypoints with no --waypoint-leg steer the \
+                     '{}' leg.",
+                    l.as_str(),
+                    shape_name(&shape),
+                    shape.report_layer(),
+                    legs_of(&shape),
+                    shape.default_waypoint_leg().as_str(),
+                ));
+            }
+            l
+        }
+        Some(l) => l,
+        None => shape.default_waypoint_leg(),
+    };
+
     // D4 — the straight-line pad-centre distance the detour ratio is measured
     // against (None if a pad does not resolve; `route_one` reports that miss).
     let straight_mm: Option<f64> = match (find_pad(&board, from.refdes, from.pin), find_pad(&board, to.refdes, to.pin)) {
@@ -1891,11 +2531,14 @@ pub fn route(cmd: RouteCmd) {
         Vec::new()
     };
 
-    // The route uses explicit waypoints if given, else the suggested ones.
-    let wps: Vec<(f64, f64)> = if !explicit_wps.is_empty() {
-        explicit_wps.clone()
+    // The route uses explicit waypoints if given, else the suggested ones. Each
+    // one is tagged with the leg it steers (H3.2): `--waypoint-leg` when given,
+    // else this shape's documented default — which is the leg the corridor used
+    // to land on, so `--suggest` behaves exactly as before.
+    let wps: Vec<Waypoint> = if !explicit_wps.is_empty() {
+        explicit_wps.iter().map(|&(x, y)| Waypoint { x, y, leg: wp_leg }).collect()
     } else {
-        suggested.clone()
+        suggested.iter().map(|&(x, y)| Waypoint { x, y, leg: wp_leg }).collect()
     };
 
     let req = RouteRequest {
@@ -1931,7 +2574,14 @@ pub fn route(cmd: RouteCmd) {
     let (mut result, mut report_layer) = (fwd_result, fwd_layer);
     if !result.completed {
         let fwd_board = std::mem::replace(&mut board, pristine.clone());
-        let rev_wps: Vec<(f64, f64)> = wps.iter().rev().copied().collect();
+        // The reversed attempt swaps the two ends, so a waypoint's leg mirrors
+        // with them (`from`↔`to`, `middle` stays put) and the order reverses —
+        // the hint keeps meaning the same thing. [H3.2]
+        let rev_wps: Vec<Waypoint> = wps
+            .iter()
+            .rev()
+            .map(|w| Waypoint { leg: w.leg.reversed(), ..*w })
+            .collect();
         let rev_req = RouteRequest {
             from: to,
             to: from,
@@ -1978,7 +2628,7 @@ pub fn route(cmd: RouteCmd) {
         let waypoints = if wps.is_empty() {
             Vec::new()
         } else {
-            waypoint_visits(&board, &before_uuids, from_pad_net(&board, from), &wps)
+            waypoint_visits(&board, &before_uuids, from_pad_net(&board, from), &wps, &shape)
         };
         PathReport { detour: straight_mm.map(|s| detour(result.length_mm, s)), waypoints }
     };
@@ -2063,6 +2713,61 @@ pub fn route(cmd: RouteCmd) {
         Some(&delta),
         &path,
     );
+}
+
+/// A human name for a route shape, for the refusal messages.
+fn shape_name(shape: &RouteShape) -> &'static str {
+    match shape {
+        RouteShape::SameLayer { .. } => "same-layer route (one leg, no via)",
+        RouteShape::CrossLayer { .. } => "cross-layer route (two legs, ONE through via)",
+        RouteShape::Dip { .. } => "dip route (three legs, TWO through vias)",
+    }
+}
+
+/// The legs a shape has, for the refusal messages.
+fn legs_of(shape: &RouteShape) -> &'static str {
+    match shape {
+        RouteShape::SameLayer { .. } => "'from' only",
+        RouteShape::CrossLayer { .. } => "'from' and 'to'",
+        RouteShape::Dip { .. } => "'from', 'middle' and 'to'",
+    }
+}
+
+/// H3.3 — a via-position flag that cannot apply to this route's SHAPE is refused
+/// with the reason and what to do instead, never ignored.
+///
+/// `--via-at` pins the ONE via of a cross-layer route, or the FROM-side via of a
+/// dip; `--via2-at` pins the TO-side via of a dip. A same-layer route plants no
+/// via at all and a cross-layer route plants exactly one, so those flags used to
+/// be read, dropped on the floor, and the route reported `connected` with `vias:
+/// 0` and no warning — an agent that pinned an escape hole had no way to tell it
+/// never happened.
+fn validate_via_flags(shape: &RouteShape, via_at: bool, via2_at: bool, req_layer: &str) {
+    let n = shape.via_count();
+    if via_at && n == 0 {
+        let RouteShape::SameLayer { layer } = shape else { unreachable!() };
+        die(&format!(
+            "route: --via-at cannot apply to this route: both pads expose {layer}, so it is a \
+             same-layer route that plants NO via (--layer {req_layer}). To force a via, dip \
+             onto another copper layer with `--layer <other>` (then --via-at pins the \
+             from-side via and --via2-at the to-side via), or place a standalone via with \
+             `pcbr via --at x,y --net N`."
+        ));
+    }
+    if via2_at && n < 2 {
+        let extra = match shape {
+            RouteShape::CrossLayer { from, to } => format!(
+                "the pads are on different layers ({from} → {to}), so the route plants exactly \
+                 ONE through via — --via-at pins it"
+            ),
+            _ => "this route plants NO via".to_string(),
+        };
+        die(&format!(
+            "route: --via2-at cannot apply to this route: {extra}. --via2-at pins the TO-side \
+             via of a DIP route (both pads on one layer, --layer naming a different enabled \
+             copper layer, which plants two vias)."
+        ));
+    }
 }
 
 /// The from-pad's board net code (the connection's net), for the suggest
@@ -2156,6 +2861,9 @@ fn report_route(
             "shoved": r.shoved,
             "layer": layer,
             "dry_run": dry_run,
+            // H3.4 — vias this route would have stacked on an existing same-net
+            // via at the same point and reused instead of drilling twice.
+            "vias_reused": if r.completed { r.vias_reused } else { 0 },
         });
         if let Some(d) = det {
             d.put(&mut doc);
@@ -2170,6 +2878,10 @@ fn report_route(
                     "visited": w.visited,
                     "distance_mm": w.distance_mm,
                     "tolerance_mm": w.tolerance_mm,
+                    // H3.2 — which leg this hint steered and on which layer the
+                    // visit was measured, so "visited" can be checked.
+                    "leg": w.leg,
+                    "layer": w.layer,
                 }))
                 .collect::<Vec<_>>());
             doc["waypoints_dropped"] = json!(dropped);
@@ -2203,6 +2915,13 @@ fn report_route(
                 r.vias,
                 r.shoved,
             );
+            if r.vias_reused > 0 {
+                println!(
+                    "  reused {} existing same-net via(s) at the requested point(s) instead of \
+                     stacking a duplicate drill",
+                    r.vias_reused
+                );
+            }
             if let Some(d) = det {
                 if let Some(ratio) = d.ratio {
                     println!("  detour: {ratio:.2}x ({:.3} mm laid / {:.3} mm straight)", length_mm, d.straight_mm);
@@ -2227,17 +2946,18 @@ fn report_route(
         for (i, w) in path.waypoints.iter().enumerate() {
             match w.distance_mm {
                 Some(d) if w.visited => println!(
-                    "  waypoint {} ({:.3}, {:.3}): visited ({d:.3} mm from the laid path, tolerance {:.3} mm)",
-                    i + 1, w.x, w.y, w.tolerance_mm
+                    "  waypoint {} ({:.3}, {:.3}) [{} leg, {}]: visited ({d:.3} mm from the laid path, tolerance {:.3} mm)",
+                    i + 1, w.x, w.y, w.leg, w.layer, w.tolerance_mm
                 ),
                 Some(d) => println!(
-                    "  waypoint {} ({:.3}, {:.3}): NOT VISITED — the laid path passes {d:.3} mm away \
+                    "  waypoint {} ({:.3}, {:.3}) [{} leg, {}]: NOT VISITED — the laid path passes {d:.3} mm away \
                      (tolerance {:.3} mm); the router dropped this hint",
-                    i + 1, w.x, w.y, w.tolerance_mm
+                    i + 1, w.x, w.y, w.leg, w.layer, w.tolerance_mm
                 ),
                 None => println!(
-                    "  waypoint {} ({:.3}, {:.3}): NOT VISITED — the route laid no copper on the net",
-                    i + 1, w.x, w.y
+                    "  waypoint {} ({:.3}, {:.3}) [{} leg, {}]: NOT VISITED — the route laid no copper \
+                     on the net on that layer",
+                    i + 1, w.x, w.y, w.leg, w.layer
                 ),
             }
         }
@@ -2382,11 +3102,125 @@ pub fn rip(
 /// already unconnected, or a loop makes the path ambiguous), nothing is removed and
 /// the caller is told — that is safer than falling back to a whole-net wipe (the
 /// very bug this fixes).
+/// Endpoints (mm) of a track/arc/via — a via contributes its centre once.
+fn track_ends_mm(t: &TrackItem) -> Vec<(f64, f64)> {
+    match t {
+        TrackItem::Track(x) => vec![
+            (iu_mm(x.start.x), iu_mm(x.start.y)),
+            (iu_mm(x.end.x), iu_mm(x.end.y)),
+        ],
+        TrackItem::Arc(x) => vec![
+            (iu_mm(x.track.start.x), iu_mm(x.track.start.y)),
+            (iu_mm(x.track.end.x), iu_mm(x.track.end.y)),
+        ],
+        TrackItem::Via(x) => vec![(iu_mm(x.track.start.x), iu_mm(x.track.start.y))],
+    }
+}
+
+/// §H1.3 — clean up the fragments a `rip --connection` just orphaned.
+///
+/// The from/to path query deletes the items ON the path; what can survive is a
+/// stub whose neighbour was on it — agents saw a 0.127 mm and a 0.07 mm leftover
+/// inside a pad, each a DRC `unconnected_items` error that `status` reported as
+/// 0 unconnected.
+///
+/// Scope is deliberately tight, so this can NEVER eat copper the rip did not
+/// touch: a remaining track/arc is removed only when (1) it is on the ripped
+/// `net`, (2) one of its ends is FREE — it is not inside a pad of that net, no
+/// other remaining item ENDS within tolerance of it, and it does not land on a
+/// same-net same-layer track's BODY (a T junction, which KiCad's connectivity
+/// joins) — and (3) that same free end coincides with an end of something this
+/// rip removed (the `freed` set). A track that was already dangling before the
+/// rip (e.g. copper that ends inside a pour) fails (3) and stays. Removals feed
+/// back into `freed`, so a chain of stubs unwinds; the loop is bounded by the
+/// track count.
+///
+/// Returns the number of orphans removed.
+fn cleanup_orphans(board: &mut Board, net: i32, freed: &[(f64, f64)]) -> usize {
+    // Tolerance: a tenth of a mm covers KiCad's endpoint snapping without
+    // reaching a neighbouring feature.
+    const TOL: f64 = 0.01;
+    let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1) <= TOL;
+
+    // Pads on this net (a track ending on one of them is anchored, not dangling).
+    // Cloned up front so the sweep below can mutate `board.tracks`.
+    let pads: Vec<kicad_pcb::pad::Pad> = board
+        .footprints
+        .iter()
+        .flat_map(|fp| fp.pads.iter())
+        .filter(|pad| pad.connected.net_code == net)
+        .cloned()
+        .collect();
+    let on_pad = |p: (f64, f64)| {
+        pads.iter()
+            .any(|pad| crate::place::pad_contains_mm(pad, p.0, p.1))
+    };
+
+    let mut freed: Vec<(f64, f64)> = freed.to_vec();
+    let mut removed = 0usize;
+    loop {
+        // Every endpoint of the copper still on the board, by item.
+        let ends: Vec<Vec<(f64, f64)>> = board.tracks.iter().map(track_ends_mm).collect();
+        // Same-net track BODIES, so an end that lands mid-trace (a T junction,
+        // which KiCad's connectivity joins) is not mistaken for dangling.
+        let bodies: Vec<Option<(Vec<(f64, f64)>, f64, PcbLayerId)>> = board
+            .tracks
+            .iter()
+            .map(|t| {
+                track_geometry(t)
+                    .filter(|(_, _, _, code)| *code == net)
+                    .map(|(pts, w, layer, _)| (pts, w, layer))
+            })
+            .collect();
+        let mut victim = None;
+        for (i, t) in board.tracks.iter().enumerate() {
+            if matches!(t, TrackItem::Via(_)) || track_net(t) != net {
+                continue;
+            }
+            let my_layer = bodies[i].as_ref().map(|(_, _, l)| *l);
+            for &e in &ends[i] {
+                if on_pad(e) {
+                    continue;
+                }
+                let at_node = ends
+                    .iter()
+                    .enumerate()
+                    .any(|(j, other)| j != i && other.iter().any(|&o| near(o, e)));
+                let mid_trace = bodies.iter().enumerate().any(|(j, b)| {
+                    let Some((pts, w, layer)) = b else { return false };
+                    j != i
+                        && my_layer.map(|l| l == *layer).unwrap_or(false)
+                        && pts.windows(2).any(|s| {
+                            point_seg_dist_mm(e.0, e.1, s[0].0, s[0].1, s[1].0, s[1].1)
+                                <= (w / 2.0).max(TOL)
+                        })
+                });
+                if at_node || mid_trace || !freed.iter().any(|&f| near(f, e)) {
+                    continue;
+                }
+                victim = Some(i);
+                break;
+            }
+            if victim.is_some() {
+                break;
+            }
+        }
+        let Some(i) = victim else { break };
+        for e in track_ends_mm(&board.tracks[i]) {
+            freed.push(e);
+        }
+        board.tracks.remove(i);
+        removed += 1;
+    }
+    removed
+}
+
 pub fn rip_connection(
     mut board: Board,
     board_path: &str,
     from: RefPin,
     to: RefPin,
+    keep_orphans: bool,
     out: Option<&str>,
     as_json: bool,
 ) {
@@ -2431,12 +3265,29 @@ pub fn rip_connection(
         .filter(|&&i| matches!(board.tracks[i], TrackItem::Via(_)))
         .count();
     let tracks_removed = removed - vias_removed;
+    // The endpoints this rip is about to free — the anchor for the orphan sweep.
+    let freed: Vec<(f64, f64)> = remove
+        .iter()
+        .flat_map(|&i| track_ends_mm(&board.tracks[i]))
+        .collect();
+    let net_code = remove
+        .first()
+        .map(|&i| track_net(&board.tracks[i]))
+        .unwrap_or(0);
     // Remove by descending index so earlier indices stay valid as we delete.
     let mut remove_sorted = remove;
     remove_sorted.sort_unstable_by(|a, b| b.cmp(a));
     for i in remove_sorted {
         board.tracks.remove(i);
     }
+
+    // §H1.3 — sweep up the fragments the rip just orphaned (opt out with
+    // --keep-orphans).
+    let orphans_removed = if keep_orphans || net_code <= 0 {
+        0
+    } else {
+        cleanup_orphans(&mut board, net_code, &freed)
+    };
 
     let dest = out.unwrap_or(board_path);
     let in_place = out.is_none();
@@ -2454,12 +3305,19 @@ pub fn rip_connection(
             "removed": removed,
             "tracks_removed": tracks_removed,
             "vias_removed": vias_removed,
+            "orphans_removed": orphans_removed,
         });
         if let Some(m) = &minted {
             state_tag::put(&mut doc, m);
         }
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
+        if orphans_removed > 0 {
+            println!(
+                "rip: swept up {orphans_removed} orphaned fragment(s) the rip left dangling \
+                 (pass --keep-orphans to leave them)"
+            );
+        }
         if removed == 0 {
             println!(
                 "rip: no copper on the {from}-{to} connection (the pads are already \
@@ -2635,7 +3493,7 @@ mod tests {
         to: (&'a str, &'a str),
         layer: &'a str,
         width_iu: Option<i32>,
-        waypoints: &'a [(f64, f64)],
+        waypoints: &'a [Waypoint],
         via_at: Option<(f64, f64)>,
         project: Option<&'a Value>,
     ) -> RouteRequest<'a> {
@@ -2662,7 +3520,7 @@ mod tests {
         to: (&str, &str),
         layer: &str,
         width_iu: Option<i32>,
-        waypoints: &[(f64, f64)],
+        waypoints: &[Waypoint],
         project: Option<&Value>,
     ) -> RouteResult {
         let r = req(from, to, layer, width_iu, waypoints, None, project);
@@ -2938,6 +3796,52 @@ mod tests {
     fn waypoints_parse() {
         assert_eq!(parse_waypoints("1.5,2;3,4.25"), vec![(1.5, 2.0), (3.0, 4.25)]);
         assert!(parse_waypoints("").is_empty());
+    }
+
+    /// H3.2 — a waypoint is "visited" only by copper on ITS OWN LEG'S LAYER. The
+    /// old measurement took the nearest copper on ANY layer, so a trace running
+    /// under the point on the other side of the board counted as a visit — which
+    /// is how a route that laid a doubled-back spur on the wrong leg still
+    /// reported `waypoints_dropped: 0`.
+    ///
+    /// Here one F.Cu segment passes exactly through (110, 100) and nothing is on
+    /// B.Cu. A waypoint on the B.Cu (dip) leg must read NOT visited; the same
+    /// point on an F.Cu leg must read visited.
+    #[test]
+    fn a_waypoint_is_not_visited_by_copper_on_another_layer() {
+        use kicad_core::kiid::Kiid;
+        use kicad_pcb::pcb_track::PcbTrack;
+
+        let mut board = power_route_board();
+        let net = 1;
+        let before: std::collections::HashSet<String> =
+            board.tracks.iter().map(track_uuid).collect();
+        let mut seg = PcbTrack {
+            start: Vector2I::new(mm_to_iu(100.0), mm_to_iu(100.0)),
+            end: Vector2I::new(mm_to_iu(120.0), mm_to_iu(100.0)),
+            width: mm_to_iu(0.25),
+            ..Default::default()
+        };
+        seg.item.layer = PcbLayerId::FCu;
+        seg.item.uuid = Kiid::new();
+        seg.connected.net_code = net;
+        board.tracks.push(TrackItem::Track(seg));
+
+        let shape = RouteShape::Dip { outer: "F.Cu".into(), inner: "B.Cu".into() };
+        let wp = |leg| vec![Waypoint { x: 110.0, y: 100.0, leg }];
+
+        let mid = waypoint_visits(&board, &before, net, &wp(RouteLeg::Middle), &shape);
+        assert_eq!(mid[0].layer, "B.Cu", "the dip leg runs on B.Cu");
+        assert_eq!(mid[0].leg, "middle");
+        assert!(
+            !mid[0].visited,
+            "an F.Cu trace passing UNDER a B.Cu waypoint is not a visit; got {mid:?}"
+        );
+
+        let outer = waypoint_visits(&board, &before, net, &wp(RouteLeg::From), &shape);
+        assert_eq!(outer[0].layer, "F.Cu");
+        assert!(outer[0].visited, "the same point on the F.Cu leg IS visited; got {outer:?}");
+        assert_eq!(outer[0].distance_mm, Some(0.0));
     }
 
     // ---- B3: N-layer support (inner-layer routing) ----

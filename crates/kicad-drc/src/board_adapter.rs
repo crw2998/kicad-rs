@@ -1391,98 +1391,23 @@ impl BoardSnapshot {
         snap
     }
 
-    /// `FOOTPRINT::BuildCourtyardCaches` (simplified `ConvertOutlineToPolygon`:
-    /// closed shapes become outlines directly, open segments/arcs are chained
-    /// by endpoint proximity within the default chaining epsilon).
+    /// `FOOTPRINT::BuildCourtyardCaches` — the per-footprint F.CrtYd / B.CrtYd
+    /// polygon caches the courtyard-clearance provider tests. The outline
+    /// chaining itself lives in the free function [`chain_courtyard_shapes`] so
+    /// callers that hold a `Footprint` (and no snapshot) build the SAME polygon
+    /// — see [`footprint_courtyard`].
     fn build_courtyard_caches(&mut self) {
-        const CHAIN_EPS: i64 = 10_000; // 0.01 mm
-
         for fp_idx in 0..self.footprints.len() {
             for (layer, front) in
                 [(PcbLayerId::FCrtYd, true), (PcbLayerId::BCrtYd, false)]
             {
-                let mut poly = ShapePolySet::new();
-                let mut segs: Vec<(Vector2I, Vector2I)> = Vec::new();
-
-                for item in &self.items {
-                    if item.parent_fp != Some(fp_idx)
-                        || item.kind != KicadT::Shape
-                        || !item.layer_set.test(layer)
-                    {
-                        continue;
-                    }
-
-                    for shape in item.default_shapes.iter() {
-                        match shape {
-                            OwnedShape::Segment(seg) => {
-                                segs.push((seg.get_seg().a, seg.get_seg().b));
-                            }
-                            OwnedShape::Arc(arc) => {
-                                let pts = arc.convert_to_polyline(ARC_LOW_DEF, None);
-                                for pair in pts.windows(2) {
-                                    segs.push((pair[0], pair[1]));
-                                }
-                            }
-                            OwnedShape::Circle(c) => {
-                                append_shape_to_polyset(&mut poly, shape, 0);
-                                let _ = c;
-                            }
-                            OwnedShape::Simple(simple) => {
-                                let mut chain = simple.vertices().clone();
-                                chain.set_closed(true);
-                                let mut p = ShapePolySet::new();
-                                p.add_outline(&chain);
-                                poly.boolean_add(&p);
-                            }
-                            OwnedShape::LineChain(chain) => {
-                                if chain.is_closed() {
-                                    let mut p = ShapePolySet::new();
-                                    p.add_outline(chain);
-                                    poly.boolean_add(&p);
-                                } else {
-                                    for i in 0..chain.segment_count() {
-                                        let seg = chain.segment(i);
-                                        segs.push((seg.a, seg.b));
-                                    }
-                                }
-                            }
-                            OwnedShape::Rect(_) => {
-                                append_shape_to_polyset(&mut poly, shape, 0);
-                            }
-                        }
-                    }
-                }
-
-                // Greedy endpoint chaining of the open segments.
-                let close = |a: Vector2I, b: Vector2I| -> bool {
-                    let dx = (a.x - b.x) as i64;
-                    let dy = (a.y - b.y) as i64;
-                    dx * dx + dy * dy <= CHAIN_EPS * CHAIN_EPS
-                };
-
-                while !segs.is_empty() {
-                    let (start, mut end) = segs.swap_remove(0);
-                    let mut pts = vec![start, end];
-
-                    loop {
-                        if close(end, start) && pts.len() > 2 {
-                            break;
-                        }
-                        let next = segs.iter().position(|&(a, b)| close(a, end) || close(b, end));
-                        let Some(idx) = next else { break };
-                        let (a, b) = segs.swap_remove(idx);
-                        end = if close(a, end) { b } else { a };
-                        pts.push(end);
-                    }
-
-                    if pts.len() >= 3 && close(*pts.last().unwrap(), pts[0]) {
-                        pts.pop();
-                        let chain = ShapeLineChain::from_points(&pts, true);
-                        let mut p = ShapePolySet::new();
-                        p.add_outline(&chain);
-                        poly.boolean_add(&p);
-                    }
-                }
+                let shapes = self.items.iter().filter_map(|item| {
+                    (item.parent_fp == Some(fp_idx)
+                        && item.kind == KicadT::Shape
+                        && item.layer_set.test(layer))
+                    .then(|| item.default_shapes.iter())
+                });
+                let poly = chain_courtyard_shapes(shapes.flatten());
 
                 if front {
                     self.footprints[fp_idx].courtyard_front = poly;
@@ -3776,11 +3701,128 @@ fn build_courtyard_inputs(board: &Board, snapshot: &BoardSnapshot, out: &mut Tie
     // documented gap (COVERAGE.md). out.courtyard_holes stays empty.
 }
 
+/// `ConvertOutlineToPolygon` for a courtyard: turn the collision shapes of one
+/// footprint's F.CrtYd (or B.CrtYd) graphics into a polygon set. Closed shapes
+/// (circle / rect / closed chain / simple poly) become outlines directly; open
+/// segments and polylined arcs are chained end-to-end by endpoint proximity
+/// within the default chaining epsilon (0.01 mm) and closed.
+///
+/// This is the ONE courtyard-outline builder: the DRC snapshot's
+/// `build_courtyard_caches` feeds it the snapshot items' shapes, and
+/// [`footprint_courtyard`] feeds it a bare `Footprint`'s graphics, so a caller
+/// with no snapshot tests exactly the polygon DRC tests.
+pub fn chain_courtyard_shapes<'a>(
+    shapes: impl Iterator<Item = &'a OwnedShape>,
+) -> ShapePolySet {
+    const CHAIN_EPS: i64 = 10_000; // 0.01 mm
+
+    let mut poly = ShapePolySet::new();
+    let mut segs: Vec<(Vector2I, Vector2I)> = Vec::new();
+
+    for shape in shapes {
+        match shape {
+            OwnedShape::Segment(seg) => {
+                segs.push((seg.get_seg().a, seg.get_seg().b));
+            }
+            OwnedShape::Arc(arc) => {
+                let pts = arc.convert_to_polyline(ARC_LOW_DEF, None);
+                for pair in pts.windows(2) {
+                    segs.push((pair[0], pair[1]));
+                }
+            }
+            OwnedShape::Circle(_) => {
+                append_shape_to_polyset(&mut poly, shape, 0);
+            }
+            OwnedShape::Simple(simple) => {
+                let mut chain = simple.vertices().clone();
+                chain.set_closed(true);
+                let mut p = ShapePolySet::new();
+                p.add_outline(&chain);
+                poly.boolean_add(&p);
+            }
+            OwnedShape::LineChain(chain) => {
+                if chain.is_closed() {
+                    let mut p = ShapePolySet::new();
+                    p.add_outline(chain);
+                    poly.boolean_add(&p);
+                } else {
+                    for i in 0..chain.segment_count() {
+                        let seg = chain.segment(i);
+                        segs.push((seg.a, seg.b));
+                    }
+                }
+            }
+            OwnedShape::Rect(_) => {
+                append_shape_to_polyset(&mut poly, shape, 0);
+            }
+        }
+    }
+
+    // Greedy endpoint chaining of the open segments.
+    let close = |a: Vector2I, b: Vector2I| -> bool {
+        let dx = (a.x - b.x) as i64;
+        let dy = (a.y - b.y) as i64;
+        dx * dx + dy * dy <= CHAIN_EPS * CHAIN_EPS
+    };
+
+    while !segs.is_empty() {
+        let (start, mut end) = segs.swap_remove(0);
+        let mut pts = vec![start, end];
+
+        loop {
+            if close(end, start) && pts.len() > 2 {
+                break;
+            }
+            let next = segs.iter().position(|&(a, b)| close(a, end) || close(b, end));
+            let Some(idx) = next else { break };
+            let (a, b) = segs.swap_remove(idx);
+            end = if close(a, end) { b } else { a };
+            pts.push(end);
+        }
+
+        if pts.len() >= 3 && close(*pts.last().unwrap(), pts[0]) {
+            pts.pop();
+            let chain = ShapeLineChain::from_points(&pts, true);
+            let mut p = ShapePolySet::new();
+            p.add_outline(&chain);
+            poly.boolean_add(&p);
+        }
+    }
+
+    poly
+}
+
+/// One footprint's courtyard polygon (`front` = F.CrtYd, else B.CrtYd), in
+/// BOARD coordinates, built exactly as the DRC snapshot builds it — the same
+/// graphics → collision-shape conversion and the same
+/// [`chain_courtyard_shapes`] outline chaining. Empty when the footprint draws
+/// no courtyard on that side (which DRC reports as `missing_courtyard`).
+///
+/// Exposed so a placement/reporting tool can test the REAL courtyard geometry
+/// (a T- or L-shaped module courtyard is nothing like its bounding box) without
+/// building a whole `BoardSnapshot`. Pair it with [`polysets_collide`] for the
+/// same collision predicate `courtyard_clearance` uses.
+pub fn footprint_courtyard(fp: &Footprint, front: bool) -> ShapePolySet {
+    let layer = if front { PcbLayerId::FCrtYd } else { PcbLayerId::BCrtYd };
+    let shapes: Vec<OwnedShape> = fp
+        .drawings
+        .iter()
+        .filter_map(|g| match g {
+            FootprintGraphicItem::Shape(s) if s.item.layer == layer => {
+                Some(pcb_shape_collision_shapes(s))
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    chain_courtyard_shapes(shapes.iter())
+}
+
 /// Poly-vs-poly overlap test (the `kicad-math` poly-vs-poly primitive is not
 /// yet exposed): two polysets collide if either has a vertex inside the other,
 /// or an edge of one crosses the other's boundary. Returns the measured
 /// distance (`0` for an interior hit) or `None` if disjoint.
-fn polysets_collide(a: &ShapePolySet, b: &ShapePolySet) -> Option<i32> {
+pub fn polysets_collide(a: &ShapePolySet, b: &ShapePolySet) -> Option<i32> {
     // Vertex-of-A inside B (full containment / interior overlap).
     for oi in 0..a.outline_count() {
         let outline = a.outline(oi);

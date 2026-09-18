@@ -161,7 +161,12 @@ fn move_footprint_to(fp: &mut Footprint, x: i32, y: i32) {
 /// A four-segment Edge.Cuts rectangle from `(0,0)` to `(w,h)` mm. (A `Rectangle`
 /// shape would render too, but four segments are the most portable — every tool
 /// and every reader treats an Edge.Cuts loop of segments as a board outline.)
-fn add_outline(board: &mut Board, w_mm: f64, h_mm: f64) {
+///
+/// The segments' uuids are DERIVED (`identity::Assigner`) rather than the random
+/// ones `PcbShape::new` mints, so a second `init` of the same netlist writes the
+/// same file: the `.kicad_pcb` writer sorts drawings by KiCad's compare (uuid
+/// included), so random ids reshuffle the file. [H1.1]
+fn add_outline(board: &mut Board, w_mm: f64, h_mm: f64, assign: &mut crate::identity::Assigner) {
     let (x0, y0) = (0, 0);
     let (x1, y1) = (mm_to_iu(w_mm), mm_to_iu(h_mm));
     let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
@@ -170,6 +175,7 @@ fn add_outline(board: &mut Board, w_mm: f64, h_mm: f64) {
         let (ex, ey) = corners[(i + 1) % 4];
         let mut shape = PcbShape::new(ShapeT::Segment);
         shape.item.layer = PcbLayerId::EdgeCuts;
+        shape.item.uuid = assign.issue(&format!("pcbr/v1\u{0}<outline>\u{0}edge\u{0}{i}"));
         shape.shape.start = Vector2I::new(sx, sy);
         shape.shape.end = Vector2I::new(ex, ey);
         board.drawings.push(BoardDrawingItem::Shape(shape));
@@ -415,7 +421,15 @@ fn build_board(
 
     let targets = seed_positions(&parsed, w_mm, h_mm);
     let mut seed_offboard = Vec::new();
+    // Every PLACED instance owns its identity: the library's embedded uuids are
+    // replaced by ones derived from this instance's reference designator, so two
+    // instances of the same part (SW1/SW2 of a switch whose .kicad_mod carries 25
+    // uuids) never share an id. Sharing one made `route --to SW2.1` resolve to
+    // SW1.1's PNS item and lay copper that could not connect. [H1.1]
+    let mut assign = crate::identity::Assigner::new();
     for (mut fp, (x, y)) in parsed.into_iter().zip(targets) {
+        let refdes = fp.reference().to_string();
+        crate::identity::reassign_footprint_uuids(&mut fp, &refdes, &mut assign);
         move_footprint_to(&mut fp, x, y);
         let b = crate::place::footprint_bbox(&fp);
         if b.x0 < 0.0 || b.y0 < 0.0 || b.x1 > w_mm || b.y1 > h_mm {
@@ -460,7 +474,7 @@ fn build_board(
         }
     }
 
-    add_outline(&mut board, w_mm, h_mm);
+    add_outline(&mut board, w_mm, h_mm, &mut assign);
 
     let report = InitReport {
         components: netlist.components.len(),

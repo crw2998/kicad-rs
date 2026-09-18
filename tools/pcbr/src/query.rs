@@ -7,9 +7,10 @@
 //!   intended-vs-actual copper path agents extracted by hand ~15×/run. (Distinct
 //!   from `ratsnest --net X`, which lists only the UNCONNECTED edges.)
 //! - `zones` (§12)  — enumerate the board's zones / filled pours (net, layer, and
-//!   each layer's filled-polygon islands), for the GND-island point-in-polygon
+//!   each layer's FILL POLYGON count), for the GND-island point-in-polygon
 //!   checks agents ran by hand. (Distinct from the `zone` command, which ADDS a
-//!   pour; this only READS.)
+//!   pour; this only READS — and from `islands`, which counts ELECTRICAL
+//!   islands; see the `filled_polygons` comment in `zones`.)
 //!
 //! All three are non-mutating: they load, report, and never write the board.
 
@@ -17,6 +18,7 @@ use serde_json::{json, Value};
 
 use kicad_pcb::board::TrackItem;
 use kicad_pcb::lset::Lset;
+use kicad_pcb::PcbLayerId;
 
 use crate::load::{iu_mm, load};
 use crate::netindex::NetIndex;
@@ -50,15 +52,19 @@ pub fn list(board_path: &str, as_json: bool) {
         });
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
+        // [H2.8] The text form carries the PAD COUNTS the `--help` promises —
+        // it used to print bare names, so an agent that did not pass `--json`
+        // silently lost the one number the command exists to give. Each entry
+        // is `NAME(pads)`.
         println!("{} ref(s), {} net(s)", refs.len(), nets.len());
         print!("refs:");
         for r in &refs {
-            print!(" {}", r["ref"].as_str().unwrap_or(""));
+            print!(" {}({})", r["ref"].as_str().unwrap_or(""), r["pads"].as_u64().unwrap_or(0));
         }
         println!();
         print!("nets:");
         for n in &nets {
-            print!(" {}", n["net"].as_str().unwrap_or(""));
+            print!(" {}({})", n["net"].as_str().unwrap_or(""), n["pads"].as_u64().unwrap_or(0));
         }
         println!();
     }
@@ -106,10 +112,19 @@ pub fn dump(board_path: &str, net: &str, as_json: bool) {
             TrackItem::Via(v) => {
                 vias += 1;
                 let (top, bot) = v.layer_pair();
+                // [H2.1] A via's diameter is its PADSTACK size, not
+                // `track.width` — `PCB_VIA` inherits `PCB_TRACK` but keeps its
+                // copper diameter in the padstack (`PCB_VIA::GetWidth(layer)`)
+                // and its hole in `padstack.drill` (`GetDrillValue`). `dump`
+                // used to print `track.width` (the routing track width, e.g.
+                // 0.200) for every via, so a 0.6/0.3 via reported `d=0.200` and
+                // agents re-read the board file to check their vias were real.
+                let dia = v.width(top.unwrap_or(PcbLayerId::FCu));
                 items.push(json!({
                     "kind": "via",
                     "at": [iu_mm(v.track.start.x), iu_mm(v.track.start.y)],
-                    "diameter_mm": iu_mm(v.track.width),
+                    "diameter_mm": iu_mm(dia),
+                    "drill_mm": v.drill_value().map(iu_mm),
                     "layers": [
                         top.map(Lset::name).unwrap_or_default(),
                         bot.map(Lset::name).unwrap_or_default(),
@@ -171,9 +186,13 @@ fn dump_item_line(it: &Value) -> String {
             pt("end")
         ),
         "via" => format!(
-            "via {} d={:.3} {}-{}",
+            "via {} d={:.3} drill={} {}-{}",
             pt("at"),
             it["diameter_mm"].as_f64().unwrap_or(0.0),
+            it["drill_mm"]
+                .as_f64()
+                .map(|d| format!("{d:.3}"))
+                .unwrap_or_else(|| "netclass".to_string()),
             it["layers"][0].as_str().unwrap_or(""),
             it["layers"][1].as_str().unwrap_or("")
         ),
@@ -189,33 +208,52 @@ pub fn zones(board_path: &str, as_json: bool) {
     let idx = NetIndex::build(&board);
 
     let mut out: Vec<Value> = Vec::new();
-    for z in board.zones.iter() {
+    for (i, z) in board.zones.iter().enumerate() {
         let net_code = z.connected.net_code;
         let net = if net_code > 0 { idx.code_name(net_code) } else { String::new() };
         let layers: Vec<String> = z.layer_set.cu_stack().into_iter().filter(|&l| z.layer_set.test(l)).map(Lset::name).collect();
         // Per-layer filled polygons: each layer maps to a ShapePolySet whose
-        // outlines are the filled islands. Report each island's point count
-        // (enough for "how many GND islands and how big" without dumping every
+        // outlines are the zone's FILL POLYGONS. Report each one's point count
+        // (enough for "how big is the pour on this layer" without dumping every
         // vertex).
+        //
+        // [H2.4] This count used to be called `islands`, which reads as the
+        // ELECTRICAL island count `islands --net N` reports — and it is not.
+        // KiCad stores a zone's fill FRACTURED (`ShapePolySet::fracture`): one
+        // contiguous pour is split into as many simple polygons as it takes to
+        // express its holes, so a perfectly healthy GND plane routinely shows
+        // 3, 6 or 25 of them. `islands --net N` instead CLUSTERS those polygons
+        // with the net's pads/tracks/vias through kicad-connectivity and counts
+        // the electrically separate regions — the number that means "the pour
+        // is shattered". The two disagreed on every real board (pdtrigger:
+        // zones 4 fill polygons, islands 1 region / 0 islands), so the field is
+        // named `filled_polygons` and the per-layer list `polygons`.
         let mut fills: Vec<Value> = Vec::new();
-        let mut island_total = 0usize;
+        let mut poly_total = 0usize;
         for (layer, polys) in z.filled_polys_list.iter() {
             let n = polys.outline_count();
-            let islands: Vec<Value> = (0..n)
+            let polygons: Vec<Value> = (0..n)
                 .map(|i| json!({ "points": polys.outline(i).point_count() }))
                 .collect();
-            island_total += n as usize;
+            poly_total += n as usize;
             fills.push(json!({
                 "layer": Lset::name(*layer),
-                "islands": islands,
+                "polygons": polygons,
             }));
         }
         out.push(json!({
+            // `index` + `priority` are the handles `zone --index N --remove /
+            // --set-priority P` takes [H1.4]; `rule_area` says whether the row
+            // is a pour or a footprint keepout.
+            "index": i,
             "net": net,
             "name": z.zone_name,
             "layers": layers,
+            "priority": z.priority,
+            "rule_area": z.is_rule_area,
             "filled": z.is_filled,
-            "islands": island_total,
+            // NOT electrical islands — see the comment above and `islands --net`.
+            "filled_polygons": poly_total,
             "fills": fills,
         }));
     }
@@ -229,13 +267,20 @@ pub fn zones(board_path: &str, as_json: bool) {
         println!("{} zone(s):", out.len());
         for z in &out {
             println!(
-                "  net={} layers={} filled={} islands={}",
+                "  #{} net={} layers={} priority={} filled={} filled_polygons={}",
+                z["index"].as_u64().unwrap_or(0),
                 z["net"].as_str().unwrap_or(""),
                 z["layers"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default(),
+                z["priority"].as_u64().unwrap_or(0),
                 z["filled"].as_bool().unwrap_or(false),
-                z["islands"].as_u64().unwrap_or(0),
+                z["filled_polygons"].as_u64().unwrap_or(0),
             );
         }
+        println!(
+            "  (filled_polygons = FRACTURED fill polygons, a geometry count — one \
+             contiguous pour is normally several. For the ELECTRICAL island count \
+             run `pcbr islands --net NAME`.)"
+        );
     }
 }
 

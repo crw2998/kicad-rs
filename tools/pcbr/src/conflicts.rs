@@ -46,6 +46,15 @@ const CONFLICT_KEYS: &[&str] = &[
     "solder_mask_bridge",
     "hole_clearance",
     "hole_to_hole",
+    // H4 — two DIFFERENT-net tracks that literally CROSS on one layer are
+    // reported by the DRC under their own code (`DRCE_TRACKS_CROSSING`, KiCad's
+    // "Tracks crossing"), NOT as a clearance or shorting violation: the crossing
+    // test short-circuits the pairwise clearance test for that pair. Leaving it
+    // out meant `conflicts` could print 0 on a board where `drc` listed three
+    // "Tracks crossing" ERRORS — a dead short that every guard built on this list
+    // (`route`'s refusal, `via`'s refusal, `autoroute`'s per-connection back-out)
+    // waved through. It is the most severe collision there is; it belongs here.
+    "tracks_crossing",
 ];
 
 /// Is this violation an inter-net copper collision (one of `CONFLICT_KEYS`)?
@@ -86,6 +95,12 @@ pub fn count_conflicts(board: &Board, project: Option<&Value>) -> usize {
 /// shorts (`shorting_items`). The autoroute backout uses `shorts` for `--clean`
 /// (keep a route unless it electrically shorts another net) and `total` for the
 /// default conservative pass (commit only DRC-clean copper).
+/// H4 — no longer on any hot path: `autoroute` used to call this after EVERY
+/// kept route (a whole-board clone + zone refill + full DRC, twice per edge on a
+/// real board) and now uses the fast local [`ConflictDelta::measure`] instead. It
+/// stays as the reference the fast guard is cross-validated against
+/// (`fast_guard_matches_refilled_delta_on_small_fixtures`).
+#[cfg(test)]
 pub fn count_conflicts_refilled(board: &Board, project: Option<&Value>) -> (usize, usize) {
     let mut probe = board.clone();
     crate::fill::refill_zones(&mut probe, project, None);
@@ -782,6 +797,41 @@ mod tests {
         assert!(bad.is_empty(), "fast guard disagrees with the refilled delta:\n{}", bad.join("\n"));
     }
 
+    /// H4 — two DIFFERENT-net tracks that literally CROSS on one layer are a dead
+    /// short, and `conflicts` must count them. The DRC reports that pair under
+    /// `tracks_crossing` INSTEAD of `clearance`/`shorting_items` (the crossing
+    /// test short-circuits the pairwise clearance test), so before
+    /// `tracks_crossing` joined `CONFLICT_KEYS` this board counted ZERO conflicts
+    /// while `drc` listed the crossing as an ERROR — and every guard built on the
+    /// count (`route`'s refusal, `via`'s refusal, `autoroute`'s per-connection
+    /// back-out) waved the short through.
+    #[test]
+    fn crossing_tracks_of_different_nets_are_a_conflict() {
+        use kicad_pcb::PcbLayerId::FCu;
+        let (_d, mut board, project) = fixture("power_route", Some((0.2, "PWR,SIG")));
+        // A clean board first: two parallel same-layer tracks, well apart.
+        add_track(&mut board, "PWR", (100.0, 100.0), (120.0, 100.0), 0.25, FCu);
+        let before = count_conflicts(&board, project.as_ref());
+        assert_eq!(before, 0, "setup: one track alone must not conflict with anything");
+        // Now a SIG track laid straight across it on the same layer.
+        add_track(&mut board, "SIG", (110.0, 95.0), (110.0, 105.0), 0.25, FCu);
+        let after = count_conflicts(&board, project.as_ref());
+        assert!(
+            after > before,
+            "two different-net tracks crossing on F.Cu must raise the conflict count \
+             (was {before}, now {after}) — the DRC reports them as `tracks_crossing`"
+        );
+        // …and the fast local guard, which every mutation guard actually uses,
+        // must agree that the crossing track ADDED a conflict.
+        let mut clean = board.clone();
+        clean.tracks.pop();
+        let delta = ConflictDelta::measure(&clean, &board, project.as_ref());
+        assert!(
+            delta.increased(),
+            "the fast local guard must also see the crossing as an added conflict: {delta:?}"
+        );
+    }
+
     /// The conflict filter keeps copper-collision keys and drops the cosmetic /
     /// connectivity ones — the exact discrimination `count_conflicts` makes.
     /// Pure key logic (no board build), so it is deterministic and fast.
@@ -797,6 +847,10 @@ mod tests {
         // Pin the exact set: the copper/hole-collision keys, and no others. The
         // hole keys join the set so `conflicts` agrees with `drc` on a board
         // where a misplaced via both shorts and violates hole clearance (§5.1).
+        // H4 — `tracks_crossing` joins it for the same reason: two different-net
+        // tracks that literally cross are reported by the DRC under that code
+        // INSTEAD of `clearance`/`shorting_items`, so without it `conflicts`
+        // printed 0 on a board where `drc` listed three "Tracks crossing" errors.
         assert_eq!(
             CONFLICT_KEYS,
             [
@@ -805,6 +859,7 @@ mod tests {
                 "solder_mask_bridge",
                 "hole_clearance",
                 "hole_to_hole",
+                "tracks_crossing",
             ],
             "the conflict key set must be exactly the copper/hole-collision keys"
         );

@@ -71,7 +71,7 @@ fn current_mode(board: &Board, f: usize, p: usize) -> ZoneConnection {
 
 /// Minimal `*`-glob match (zero-or-more chars); no `?`. A pattern with no `*` is
 /// an exact match, so `U4.2` selects only pad `2` while `U4.*` selects them all.
-fn glob_match(pat: &str, text: &str) -> bool {
+pub(crate) fn glob_match(pat: &str, text: &str) -> bool {
     fn go(p: &[u8], t: &[u8]) -> bool {
         match p.first() {
             None => t.is_empty(),

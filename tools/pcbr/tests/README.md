@@ -70,10 +70,89 @@ help/output state the one-PNG-per-layer contract; empty layers are skipped and r
 flashes rasterised) is tested next to the rasteriser in `crates/kicad-cli/tests/gerber_macro_render.rs`.
 Each fails on the pre-G5 binaries.
 
+`section_18_identity_editing.rs` is a default-run regression target for H1 — identity and editing gaps:
+H1.1 (`init` gave every placed footprint instance its OWN uuids instead of cloning the library file's
+embedded ones, so two copies of one part no longer share item identity and `route` reaches both; the
+derivation is deterministic, so `init` is byte-reproducible), H1.2 (`place` REFUSES to move a part that
+carries copper — `--rip-copper` rips the moved nets' track copper first, `--keep-copper` moves and warns —
+so a re-place can never silently short the board), H1.3 (`remove-track` deletes ONE segment by point/layer,
+and `rip --connection` sweeps up the fragments it orphaned, reporting `orphans_removed`; `--keep-orphans`
+opts out), H1.4 (`zone --remove` / `zone --set-priority` edit an existing zone, selected by `--index` from
+`zones` or by `--net`/`--layer`) and H1.5 (`text` moves / rotates / hides a footprint's reference or value
+silk, `--ref` globbing for a batch; hiding clears the silk violations the text caused). Each of the 13
+tests fails on the pre-H1 binary.
+
+New fixtures for H1.1: `footprints/Button_Switch_SMD.pretty/Panasonic_EVQPUJ_EVQPUA.kicad_mod` (a stock
+KiCad footprint that carries 25 EMBEDDED uuids) and `two_switches.net` (SW1 + SW2 of that part, plus R1),
+so the duplicate-identity bug reproduces without a system library.
+
 G4 test maintenance: §5.1 now asserts the explicit-scope resolution its own message names (both payloads
 carry `scope`; `conflicts.count` equals `drc`'s `by_type` summed over `conflicts.scope.types`), and §6.5's
 stale "full drc count == 0" precondition (full `drc` now folds in `unconnected_items` and runs Tier A/B
 checks) is taken on the copper-only `drc --quick` subset instead, with stronger completeness assertions.
+
+`section_19_reporting_truth.rs` is a default-run regression target for H2 — **reporting truth and
+views**: the commands whose output MISLED the agent driving them. H2.1 (`dump` printed every via's
+inherited `PCB_TRACK` width as its diameter — `d=0.200` for a 0.6/0.3 via — and `render` drew vias at
+that width; both now use the padstack diameter + drill), H2.2 (`render` drew rotated footprints' pads
+UNROTATED, so a USB-C connector at 270° became one shorted bar; pads now carry the KiCad-to-SVG
+rotation), H2.3 (`board_bbox` never unioned Edge.Cuts, so the default view cropped to the PARTS and
+the board edge fell outside it; `--area` still crops exactly), H2.4 (`zones` called its FRACTURED
+fill-polygon count `islands`, which reads as the ELECTRICAL island count `islands --net` reports —
+renamed `filled_polygons`, with the text output pointing at `islands --net`), H2.5 (`place-check`
+compared courtyard BOUNDING BOXES, reporting overlaps `drc` never sees on a T-shaped module
+courtyard; it now runs the same `footprint_courtyard` + `polysets_collide` pair `drc`'s
+`courtyard_clearance` provider runs, silk-only touches move to the informational `graphic_overlaps`,
+`offboard_items` says which pad/courtyard crosses which board edge by how many mm, and
+`--allow-overhang MM` / `--allow-offboard REFS` accept a deliberate board-edge overhang), H2.6
+(`locate --ref R` reports the footprint's origin / rotation / side / courtyard / extent, and every pad
+row carries its type and full layer list so a paste-only or NPTH pad is not a row of empty fields),
+H2.7 (`pcbr … | head` panicked with `failed printing to stdout: Broken pipe` and exit 101; SIGPIPE is
+restored to SIG_DFL so it dies quietly like every other CLI) and H2.8 (`list`'s TEXT form prints the
+pad counts `--help` promises, as `NAME(pads)`). All 11 tests fail on the pre-H2 binary.
+
+H2 fixtures: none new. `pdtrigger` already carries a 50×35 Edge.Cuts outline, 0.6/0.3 vias, parts at
+90°/180°/270°, a U1 with an unnumbered paste-only thermal pad and a J1 with NPTH mounting pads;
+`keepout_probe` carries the ESP32-C3-WROOM-02 whose F.CrtYd is the T-shape (28.5 mm wide at the
+antenna end, 19.5 mm along the body) that reproduces H2.5's false courtyard overlap.
+
+H2 shared code: the courtyard outline chaining moved out of `BoardSnapshot::build_courtyard_caches`
+into the public `kicad_drc::board_adapter::chain_courtyard_shapes`, with
+`footprint_courtyard(&Footprint, front)` building it straight from a footprint's graphics and
+`polysets_collide` made public — so `place-check` and `drc` share ONE courtyard builder and ONE
+collision predicate instead of agreeing by coincidence.
+
+`section_20_route_targeting.rs` is a default-run regression target for H3 — **route targeting and
+flags**: the cases where `route` silently did something other than what it was asked and still
+reported success. H3.1 (a `ref.pin` that matches SEVERAL pads — a SOT-223's tab and pin 2 are both
+`2`, a USB-C receptacle's four shields are all `S1`, a tact switch has two `1`s — resolved to the
+FIRST match with no warning, and two pads sharing a number could not be routed to each other at all;
+`REF.PIN#N` / `REF.PIN@x,y` now name one exactly, `locate`/`ratsnest`/`dump` print that same form,
+and a bare ambiguous reference WARNS with every candidate), H3.2 (`--waypoints` steered an
+undocumented leg of a layer-changing route — the source-side F.Cu leg rather than the post-via leg —
+producing doubled-back spurs while the report claimed every waypoint was visited; the leg each hint
+steers is now documented per route shape, selectable with `--waypoint-leg from|middle|to`, and
+`visited` is measured only against copper on THAT leg's layer), H3.3 (`--via-at` on a route with no
+via and `--via2-at` on a route with only one were read and dropped on the floor; they are now
+REFUSED with the reason), H3.4 (a route planting a via on an existing same-net via's point STACKED a
+duplicate drill that `conflicts` cannot see — it now REUSES the via and reports `vias_reused`; the
+standalone `via` command was already guarded by the §5.6 fix in `cmd_via`, the ROUTE path was not), H3.5 (a route that reports `connected` really has joined
+the two requested pads — this one PASSES on the pre-H3 binary too: its RP2040 cause was the shared
+footprint uuids H1.1 fixed, and the test pins the contract), and H3.6 (the PNS rule resolver fell
+through to the BOARD MINIMUM where the net class applies, because router-created copper and no-net
+pads reached the shared `DrcEngine` with empty netclass attribution). 10 of the 11 tests fail on the
+pre-H3 binary; `a_route_that_reports_connected_has_joined_the_two_pads` passes on both by design.
+
+H3 fixtures: none new (`pdtrigger` for the four `S1` shields + THT header, `power_route` for the
+deterministic dip/via geometry, `noconn_short` for the no-net SOIC-8, `footprints/` +
+`two_switches.net` for the tact switch with two pads `1`).
+
+H3 test maintenance: §01's two D1b guard tests (`route_that_adds_a_conflict_is_refused_and_commits_nothing`,
+`route_allow_conflicts_commits_and_reports_the_delta`) moved from `noconn_short` to a `--via-at`-pinned
+via on `power_route` — **no assertion changed**. Their old setup relied on PNS driving a track straight
+through the no-net SOIC-8, which was itself the H3.6 bug: with the netclass attribution fixed the router
+routes clear of those pads (now asserted by §20's `router_clears_a_no_net_pad_by_the_net_class_clearance`),
+so the guard needs a conflict PNS still produces — a via goes exactly where `--via-at` puts it.
 
 `trailcam.net` is copied next to every fixture (for `netcheck --net trailcam.net`).
 
@@ -187,3 +266,19 @@ Verification: every red test was run on a freshly-built `pcbr` and confirmed to 
 documented reason. `cargo test -p pcbr --no-fail-fast -- --ignored` → **42 failed, 0 passed**
 (deterministic). Default `cargo test -p pcbr` is green — 64 unit tests; all 42 section tests are
 `#[ignore]`d red repros and don't run by default.
+
+## H4 — autoroute effectiveness (`section_21_autoroute_effectiveness.rs`)
+
+Unlike the `section_02`…`section_20` repro files, **section 21 is NOT `#[ignore]`d**: it asserts
+behaviour that is already fixed, so it runs in the default `cargo test -p pcbr` and guards against
+regression. Each test fails on the pre-H4 binary:
+
+| test | pre-H4 behaviour on the `partial` fixture |
+|---|---|
+| `autoroute_dips_to_another_layer_when_the_home_layer_will_not_take_it` | `--nets CAM_D0` → 0/1 connected, 0 vias, status `unroutable` (64 s) |
+| `autoroute_dip_layers_zero_stays_on_one_layer` | `--dip-layers` did not exist |
+| `autoroute_summary_buckets_account_for_every_connection` | `--nets SD_CMD` → `unconnected` 2 but the buckets summed to 1 |
+| `autoroute_rows_never_contradict_their_status` | a demoted row kept its "…the pads are connected" reason |
+| `autoroute_max_detour_skips_instead_of_committing` | `--max-detour` did not exist |
+| `autoroute_rip_up_never_loses_a_connection` | `--rip-up` did not exist |
+| `autoroute_is_deterministic_for_a_fixed_input` | passes on both (determinism was already held) |

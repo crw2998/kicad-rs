@@ -42,7 +42,14 @@ fn pad_end(board: &Board, f: usize, p: usize) -> PadEnd {
     let pos = pad_pos(board, f, p);
     PadEnd {
         refdes: board.footprints[f].reference().to_string(),
-        pin: board.footprints[f].pads[p].number.clone(),
+        // H3.1 — the UNIQUE pin token (`S1#2` when the footprint has four pads
+        // numbered `S1`), not the bare number. The ratsnest and `autoroute`
+        // resolve an edge's ends through `find_pad(refdes, pin)`, which used to
+        // land on the FIRST pad with that number whichever end the edge named —
+        // so a batch could route the wrong shield pad and report success. This
+        // token round-trips through `find_pad` and is exactly what
+        // `route --from/--to` accepts.
+        pin: crate::load::pad_pin_token(board, f, p),
         f,
         p,
         x_mm: iu_mm(pos.x),
