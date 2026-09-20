@@ -20,12 +20,296 @@
 //! Names are random (no monotonic index to regress/reuse — the old bug), and the
 //! two-digit suffix + a collision re-roll keep them unique.
 
+use std::collections::HashMap;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
 use crate::load::die;
+
+// ---------------------------------------------------------------------------
+// Write safety (R3-23): staleness detection + an advisory write lock
+// ---------------------------------------------------------------------------
+//
+// THE BUG. A still-running `autoroute` wrote the board it had loaded minutes
+// earlier over 16 `route-net` results committed in the meantime. Nothing
+// noticed, and `mint` recorded the CURRENT HEAD as the new tag's parent, so the
+// history claimed the clobbering bytes derived from a state they never saw.
+//
+// THE DESIGN has two parts.
+//
+// 1. STALENESS DETECTION (the part that fixes the bug). `load::load` records the
+//    exact bytes it read (`note_loaded`) together with the HEAD tag at that
+//    moment. Just before the board is written (`guard_write`, called from the
+//    single write funnel `route::write_board`), the file on disk is compared
+//    byte-for-byte with what this process last loaded or wrote. If ANYTHING
+//    changed it underneath us, the write is REFUSED (exit 2, nothing written, no
+//    tag) with the command, the tag we loaded from, the HEAD now, the writes we
+//    would have discarded, and how to recover. This needs no long-held lock, so
+//    a 10-minute `autoroute` never blocks anyone: it simply learns, at the end,
+//    that its result is stale.
+//
+// 2. SERIALISATION. An advisory `flock` on the sidecar `<board>.pcbr-lock`
+//    (std's `File::try_lock`, stable since Rust 1.89 — no new crate and no
+//    `unsafe`) is taken at the FIRST write/restore/undo/checkpoint and held until
+//    the process exits (the OS drops it with the fd). So the check-and-write
+//    step, the snapshot and the index update of one writer can never interleave
+//    with another writer's. The window is only the tail of a mutating command
+//    (write + tag + print), never its compute phase, so a waiting writer waits
+//    milliseconds. Read-only commands never call any of this and never block.
+//
+// Lineage. Because the write is refused unless the disk still holds the bytes
+// the command derived from, `mint`'s parent is the tag those bytes came from.
+// If those bytes do not match the parent tag's snapshot (the board was edited
+// outside pcbr since that tag), `mint` first records an `external-edit` tag
+// holding them, so the chain says what actually happened.
+
+/// What this process believes about one board file.
+struct BoardRecord {
+    /// The bytes the in-memory board was derived from (the load, or our own
+    /// last write) — what a minted tag actually descends from.
+    base: Vec<u8>,
+    /// The bytes we expect on disk right now (== `base`, except between our
+    /// own write and its `mint`).
+    disk: Vec<u8>,
+    /// The HEAD tag when `base` was read (or the tag we minted for it).
+    head: Option<String>,
+}
+
+fn records() -> &'static Mutex<HashMap<PathBuf, BoardRecord>> {
+    static R: OnceLock<Mutex<HashMap<PathBuf, BoardRecord>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The advisory locks this process holds, by board key (released at exit).
+fn held_locks() -> &'static Mutex<HashMap<PathBuf, File>> {
+    static L: OnceLock<Mutex<HashMap<PathBuf, File>>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The running subcommand's name, for the stale-write / lock messages.
+static COMMAND: OnceLock<String> = OnceLock::new();
+
+/// Record the subcommand name (called once from `main`).
+pub fn set_command(cmd: &str) {
+    let _ = COMMAND.set(cmd.to_string());
+}
+
+fn command_name() -> &'static str {
+    COMMAND.get().map(String::as_str).unwrap_or("pcbr")
+}
+
+/// One key per board FILE, however the path was spelled.
+fn board_key(board_path: &str) -> PathBuf {
+    std::fs::canonicalize(board_path).unwrap_or_else(|_| {
+        let p = PathBuf::from(board_path);
+        if p.is_absolute() {
+            p
+        } else {
+            std::env::current_dir().map(|d| d.join(&p)).unwrap_or(p)
+        }
+    })
+}
+
+/// The sidecar lock file for a board.
+fn lock_path(board_path: &str) -> PathBuf {
+    PathBuf::from(format!("{board_path}.pcbr-lock"))
+}
+
+/// Called by `load::load` with the exact bytes it parsed. The FIRST load of a
+/// file in this process is kept: if the file changes between two loads, the
+/// process may hold state derived from the older one, so a later write must be
+/// refused rather than trusted. Our own writes move the record forward.
+pub fn note_loaded(board_path: &str, bytes: &[u8]) {
+    let key = board_key(board_path);
+    let head = load_index(&history_dir(board_path)).head;
+    let mut recs = records().lock().unwrap_or_else(|e| e.into_inner());
+    recs.entry(key).or_insert_with(|| BoardRecord {
+        base: bytes.to_vec(),
+        disk: bytes.to_vec(),
+        head,
+    });
+}
+
+/// TEST HOOK (used only by `tests/section_25_write_safety.rs`): when the named
+/// env var holds a path `P`, create `P.waiting` and block until `P` exists (at
+/// most 120 s). This parks a real `pcbr` process at an exact point so a test
+/// can reproduce a race deterministically. Unset in normal use: a no-op.
+fn test_barrier(var: &str) {
+    let Ok(p) = std::env::var(var) else { return };
+    if p.is_empty() {
+        return;
+    }
+    let _ = std::fs::write(format!("{p}.waiting"), std::process::id().to_string());
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !Path::new(&p).exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// How long a writer waits for another writer's lock before giving up.
+/// `PCBR_LOCK_TIMEOUT_SECS` overrides (default 120 s — a lock is only ever held
+/// for the tail of a mutating command, so a long wait means a wedged process).
+fn lock_timeout() -> Duration {
+    let secs = std::env::var("PCBR_LOCK_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(120);
+    Duration::from_secs(secs)
+}
+
+/// Take the advisory write lock for `board_path` (no-op if this process already
+/// holds it). Blocks, polling, while another pcbr process holds it — printing
+/// who holds it once — and gives up with an actionable error after
+/// [`lock_timeout`]. The lock is held until this process exits.
+pub fn acquire_write_lock(board_path: &str) {
+    let key = board_key(board_path);
+    if held_locks().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key) {
+        return;
+    }
+    // The start of this process's write tail (compute is done, nothing locked).
+    test_barrier("PCBR_TEST_BARRIER_BEFORE_WRITE");
+    let mut held = held_locks().lock().unwrap_or_else(|e| e.into_inner());
+    let lp = lock_path(board_path);
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lp)
+        .unwrap_or_else(|e| die(&format!("open write lock {}: {e}", lp.display())));
+    let deadline = Instant::now() + lock_timeout();
+    let mut announced = false;
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let holder = std::fs::read_to_string(&lp).unwrap_or_default();
+                let holder = holder.trim();
+                if Instant::now() >= deadline {
+                    die(&format!(
+                        "{}: could not get the write lock on {board_path}: another pcbr process is \
+                         writing it ({}). Nothing was written. Wait for it to finish (or kill it if \
+                         it is wedged), then re-run this command.",
+                        command_name(),
+                        if holder.is_empty() { "holder unknown" } else { holder }
+                    ));
+                }
+                if !announced {
+                    eprintln!(
+                        "pcbr: {}: waiting for the write lock on {board_path} (held by {})",
+                        command_name(),
+                        if holder.is_empty() { "another pcbr process" } else { holder }
+                    );
+                    announced = true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                die(&format!("lock {}: {e}", lp.display()))
+            }
+        }
+    }
+    // Say who holds it, for a waiter's message. Best-effort.
+    use std::io::{Seek, Write};
+    let _ = file.set_len(0);
+    let _ = file.seek(std::io::SeekFrom::Start(0));
+    let _ = write!(file, "pid {} `pcbr {}` since {}", std::process::id(), command_name(), fmt_ts(now_unix()));
+    let _ = file.flush();
+    held.insert(key, file);
+}
+
+/// The write guard, called for EVERY board write (from the single funnel
+/// `route::write_board`, via `vias::refuse_degenerate_vias`) with the text about
+/// to be written. Takes the write lock, then REFUSES the write (exit 2, nothing
+/// written) if the file on disk is no longer what this process loaded or last
+/// wrote. A path this process never loaded (a fresh `--out`, `init`) is only
+/// locked.
+pub fn guard_write(board_path: &str, new_text: &str) {
+    acquire_write_lock(board_path);
+    let key = board_key(board_path);
+    {
+        let mut recs = records().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rec) = recs.get_mut(&key) {
+            let now = std::fs::read(board_path).ok();
+            if now.as_deref() != Some(rec.disk.as_slice()) {
+                let loaded_head = rec.head.clone();
+                drop(recs);
+                die(&stale_message(board_path, loaded_head.as_deref(), now.is_none()));
+            }
+            rec.disk = new_text.as_bytes().to_vec();
+        }
+    }
+    test_barrier("PCBR_TEST_BARRIER_HOLDING_LOCK");
+}
+
+/// The refusal text for a stale write: which command, the tag it loaded from,
+/// what HEAD is now, the writes it would have discarded, and how to recover.
+fn stale_message(board_path: &str, loaded_head: Option<&str>, vanished: bool) -> String {
+    let dir = history_dir(board_path);
+    let idx = load_index(&dir);
+    let cmd = command_name();
+    if vanished {
+        return format!(
+            "{cmd}: STALE WRITE REFUSED — {board_path} was deleted or became unreadable while this \
+             command ran. Nothing was written."
+        );
+    }
+    let from = loaded_head.unwrap_or("(untagged)");
+    let now = idx.head.as_deref().unwrap_or("(untagged)");
+    // The tags minted since the one we loaded from (index order is mint order).
+    let since: Vec<String> = match loaded_head.and_then(|h| idx.order.iter().position(|t| t == h)) {
+        Some(i) => idx.order[i + 1..]
+            .iter()
+            .map(|t| {
+                let op = read_sidecar(&dir, t)
+                    .and_then(|s| s["op"].as_str().map(String::from))
+                    .unwrap_or_default();
+                format!("{t} ({op})")
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    let what = if since.is_empty() {
+        if loaded_head != idx.head.as_deref() {
+            format!("HEAD moved from {from} to {now} (restore/undo)")
+        } else {
+            "the file was modified outside pcbr (HEAD is unchanged)".to_string()
+        }
+    } else {
+        let shown: Vec<&str> = since.iter().take(12).map(String::as_str).collect();
+        let more = if since.len() > shown.len() {
+            format!(", … {} more", since.len() - shown.len())
+        } else {
+            String::new()
+        };
+        format!("{} write(s) landed since: {}{more}", since.len(), shown.join(", "))
+    };
+    format!(
+        "{cmd}: STALE WRITE REFUSED — {board_path} changed on disk while this command was running. \
+         It loaded the board at tag {from}; HEAD is now {now}; {what}. Writing would silently \
+         discard those changes, so NOTHING was written and no tag was minted. The current board \
+         ({now}) is intact. To recover: re-run `pcbr {cmd} …` on the current board; or, if you \
+         wanted this command's result on the OLD state instead, `pcbr restore {from} --board \
+         {board_path}` first and re-run it. Never run two mutating pcbr commands on one board at \
+         the same time."
+    )
+}
+
+/// Does the disk still hold exactly the bytes this process read, and is HEAD
+/// still the tag it saw? `None` when this process never loaded the board.
+fn still_as_loaded(board_path: &str) -> Option<bool> {
+    let key = board_key(board_path);
+    let recs = records().lock().unwrap_or_else(|e| e.into_inner());
+    let rec = recs.get(&key)?;
+    let now = std::fs::read(board_path).ok();
+    let head_now = load_index(&history_dir(board_path)).head;
+    Some(now.as_deref() == Some(rec.base.as_slice()) && head_now == rec.head)
+}
 
 /// Cap on *auto* (unpinned) tags. Beyond this the oldest unpinned, non-HEAD tag
 /// is evicted on each mint. Checkpointed + last-K verified-clean tags survive.
@@ -151,8 +435,17 @@ fn save_index(dir: &Path, idx: &Index) {
         "order": idx.order,
         "checkpoints": Value::Object(idx.checkpoints.clone()),
     });
-    std::fs::write(index_path(dir), serde_json::to_string_pretty(&doc).unwrap())
+    write_atomic(&index_path(dir), serde_json::to_string_pretty(&doc).unwrap().as_bytes())
         .unwrap_or_else(|e| die(&format!("write {}: {e}", index_path(dir).display())));
+}
+
+/// Write `bytes` to `path` via a temp file + rename, so a concurrent READER
+/// (a `status` annotating HEAD, a `history`) never sees a half-written index or
+/// sidecar and mistakes it for "no tags".
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
 }
 
 fn read_sidecar(dir: &Path, tag: &str) -> Option<Value> {
@@ -251,9 +544,24 @@ fn fmt_ts(secs: i64) -> String {
 /// Snapshot the current `board_path` bytes as a NEW tag (parent = `parent`),
 /// writing its sidecar. Returns the tag name. Does not touch the index.
 fn write_tag(dir: &Path, board_path: &str, op: &str, args: &str, parent: &Option<String>, idx: &Index) -> String {
+    let bytes = std::fs::read(board_path)
+        .unwrap_or_else(|e| die(&format!("snapshot {board_path}: read: {e}")));
+    write_tag_bytes(dir, &bytes, op, args, parent, idx, Map::new())
+}
+
+/// Store `bytes` as a NEW tag with the given sidecar fields and `metrics`.
+fn write_tag_bytes(
+    dir: &Path,
+    bytes: &[u8],
+    op: &str,
+    args: &str,
+    parent: &Option<String>,
+    idx: &Index,
+    metrics: Map<String, Value>,
+) -> String {
     let tag = unique_name(dir, idx);
-    std::fs::copy(board_path, snap_path(dir, &tag)).unwrap_or_else(|e| {
-        die(&format!("snapshot {board_path} -> {}: {e}", snap_path(dir, &tag).display()))
+    std::fs::write(snap_path(dir, &tag), bytes).unwrap_or_else(|e| {
+        die(&format!("snapshot -> {}: {e}", snap_path(dir, &tag).display()))
     });
     let sidecar = json!({
         "tag": tag,
@@ -261,11 +569,46 @@ fn write_tag(dir: &Path, board_path: &str, op: &str, args: &str, parent: &Option
         "args": args,
         "parent": parent,
         "ts": now_unix(),
-        "metrics": {},
+        "metrics": Value::Object(metrics),
     });
-    std::fs::write(sidecar_path(dir, &tag), serde_json::to_string_pretty(&sidecar).unwrap())
+    write_atomic(&sidecar_path(dir, &tag), serde_json::to_string_pretty(&sidecar).unwrap().as_bytes())
         .unwrap_or_else(|e| die(&format!("write {}: {e}", sidecar_path(dir, &tag).display())));
     tag
+}
+
+/// R3-51 — ops that cannot change any COPPER metric: they edit silkscreen text
+/// and graphics only. Their tag inherits the parent's measured copper metrics
+/// (marked as carried), instead of reading as "never verified".
+const COPPER_NEUTRAL_OPS: &[&str] = &["text", "silk"];
+
+/// The copper metrics a [`COPPER_NEUTRAL_OPS`] write carries forward. The DRC
+/// counts are NOT carried: silk edits change `silk_*` warnings.
+const COPPER_METRICS: &[&str] = &["routed", "connections", "unconnected", "conflicts"];
+
+/// The parent's copper metrics, marked `carried_from`, for a copper-neutral op.
+fn carried_metrics(dir: &Path, op: &str, parent: Option<&str>) -> Map<String, Value> {
+    let mut out = Map::new();
+    let Some(parent) = parent else { return out };
+    if !COPPER_NEUTRAL_OPS.contains(&op) {
+        return out;
+    }
+    let Some(sc) = read_sidecar(dir, parent) else { return out };
+    let mut carried = Vec::new();
+    for k in COPPER_METRICS {
+        let v = &sc["metrics"][*k];
+        if !v.is_null() {
+            out.insert(k.to_string(), v.clone());
+            carried.push(json!(k));
+        }
+    }
+    if !carried.is_empty() {
+        // Where each carried value was actually measured (follow a chain of
+        // copper-neutral writes back to the real measurement).
+        let origin = sc["metrics"]["carried_from"].as_str().unwrap_or(parent).to_string();
+        out.insert("carried_from".into(), json!(origin));
+        out.insert("carried".into(), Value::Array(carried));
+    }
+    out
 }
 
 /// Seed a BASELINE tag for the pre-first-write state, so `undo`/`restore` can
@@ -275,6 +618,7 @@ pub fn seed_baseline(board_path: &str) {
     if !Path::new(board_path).exists() {
         return;
     }
+    acquire_write_lock(board_path);
     let dir = history_dir(board_path);
     let mut idx = load_index(&dir);
     if !idx.order.is_empty() {
@@ -292,17 +636,58 @@ pub fn seed_baseline(board_path: &str) {
 /// write the sidecar, advance HEAD, and evict the oldest unpinned tag past the
 /// cap. Call AFTER the board write. Returns the new tag + its parent (the prior
 /// HEAD). The board file MUST already hold the post-write bytes.
+///
+/// R3-23 — lineage is TRUE: [`guard_write`] already refused the write unless the
+/// disk still held the bytes this command derived from, so HEAD is the state
+/// those bytes came from. If they differ from HEAD's own snapshot (the board was
+/// edited outside pcbr after HEAD was tagged) an `external-edit` tag holding
+/// them is recorded first and becomes the parent, rather than claiming HEAD.
 pub fn mint(board_path: &str, op: &str, args: &str) -> Minted {
+    acquire_write_lock(board_path);
     let dir = history_dir(board_path);
     std::fs::create_dir_all(&dir)
         .unwrap_or_else(|e| die(&format!("create {}: {e}", dir.display())));
     let mut idx = load_index(&dir);
-    let parent = idx.head.clone();
-    let tag = write_tag(&dir, board_path, op, args, &parent, &idx);
+    let mut parent = idx.head.clone();
+
+    let key = board_key(board_path);
+    let base = records()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .map(|r| r.base.clone());
+    if let (Some(base), Some(p)) = (&base, parent.clone()) {
+        let head_snap = std::fs::read(snap_path(&dir, &p)).ok();
+        if head_snap.as_deref().is_some_and(|h| h != base.as_slice()) {
+            let ext = write_tag_bytes(
+                &dir,
+                base,
+                "external-edit",
+                &format!("board bytes differed from {p} when `{}` loaded them", command_name()),
+                &parent,
+                &idx,
+                Map::new(),
+            );
+            idx.order.push(ext.clone());
+            parent = Some(ext);
+        }
+    }
+
+    let metrics = carried_metrics(&dir, op, parent.as_deref());
+    let bytes = std::fs::read(board_path)
+        .unwrap_or_else(|e| die(&format!("snapshot {board_path}: read: {e}")));
+    let tag = write_tag_bytes(&dir, &bytes, op, args, &parent, &idx, metrics);
     idx.order.push(tag.clone());
     idx.head = Some(tag.clone());
     evict(&dir, &mut idx);
     save_index(&dir, &idx);
+
+    // What this process now derives from: the bytes it just tagged.
+    if let Some(rec) = records().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&key) {
+        rec.base = bytes.clone();
+        rec.disk = bytes;
+        rec.head = Some(tag.clone());
+    }
     Minted { tag, parent }
 }
 
@@ -346,20 +731,59 @@ pub fn line(m: &Minted) -> String {
 /// Merge measured `metrics` into the HEAD tag's sidecar (read-only checks add
 /// quality metadata to the CURRENT state without minting a new tag). Returns the
 /// current HEAD tag, if a tag world exists.
+///
+/// R3-23/R3-51 — a metric is only recorded against a tag whose EXACT bytes were
+/// measured: if the board (or HEAD) changed while this check ran, or the board
+/// differs from HEAD's snapshot (edited outside pcbr), nothing is recorded (a
+/// note goes to stderr) and `None` is returned. Otherwise a stale `conflicts: 0`
+/// could pin — and protect from GC — a state that was never clean. A freshly
+/// measured value replaces any value carried from the parent.
 pub fn annotate(board_path: &str, metrics: Value) -> Option<String> {
     let dir = history_dir(board_path);
     let idx = load_index(&dir);
     let head = idx.head.clone()?;
+    if metrics.as_object().is_some_and(|o| o.is_empty()) {
+        return Some(head); // a scoped check: nothing to record, just report HEAD
+    }
+    let loaded = still_as_loaded(board_path);
+    let head_bytes_match = match loaded {
+        Some(_) => {
+            let key = board_key(board_path);
+            let recs = records().lock().unwrap_or_else(|e| e.into_inner());
+            let snap = std::fs::read(snap_path(&dir, &head)).ok();
+            recs.get(&key).is_some_and(|r| snap.as_deref() == Some(r.base.as_slice()))
+        }
+        None => true,
+    };
+    if loaded == Some(false) || !head_bytes_match {
+        eprintln!(
+            "pcbr: note: {} not recorded on tag {head}: {}",
+            metrics.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>().join("/")).unwrap_or_default(),
+            if loaded == Some(false) {
+                "the board changed while this check ran, so the numbers describe an older state"
+            } else {
+                "the board on disk differs from that tag's snapshot (edited outside pcbr)"
+            }
+        );
+        return None;
+    }
     let mut sc = read_sidecar(&dir, &head)?;
-    let merged = sc["metrics"].as_object().cloned().unwrap_or_default();
-    let mut merged = merged;
+    let mut merged = sc["metrics"].as_object().cloned().unwrap_or_default();
     if let Some(obj) = metrics.as_object() {
         for (k, v) in obj {
             merged.insert(k.clone(), v.clone());
         }
+        // A measured key is no longer "carried".
+        if let Some(Value::Array(c)) = merged.get_mut("carried") {
+            c.retain(|k| k.as_str().is_none_or(|k| !obj.contains_key(k)));
+            if c.is_empty() {
+                merged.remove("carried");
+                merged.remove("carried_from");
+            }
+        }
     }
     sc["metrics"] = Value::Object(merged);
-    let _ = std::fs::write(sidecar_path(&dir, &head), serde_json::to_string_pretty(&sc).unwrap());
+    let _ = write_atomic(&sidecar_path(&dir, &head), serde_json::to_string_pretty(&sc).unwrap().as_bytes());
     Some(head)
 }
 
@@ -379,6 +803,7 @@ fn resolve(idx: &Index, spec: &str) -> Option<String> {
 /// Deterministic — no re-fill needed. New writes continue from `tag` (parent =
 /// `tag`). Returns the landed tag + its own parent.
 pub fn restore(board_path: &str, spec: &str) -> Minted {
+    acquire_write_lock(board_path);
     let dir = history_dir(board_path);
     let mut idx = load_index(&dir);
     let Some(tag) = resolve(&idx, spec) else {
@@ -405,6 +830,7 @@ pub fn restore(board_path: &str, spec: &str) -> Minted {
 /// evicted ancestor is a boundary). Returns the landed tag, or `None` if there
 /// was nothing to undo (HEAD has no reachable parent).
 pub fn undo(board_path: &str, count: usize) -> Option<Minted> {
+    acquire_write_lock(board_path);
     let dir = history_dir(board_path);
     let mut idx = load_index(&dir);
     let mut cur = idx.head.clone()?;
@@ -437,6 +863,7 @@ pub fn undo(board_path: &str, count: usize) -> Option<Minted> {
 /// old `_allsignals.bak`). `restore <name>` then resolves to it, and it is never
 /// evicted by the cap. Returns the pinned tag.
 pub fn checkpoint(board_path: &str, name: &str) -> Minted {
+    acquire_write_lock(board_path);
     let dir = history_dir(board_path);
     let mut idx = load_index(&dir);
     let Some(head) = idx.head.clone() else {
@@ -468,9 +895,29 @@ fn row(dir: &Path, idx: &Index, tag: &str) -> Value {
         "routed": metrics["routed"].as_i64(),
         "connections": metrics["connections"].as_i64(),
         "conflicts": metrics["conflicts"].as_i64(),
+        // R3-51 — say WHERE the number came from, so an absent value is never
+        // read as "not clean": `measured` on this tag's exact bytes, `carried`
+        // from the parent by a write that cannot change copper, or `unmeasured`.
+        "conflicts_source": metric_source(metrics, "conflicts"),
+        "routed_source": metric_source(metrics, "routed"),
+        "carried_from": metrics["carried_from"].clone(),
         "drc_errors": metrics["drc_errors"].as_i64(),
         "drc_warnings": metrics["drc_warnings"].as_i64(),
     })
+}
+
+/// `measured` / `carried` / `unmeasured` for one metric key of a sidecar.
+fn metric_source(metrics: &Value, key: &str) -> &'static str {
+    if metrics[key].is_null() {
+        "unmeasured"
+    } else if metrics["carried"]
+        .as_array()
+        .is_some_and(|c| c.iter().any(|k| k.as_str() == Some(key)))
+    {
+        "carried"
+    } else {
+        "measured"
+    }
 }
 
 /// List the tag history newest-first (`pcbr tags` / `pcbr history`). With
@@ -498,12 +945,23 @@ pub fn list(board_path: &str, as_json: bool, prune: bool) {
         let head = if r["head"].as_bool().unwrap_or(false) { "* " } else { "  " };
         let op = r["op"].as_str().unwrap_or("");
         let parent = r["parent"].as_str().unwrap_or("-");
-        let routed = fmt_opt_pair(r["routed"].as_i64(), r["connections"].as_i64());
-        let conflicts = r["conflicts"].as_i64().map(|c| c.to_string()).unwrap_or_else(|| "-".into());
+        // R3-51 — never a bare `-`: an absent number says it was not measured,
+        // and a carried one says so (the tag is a copper-neutral child).
+        let carried = |v: String, key: &str| {
+            if r[format!("{key}_source")] == "carried" { format!("{v}(carried)") } else { v }
+        };
+        let routed = match fmt_opt_pair(r["routed"].as_i64(), r["connections"].as_i64()) {
+            Some(p) => carried(p, "routed"),
+            None => "unmeasured".into(),
+        };
+        let conflicts = match r["conflicts"].as_i64() {
+            Some(c) => carried(c.to_string(), "conflicts"),
+            None => "unmeasured".into(),
+        };
         let drc = match (r["drc_errors"].as_i64(), r["drc_warnings"].as_i64()) {
             (Some(e), Some(w)) => format!("{e}e/{w}w"),
             (Some(e), None) => format!("{e}e"),
-            _ => "-".into(),
+            _ => "unmeasured".into(),
         };
         let pin = match r["checkpoint"].as_str() {
             Some(a) => format!(" [checkpoint:{a}]"),
@@ -515,13 +973,20 @@ pub fn list(board_path: &str, as_json: bool, prune: bool) {
             "{head}{tag:<22} {op:<10} parent={parent:<22} routed {routed}  conflicts {conflicts}  drc {drc}{pin}  {ts}"
         );
     }
+    // R3-51 — the metrics legend, so `unmeasured` is not read as "failed".
+    println!(
+        "  (metrics are recorded by `status`/`conflicts`/`drc` on that tag's exact bytes; \
+         `unmeasured` = no check ran on it, NOT a failure; `(carried)` = copied from the parent \
+         by a text/silk write that cannot change copper. [pinned] = kept from GC: a checkpoint, \
+         or one of the last {VERIFIED_KEEP} tags with conflicts 0)"
+    );
 }
 
-fn fmt_opt_pair(a: Option<i64>, b: Option<i64>) -> String {
+fn fmt_opt_pair(a: Option<i64>, b: Option<i64>) -> Option<String> {
     match (a, b) {
-        (Some(a), Some(b)) => format!("{a}/{b}"),
-        (Some(a), None) => format!("{a}/?"),
-        _ => "-".into(),
+        (Some(a), Some(b)) => Some(format!("{a}/{b}")),
+        (Some(a), None) => Some(format!("{a}/?")),
+        _ => None,
     }
 }
 

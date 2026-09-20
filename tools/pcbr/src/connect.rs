@@ -218,6 +218,42 @@ pub fn ratsnest(board: &Board) -> Vec<RatEdge> {
     out
 }
 
+/// [R3-48] Every multi-pad net's ELECTRICALLY SEPARATE pieces: net code →
+/// the pad clusters it physically forms (the same `cluster_pads` grouping the
+/// ratsnest is built from, so the two can never disagree). Each cluster lists
+/// its pads as `REF.PIN` tokens (the unique form `route` accepts); clusters are
+/// ordered LARGEST first (ties: canonical pad order), so cluster 0 is the net's
+/// main body and the rest are the pieces that still have to be joined to it.
+/// Nets already in one piece are included with a single cluster.
+pub fn net_clusters(board: &Board) -> std::collections::BTreeMap<i32, Vec<Vec<String>>> {
+    let mut data = ConnectivityData::build(board);
+    let index = NetIndex::build(board);
+    let mut out = std::collections::BTreeMap::new();
+    for (&net, pads) in index.pads_by_net().iter() {
+        if pads.len() < 2 {
+            continue;
+        }
+        let mut clusters: Vec<Vec<String>> = cluster_pads(board, &mut data, pads)
+            .into_iter()
+            .map(|c| {
+                c.into_iter()
+                    .map(|(f, p)| {
+                        format!(
+                            "{}.{}",
+                            board.footprints[f].reference(),
+                            crate::load::pad_pin_token(board, f, p)
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        // Stable: equal-size clusters keep `cluster_pads`' canonical order.
+        clusters.sort_by_key(|c| std::cmp::Reverse(c.len()));
+        out.insert(net, clusters);
+    }
+    out
+}
+
 /// Are two pads physically connected (same cluster)?
 // Part of the connectivity helper surface for later harness phases (inspect /
 // per-pad queries); not yet wired to a command. [review A9]

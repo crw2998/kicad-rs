@@ -282,3 +282,40 @@ regression. Each test fails on the pre-H4 binary:
 | `autoroute_max_detour_skips_instead_of_committing` | `--max-detour` did not exist |
 | `autoroute_rip_up_never_loses_a_connection` | `--rip-up` did not exist |
 | `autoroute_is_deterministic_for_a_fixed_input` | passes on both (determinism was already held) |
+
+## R4/J1 — the router and the board edge (`section_22_board_edge.rs`)
+
+Default-run (not `#[ignore]`d). Fixtures: `edge_escape` (tight 20x12 mm outline, an `attr conn`
+shell pad walling off two VBUS pads, so the shortest route runs OUTSIDE the board) and
+`boxed_pad` (U1.1 inside a closed GND track ring).
+
+| test | pre-fix behaviour |
+|---|---|
+| `autoroute_does_not_lay_copper_outside_a_tight_board_outline` | 1/1 "connected" via a VBUS track at y=12.125 on a 0..12 board; `drc` → `copper_edge_clearance: 3` (R3-24) |
+| `route_does_not_lay_copper_outside_a_tight_board_outline` | same copper from `route` |
+| `route_never_persists_copper_steered_off_the_board` | a `--waypoints` hint off the board was followed off the board |
+| `a_boxed_in_route_names_the_blocking_copper_and_its_side` | `no_copper` with no `blockers` and no net named (R3-15) |
+
+## R4/J4 — board-write safety and copper hygiene (`section_25_write_safety.rs`)
+
+Default-run (not `#[ignore]`d). Fixture `write_safety`: `power_route` plus a GND pad G1 (97,116), an
+unfilled PWR pour on F.Cu over (95,97)-(125,103) and unfilled GND pours on F.Cu + B.Cu over
+(95,113)-(125,119). Races are reproduced deterministically with two TEST-ONLY env hooks in
+`state_tag.rs`: `PCBR_TEST_BARRIER_BEFORE_WRITE=P` parks a pcbr process after its compute, before it
+writes; `PCBR_TEST_BARRIER_HOLDING_LOCK=P` parks it while holding the write lock (each creates
+`P.waiting`, then waits for `P` to exist).
+
+| test | pre-fix behaviour |
+|---|---|
+| `stale_background_writer_is_refused_and_first_write_survives` | the stale `autoroute` exited 0 over a committed `route`; history showed `autoroute parent=<route tag>` (R3-23) |
+| `external_edit_is_recorded_instead_of_a_false_parent` | a write after a hand edit claimed the pre-edit tag as parent (R3-23) |
+| `read_only_commands_are_not_blocked_while_a_write_is_in_progress` | (guarantee) no lock existed; a second writer proceeded concurrently |
+| `via_in_a_different_net_pour_warns` | GND via in the PWR pour placed without a word (R3-05) |
+| `same_net_stitching_via_in_a_pour_is_placed_silently` | (control) passes on both |
+| `via_in_a_footprint_keepout_is_refused` | via in U1's antenna keepout placed; `drc` → `items_not_allowed` (R3-05) |
+| `via_below_the_annular_minimum_is_refused` | 0.5/0.25 via (annular 0.125 < 0.13) placed (R3-05) |
+| `clean_dangling_sweeps_orphans_and_agrees_with_drc` | `clean` did not exist (R3-08) |
+| `clean_pad_stubs_is_opt_in` | `clean` did not exist (R3-08) |
+| `history_says_unmeasured_instead_of_a_bare_dash` | `conflicts -` (R3-51) |
+| `text_write_carries_copper_metrics_and_stays_pinned` | a `text` tag read `conflicts -` and was not GC-protected (R3-51) |
+| `metrics_are_not_recorded_against_a_tag_whose_bytes_changed` | a check annotated HEAD with numbers measured on other bytes (R3-51) |

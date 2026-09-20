@@ -5,9 +5,17 @@ use kicad_math::vector2d::Vector2I;
 use kicad_pcb::board::Board;
 use kicad_pcb::parse_board_bytes;
 
+/// Read + parse a board. Every command loads its board here, so this is also
+/// where R3-23's staleness detection starts: the exact bytes read are recorded
+/// ([`crate::state_tag::note_loaded`]) so a later write can refuse if the file
+/// changed underneath this process. (Recording is in-memory only: no lock, no
+/// file write — read-only commands are never slowed or blocked by it.)
 pub fn load(path: &str) -> Board {
     let bytes = std::fs::read(path).unwrap_or_else(|e| die(&format!("read {path}: {e}")));
-    parse_board_bytes(&bytes, path).unwrap_or_else(|e| die(&format!("parse {path}: {e:?}")))
+    let board =
+        parse_board_bytes(&bytes, path).unwrap_or_else(|e| die(&format!("parse {path}: {e:?}")));
+    crate::state_tag::note_loaded(path, &bytes);
+    board
 }
 
 pub fn die(msg: &str) -> ! {

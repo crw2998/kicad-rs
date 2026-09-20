@@ -205,5 +205,15 @@ fn render_gerber_help_and_output_state_the_per_layer_contract() {
     let pngs = j["pngs"].as_array().expect("pngs array");
     assert_eq!(pngs.len(), listed.len(), "JSON lists the same per-layer files: {j}");
     assert!(j["warnings"].as_array().is_some_and(|w| w.is_empty()), "no rasteriser warnings: {j}");
-    assert_eq!(j["empty_layers"], serde_json::json!(["B_Cu"]), "empty layers in JSON: {j}");
+    // [J5 / R3-07 + R3-25] render-gerber now DISCOVERS layers (every copper
+    // layer plus both silkscreens and Edge.Cuts) instead of a hard-coded
+    // {F_Cu, B_Cu, Edge_Cuts}. power_route has only FRONT silk, so its plotted
+    // B_Silkscreen gerber really has no draw items; reporting it as empty is
+    // the truthful answer (the old `["B_Cu"]` was only complete because silk
+    // was never looked at).
+    assert_eq!(
+        j["empty_layers"],
+        serde_json::json!(["B_Cu", "B_Silkscreen"]),
+        "empty layers in JSON: {j}"
+    );
 }

@@ -25,6 +25,14 @@ use kicad_sch::{
 
 pub const ROOTS: [&str; 2] = ["/root/workspace/kicad/qa/data", "/root/workspace/kicad/demos"];
 
+/// `true` when the upstream KiCad tree the corpus lives in (CONVENTIONS.md:
+/// `/root/workspace/kicad`) is checked out. It is outside this workspace, so
+/// the corpus-backed parity tests skip with a message instead of failing when
+/// it is absent.
+pub fn corpus_available() -> bool {
+    ROOTS.iter().any(|r| Path::new(r).is_dir())
+}
+
 pub const SYSTEM_SYMBOL_DIR: &str = "/usr/share/kicad/symbols";
 
 pub fn collect(root: &Path, ext: &str, out: &mut Vec<PathBuf>) {

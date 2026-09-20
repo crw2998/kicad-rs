@@ -43,16 +43,6 @@ fn via_count(board: &Board) -> usize {
         .count()
 }
 
-/// Error-severity DRC violation count (the exact DRC the `drc`/`status`
-/// commands run, including the `--fab` profile gate and the board's sibling
-/// `.kicad_pro` net classes via `metrics::run_drc_with_project`).
-fn drc_error_count(board: &Board, fab: Option<&str>, project: Option<&serde_json::Value>) -> usize {
-    use kicad_drc::drc_rule::Severity;
-    crate::metrics::run_drc_with_project(board, fab, project, false)
-        .iter()
-        .filter(|v| v.severity == Severity::Error)
-        .count()
-}
 
 /// `score --board B [--fab PROFILE] [--json]`.
 pub fn score(board_path: &str, fab: Option<&str>, as_json: bool) {
@@ -70,7 +60,19 @@ pub fn score(board_path: &str, fab: Option<&str>, as_json: bool) {
     } else {
         routed as f64 / connections as f64 * 100.0
     };
-    let drc_errors = drc_error_count(&board, fab, project.as_ref());
+    // Error-severity DRC violation count (the exact DRC the `drc`/`status`
+    // commands run, including the `--fab` profile gate and the board's sibling
+    // `.kicad_pro` net classes via `metrics::run_drc_with_project`).
+    let violations = crate::metrics::run_drc_with_project(&board, fab, project.as_ref(), false);
+    let drc_errors = violations
+        .iter()
+        .filter(|v| v.severity == kicad_drc::drc_rule::Severity::Error)
+        .count();
+    // [R3-44] Declared board-edge parts and the DRC errors on them. They stay
+    // in `drc_errors` (and so in `quality`): the decision is shown, not scored
+    // away.
+    let (offboard_rows, offboard_errors) =
+        crate::outline::offboard_decisions_json(&board, &violations);
     let track_len = track_len_mm(&board);
     let vias = via_count(&board);
 
@@ -90,6 +92,8 @@ pub fn score(board_path: &str, fab: Option<&str>, as_json: bool) {
             "track_len_mm": track_len,
             "vias": vias,
             "quality": quality,
+            "offboard_decisions": offboard_rows,
+            "drc_errors_on_declared_offboard": offboard_errors,
         });
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
@@ -98,5 +102,8 @@ pub fn score(board_path: &str, fab: Option<&str>, as_json: bool) {
              {unconnected} unconnected, {drc_errors} DRC errors, \
              {track_len:.2} mm track, {vias} vias  →  quality {quality:.1}",
         );
+        if let Some(line) = crate::outline::offboard_decisions_line(&offboard_rows) {
+            println!("{line}");
+        }
     }
 }

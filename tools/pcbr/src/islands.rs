@@ -75,6 +75,23 @@ struct StrandedPad {
     /// Reported region id this pad sits in, or `None` when it has no copper
     /// around it at all (a bare singleton cluster — fully unbonded).
     region: Option<usize>,
+    /// The connectivity cluster this pad belongs to (`None` if the pad has no
+    /// connectivity item at all). Pads sharing a cluster are ALREADY joined to
+    /// each other, so one stitch reconnects all of them. [R3-47]
+    cluster: Option<usize>,
+    /// Index into `NetReport::groups`.
+    group: usize,
+}
+
+/// A set of stranded pads that are already electrically joined to each other
+/// (one connectivity cluster, e.g. one pour island plus the pads it touches).
+/// Stitching ANY ONE of them into the main pour reconnects the whole group —
+/// the unit an agent actually has to act on. [R3-47]
+struct StitchGroup {
+    /// Reported island region the group sits in, if any.
+    region: Option<usize>,
+    /// Indices into `NetReport::stranded`, in the stranded list's order.
+    pads: Vec<usize>,
 }
 
 struct NetReport {
@@ -84,6 +101,8 @@ struct NetReport {
     /// reported region `id`.
     regions: Vec<Region>,
     stranded: Vec<StrandedPad>,
+    /// `stranded` grouped per connectivity cluster; ordered by first pad.
+    groups: Vec<StitchGroup>,
 }
 
 impl NetReport {
@@ -310,10 +329,8 @@ fn build_reports(
                     } else {
                         cu.iter().map(|l| Lset::name(*l)).collect::<Vec<_>>().join(",")
                     };
-                    let region = cn
-                        .map(|id| cluster_of[id])
-                        .filter(|&c| c != usize::MAX)
-                        .and_then(region_id_of);
+                    let cluster = cn.map(|id| cluster_of[id]).filter(|&c| c != usize::MAX);
+                    let region = cluster.and_then(region_id_of);
                     stranded.push(StrandedPad {
                         refdes: board.footprints[f].reference().to_string(),
                         pad: pad.number.clone(),
@@ -321,30 +338,52 @@ fn build_reports(
                         y: iu_mm(pos.y),
                         layer,
                         region,
+                        cluster,
+                        group: usize::MAX,
                     });
                 }
             }
         }
         stranded.sort_by(|a, b| a.refdes.cmp(&b.refdes).then(a.pad.cmp(&b.pad)));
 
+        // --- stitch groups: stranded pads sharing a connectivity cluster ------
+        let mut groups: Vec<StitchGroup> = Vec::new();
+        let mut group_of_cluster: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::new();
+        for (si, s) in stranded.iter_mut().enumerate() {
+            let gi = match s.cluster {
+                Some(c) => *group_of_cluster.entry(c).or_insert_with(|| {
+                    groups.push(StitchGroup { region: s.region, pads: Vec::new() });
+                    groups.len() - 1
+                }),
+                None => {
+                    groups.push(StitchGroup { region: s.region, pads: Vec::new() });
+                    groups.len() - 1
+                }
+            };
+            groups[gi].pads.push(si);
+            s.group = gi;
+        }
+
         reports.push(NetReport {
             net_code: net,
             net_name: net_index.code_to_name_or(net, &net.to_string()),
             regions,
             stranded,
+            groups,
         });
     }
     reports
 }
 
 /// Per-pour-net island summary for `fill`'s one-line tail: `(name, regions,
-/// stranded)`. Built from the same clustering path, no layer filter, every pour
-/// net. Cheap enough to run once after a fill.
-pub fn fill_summary(board: &Board) -> Vec<(String, usize, usize)> {
+/// stranded, stitch_groups)`. Built from the same clustering path, no layer
+/// filter, every pour net. Cheap enough to run once after a fill.
+pub fn fill_summary(board: &Board) -> Vec<(String, usize, usize, usize)> {
     let net_index = NetIndex::build(board);
     build_reports(board, &net_index, None, None)
         .iter()
-        .map(|r| (r.net_name.clone(), r.regions.len(), r.stranded.len()))
+        .map(|r| (r.net_name.clone(), r.regions.len(), r.stranded.len(), r.groups.len()))
         .collect()
 }
 
@@ -358,9 +397,17 @@ pub fn fill_summary_lines(board: &Board) -> Vec<String> {
     }
     let mut lines: Vec<String> = sums
         .iter()
-        .filter(|(_, regions, stranded)| *regions > 1 || *stranded > 0)
-        .map(|(name, regions, stranded)| {
-            format!("islands: {name} {regions} region(s), {stranded} pad(s) stranded from main pour")
+        .filter(|(_, regions, stranded, _)| *regions > 1 || *stranded > 0)
+        .map(|(name, regions, stranded, groups)| {
+            if *stranded > 0 {
+                format!(
+                    "islands: {name} {regions} region(s), {stranded} pad(s) stranded from main pour \
+                     in {groups} stitch group(s) — one stitch per group; \
+                     `pcbr islands --net {name}` names a pad for each"
+                )
+            } else {
+                format!("islands: {name} {regions} region(s), {stranded} pad(s) stranded from main pour")
+            }
         })
         .collect();
     if lines.is_empty() {
@@ -372,13 +419,23 @@ pub fn fill_summary_lines(board: &Board) -> Vec<String> {
     lines
 }
 
+/// Round to µm (3 decimals) — every coordinate `islands` emits is a JSON NUMBER.
+fn um(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
 /// JSON value for `fill`'s output `islands` field: one entry per pour net.
 pub fn fill_summary_json(board: &Board) -> Value {
     Value::Array(
         fill_summary(board)
             .into_iter()
-            .map(|(net, regions, stranded)| {
-                json!({ "net": net, "regions": regions, "stranded_pads": stranded })
+            .map(|(net, regions, stranded, groups)| {
+                json!({
+                    "net": net,
+                    "regions": regions,
+                    "stranded_pads": stranded,
+                    "stitch_groups": groups,
+                })
             })
             .collect(),
     )
@@ -398,9 +455,16 @@ fn report_json(r: &NetReport) -> Value {
                 "layer": layers.join(","),
                 "layers": layers,
                 "area_mm2": (reg.area_mm2 * 1000.0).round() / 1000.0,
-                "centroid": { "x": (reg.centroid.0 * 1000.0).round() / 1000.0,
-                              "y": (reg.centroid.1 * 1000.0).round() / 1000.0 },
-                "bbox": { "x0": reg.bbox.x0, "y0": reg.bbox.y0, "x1": reg.bbox.x1, "y1": reg.bbox.y1 },
+                // `centroid`/`bbox` are OBJECTS ({x,y} / {x0,y0,x1,y1}) — iterating
+                // one yields its KEYS, which is how a consumer's `round()` met a
+                // string (R3-09). Kept for compatibility; `centroid_mm` /
+                // `bbox_mm` carry the same numbers as plain arrays, the
+                // `[x0,y0,x1,y1]` shape `list`/`place-check` use for `bbox_mm`.
+                "centroid": { "x": um(reg.centroid.0), "y": um(reg.centroid.1) },
+                "centroid_mm": [um(reg.centroid.0), um(reg.centroid.1)],
+                "bbox": { "x0": um(reg.bbox.x0), "y0": um(reg.bbox.y0),
+                          "x1": um(reg.bbox.x1), "y1": um(reg.bbox.y1) },
+                "bbox_mm": [um(reg.bbox.x0), um(reg.bbox.y0), um(reg.bbox.x1), um(reg.bbox.y1)],
                 "pads": reg.pads,
                 "zone_subpolys": reg.subpolys,
             })
@@ -413,10 +477,30 @@ fn report_json(r: &NetReport) -> Value {
             json!({
                 "ref": s.refdes,
                 "pad": s.pad,
-                "x": (s.x * 1000.0).round() / 1000.0,
-                "y": (s.y * 1000.0).round() / 1000.0,
+                "x": um(s.x),
+                "y": um(s.y),
                 "layer": s.layer,
                 "region": s.region,
+                "group": s.group,
+            })
+        })
+        .collect();
+    let groups: Vec<Value> = r
+        .groups
+        .iter()
+        .enumerate()
+        .map(|(gi, g)| {
+            let names: Vec<String> =
+                g.pads.iter().map(|&i| format!("{}.{}", r.stranded[i].refdes, r.stranded[i].pad)).collect();
+            let rep = &r.stranded[g.pads[0]];
+            json!({
+                "group": gi,
+                "region": g.region,
+                "pads": names,
+                "pad_count": g.pads.len(),
+                "representative": format!("{}.{}", rep.refdes, rep.pad),
+                "at": [um(rep.x), um(rep.y)],
+                "layer": rep.layer,
             })
         })
         .collect();
@@ -429,13 +513,20 @@ fn report_json(r: &NetReport) -> Value {
             "regions": r.regions.len(),
             "islands": r.island_count(),
             "stranded_pads": r.stranded.len(),
+            "stitch_groups": r.groups.len(),
         },
         "regions": regions,
         "stranded_pads": stranded,
+        // One entry per group of stranded pads that are already joined to each
+        // other: stitching ANY ONE pad of a group reconnects the whole group,
+        // so `stitch_groups.len()` is the number of stitches needed, not
+        // `stranded_pads.len()`. `representative` is a suggestion; if a via
+        // there is refused, any other pad in `pads` does the same job. [R3-47]
+        "stitch_groups": groups,
     })
 }
 
-fn print_text(reports: &[NetReport]) {
+fn print_text(reports: &[NetReport], board_path: &str) {
     if reports.is_empty() {
         println!("islands: no copper-pour nets on this board");
         return;
@@ -449,12 +540,13 @@ fn print_text(reports: &[NetReport]) {
             continue;
         }
         println!(
-            "islands: net {} (code {}) — {} region(s), {} island(s), {} pad(s) stranded",
+            "islands: net {} (code {}) — {} region(s), {} island(s), {} pad(s) stranded ({} stitch group(s))",
             r.net_name,
             r.net_code,
             r.regions.len(),
             r.island_count(),
-            r.stranded.len()
+            r.stranded.len(),
+            r.groups.len()
         );
         for (id, reg) in r.regions.iter().enumerate() {
             let layers: Vec<String> = reg.layers.iter().map(|l| Lset::name(*l)).collect();
@@ -472,20 +564,38 @@ fn print_text(reports: &[NetReport]) {
         if r.stranded.is_empty() {
             println!("  stranded pads: none (every net pad is in the main pour)");
         } else {
-            println!("  stranded pads ({}):", r.stranded.len());
-            for s in &r.stranded {
-                // `region` is the reported island this pad sits in; `None` means
-                // it is in no reported region — bare floating copper, or (under
+            println!(
+                "  stranded pads ({}) in {} stitch group(s) — pads in one group are already \
+                 joined, so stitching ANY ONE of them (a `via` on it, then `fill`) reconnects the group:",
+                r.stranded.len(),
+                r.groups.len()
+            );
+            for (gi, g) in r.groups.iter().enumerate() {
+                // `region` is the reported island this group sits in; `None`
+                // means no reported region — bare floating copper, or (under
                 // `--layer`) an island filtered out by the layer scope.
-                let where_ = match s.region {
+                let where_ = match g.region {
                     Some(rid) => format!("island region {rid}"),
                     None => "unbonded".to_string(),
                 };
-                let id = format!("{}.{}", s.refdes, s.pad);
+                let rep = &r.stranded[g.pads[0]];
                 println!(
-                    "    {id:<9} @ ({:.3}, {:.3})  {:<11} [{where_}]",
-                    s.x, s.y, s.layer
+                    "    group {gi:<2} [{where_}] {} pad(s); e.g. `pcbr via --board {board_path} --at {:.3},{:.3} --net {}` ({}.{})",
+                    g.pads.len(),
+                    rep.x,
+                    rep.y,
+                    r.net_name,
+                    rep.refdes,
+                    rep.pad
                 );
+                for &i in &g.pads {
+                    let s = &r.stranded[i];
+                    let id = format!("{}.{}", s.refdes, s.pad);
+                    println!(
+                        "      {id:<9} @ ({:.3}, {:.3})  {:<11} [{where_}]",
+                        s.x, s.y, s.layer
+                    );
+                }
             }
         }
     }
@@ -509,6 +619,6 @@ pub fn islands(board_path: &str, net: Option<&str>, layer: Option<&str>, as_json
         let doc = json!({ "nets": reports.iter().map(report_json).collect::<Vec<_>>() });
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
-        print_text(&reports);
+        print_text(&reports, board_path);
     }
 }

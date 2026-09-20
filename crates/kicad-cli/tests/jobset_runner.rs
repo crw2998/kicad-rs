@@ -44,8 +44,12 @@ impl JobExecutor for MockExecutor {
     }
 }
 
-const CORPUS: &str =
-    include_str!("../../../../kicad/qa/data/pcbnew/issue24474/common.kicad_jobset");
+/// Vendored byte-for-byte copy of KiCad's own
+/// `qa/data/pcbnew/issue24474/common.kicad_jobset`. It is checked in here so the
+/// crate still *compiles* on machines without the upstream C++ tree checked out
+/// at `/root/workspace/kicad` (an `include_str!` of a path outside the workspace
+/// is a hard build error, not a skippable test).
+const CORPUS: &str = include_str!("data/jobset/common.kicad_jobset");
 
 fn project_ctx(dir: &Path) -> ProjectContext {
     ProjectContext {

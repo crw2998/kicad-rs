@@ -74,6 +74,7 @@
 pub mod direction45;
 pub mod pns_algo_base;
 pub mod pns_arc;
+pub mod pns_board_edges;
 pub mod pns_board_iface;
 pub mod pns_diff_pair;
 pub mod pns_dragger;
@@ -106,6 +107,7 @@ pub mod time_limit;
 pub use direction45::{CornerMode, Direction, Direction45};
 pub use pns_algo_base::{AlgoBase, DebugDecorator, Logger, NullDebugDecorator, NullLogger};
 pub use pns_arc::Arc;
+pub use pns_board_edges::{board_edge_model, BoardEdgeItem, BoardEdgeModel};
 pub use pns_diff_pair::{
     common_parallel_projection, CoupledSegments, DiffPair, DpGateway, DpGateways, DpPrimKind,
     DpPrimitivePair, RangedNum, DP_PARALLELITY_THRESHOLD,

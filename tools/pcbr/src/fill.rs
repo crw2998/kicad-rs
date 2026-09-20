@@ -103,11 +103,18 @@ pub fn fill(board_path: &str, region: Option<Rect>, out: Option<&str>, as_json: 
     // Surface the post-fill island state (the same cheap clustering `islands`
     // runs) so a fill that severs the GND plane is visible without a second
     // command — the one-line "N pads stranded from main pour" cue. [feature 1]
+    // R3-42 — a fill is what starves a thermal relief, so say so HERE, with
+    // the reason (which sides got spokes, what copper crowds the others,
+    // co-located pads) instead of leaving it to a later bare `drc` line. Runs
+    // the unchanged KiCad-parity `zone_connections` check on the new fill.
+    let starved = crate::zone::starved_thermal_diagnoses(&board, project.as_ref());
+
     if as_json {
         let mut doc = json!({
             "zones_filled": filled,
             "out": dest,
             "islands": crate::islands::fill_summary_json(&board),
+            "starved_thermal": starved.iter().map(|d| d.to_json(board_path)).collect::<Vec<_>>(),
         });
         if let Some(m) = &minted {
             state_tag::put(&mut doc, m);
@@ -121,6 +128,16 @@ pub fn fill(board_path: &str, region: Option<Rect>, out: Option<&str>, as_json: 
         }
         for line in crate::islands::fill_summary_lines(&board) {
             println!("{line}");
+        }
+        if !starved.is_empty() {
+            println!(
+                "starved_thermal: {} pad(s) got fewer thermal spokes than required (`drc` reports \
+                 them as errors):",
+                starved.len()
+            );
+            for d in &starved {
+                println!("  {}", d.explain(board_path));
+            }
         }
         if let Some(m) = &minted {
             println!("{}", state_tag::line(m));

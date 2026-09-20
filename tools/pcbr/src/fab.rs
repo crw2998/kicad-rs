@@ -17,6 +17,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use kicad_pcb::PcbLayerId;
+
 use serde_json::json;
 
 use crate::load::die;
@@ -102,42 +104,99 @@ pub fn gerbers(board_path: &str, out_dir: &str, drill: bool, as_json: bool) {
     }
 }
 
-/// A gerber layer we stack, with the colour it renders in.
-struct GerberLayer {
-    /// Substring that identifies the layer's gerber filename.
-    needle: &'static str,
-    /// RGB hex (no leading '#') for the transparent PNG foreground.
-    color: &'static str,
+/// One gerber file found in the directory, with the board layer it plots.
+struct FoundGerber {
+    /// The layer the filename names (`…-In1_Cu.g1` → `In1.Cu`).
+    layer: PcbLayerId,
+    /// The name as the gerber filename spells it (`In1_Cu`), which is also the
+    /// PNG suffix and the name reported in `pngs` / `empty_layers`.
+    tag: String,
+    path: PathBuf,
 }
 
-/// The copper + outline layers to overlay, painted bottom-up (later entries
-/// draw on top). Colours echo the board renderer: B.Cu blue, F.Cu red, the
-/// outline dark.
-const STACK: &[GerberLayer] = &[
-    GerberLayer { needle: "B_Cu", color: "2c6fb3" },
-    GerberLayer { needle: "F_Cu", color: "c0392b" },
-    GerberLayer { needle: "Edge_Cuts", color: "303030" },
-];
+/// The layer a plotted gerber's FILENAME names. KiCad plots
+/// `<board>-<Layer>.<ext>` with `.`/` ` replaced by `_` — `rp2040-In1_Cu.g1`,
+/// `rp2040-F_Silkscreen.gto`, `rp2040-Edge_Cuts.gm1` — and the extension varies
+/// per layer (`.gtl`/`.gbl`/`.gm1`/`.gN`/`.gbr`), so the LAYER, not the
+/// extension, is what identifies the file. The board name may itself contain
+/// `-`, so the layer tag is what follows the LAST `-`.
+///
+/// [R3-07] This replaces a hard-coded three-entry `{B_Cu, F_Cu, Edge_Cuts}`
+/// table. That table is why a 4-layer board's `In1_Cu.g1` (1349 draw items) and
+/// `In2_Cu.g2` (2161) were never rasterised AND never reported: they were not
+/// skipped as empty, they were never looked for.
+fn layer_of_gerber(path: &Path) -> Option<(PcbLayerId, String)> {
+    let stem = path.file_stem()?.to_string_lossy().into_owned();
+    let tag = stem.rsplit('-').next()?.to_string();
+    let layer = crate::render::layer_from_name_any(&tag)?;
+    Some((layer, tag))
+}
 
-/// Pick the gerber file in `dir` whose name contains `needle`
-/// (case-insensitive), if any. KiCad's default (Protel) extensions vary by
-/// layer — F.Cu is `.gtl`, B.Cu `.gbl`, Edge.Cuts `.gm1`, inner `.gN` — so we
-/// match on the (distinctive) layer needle and only exclude the drill file and
-/// our own render temporaries.
-fn find_gerber(dir: &Path, needle: &str) -> Option<PathBuf> {
-    let needle_lc = needle.to_lowercase();
-    std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
-        let p = e.path();
-        let name = p.file_name()?.to_string_lossy().to_lowercase();
-        let excluded = name.ends_with(".drl")
-            || name.ends_with(".png")
-            || name.starts_with("_render_");
-        if !excluded && name.contains(&needle_lc) {
-            Some(p)
-        } else {
-            None
-        }
-    })
+/// Every gerber in `dir` whose filename names a board layer, sorted into a
+/// stable, human-sensible order (copper stack top-to-bottom, then silk, then
+/// the outline, then anything else).
+fn find_gerbers(dir: &Path) -> Vec<FoundGerber> {
+    let mut out: Vec<FoundGerber> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_file() {
+                return None;
+            }
+            let name = p.file_name()?.to_string_lossy().to_lowercase();
+            // The drill file, our own PNG output and its temporaries are not
+            // gerbers; `.gbrjob` is the job file, not a plotted layer.
+            if name.ends_with(".drl")
+                || name.ends_with(".png")
+                || name.ends_with(".svg")
+                || name.ends_with(".gbrjob")
+                || name.starts_with("_render_")
+            {
+                return None;
+            }
+            let (layer, tag) = layer_of_gerber(&p)?;
+            Some(FoundGerber { layer, tag, path: p })
+        })
+        .collect();
+    out.sort_by_key(|g| (layer_sort_key(g.layer), g.tag.clone()));
+    out.dedup_by(|a, b| a.layer == b.layer);
+    out
+}
+
+/// Copper stack first (F.Cu, In1.Cu, …, B.Cu), then silk, then the outline,
+/// then everything else — the order a human reads a fab pack in.
+fn layer_sort_key(l: PcbLayerId) -> (u8, i32) {
+    match l {
+        PcbLayerId::FCu => (0, 0),
+        PcbLayerId::BCu => (0, 1_000_000),
+        _ if l.is_copper() => (0, l as i32),
+        PcbLayerId::FSilkS => (1, 0),
+        PcbLayerId::BSilkS => (1, 1),
+        PcbLayerId::EdgeCuts => (2, 0),
+        other => (3, other as i32),
+    }
+}
+
+/// The default layer set `render-gerber` rasterises: every COPPER layer found
+/// (this is the fix for R3-07), both SILKSCREENS (R3-25 — the silk was not
+/// inspectable anywhere) and the board OUTLINE. Paste/mask/courtyard/fab
+/// gerbers are plotted too but are not what a routing agent is checking, so
+/// they need `--all` or an explicit `--layers`.
+fn is_default_layer(l: PcbLayerId) -> bool {
+    l.is_copper() || matches!(l, PcbLayerId::FSilkS | PcbLayerId::BSilkS | PcbLayerId::EdgeCuts)
+}
+
+/// The PNG foreground for a layer: the board renderer's own palette for copper
+/// and silk (so `render` and `render-gerber` agree on what colour In1.Cu is),
+/// dark grey for the outline and everything else.
+fn gerber_color(l: PcbLayerId) -> String {
+    if l.is_copper() || matches!(l, PcbLayerId::FSilkS | PcbLayerId::BSilkS) {
+        crate::render::layer_color(l).to_string()
+    } else {
+        "#303030".to_string()
+    }
 }
 
 /// `render-gerber --dir DIR --out FILE.png` — rasterise each copper/outline gerber
@@ -151,7 +210,7 @@ fn find_gerber(dir: &Path, needle: &str) -> Option<PathBuf> {
 /// workspace deliberately carries no Rust rasterizer/codec, so rather than pull one
 /// in to merge PNGs, we emit the sides separately — which is the more useful view
 /// for a fab/QA check anyway (each layer read on its own).
-pub fn render_gerber(dir: &str, out_png: &str, as_json: bool) {
+pub fn render_gerber(dir: &str, out_png: &str, layers: Option<&str>, all: bool, as_json: bool) {
     if !out_png.ends_with(".png") {
         die("--out must end in .png");
     }
@@ -160,6 +219,34 @@ pub fn render_gerber(dir: &str, out_png: &str, as_json: bool) {
         die(&format!("--dir {dir} is not a directory"));
     }
     let stem = out_png.strip_suffix(".png").unwrap_or(out_png);
+
+    let found = find_gerbers(dir_path);
+
+    // [R3-07] Which layers were ASKED for, so a layer that is missing from the
+    // directory can be reported as missing instead of vanishing. `--layers`
+    // names them explicitly; otherwise it is the default set (all copper +
+    // silk + outline), intersected with what was plotted, and `--all` takes
+    // every gerber present.
+    let mut missing: Vec<String> = Vec::new();
+    let selected: Vec<&FoundGerber> = match layers {
+        Some(spec) => {
+            let mut sel = Vec::new();
+            for name in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let Some(l) = crate::render::layer_from_name_any(name) else {
+                    die(&format!("render-gerber: --layers: unknown layer name '{name}'"));
+                };
+                match found.iter().find(|g| g.layer == l) {
+                    Some(g) => sel.push(g),
+                    None => missing.push(name.to_string()),
+                }
+            }
+            sel
+        }
+        None => found
+            .iter()
+            .filter(|g| all || is_default_layer(g.layer))
+            .collect(),
+    };
 
     let mut written: Vec<String> = Vec::new();
     // Non-fatal rasteriser warnings (e.g. an unsupported aperture-macro
@@ -170,12 +257,9 @@ pub fn render_gerber(dir: &str, out_png: &str, as_json: bool) {
     // kicad-cli-rs refuses to rasterise an empty image, which used to abort the
     // whole command. Skip and report them instead.
     let mut empty: Vec<String> = Vec::new();
-    for layer in STACK {
-        let Some(gbr) = find_gerber(dir_path, layer.needle) else {
-            continue;
-        };
-        let png = format!("{stem}.{}.png", layer.needle);
-        let fg = format!("#{}", layer.color);
+    for g in &selected {
+        let png = format!("{stem}.{}.png", g.tag);
+        let fg = gerber_color(g.layer);
         let result = try_cli(&[
             "gerber",
             "convert",
@@ -188,12 +272,12 @@ pub fn render_gerber(dir: &str, out_png: &str, as_json: bool) {
             "600",
             "-o",
             &png,
-            gbr.to_str().unwrap(),
+            g.path.to_str().unwrap(),
         ]);
         let stderr = match result {
             Ok(stderr) => stderr,
             Err(e) if e.contains("Gerber file contains no draw items") => {
-                empty.push(layer.needle.to_string());
+                empty.push(g.tag.clone());
                 continue;
             }
             Err(e) => die(&e),
@@ -203,7 +287,7 @@ pub fn render_gerber(dir: &str, out_png: &str, as_json: bool) {
             die(&format!("render-gerber produced an empty PNG at {png}"));
         }
         for line in stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let w = format!("{}: {line}", layer.needle);
+            let w = format!("{}: {line}", g.tag);
             eprintln!("render-gerber: WARNING {w}");
             warnings.push(w);
         }
@@ -212,13 +296,25 @@ pub fn render_gerber(dir: &str, out_png: &str, as_json: bool) {
 
     if written.is_empty() {
         die(&format!(
-            "no non-empty copper/outline gerbers (F_Cu/B_Cu/Edge_Cuts) found in {dir}{}",
-            if empty.is_empty() { String::new() } else { format!(" (empty: {})", empty.join(", ")) }
+            "render-gerber: nothing to rasterise in {dir} — {} gerber(s) name a board layer{}{}",
+            found.len(),
+            if empty.is_empty() { String::new() } else { format!(", empty: {}", empty.join(", ")) },
+            if missing.is_empty() { String::new() } else { format!(", not plotted: {}", missing.join(", ")) },
         ));
     }
 
     if as_json {
-        let doc = json!({ "pngs": written, "empty_layers": empty, "warnings": warnings });
+        let doc = json!({
+            "pngs": written,
+            // Layers whose gerber IS present but carries no draw items.
+            "empty_layers": empty,
+            // Layers named by --layers that the directory does not contain.
+            "missing_layers": missing,
+            // Every board layer this directory holds a gerber for — so an
+            // absent inner layer is visible, not silent. [R3-07]
+            "gerber_layers": found.iter().map(|g| g.tag.clone()).collect::<Vec<_>>(),
+            "warnings": warnings,
+        });
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
         println!(
@@ -231,6 +327,13 @@ pub fn render_gerber(dir: &str, out_png: &str, as_json: bool) {
         if !empty.is_empty() {
             println!("render-gerber: skipped empty layer(s) (no draw items): {}", empty.join(", "));
         }
+        if !missing.is_empty() {
+            println!("render-gerber: requested but not plotted: {}", missing.join(", "));
+        }
+        println!(
+            "render-gerber: layers present in {dir}: {}",
+            found.iter().map(|g| g.tag.as_str()).collect::<Vec<_>>().join(", ")
+        );
     }
 }
 

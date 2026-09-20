@@ -53,6 +53,31 @@ impl Rect {
         Rect { x0, y0, x1, y1 }
     }
 
+    /// The axis-aligned bounding rectangle (mm) of a `w` x `h` box centred at
+    /// `(cx, cy)` and ROTATED by `angle_deg` about that centre.
+    ///
+    /// [R3-26] The one place the "a rotated rectangle's extent is not its size"
+    /// arithmetic lives. `place`'s footprint/pad boxes used the raw
+    /// `(size.x, size.y)` regardless of the pad's padstack orientation, so a
+    /// 0.8 x 0.95 mm 0603 pad turned 270° was boxed 0.8 wide and 0.95 tall
+    /// instead of the other way round — 0.15 mm of phantom extent on each axis,
+    /// which `place-check` reported as a `kind:"pads"` collision between two
+    /// rotated passives whose copper was really 0.05 mm apart. `render` had
+    /// already derived the same half-extent inline when clearing a refdes label
+    /// (`(w*|sin t| + h*|cos t|)/2`); this is that formula on both axes, shared
+    /// so the drawing and the checking cannot drift apart again.
+    ///
+    /// Exact for rect pads; for round/oval/roundrect pads it is the size box's
+    /// rotated extent — the same over-approximation at the corners the
+    /// unrotated code already made (see `place::pad_contains_mm`).
+    pub fn from_rotated_box(cx: f64, cy: f64, w: f64, h: f64, angle_deg: f64) -> Rect {
+        let t = angle_deg.to_radians();
+        let (s, c) = (t.sin().abs(), t.cos().abs());
+        let hx = (w * c + h * s) / 2.0;
+        let hy = (w * s + h * c) / 2.0;
+        Rect::new(cx - hx, cy - hy, cx + hx, cy + hy)
+    }
+
     /// Grow the bbox to include `(x,y)`. Was `Bbox::add`.
     pub fn union_point(&mut self, x: f64, y: f64) {
         self.x0 = self.x0.min(x);
@@ -241,6 +266,30 @@ mod tests {
         // The box is the polygon, NOT dragged to (0,0).
         assert!(b.x0 >= 44.9 && b.y0 >= 49.9, "bbox {:?} dragged toward origin", b);
         assert!(b.x1 <= 47.1 && b.y1 <= 52.1, "bbox {:?} overshoots polygon", b);
+    }
+
+    /// [R3-26] A rotated box's extent SWAPS at 90°/270° and grows at 45° — the
+    /// arithmetic `place` used to skip entirely.
+    #[test]
+    fn from_rotated_box_swaps_at_90_and_grows_at_45() {
+        // 0603 pad: 0.8 x 0.95 mm.
+        let (w, h) = (0.8, 0.95);
+        let up = Rect::from_rotated_box(10.0, 10.0, w, h, 0.0);
+        assert!((up.width() - 0.8).abs() < 1e-9 && (up.height() - 0.95).abs() < 1e-9);
+        for a in [90.0, 270.0, -90.0] {
+            let r = Rect::from_rotated_box(10.0, 10.0, w, h, a);
+            assert!(
+                (r.width() - 0.95).abs() < 1e-9 && (r.height() - 0.8).abs() < 1e-9,
+                "rot {a}: {r:?} should be 0.95 x 0.80"
+            );
+        }
+        // 180° is the same box again.
+        let flip = Rect::from_rotated_box(10.0, 10.0, w, h, 180.0);
+        assert!((flip.width() - 0.8).abs() < 1e-9 && (flip.height() - 0.95).abs() < 1e-9);
+        // 45°: (w+h)/√2 on both axes.
+        let d = Rect::from_rotated_box(10.0, 10.0, w, h, 45.0);
+        let want = (w + h) / std::f64::consts::SQRT_2;
+        assert!((d.width() - want).abs() < 1e-9 && (d.height() - want).abs() < 1e-9, "{d:?}");
     }
 
     /// A segment, by contrast, IS defined by `start`/`end`; those must still count.

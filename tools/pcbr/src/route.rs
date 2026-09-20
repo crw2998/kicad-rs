@@ -580,6 +580,16 @@ pub(crate) enum RouteStatus {
     /// "allow DRC violations" option), the single `route` command does not commit
     /// it; `--allow-conflicts` is the explicit opt-in. Nothing is persisted.
     RefusedConflict,
+    /// R3-24 — the route joined its pads, but the copper it laid (or the copper
+    /// it SHOVED aside to get there) would sit outside the board outline, or
+    /// closer to it than the `copper_edge_clearance` rule allows. The board is
+    /// milled along `Edge.Cuts`: copper past that line does not exist on the
+    /// finished part, and copper inside the clearance band is a fab reject. Like
+    /// [`RouteStatus::RefusedConflict`], nothing is persisted — but unlike it
+    /// there is no `--allow-…` opt-in, because there is no legitimate use for
+    /// copper off the edge of the board that the castellated-pad exemption does
+    /// not already cover. Produced by BOTH `route` and `autoroute`.
+    RefusedEdge,
     /// H4 — the batch DID find a route that joins the pads, but its length
     /// exceeded the caller's `autoroute --max-detour RATIO` budget on every layer
     /// tried, so the copper was rolled back and the connection left for the agent
@@ -599,6 +609,7 @@ impl RouteStatus {
             RouteStatus::CommittedNotConnected => "committed_not_connected",
             RouteStatus::Unroutable => "unroutable",
             RouteStatus::RefusedConflict => "refused_conflict",
+            RouteStatus::RefusedEdge => "refused_edge",
             RouteStatus::SkippedDetour => "skipped_detour",
         }
     }
@@ -633,6 +644,22 @@ pub(crate) struct RouteResult {
     /// should try next). Empty only for a fresh `Connected`-via-`new` result
     /// before `with_reason` runs, which never escapes this module.
     pub(crate) reason: String,
+    /// R3-24 — the board-edge violations that made this a `RefusedEdge`, worst
+    /// (tightest gap) first. Empty for every other status.
+    pub(crate) edge_hits: Vec<EdgeHitReport>,
+    /// R3-15 — for a `no_copper`/`no_path` miss, the copper actually in the
+    /// way: net, layer, kind, position, gap and side, nearest first. Empty for
+    /// every other status.
+    pub(crate) blockers: Vec<Blocker>,
+    /// R3-27 — the shortest pad-to-pad path through this connection's own new
+    /// copper (`None` when the route missed, or the new copper alone does not
+    /// join the pads). Waypoint visits are measured against THIS, not against
+    /// every scrap of copper the attempt laid.
+    pub(crate) path: Option<crate::route_path::ConnPath>,
+    /// R3-27 — copper the attempt laid OFF the connecting path (a spur to an
+    /// abandoned waypoint, the far side of a copper ring) that was trimmed away
+    /// before anything was committed.
+    pub(crate) trimmed: crate::route_path::Trimmed,
 }
 
 impl RouteResult {
@@ -658,6 +685,10 @@ impl RouteResult {
             shoved,
             vias_reused: 0,
             reason: reason_for(status, length_mm),
+            edge_hits: Vec::new(),
+            blockers: Vec::new(),
+            path: None,
+            trimmed: Default::default(),
         }
     }
 
@@ -682,6 +713,10 @@ impl RouteResult {
             shoved: 0,
             vias_reused: 0,
             reason,
+            edge_hits: Vec::new(),
+            blockers: Vec::new(),
+            path: None,
+            trimmed: Default::default(),
         }
     }
 }
@@ -692,10 +727,11 @@ impl RouteResult {
 /// (a real success); among the misses, the ones that got FURTHER outrank the ones
 /// that got nowhere — `CommittedNotConnected` (laid copper, just unjoined) >
 /// `NoCopper` (reached the target, laid nothing) > `NoPath` (no route at all) >
-/// `Unroutable` (structural — never even attempted).
+/// `Unroutable` (structural — never even attempted). `RefusedEdge` sits just
+/// under `Connected`: a route WAS found, only its placement is illegal.
 fn route_status_rank(s: RouteStatus) -> u8 {
     match s {
-        RouteStatus::Connected => 4,
+        RouteStatus::Connected => 5,
         RouteStatus::CommittedNotConnected => 3,
         RouteStatus::NoCopper => 2,
         RouteStatus::NoPath => 1,
@@ -705,6 +741,12 @@ fn route_status_rank(s: RouteStatus) -> u8 {
         RouteStatus::RefusedConflict => 0,
         // Only produced by `autoroute`'s detour budget, never by `route_one`.
         RouteStatus::SkippedDetour => 0,
+        // R3-24 — produced INSIDE `route_one` (the board-edge guard in
+        // `RouteCtx::finish`), so it DOES take part in the direction
+        // comparison: it outranks every other miss because it means a route
+        // exists and only its placement is illegal, but it must never beat a
+        // clean `Connected` attempt in the other direction.
+        RouteStatus::RefusedEdge => 4,
     }
 }
 
@@ -740,7 +782,479 @@ fn reason_for(status: RouteStatus, length_mm: f64) -> String {
         RouteStatus::SkippedDetour => "a route exists but is longer than the \
              --max-detour budget — not committed; route it deliberately."
             .to_string(),
+        // Built at the board-edge guard with the measured gap; generic fallback
+        // only (see `edge_refusal_reason`).
+        RouteStatus::RefusedEdge => "the route would lay copper outside the board \
+             outline (or inside its edge-clearance band) — not committed."
+            .to_string(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// R3-24 — the board-edge guard.
+//
+// The router itself now knows the outline: `kicad-pns`'s `sync_board_edges`
+// plants a non-routable, net-less SOLID for every `Edge.Cuts`/`Margin`
+// primitive, so the line placer walks AROUND the board edge instead of around
+// the outside of the board. That is the fix. This is the guarantee.
+//
+// PNS can still land copper over an edge by paths the placer never evaluated as
+// a head: a shove that relocates someone else's track, the post-processing
+// optimizer straightening a corner, a leg fixed through a waypoint. Since the
+// whole point of the harness is to hand an agent copper it can manufacture, the
+// commit tail re-checks every NEW or MOVED track item against the SAME outline
+// decomposition and the SAME `EDGE_CLEARANCE` rule kicad-drc's
+// `copper_edge_clearance` test uses (`kicad_pns::pns_board_edges`) — one
+// implementation, so the router and the DRC can never disagree about where the
+// edge is. A hit rolls the whole attempt back.
+// ---------------------------------------------------------------------------
+
+/// One spot where a route's copper would break board-edge clearance, in the
+/// agent-facing mm/name form (the IU form is `kicad_pns::pns_board_edges::EdgeHit`).
+#[derive(Clone, Debug)]
+pub(crate) struct EdgeHitReport {
+    pub(crate) net: String,
+    pub(crate) layer: String,
+    /// `track` / `arc` / `via`.
+    pub(crate) kind: &'static str,
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    /// The rule value the DRC would demand here.
+    pub(crate) clearance_mm: f64,
+    /// The gap actually left (0.000 for copper on or past the outline).
+    pub(crate) actual_mm: f64,
+}
+
+impl EdgeHitReport {
+    fn to_json(&self) -> Value {
+        json!({
+            "net": self.net,
+            "layer": self.layer,
+            "kind": self.kind,
+            "x": self.x,
+            "y": self.y,
+            "clearance_mm": self.clearance_mm,
+            "actual_mm": self.actual_mm,
+        })
+    }
+
+    fn one_line(&self) -> String {
+        format!(
+            "{} {} [{}] at ({:.3}, {:.3}): {:.3} mm from Edge.Cuts, needs {:.3} mm",
+            self.layer, self.kind, self.net, self.x, self.y, self.actual_mm, self.clearance_mm
+        )
+    }
+}
+
+/// `TrackItem` identity for the "did this route touch it?" test: uuid AND
+/// geometry, so a track PNS shoved (uuid survives, position moves) counts as
+/// new copper the route is answerable for. Same identity `conflicts` uses.
+fn track_identity(t: &TrackItem) -> String {
+    format!("{t:?}")
+}
+
+fn track_kind_str(t: &TrackItem) -> &'static str {
+    match t {
+        TrackItem::Track(_) => "track",
+        TrackItem::Arc(_) => "arc",
+        TrackItem::Via(_) => "via",
+    }
+}
+
+fn track_layer_name(board: &Board, t: &TrackItem) -> String {
+    let layer = match t {
+        TrackItem::Track(x) => x.item.layer,
+        TrackItem::Arc(x) => x.track.item.layer,
+        // A through via spans the stack; name the layer it starts on.
+        TrackItem::Via(x) => x.track.item.layer,
+    };
+    board.layer_name(layer)
+}
+
+/// Every board-edge violation the copper added/moved since `before` would
+/// introduce. Empty when the board has no outline (nothing to violate).
+fn edge_hits(
+    board: &Board,
+    before: &std::collections::HashSet<String>,
+    edges: &kicad_pns::pns_board_edges::ResolvedBoardEdges,
+) -> Vec<EdgeHitReport> {
+    if edges.is_empty() {
+        return Vec::new();
+    }
+    let names = crate::netindex::NetIndex::build(board);
+    let mut out = Vec::new();
+    for t in &board.tracks {
+        if before.contains(&track_identity(t)) {
+            continue;
+        }
+        let Some(hit) = edges.check(t) else { continue };
+        let net = names.code_name(track_net(t));
+        out.push(EdgeHitReport {
+            net: if net.is_empty() { "<no net>".to_string() } else { net },
+            layer: track_layer_name(board, t),
+            kind: track_kind_str(t),
+            x: iu_mm(hit.pos.x),
+            y: iu_mm(hit.pos.y),
+            clearance_mm: iu_mm(hit.clearance_iu),
+            actual_mm: iu_mm(hit.actual_iu),
+        });
+    }
+    // Worst (tightest) first, so the one-line summary names the real offender.
+    out.sort_by(|a, b| a.actual_mm.partial_cmp(&b.actual_mm).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
+/// The actionable refusal text for a board-edge miss.
+fn edge_refusal_reason(hits: &[EdgeHitReport]) -> String {
+    let worst = hits.first().map(|h| h.one_line()).unwrap_or_default();
+    format!(
+        "the route reaches the target but would put copper outside the board outline (or inside \
+         its edge-clearance band) at {} spot(s) — worst: {worst}. NOT committed: the board is \
+         milled along Edge.Cuts, so that copper would not exist on the finished part and \
+         `drc` would report it as copper_edge_clearance. Move the part inboard, enlarge the \
+         Edge.Cuts outline, steer the route with --waypoints that stay inside the board, or \
+         route it on another --layer.",
+        hits.len()
+    )
+}
+
+
+// ---------------------------------------------------------------------------
+// R3-15 — "boxed in by existing copper": say by WHAT, and on which SIDE.
+//
+// The old `no_copper` / `no_path` reasons told an agent to "rip an adjacent net"
+// without naming one, and to unblock a pad without saying which side was
+// blocked. Two round-3 agents independently asked for this, and both paid for it
+// with ~100-call `locate --at` occupancy sweeps. So when a route misses, we
+// sweep the neighbourhood of each pad ONCE and name the nearest foreign copper:
+// its net, layer, item kind, position, the gap it leaves, and the compass side
+// it sits on. The board OUTLINE counts as a blocker too — after R3-24 it really
+// is one.
+//
+// Compass convention (stated in the message, once): north is toward SMALLER y,
+// i.e. UP in `pcbr render` and in KiCad, east is toward larger x.
+// ---------------------------------------------------------------------------
+
+/// How far around a pad to look for whatever is boxing it in. Generous enough
+/// to catch the copper one clearance + one track width away (what actually
+/// blocks an escape) without dragging in the whole board.
+const BLOCKER_PROBE_MM: f64 = 2.0;
+
+/// How many blockers to name per pad. Enough to describe a corridor (two walls)
+/// or a corner, few enough to stay one readable line.
+const BLOCKER_MAX: usize = 4;
+
+/// One piece of foreign copper (or the board edge) standing in a pad's way.
+#[derive(Clone, Debug)]
+pub(crate) struct Blocker {
+    /// The pad this blocks, e.g. `U1.1`.
+    pub(crate) pad: String,
+    /// Net name of the blocking copper (`<no net>` for net 0, `<board edge>`
+    /// for the outline).
+    pub(crate) net: String,
+    pub(crate) layer: String,
+    /// `track` / `arc` / `via` / `pad` / `zone` / `board_edge`.
+    pub(crate) kind: &'static str,
+    /// The blocking item's own reference, when it has one (`R3.1` for a pad).
+    pub(crate) reference: String,
+    /// The point ON the blocker nearest the pad centre (mm) — a point that
+    /// `pcbr locate --at x,y` resolves to this very item.
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    /// Edge-to-edge gap between the pad's copper and the blocker, in mm.
+    pub(crate) gap_mm: f64,
+    /// Which side of the pad centre the blocker lies on (`north`/`northeast`/…).
+    /// North is toward smaller y — up in `render`.
+    pub(crate) side: &'static str,
+}
+
+impl Blocker {
+    fn to_json(&self) -> Value {
+        json!({
+            "pad": self.pad,
+            "net": self.net,
+            "layer": self.layer,
+            "kind": self.kind,
+            "ref": self.reference,
+            "x": self.x,
+            "y": self.y,
+            "gap_mm": self.gap_mm,
+            "side": self.side,
+        })
+    }
+
+    fn one_line(&self) -> String {
+        let what = if self.reference.is_empty() {
+            format!("{} {} [{}]", self.layer, self.kind, self.net)
+        } else {
+            format!("{} {} {} [{}]", self.layer, self.kind, self.reference, self.net)
+        };
+        format!(
+            "{} on the {} side, {:.3} mm away at ({:.3}, {:.3})",
+            what, self.side, self.gap_mm, self.x, self.y
+        )
+    }
+}
+
+/// The compass side of `p` relative to `centre`. North = smaller y (up in
+/// `render` and in KiCad), east = larger x. The diagonal names are used only
+/// when both components are comparable (within 2.5x), so "east" really means
+/// east and not "east-ish".
+fn compass(centre: Vector2I, p: Vector2I) -> &'static str {
+    let dx = (p.x - centre.x) as f64;
+    let dy = (p.y - centre.y) as f64;
+    let (ax, ay) = (dx.abs(), dy.abs());
+    let diagonal = ax > 0.0 && ay > 0.0 && ax < ay * 2.5 && ay < ax * 2.5;
+    match (dx >= 0.0, dy >= 0.0, diagonal) {
+        (_, _, false) if ax >= ay => {
+            if dx >= 0.0 {
+                "east"
+            } else {
+                "west"
+            }
+        }
+        (_, _, false) => {
+            if dy >= 0.0 {
+                "south"
+            } else {
+                "north"
+            }
+        }
+        (true, true, true) => "southeast",
+        (true, false, true) => "northeast",
+        (false, true, true) => "southwest",
+        (false, false, true) => "northwest",
+    }
+}
+
+/// The point on `shapes` nearest `p`, for the primitive kinds whose nearest
+/// point is exact and cheap (segments, arcs, circles — i.e. every track, via and
+/// board-edge primitive). `None` for anything else, where the caller falls back
+/// to the collision contact point.
+///
+/// This, and not the collision contact point, drives `side`: `collide_shapes`
+/// reports its contact on the PAD's outline, which for a rectangular pad is a
+/// corner — so a wall due north of a pad read as "northwest" and "northeast".
+fn nearest_point_on(shapes: &[kicad_math::OwnedShape], p: Vector2I) -> Option<Vector2I> {
+    use kicad_math::OwnedShape;
+    let mut best: Option<(i64, Vector2I)> = None;
+    for s in shapes {
+        let q = match s {
+            OwnedShape::Segment(seg) => seg.get_seg().nearest_point(p),
+            OwnedShape::Arc(arc) => arc.nearest_point(p),
+            OwnedShape::Circle(c) => c.get_center(),
+            _ => continue,
+        };
+        let d = (q.x as i64 - p.x as i64).pow(2) + (q.y as i64 - p.y as i64).pow(2);
+        if best.map(|(bd, _)| d < bd).unwrap_or(true) {
+            best = Some((d, q));
+        }
+    }
+    best.map(|(_, q)| q)
+}
+
+/// The collision shapes of a pad across every copper layer it sits on.
+fn pad_shapes_all_layers(pad: &kicad_pcb::pad::Pad) -> Vec<kicad_math::OwnedShape> {
+    let mut out = Vec::new();
+    for layer in pad.padstack.layer_set.iter().filter(|l| l.is_copper()) {
+        out.extend(
+            kicad_connectivity::effective_shape::pad_effective_shape(pad, layer)
+                .shapes()
+                .iter()
+                .cloned(),
+        );
+    }
+    out
+}
+
+/// Name whatever is boxing `pad_ix` in: the nearest foreign-net copper (tracks,
+/// arcs, vias, other pads, poured zones) and the board outline, within
+/// [`BLOCKER_PROBE_MM`] of the pad's own copper.
+fn blockers_around(board: &Board, pad_ix: PadIdx, pad_label: &str) -> Vec<Blocker> {
+    let pad = &board.footprints[pad_ix.fp].pads[pad_ix.pad];
+    let net = pad.connected.net_code;
+    let centre = pad.pos;
+    let probe = mm_to_iu(BLOCKER_PROBE_MM);
+    let pad_shapes = pad_shapes_all_layers(pad);
+    if pad_shapes.is_empty() {
+        return Vec::new();
+    }
+    let names = crate::netindex::NetIndex::build(board);
+    let net_label = |code: i32| {
+        let n = names.code_name(code);
+        if n.is_empty() {
+            "<no net>".to_string()
+        } else {
+            n
+        }
+    };
+
+    let mut out: Vec<Blocker> = Vec::new();
+    // `shapes` is the blocker's own geometry (for the nearest-point anchor);
+    // `hit` is the measured (gap, contact) from the collision query.
+    let push = |kind: &'static str,
+                net_code: i32,
+                layer: String,
+                reference: String,
+                shapes: &[kicad_math::OwnedShape],
+                hit: Option<(i32, Vector2I)>,
+                out: &mut Vec<Blocker>| {
+        let Some((actual, contact)) = hit else { return };
+        let at = nearest_point_on(shapes, centre).unwrap_or(contact);
+        out.push(Blocker {
+            pad: pad_label.to_string(),
+            net: if kind == "board_edge" { "<board edge>".to_string() } else { net_label(net_code) },
+            layer,
+            kind,
+            reference,
+            x: iu_mm(at.x),
+            y: iu_mm(at.y),
+            gap_mm: iu_mm(actual),
+            side: compass(centre, at),
+        });
+    };
+
+    // Tracks / arcs / vias on another net.
+    for t in &board.tracks {
+        if track_net(t) == net {
+            continue;
+        }
+        let shapes = kicad_pns::pns_board_edges::track_item_shapes(t);
+        let hit = kicad_drc::board_adapter::collide_shape_lists(&pad_shapes, &shapes, probe);
+        push(
+            track_kind_str(t),
+            track_net(t),
+            track_layer_name(board, t),
+            String::new(),
+            &shapes,
+            hit,
+            &mut out,
+        );
+    }
+
+    // Other pads on another net (a neighbouring part's pad is just as much a
+    // wall as a track, and `locate --at` was how agents found them by hand).
+    for (fi, fp) in board.footprints.iter().enumerate() {
+        for (pi, other) in fp.pads.iter().enumerate() {
+            if fi == pad_ix.fp && pi == pad_ix.pad {
+                continue;
+            }
+            if other.connected.net_code == net {
+                continue;
+            }
+            let shapes = pad_shapes_all_layers(other);
+            if shapes.is_empty() {
+                continue;
+            }
+            let hit = kicad_drc::board_adapter::collide_shape_lists(&pad_shapes, &shapes, probe);
+            push(
+                "pad",
+                other.connected.net_code,
+                board.layer_name(other.item.layer),
+                format!("{}.{}", fp.reference(), other.number),
+                // Anchor a pad blocker at the pad's own centre — what `locate`
+                // reports for it — rather than on its outline.
+                &[kicad_math::OwnedShape::Circle(kicad_math::shape_circle::ShapeCircle::new(
+                    other.pos, 0,
+                ))],
+                hit,
+                &mut out,
+            );
+        }
+    }
+
+    // Poured copper zones on another net — the classic "the GND pour closed
+    // around this pad" case.
+    for zone in &board.zones {
+        if zone.is_rule_area || zone.connected.net_code == net {
+            continue;
+        }
+        for (layer, fill) in zone.filled_polys_list.iter() {
+            let hit = kicad_drc::board_adapter::collide_shapes_with_polyset(&pad_shapes, fill, probe);
+            push(
+                "zone",
+                zone.connected.net_code,
+                board.layer_name(*layer),
+                String::new(),
+                &[],
+                hit,
+                &mut out,
+            );
+        }
+    }
+
+    // The board outline (R3-24 made this a real obstacle, so it is a real
+    // answer to "what is boxing this pad in?").
+    for item in &kicad_pns::board_edge_model(board).items {
+        let hit = kicad_drc::board_adapter::collide_shape_lists(&pad_shapes, &item.shapes, probe);
+        push("board_edge", 0, "Edge.Cuts".to_string(), String::new(), &item.shapes, hit, &mut out);
+    }
+
+    out.sort_by(|a, b| a.gap_mm.partial_cmp(&b.gap_mm).unwrap_or(std::cmp::Ordering::Equal));
+    // One entry per (kind, net, side): a 12-segment GND fan-out otherwise fills
+    // the whole list with the same wall.
+    let mut seen: std::collections::HashSet<(&str, String, &str)> = std::collections::HashSet::new();
+    out.retain(|b| seen.insert((b.kind, b.net.clone(), b.side)));
+    out.truncate(BLOCKER_MAX);
+    out
+}
+
+/// R3-15 — turn a bare miss into an actionable one by naming the copper that is
+/// in the way, for BOTH pads. Applied to the statuses where an agent's next move
+/// is "clear something out of the way": `no_copper` (boxed in) and `no_path`.
+fn annotate_blockers(board: &Board, req: &RouteRequest, r: &mut RouteResult) {
+    if !matches!(r.status, RouteStatus::NoCopper | RouteStatus::NoPath) {
+        return;
+    }
+    let mut all = Vec::new();
+    for (spec, refpin) in [(req.from.to_string(), req.from), (req.to.to_string(), req.to)] {
+        let Some((f, p)) = find_pad(board, refpin.refdes, refpin.pin) else { continue };
+        all.extend(blockers_around(board, PadIdx::new(f, p), &spec));
+    }
+    if all.is_empty() {
+        r.reason = format!(
+            "{} Nothing within {BLOCKER_PROBE_MM:.1} mm of either pad blocks it, so the \
+             obstruction is further out along the corridor — try --suggest, or route a \
+             different pad pair on the same net.",
+            r.reason
+        );
+        return;
+    }
+    // Prose names the three tightest; `blockers` in --json carries them all.
+    let named: Vec<String> =
+        all.iter().take(3).map(|b| format!("{} blocked by {}", b.pad, b.one_line())).collect();
+    let more = all.len().saturating_sub(named.len());
+    let rippable: Vec<String> = {
+        let mut nets: Vec<String> = all
+            .iter()
+            .filter(|b| b.kind != "board_edge" && !b.net.starts_with('<'))
+            .map(|b| b.net.clone())
+            .collect();
+        nets.dedup();
+        nets.truncate(3);
+        nets
+    };
+    // The next move depends on WHAT is in the way: copper can be ripped, the
+    // board outline cannot.
+    let advice = if rippable.is_empty() {
+        "The board OUTLINE is what is in the way here — copper must stay \
+         copper_edge_clearance inside Edge.Cuts. Move the part inboard, enlarge the outline, \
+         or route a different pad pair on the same net."
+            .to_string()
+    } else {
+        format!(
+            "Rip one of those nets (`pcbr rip --net {}`), route a different pad pair on the \
+             same net, or open a corridor with --waypoints.",
+            rippable.join("` / `pcbr rip --net ")
+        )
+    };
+    r.reason = format!(
+        "{} Blocked by: {}{} (north = smaller y, i.e. up in `render`). {advice}",
+        r.reason,
+        named.join("; "),
+        if more > 0 { format!("; … {more} more in --json `blockers`") } else { String::new() }
+    );
+    r.blockers = all;
 }
 
 /// Classify a committed route from what it actually achieved: copper-added (from
@@ -844,6 +1358,11 @@ struct RouteCtx {
     /// and inner-dip); resolved from the same class/board sizes as the track.
     via_diameter: i32,
     via_drill: i32,
+    /// R3-24 — the board outline with `EDGE_CLEARANCE` already resolved for this
+    /// net, built from the SAME `PreparedDrc` the router's clearance resolver
+    /// uses (and BEFORE `build_from_board` consumes it), so the commit guard and
+    /// the router cannot disagree about the rule.
+    edges: kicad_pns::pns_board_edges::ResolvedBoardEdges,
 }
 
 impl RouteCtx {
@@ -853,6 +1372,10 @@ impl RouteCtx {
     /// the whole pass. [review C1]
     fn new(board: &mut Board, req: &RouteRequest) -> Result<RouteCtx, RouteResult> {
         let prepared = prepare_drc_with_project(board, req.project);
+        // R3-24 — resolve the outline against THIS net before `prepared` is
+        // handed to the router (it takes ownership of the DRC engine).
+        let routed_net = from_pad_net(board, req.from);
+        let edges = kicad_pns::pns_board_edges::resolve_board_edges(board, &prepared, routed_net);
         let (bw, iface) = build_from_board(board, prepared);
         let ccount = bw.copper_layer_count;
 
@@ -865,7 +1388,7 @@ impl RouteCtx {
         // The routed net's class sizes (width + via geometry). Explicit `--width`
         // always wins; otherwise the class width (if any) is the default, falling
         // back to the 0.25 mm CLI default when the class sets no width.
-        let net_code = from_pad_net(board, req.from);
+        let net_code = routed_net;
         let class = class_sizes_for_net(board, req.project, net_code);
         let mut sizes = import_sizes(board);
         apply_class_sizes(&mut sizes, &class);
@@ -904,6 +1427,7 @@ impl RouteCtx {
             to_anchor,
             via_diameter,
             via_drill,
+            edges,
         })
     }
 
@@ -982,6 +1506,13 @@ impl RouteCtx {
         // (commit_routing only returns a total count).
         let before_uuids: std::collections::HashSet<String> =
             board.tracks.iter().map(track_uuid).collect();
+        // R3-24 — the rollback point for the board-edge guard, plus the
+        // geometry-aware identity set it diffs against (a SHOVED track keeps
+        // its uuid but moves, and copper this route pushed over the edge is
+        // still copper this route is answerable for).
+        let tracks_before: Vec<TrackItem> = board.tracks.clone();
+        let before_identities: std::collections::HashSet<String> =
+            tracks_before.iter().map(track_identity).collect();
 
         commit_routing(board, self.router.world(), &self.baseline, &self.uuid_map, self.ccount);
         if finalize_vias {
@@ -996,6 +1527,22 @@ impl RouteCtx {
         // same net at the same point with the same span, so dropping the
         // newcomer changes no connectivity — and the count is reported.
         let vias_reused = drop_stacked_vias(board, &before_uuids);
+
+        // R3-24 — BOARD-EDGE GUARD. Before anything downstream can see (let
+        // alone persist) this copper, check every new/moved track item against
+        // the outline. A hit rolls the ENTIRE attempt back — including the
+        // shoves — and reports `refused_edge` with the offending spots, so the
+        // agent gets the same kind of actionable refusal `route` already gives
+        // for inter-net conflicts instead of a silently-unmanufacturable board
+        // and ten `copper_edge_clearance` errors at `drc` time.
+        let hits = edge_hits(board, &before_identities, &self.edges);
+        if !hits.is_empty() {
+            board.tracks = tracks_before;
+            let mut r = RouteResult::new(RouteStatus::RefusedEdge, 0.0, 0, 0, 0);
+            r.reason = edge_refusal_reason(&hits);
+            r.edge_hits = hits;
+            return r;
+        }
 
         let (length_mm, segments, vias) = account_additions(board, &before_uuids);
         let copper_added = segments > 0 || vias > 0;
@@ -1425,6 +1972,9 @@ fn run_route_via_inner(
     let via_width = ctx.sizes.track_width;
     let outer_layer_id = kicad_pcb::lset::Lset::name_to_layer(outer_layer).unwrap_or(PcbLayerId::FCu);
     let net_code = from_pad_net(board, req.from);
+    // R3-28 — the escape repair below lays copper AFTER `finish` ran its
+    // board-edge guard, so it must run that guard itself (it used not to).
+    let edges = ctx.edges.clone();
 
     let result = ctx.finish(board, req, true);
 
@@ -1449,7 +1999,7 @@ fn run_route_via_inner(
     if matches!(result.status, RouteStatus::CommittedNotConnected) {
         let from_ix = pad_idx(board, req.from);
         let to_ix = pad_idx(board, req.to);
-        let push_escape = |board: &mut Board, a: Vector2I, b: Vector2I| -> f64 {
+        let push_escape = |board: &mut Board, a: Vector2I, b: Vector2I| {
             let mut seg = kicad_pcb::pcb_track::PcbTrack {
                 start: a,
                 end: b,
@@ -1460,36 +2010,40 @@ fn run_route_via_inner(
             seg.item.uuid = kicad_core::kiid::Kiid::new();
             seg.connected.net_code = net_code;
             board.tracks.push(TrackItem::Track(seg));
-            iu_mm(b.x - a.x).hypot(iu_mm(b.y - a.y))
         };
         // (from-side, to-side) — cheapest repair first, both sides last.
+        //
+        // R3-28 — each speculative combination is laid on a SNAPSHOT of the
+        // track list and rolled back by restoring that snapshot, not by
+        // `pop()`ing N times (which silently assumed the pushed segments were
+        // still the last N items). Its length is no longer `result.length_mm +
+        // extra_len` either: `route_one` re-measures the committed copper once,
+        // for every path, the way `dump` does.
+        let snapshot = board.tracks.clone();
+        let identities: std::collections::HashSet<String> =
+            snapshot.iter().map(track_identity).collect();
         for (do_from, do_to) in [(true, false), (false, true), (true, true)] {
-            let mut extra_len = 0.0;
-            let mut n = 0usize;
             if do_from {
-                extra_len += push_escape(board, from_anchor, via1_pt); // from → via1
-                n += 1;
+                push_escape(board, from_anchor, via1_pt); // from → via1
             }
             if do_to {
-                extra_len += push_escape(board, via2_pt, to_anchor); // via2 → to
-                n += 1;
+                push_escape(board, via2_pt, to_anchor); // via2 → to
             }
-            if pads_connected(board, from_ix, to_ix) {
-                // Re-account so the report reflects the added escape segment(s).
+            // The escape is held to the same board-edge guard as routed copper.
+            let edge_ok = edge_hits(board, &identities, &edges).is_empty();
+            if edge_ok && pads_connected(board, from_ix, to_ix) {
                 let mut repaired = RouteResult::new(
                     RouteStatus::Connected,
-                    result.length_mm + extra_len,
-                    result.segments + n,
+                    result.length_mm,
+                    result.segments,
                     result.vias,
                     result.shoved,
                 );
                 repaired.vias_reused = result.vias_reused;
                 return repaired;
             }
-            // This combination did not close it — drop the speculative segments.
-            for _ in 0..n {
-                board.tracks.pop();
-            }
+            // This combination did not close it — restore the snapshot.
+            board.tracks = snapshot.clone();
         }
     }
 
@@ -1794,7 +2348,7 @@ pub fn remove_via(board_path: &str, at: &str, net: Option<&str>, as_json: bool) 
 // ---------------------------------------------------------------------------
 
 /// Perpendicular distance (mm) from `(x, y)` to the segment `a`–`b` (mm).
-fn point_seg_dist_mm(x: f64, y: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+pub(crate) fn point_seg_dist_mm(x: f64, y: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
     let (dx, dy) = (bx - ax, by - ay);
     let len2 = dx * dx + dy * dy;
     let t = if len2 <= f64::EPSILON {
@@ -1808,7 +2362,10 @@ fn point_seg_dist_mm(x: f64, y: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 
 /// The geometry of a track/arc for the point query: `(start, end, width, layer)`
 /// in mm/IU. An arc is approximated by its start→mid→end chord pair (the query
 /// only needs "is the click on this item").
-fn track_geometry(t: &TrackItem) -> Option<(Vec<(f64, f64)>, f64, PcbLayerId, i32)> {
+/// `(polyline points mm, width mm, layer, net code)` of one track item.
+type TrackGeometry = (Vec<(f64, f64)>, f64, PcbLayerId, i32);
+
+fn track_geometry(t: &TrackItem) -> Option<TrackGeometry> {
     match t {
         TrackItem::Track(x) => Some((
             vec![
@@ -2015,7 +2572,7 @@ pub(crate) fn route_one(board: &mut Board, req: &RouteRequest) -> (RouteResult, 
         Err(reason) => return (RouteResult::unroutable(reason), req.layer.to_string()),
     };
 
-    let result = match &shape {
+    let mut result = match &shape {
         // Same home pads, dipped middle leg: home → via → req.layer → via → home.
         RouteShape::Dip { outer, inner } => run_route_via_inner(board, req, outer, inner),
         // Cross-layer: route both sides and drop a through via to bridge them.
@@ -2025,6 +2582,10 @@ pub(crate) fn route_one(board: &mut Board, req: &RouteRequest) -> (RouteResult, 
         // requested side.)
         RouteShape::SameLayer { layer } => run_route(board, req, layer),
     };
+
+    // R3-15 — the ONE choke point every routing path funnels through, so a miss
+    // is named here once instead of at each of the three `run_route*` tails.
+    annotate_blockers(board, req, &mut result);
 
     (result, shape.report_layer())
 }
@@ -2386,12 +2947,11 @@ pub fn route(cmd: RouteCmd) {
     let from = RefPin::new(from_ref, from_pin);
     let to = RefPin::new(to_ref, to_pin);
     let layer_name = layer.unwrap_or("F.Cu");
-    let requested_leg = match waypoint_leg {
-        Some(s) => Some(RouteLeg::parse(s).unwrap_or_else(|| {
+    let requested_leg = waypoint_leg.map(|s| {
+        RouteLeg::parse(s).unwrap_or_else(|| {
             die(&format!("bad --waypoint-leg '{s}' (want from, middle or to)"))
-        })),
-        None => None,
-    };
+        })
+    });
     // An explicit `--width` wins; `None` lets the routed net's class width (or
     // the 0.25 mm default) apply inside `route_one`.
     let width_iu = width_mm.map(mm_to_iu);
@@ -2898,6 +3458,18 @@ fn report_route(
         if let Some(d) = conflicts {
             d.put(&mut doc);
         }
+        // R3-24 — the board-edge spots that refused this route, worst first, in
+        // the same `{what, x, y}`-ish shape as `new_conflicts` so one parser
+        // handles both refusals.
+        if !r.edge_hits.is_empty() {
+            doc["edge_violations"] =
+                Value::Array(r.edge_hits.iter().map(EdgeHitReport::to_json).collect());
+        }
+        // R3-15 — the copper boxing the pads in, structured so an agent can act
+        // on it without re-parsing the prose reason.
+        if !r.blockers.is_empty() {
+            doc["blockers"] = Value::Array(r.blockers.iter().map(Blocker::to_json).collect());
+        }
         if let Some(m) = minted {
             state_tag::put(&mut doc, m);
         }
@@ -2942,6 +3514,18 @@ fn report_route(
                 r.segments,
                 r.vias,
             );
+            // R3-24 — name every offending spot, not just the worst one in the
+            // reason line: an agent fixing an edge refusal needs to know whether
+            // it is one corner or the whole escape.
+            for b in &r.blockers {
+                println!("  blocked: {} by {}", b.pad, b.one_line());
+            }
+            for h in r.edge_hits.iter().take(8) {
+                println!("  board edge: {}", h.one_line());
+            }
+            if r.edge_hits.len() > 8 {
+                println!("  board edge: … {} more", r.edge_hits.len() - 8);
+            }
         }
         for (i, w) in path.waypoints.iter().enumerate() {
             match w.distance_mm {
@@ -3163,7 +3747,8 @@ fn cleanup_orphans(board: &mut Board, net: i32, freed: &[(f64, f64)]) -> usize {
         let ends: Vec<Vec<(f64, f64)>> = board.tracks.iter().map(track_ends_mm).collect();
         // Same-net track BODIES, so an end that lands mid-trace (a T junction,
         // which KiCad's connectivity joins) is not mistaken for dangling.
-        let bodies: Vec<Option<(Vec<(f64, f64)>, f64, PcbLayerId)>> = board
+        type Body = (Vec<(f64, f64)>, f64, PcbLayerId);
+        let bodies: Vec<Option<Body>> = board
             .tracks
             .iter()
             .map(|t| {
@@ -3359,10 +3944,9 @@ mod tests {
             v.track.connected.net_code = code;
             TrackItem::Via(Box::new(v))
         };
-        let mk = || {
-            let mut b = Board::default();
-            b.tracks = vec![seg(1), via(1), seg(1), via(1), seg(2), via(2)];
-            b
+        let mk = || Board {
+            tracks: vec![seg(1), via(1), seg(1), via(1), seg(2), via(2)],
+            ..Default::default()
         };
 
         let mut b = mk();
@@ -4190,5 +4774,67 @@ mod tests {
         };
         assert!(via_at(v1x, v1y), "via1 must land at the --via-at point ({v1x}, {v1y})");
         assert!(via_at(v2x, v2y), "via2 must land at the --via2-at point ({v2x}, {v2y})");
+    }
+
+    /// R3-24 — the commit-time board-edge GUARD, exercised directly. With the
+    /// outline synced into the PNS world the router no longer produces off-board
+    /// copper on the `edge_escape` fixture, so the integration tests
+    /// (`section_22_board_edge`) cannot reach the guard's refusal path; this pins
+    /// it: a VBUS track laid exactly where the edge-blind router put it (y =
+    /// 12.125 on a 0..12 board) is flagged with the DRC's own 0.5 mm rule, the
+    /// same track 1 mm inside the band-free interior is not, and copper the route
+    /// did NOT add (already in `before`) is never blamed on it.
+    #[test]
+    fn edge_guard_flags_new_copper_over_the_outline_only() {
+        use kicad_pcb::pcb_track::PcbTrack;
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/edge_escape.kicad_pcb");
+        let mut board = crate::load::load(path);
+        let vbus = board.net_info.iter().find(|n| n.net_name == "VBUS").unwrap().net_code;
+        let prepared = prepare_drc_with_project(&board, None);
+        let edges = kicad_pns::pns_board_edges::resolve_board_edges(&board, &prepared, vbus);
+        assert!(!edges.is_empty(), "the fixture outline must resolve to edge primitives");
+        assert!(
+            edges.items.iter().all(|i| i.track_clearance == 500_000),
+            "EDGE_CLEARANCE must resolve to the board's 0.5 mm copper_edge_clearance"
+        );
+
+        let before: std::collections::HashSet<String> =
+            board.tracks.iter().map(track_identity).collect();
+        let track = |y: f64| {
+            let mut t = PcbTrack {
+                start: Vector2I::new(mm_to_iu(5.125), mm_to_iu(y)),
+                end: Vector2I::new(mm_to_iu(14.875), mm_to_iu(y)),
+                width: mm_to_iu(0.25),
+                ..Default::default()
+            };
+            t.item.layer = PcbLayerId::FCu;
+            t.connected.net_code = vbus;
+            TrackItem::Track(t)
+        };
+
+        // Off the board: flagged, gap 0, against the 0.5 mm rule.
+        board.tracks.push(track(12.125));
+        let hits = edge_hits(&board, &before, &edges);
+        assert_eq!(hits.len(), 1, "the off-board track must be flagged once: {hits:?}");
+        assert_eq!(hits[0].net, "VBUS");
+        assert_eq!(hits[0].layer, "F.Cu");
+        assert_eq!(hits[0].actual_mm, 0.0);
+        assert!((hits[0].clearance_mm - 0.5).abs() < 1e-9);
+        assert!(edge_refusal_reason(&hits).contains("NOT committed"));
+
+        // Pre-existing copper is not this route's fault.
+        let before_with: std::collections::HashSet<String> =
+            board.tracks.iter().map(track_identity).collect();
+        assert!(edge_hits(&board, &before_with, &edges).is_empty());
+
+        // Inside the band (0.3 mm from the edge < 0.5 mm): still flagged.
+        board.tracks.pop();
+        board.tracks.push(track(11.575));
+        assert_eq!(edge_hits(&board, &before, &edges).len(), 1, "inside the clearance band");
+
+        // Well inside the board: clean.
+        board.tracks.pop();
+        board.tracks.push(track(8.0));
+        assert!(edge_hits(&board, &before, &edges).is_empty(), "interior copper is legal");
     }
 }

@@ -6,10 +6,11 @@
 //!                 [--outline WxH] --out B.kicad_pcb
 //!   pcbr netcheck --board B (--net FILE.net | --sch FILE.kicad_sch) [--json]
 //!   pcbr render   --board B --out FILE [--layers ..] [--ratsnest] [--grid]
-//!                 [--refs] [--net N] [--connection R1.1-C2.2] [--area x0,y0,x1,y1]
+//!                 [--refs] [--silk] [--net N] [--connection R1.1-C2.2] [--area x0,y0,x1,y1]
 //!   pcbr status   --board B [--region x0,y0,x1,y1] [--json]
 //!   pcbr ratsnest --board B [--net N] [--json]
 //!   pcbr locate   --board B (--ref R.1 | --at x,y)
+//!   pcbr footprint (--lib-id LIB:NAME | --board B --ref R) [--rot DEG] [--json]
 //!   pcbr drc      --board B [--region x0,y0,x1,y1] [--json]
 //!   pcbr route    --board B --from R.1 --to C.2 [--layer F.Cu] [--width W]
 //!                 [--waypoints "x,y;x,y"] [--waypoint-leg from|middle|to]
@@ -18,9 +19,12 @@
 //!   pcbr rip      --board B (--net N [--include-vias] | --connection R.1-C.2) [--out FILE] [--json]
 //!   pcbr undo     --board B [--json]
 //!   pcbr fill     --board B [--out FILE] [--json]
-//!   pcbr zone     --board B --net N --layer <copper layer> (--full-board|--area ..) [--priority N]
+//!   pcbr zone     --board B --net N --layer <copper layer> (--full-board|--area ..|--points ..) [--priority N]
+//!   pcbr silk     --board B --ref R [--index N] [--offset dx,dy | --to-layer L
+//!                 | --delete | --hide] [--json]
 //!   pcbr gerbers  --board B --out DIR [--drill] [--json]
-//!   pcbr render-gerber --dir DIR --out FILE.png [--json]   (writes FILE.<layer>.png per layer)
+//!   pcbr render-gerber --dir DIR --out FILE.png [--layers ..] [--all] [--json]
+//!                 (writes FILE.<layer>.png per layer, every copper layer by default)
 //!   pcbr score    --board B [--json]
 //!   pcbr partition --board B [--grid NxM] [--by-cluster] [--spine-nets ..]
 //!                 [--out plan.json] [--json]
@@ -34,11 +38,13 @@
 // flagged. [review A9]
 
 mod autoroute;
+mod clean;
 mod conflicts;
 mod connect;
 mod fab;
 mod fab_profiles;
 mod fill;
+mod footprint_query;
 mod freeze;
 mod geom;
 mod identity;
@@ -51,6 +57,7 @@ mod netcheck;
 mod netindex;
 mod netclass;
 mod netlist;
+mod outline;
 mod pad_edit;
 mod partition;
 mod place;
@@ -58,6 +65,7 @@ mod query;
 mod relayer;
 mod render;
 mod route;
+mod route_path;
 mod score;
 mod state_tag;
 mod suggest;
@@ -118,11 +126,25 @@ usage:
                   pads — not just counts). Reports {ok,nets,pads,mismatches};
                   exits non-zero (ok:false) on any disagreement.
   pcbr render   --board B --out FILE [--layers F.Cu,B.Cu] [--ratsnest] [--grid]
-                [--refs] [--net NAME|CODE] [--connection R1.1-C2.2]
+                [--refs] [--silk] [--net NAME|CODE] [--connection R1.1-C2.2]
                 [--area x0,y0,x1,y1] [--no-sidecar]
                   Render to FILE.svg or FILE.png. A .png is rasterised via an
                   intermediate sibling .svg; --no-sidecar deletes that .svg after
                   the PNG is written, leaving only the requested image.
+                  --layers defaults to EVERY ENABLED COPPER LAYER of the board
+                  (so a 4-layer board shows In1.Cu/In2.Cu without being asked);
+                  it also accepts F.SilkS / B.SilkS (or F.Silkscreen /
+                  B.Silkscreen), and --silk is shorthand for adding both.
+                  SILKSCREEN IS REAL: the silk layers and --refs draw each
+                  footprint's stored reference/value fields, its fp_texts and
+                  its silk graphics as the newstroke glyphs DRC collides — at
+                  their stored position, size, rotation, layer and visibility.
+                  So `text --ref R1 --at 32,27` MOVES in the next render, and
+                  `text --hide` removes the text from a silk-layer render
+                  (--refs keeps a hidden refdes, ghosted, so parts stay
+                  identifiable). Each text is one <g class=\"silk-text\"|
+                  \"refdes\" data-ref data-field data-at data-text> in the SVG,
+                  so the position can also be checked without a rasteriser.
                   The default view bounds the BOARD OUTLINE (Edge.Cuts) together
                   with the pads and tracks, so the whole board edge is always in
                   frame; --area x0,y0,x1,y1 overrides it for a deliberate crop.
@@ -141,6 +163,13 @@ usage:
                   \"is my tile done?\" self-check). Track length / vias / DRC
                   totals stay board-wide. --fab PROFILE counts DRC errors against
                   that fabrication profile's minimums (see `drc --fab`).
+                  FILLED POURS COUNT AS CONNECTIONS: a pad touched by its net's
+                  FILLED pour is connected through the pour, exactly as KiCad's
+                  ratsnest treats it, so `routed`/`unconnected` (and `ratsnest`)
+                  are a claim about the board AS CURRENTLY FILLED. An unfilled or
+                  stale pour connects nothing: `zone` alone changes no count,
+                  `fill` can drop a net's unconnected edges to 0 with no tracks,
+                  and `unfill` puts them back. Run `fill` before trusting 100%.
   pcbr ratsnest --board B [--net NAME|CODE] [--json]
                   The still-needed connections (one per-net MST edge each). JSON is
                   a bare list of {net,name,a:{ref,pad,x,y},b:{ref,pad,x,y},len_mm}.
@@ -154,6 +183,28 @@ usage:
                   numbered S1, a tact switch's two `1`s) is named `S1#2` — the
                   form `route --from/--to` addresses exactly that pad with.
   pcbr locate   --board B (--ref R.N | --ref R | --at x,y) [--json]
+  pcbr locate   --board B --region x0,y0,x1,y1 [--limit N] [--json]
+  pcbr locate   --board B --region x0,y0,x1,y1 --grid P [--net N]
+                [--width W [--layer L]] [--json]
+                  --region lists EVERY copper item touching the rectangle (mm):
+                  pads, vias, track segments/arcs, zone fills (per zone+layer,
+                  with the fill's bbox and % coverage INSIDE the region) and
+                  keepouts — each with net, layer(s), kind and geometry. Capped
+                  at --limit N rows (default 100; total/by_kind always count all).
+                  --grid P answers \"where in this region may a via / a track of
+                  width W legally go?\": a P mm occupancy grid whose cell is '.'
+                  when the probe CENTRED there breaks no rule. The probe is a
+                  through via of --net's class size (default), or a track of
+                  --width W mm on --layer L (default F.Cu). Rules are the DRC
+                  engine's own (clearance, hole_clearance, hole_to_hole,
+                  edge_clearance, keepouts), resolved per pair from the net
+                  classes. Legend: . free, o free and touching own-net copper,
+                  # other-net clearance, h hole, E edge/outside, K keepout.
+                  Zone POURS are not obstacles (a refill knocks out around new
+                  copper). Without --net EVERY copper item is an obstacle. At
+                  most 80x60 cells per call (a bigger request is refused with
+                  the pitch that fits); also lists the free points nearest the
+                  region centre.
                   --ref R.N locates a single pad and reports its position, NET
                   and LAYER; --ref R (no .pin) reports the footprint's PLACEMENT
                   — {footprint (lib id), at:[x,y] (its origin), rotation (deg),
@@ -257,6 +308,18 @@ usage:
                   --allow-conflicts commits it anyway (with a warning). JSON
                   carries conflicts_added, shorts_added and new_conflicts
                   ([{type,message,at:[{what,x,y}]}]).
+                  BOARD EDGE: the router treats Edge.Cuts as an obstacle at the
+                  copper_edge_clearance rule `drc` uses, and a route whose copper
+                  (or copper it shoved) would still sit outside the outline or
+                  inside that band is NOT committed: status refused_edge, nothing
+                  written, exit 1, JSON edge_violations [{net,layer,kind,x,y,
+                  clearance_mm,actual_mm}]. There is no override: move the part,
+                  enlarge the outline, or steer with --waypoints. (Castellated
+                  pads are exempt, as in `drc`.)
+                  BLOCKERS: a no_copper / no_path miss names what is in the way
+                  of each pad — reason text plus JSON blockers [{pad,net,layer,
+                  kind,ref,x,y,gap_mm,side}], nearest first, side = compass
+                  direction from the pad (north = smaller y = up in `render`).
                   --from and --to must be two different pads (same pad = error).
                   PAD REFERENCES: real footprints carry several pads sharing one
                   number (a SOT-223 tab and pin 2 are both `2`; a USB-C's four
@@ -300,7 +363,8 @@ usage:
   pcbr autoroute --board B [--max-len MM] [--nets N1,N2] [--except N1,N2]
                 [--clean] [--layer F.Cu] [--width W_mm] [--region x0,y0,x1,y1]
                 [--dip-layers K] [--rip-up K] [--max-detour R] [--order short|long]
-                [--progress] [--out FILE] [--json]
+                [--first N1,N2] [--last N1,N2] [--no-power-last] [--alt-pairs K]
+                [--progress] [--summary] [--out FILE] [--json]
                   Greedily route the board's still-needed connections with no
                   agent in the loop: take the ratsnest, keep the ones passing
                   --nets (comma-separated net NAMES) and --max-len (mm), route
@@ -346,17 +410,55 @@ usage:
                   wrap-around is left for the agent instead of eating the corridor
                   the rest of the board needs. Without it every connecting route
                   is kept (detours are reported, not refused).
-                  --order short|long picks the commit order (default short,
-                  shortest-first). MEASURED: order redistributes WHICH
-                  connections succeed much more than it changes the total.
+                  --order short|long picks the commit order WITHIN a stage
+                  (default short, shortest-first). MEASURED on the round-3
+                  trailcam board (same placement and flags): short 46/50
+                  connected in 4m05s, long 41/50 in 7m36s -- keep the default
+                  unless you have a reason; long is not a cheap second opinion.
+                  STAGING (R3-02): connections are committed in stages -- the
+                  --first nets, then signal nets, then POWER nets, then the
+                  --last nets -- because a long, flexible power star routed
+                  early walls off the fine-pitch escapes that have only one
+                  corridor. A net is POWER when its net class lays a wider
+                  track than Default, its name reads as a rail (+3V3, 5V, VCC*,
+                  VDD*, VBUS, VIN, GND, ...), or it has >= 8 pads; the report's
+                  staging.power_nets lists each with its reason.
+                  --no-power-last routes power nets with the signals (pure
+                  --order). --first/--last take net names (a name that is not
+                  a net on the board is refused).
+                  ALTERNATIVE PAD PAIRS (R3-13): when the planned (ratsnest)
+                  pad pair will not route on any layer, up to --alt-pairs K
+                  (default 3; 0 disables) other pad pairs joining the SAME two
+                  clusters of the net are tried, nearest first; the first that
+                  connects is kept. Only failing connections pay for this: at
+                  worst (1 + K) x (1 + dip layers) router passes each. Rows say
+                  which pair was used: connection = the pair routed,
+                  planned_connection = the ratsnest pair, alt_pair = 0 for the
+                  planned pair else the alternative's rank; alt_pairs_tried
+                  lists the alternatives that also failed.
+                  --progress prints one flushed stderr line per connection as
+                  it is committed or given up -- `progress k/N net NAME pair
+                  A-B STATUS` -- plus one per stage, rip-up and sweep decision,
+                  so a slow pass can be told from a hung one. stdout (--json)
+                  stays clean.
+                  --summary: the totals and buckets, plus `failed` (only the
+                  rows that did not connect, each detail list capped at 3)
+                  instead of `results` (every row).
+                  A FAILED row carries what it hit, in route's shapes:
+                  new_conflicts (refused_conflict), blockers (no_copper /
+                  no_path), edge_violations (refused_edge) -- and
+                  reason_as_of/reason_note: a main-pass reason describes the
+                  board AT THAT ATTEMPT (row `attempt` k of N), so copper
+                  committed later in the pass is not reflected in it.
                   Reports {attempted, connected, unconnected, no_path, no_copper,
-                  laid_not_connected, refused_conflict, unroutable,
+                  laid_not_connected, refused_conflict, refused_edge, unroutable,
                   skipped_detour, length_mm_total, vias_total,
                   excessive_detours, results:[{connection, net, net_name, status,
                   reason, length_mm, vias, shoved, layer, straight_mm,
                   detour_ratio, detour_excessive}]}. connected = attempted pad
                   pairs actually joined after the pass; unconnected = attempted -
-                  connected, and the six buckets SUM to it (no row falls through).
+                  connected, and the seven buckets SUM to it (no row falls through;
+                  refused_edge = the route would have put copper off the board).
                   detour_ratio = length_mm / straight_mm (null
                   for a connection that kept no copper); detour_excessive (>= 2.0x
                   AND >= 3 mm longer) is counted in excessive_detours and printed
@@ -366,7 +468,8 @@ usage:
                   status. Snapshots before an in-place
                   write.
   pcbr route-net --board B --net NAME [--order mst] [--width W_mm]
-                [--region x0,y0,x1,y1] [--out FILE] [--json]
+                [--region x0,y0,x1,y1] [--progress] [--summary] [--out FILE]
+                [--json]
                   Greedily route just one net (the same loop pre-filtered to
                   --net, shortest-first). --order mst (route the ratsnest's MST
                   edges) is the default and only order. --region (mm) further
@@ -374,10 +477,13 @@ usage:
                   shape as autoroute, and the same defaults: a blocked connection
                   is retried as a via dip onto the 2 emptiest other copper layers,
                   and up to 3 blocking connections may be ripped up and re-routed
-                  to free it (both only ever raise the connected count).
+                  to free it (both only ever raise the connected count), and a
+                  connection whose pad pair will not route is retried on up to
+                  3 alternative pad pairs of the same two clusters (see
+                  autoroute). --progress / --summary as for autoroute.
                   Snapshots before an in-place write.
   pcbr via      --board B --at X,Y --net NAME|CODE [--via-size D_mm]
-                [--via-drill d_mm] [--allow-conflicts] [--json]
+                [--via-drill d_mm] [--fab PROFILE] [--allow-conflicts] [--json]
                   Drop ONE through via at (X,Y) mm carrying net NAME. A
                   deterministic STITCH primitive: `route` lays nothing between two
                   pads already on the same net (e.g. two GND pads under a filled
@@ -393,11 +499,21 @@ usage:
                   count (dropped on/near another net's track, pad or via) is NOT
                   placed: status refused_conflict, nothing written, no tag, exit 1.
                   A stranded pad's coordinate is only safe if no other net runs
-                  under it — the guard checks that for you. Pours are ignored
-                  (a refill knocks them back), so a via inside another net's pour
-                  is accepted. --allow-conflicts places it anyway (with a
-                  warning). JSON: placed, status, conflicts_added, shorts_added,
-                  new_conflicts.
+                  under it — the guard checks that for you. --allow-conflicts
+                  places it anyway (with a warning). JSON: placed, status,
+                  conflicts_added, shorts_added, new_conflicts.
+                  RULE GUARD: a via that breaks its OWN design rules — inside a
+                  keepout / rule area (a footprint's antenna keepout too), or an
+                  annular ring / diameter / drill below the board+project rules
+                  (or the --fab PROFILE's, as `drc --fab` would judge) — is NOT
+                  placed: status refused_rules, `violations` [{type,message}],
+                  exit 1. It is the real DRC's verdict on that via, so `drc`
+                  agrees. --allow-conflicts places it anyway (with a warning).
+                  POURS: a via inside ANOTHER net's copper pour is placed (every
+                  signal via cuts a plane) but warns on stderr `WARNING
+                  pour-cut` with the pour's net, layers and the hole the refill
+                  will clear — check it is a plane, not a narrow power trunk. A
+                  via in a SAME-net pour is stitching: no warning.
                   DUPLICATE DRILLS: a free-standing via at a point that ALREADY
                   carries one is refused (exit 2) — two holes at the same
                   coordinate cannot be manufactured. Use `via --at X,Y --remove`
@@ -457,6 +573,30 @@ usage:
                   vias, and writes nothing. Repair a board that already has them
                   with `edit-vias --to-netclass --undersized` (or `via --remove`),
                   then `fill` + `drc` (such vias hid any clearance errors).
+  pcbr clean    --board B --dangling [--pad-stubs] [--net NAME|CODE] [--dry-run]
+                [--out FILE] [--json]
+                  Sweep orphaned copper that `status`/`conflicts` cannot see:
+                  every via/track the DRC reports as via_dangling /
+                  track_dangling (the SAME test), repeated until nothing dangles
+                  (a dead-end chain goes segment by segment; `pass` says which
+                  round found each). Copper on a live connection never dangles,
+                  so it is never touched. KEPT (listed with the reason): a via or
+                  track end inside a SAME-net pour (a stitch that only looks
+                  dangling because the pour is unfilled — run `fill`), and
+                  frozen copper. --pad-stubs also removes a track lying wholly
+                  inside one pad and touching nothing else (drc does not flag it,
+                  but it makes `place` refuse the part). --dry-run lists exactly
+                  what would go and writes nothing. JSON: removed, by_kind,
+                  items[{kind,net,layer,start,end,length_mm,pass}], kept[...,
+                  reason], pad_stubs_not_removed, tag. Snapshots; `fill` after.
+  WRITE SAFETY: every board write checks that the file on disk is still exactly
+                  what the command loaded. If another pcbr command (e.g. a
+                  background `autoroute`) wrote it meanwhile, the write is REFUSED
+                  (exit 2, `STALE WRITE REFUSED`, nothing written, no tag) and the
+                  message names the tag it loaded from, HEAD now and the writes
+                  it would have discarded — re-run the command on the current
+                  board. Writers also serialise on `<board>.pcbr-lock` for the
+                  moment of writing; read-only commands never wait on it.
   pcbr undo     --board B [--count N] [--json]
                   Restore the PARENT of the current tag (the previous write's
                   result) — convenience for `restore <parent-of-current>`.
@@ -489,7 +629,21 @@ usage:
                   outline overlaps the tile (incremental fill after a local
                   edit), instead of the whole-board re-pour. Snapshots before an
                   in-place write; --out redirects. Appends an `islands:` tail per
-                  fragmented pour net (regions + pads stranded from the plane).
+                  fragmented pour net (regions + pads stranded from the plane,
+                  and how many stitch groups they form).
+                  A FILLED POUR SATISFIES ITS NET'S RATSNEST: every pad the fill
+                  reaches is connected through the copper, so pouring + filling
+                  a GND (or power) plane is usually the single biggest drop in
+                  `status`'s unconnected count — no tracks needed for those pads.
+                  The flip side: connectivity numbers depend on the fill being
+                  current (`status` is a claim about the FILLED board).
+                  Also reports any `starved_thermal` the new fill creates (a pad
+                  that got fewer thermal spokes than required), with the sides
+                  that did get a spoke, the other-net copper / edge crowding the
+                  rest, any pads at the SAME location (each needs its own
+                  override), and the `set-zone-connect ... --mode solid` fix.
+                  JSON: {zones_filled, islands, starved_thermal:[{pad, net,
+                  spoke_sides, starved_sides, nearby, colocated_pads, fix}]}.
   pcbr unfill   --board B [--net NAME|CODE] [--layer L] [--out FILE] [--json]
                   The first-class INVERSE of `fill`: drop the zones'
                   filled_polygon copper (mirrors KiCad's ZONE::UnFill) while
@@ -521,12 +675,49 @@ usage:
                   restricts the regions to one copper layer. GND-stitch loop: drop
                   a `via` on each stranded pad, `fill`, re-run `islands` until
                   0 stranded. JSON-first (`--json` = full {nets:[...]} structure).
+                  STITCH GROUPS: stranded pads already joined to each other (one
+                  island) form a group; stitching ANY ONE pad of a group fixes
+                  the whole group, so you need one via per group, not per pad.
+                  Text lists pads under their group with a suggested `via`;
+                  JSON adds stitch_groups:[{group, region, pads, pad_count,
+                  representative, at:[x,y], layer}] and a `group` on each
+                  stranded pad (the per-pad list is unchanged). If the via on a
+                  representative is refused, any other pad of its group works.
+                  All coordinates are JSON numbers: centroid {x,y} and bbox
+                  {x0,y0,x1,y1} objects, plus centroid_mm [x,y] and bbox_mm
+                  [x0,y0,x1,y1] arrays (the bbox_mm shape `list` uses).
   pcbr list     --board B [--json]
                   Enumerate the board's refs (footprints, with pad counts) and
                   nets (with pad counts) — the discovery surface, so an agent can
                   find what to route/locate without grepping the file. The TEXT
                   form prints each entry as `NAME(pads)`; `--json` gives
-                  {refs:[{ref,pads}], nets:[{net,pads}], ref_count, net_count}.
+                  {refs:[{ref, pads, footprint (lib-id), at, rotation, bbox_mm,
+                  size_mm, courtyard_mm}], nets:[{net,pads}], ref_count,
+                  net_count} — so one call sizes the whole floorplan instead of
+                  one `locate --ref` process per part. For a part's PAD-level
+                  geometry (sizes, pitch, escape gap), hand its `footprint`
+                  lib-id to `pcbr footprint` below.
+  pcbr footprint (--lib-id LIB:NAME | --board B --ref R) [--rot DEG]
+                [--fp-dir DIR] [--json]
+                  A LIBRARY footprint's geometry BEFORE it is placed — the one
+                  thing `locate` cannot tell you, because `locate` needs the part
+                  to be on the board already and never reported pad SIZE. Reports
+                  {lib_id, path, rot, pad_count, pads:[{pin, at, size_mm (the
+                  padstack size, as the .kicad_mod spells it), bbox_mm (the
+                  axis-aligned copper extent WITH the rotation applied — it is
+                  not size_mm at 90/270), shape, rotation, type, layers,
+                  drill_mm}], pads_bbox_mm, bbox_mm (pads + graphics), size_mm,
+                  courtyard_mm, courtyard_size_mm, min_pad_pitch_mm,
+                  min_pad_gap_mm (the narrowest axis gap between two pads'
+                  copper — what an escape track has to fit through)}.
+                  --rot DEG is ABSOLUTE and is applied by the SAME rotation
+                  `place --rot` applies, so the numbers are the ones the placed
+                  part will have. All coordinates are RELATIVE to the footprint
+                  ORIGIN, the point `place --ref R --at X,Y` positions: add
+                  (X,Y) for board coordinates.
+                  --fp-dir defaults to /usr/share/kicad/footprints (the same
+                  default `init` uses); a lib-id `init` accepts is accepted here,
+                  and a miss suggests the nearest names.
   pcbr dump     --board B --net NAME|CODE [--json]
                   Dump a net's LAID copper geometry: every segment/arc/via on it,
                   with mm endpoints, width and layer (the intended-vs-actual path
@@ -556,10 +747,15 @@ usage:
                   with the net's pads/tracks/vias and reports separate REGIONS
                   and STRANDED pads.
   pcbr zone     --board B --net NAME|CODE --layer F.Cu|In1.Cu|..|B.Cu
-                (--full-board | --area x0,y0,x1,y1) [--priority N] [--out FILE]
-                [--json]
-                  Add a rectangular copper pour on the net+layer (board
-                  Edge.Cuts bbox for --full-board, else the --area rect). Any
+                (--full-board | --area x0,y0,x1,y1 | --points \"x,y;x,y;...\")
+                [--priority N] [--out FILE] [--json]
+                  Add a copper pour on the net+layer: the board Edge.Cuts bbox
+                  (--full-board), the --area rect, or an arbitrary POLYGON
+                  (--points, >=3 vertices in mm, in order around the outline;
+                  closed automatically). A self-intersecting (bow-tie, a vertex
+                  resting on another edge) or degenerate (collinear / zero-area /
+                  folded-back spike) polygon is refused with the offending
+                  edges named; nothing is written. Any
                   copper layer the board has is accepted, inner planes included
                   (In1.Cu on a 4-layer board); a layer the board lacks or a
                   non-copper layer is an error (exit 2). --priority N sets the
@@ -571,7 +767,20 @@ usage:
                   EQUAL priority are a DRC zones_intersect error; so a pour tiled
                   from abutting --area rectangles passes DRC. Reports {priority,
                   priority_auto}. The pour starts unfilled; run `fill` to pour
-                  copper. Snapshots.
+                  copper — once filled, the pour itself connects every pad of
+                  its net it reaches (they count as routed in `status`).
+                  DIFFERENT-NET OVERLAP: where two different-net pours overlap
+                  on a layer the HIGHER priority owns the copper; at EQUAL
+                  priority the filler decides by comparing the zones' random
+                  UUIDs (a coin flip DRC never reports — verified). So without
+                  --priority, a new pour SMALLER than every different-net zone
+                  it ties with (a VBUS island inside a GND plane) is raised above
+                  them (priority_reason says so); any tie left (explicit
+                  --priority, or a new pour larger than the zone it overlaps) is
+                  a stderr WARNING naming today's winner and the `--set-priority`
+                  fix, and is listed in JSON priority_ties. Reports {index,
+                  outline: rect|polygon, priority, priority_auto,
+                  priority_reason, priority_ties, points_mm (polygon)}.
   pcbr zone     --board B (--index N | --net NAME|CODE [--layer L])
                 (--remove | --set-priority P) [--out FILE] [--json]
                   EDIT an existing zone instead of adding one: --remove deletes
@@ -601,9 +810,36 @@ usage:
                   refdes, a comma list, or a `*` glob (`R*`, `*`), so a whole
                   board's refdes silk can be moved or hidden in one call.
                   Reports {changed, fields:[{ref,field,from,to}]}. Snapshots.
-  pcbr set-zone-connect --board B --ref <FP.pad>
+                  It moves FIELDS only; for a footprint's own silk GRAPHICS
+                  (body outline, pin-1 marker, fp_text) use `pcbr silk`.
+  pcbr silk     --board B --ref J1|J*|A,B [--index N,M|UUID,..]
+                [--offset dx,dy | --to-layer NAME | --delete | --hide|--show]
+                [--out FILE] [--json]
+                  List or edit a footprint's own SILKSCREEN GRAPHICS — the body
+                  outline, the pin-1 marker, a polarity bar, an fp_text — which
+                  `text` cannot touch. With no action it LISTS them:
+                  {ref, items:[{index,uuid,kind,layer,start,end,width_mm,bbox_mm}]}.
+                  --index picks specific items: a listing index, or an item
+                  uuid (or a >=8-char uuid prefix). PREFER THE UUID across
+                  several edits: every write re-sorts the footprint's graphics,
+                  so an index from an older listing can name a different item.
+                  This is the fix for `W silk_edge_clearance | Graphic on
+                  Edge.Cuts / Graphic on F.Silkscreen [J1 graphic]` on an edge
+                  connector, which previously had no remedy but moving the
+                  connector inboard: --to-layer F.Fab takes the drawing off the
+                  silkscreen while KEEPING it as fabrication documentation
+                  (the usual fix), --offset dx,dy nudges it inboard, --delete
+                  removes it. --hide/--show apply to fp_TEXT only: a graphic
+                  has no visibility flag in the file format, and silk says so
+                  rather than doing nothing.
+                  SCOPE: this edits the footprint INSTANCE in THIS board (what
+                  is plotted and what DRC reads), not the footprint LIBRARY —
+                  re-importing the footprint from its library would undo it.
+                  Snapshots. Verify with
+                  `render --board B --silk --area <around the edge>`.
+  pcbr set-zone-connect --board B --ref <FP.pad[,FP.pad..]>
                 --mode inherited|none|thermal|solid|tht-thermal
-                [--net NAME|CODE] [--out FILE] [--json]
+                [--net NAME|CODE] [--dry-run] [--out FILE] [--json]
                   Set a pad's LOCAL zone-connection override (the Pad Properties
                   \"Connection to copper zones\" field), serialized as
                   (zone_connect N): inherited=-1 (REMOVES the override, falls back
@@ -616,18 +852,35 @@ usage:
                   connect; widening a spoke won't fix a spoke-COUNT shortage. --ref
                   is one pad (U4.2) or a `*` glob (U4.*, U4, *.1) for the batch
                   \"Push Pad Properties\" form; --net scopes the batch to one net.
+                  --ref also takes a COMMA LIST of those (J1.A12,J1.B1 — e.g. two
+                  pads at the same spot, which each carry their own setting); a
+                  term matching nothing is an error naming that term and what
+                  the board has instead, and nothing is written. Reports every
+                  matched pad old -> new and the count that actually CHANGED
+                  (JSON {count, changed, unchanged, pads:[{ref,old,new,changed}]});
+                  the text form lists only changed pads and names any deliberate
+                  non-inherited override it replaced. --dry-run reports the same
+                  without writing — check it before a batch `--ref \"*\" --mode
+                  inherited`, which also reverts pads set on purpose.
                   Snapshots; run `pcbr fill` afterwards to realise the change.
   pcbr gerbers  --board B --out DIR [--drill] [--json]
                   Plot gerbers (and, with --drill, drill files) into DIR via
                   kicad-cli-rs, then list the files produced.
-  pcbr render-gerber --dir DIR --out FILE.png [--json]
-                  Rasterise the plotted copper + outline gerbers in DIR (a visual
-                  check of the gerbers) into ONE PNG PER LAYER, named from the
-                  --out stem: FILE.F_Cu.png, FILE.B_Cu.png, FILE.Edge_Cuts.png
-                  (layers whose gerber is absent or has no draw items are
-                  skipped). FILE.png itself is NOT written. Lists the files
-                  written (--json: {pngs, empty_layers, warnings}) and passes on
-                  any rasteriser warnings.
+  pcbr render-gerber --dir DIR --out FILE.png [--layers L1,L2] [--all] [--json]
+                  Rasterise the plotted gerbers in DIR (a visual check of the
+                  gerbers) into ONE PNG PER LAYER, named from the --out stem:
+                  FILE.F_Cu.png, FILE.In1_Cu.png, …, FILE.F_Silkscreen.png.
+                  FILE.png itself is NOT written.
+                  The layers are DISCOVERED from the directory: by default every
+                  COPPER layer plotted (so a 4-layer board's In1/In2 are
+                  rasterised, not silently dropped), both silkscreens and
+                  Edge.Cuts. --layers names an explicit set (F.Cu, In1.Cu,
+                  In1_Cu and F.Silkscreen all resolve); --all takes every gerber
+                  in the directory (mask, paste, courtyard, fab, user).
+                  --json reports {pngs, empty_layers (gerber present, no draw
+                  items), missing_layers (asked for, not plotted),
+                  gerber_layers (every layer DIR holds a gerber for), warnings}
+                  and passes on any rasteriser warnings.
   pcbr score    --board B [--fab PROFILE] [--json]
                   A rollup for comparing candidates: completion %, unconnected,
                   DRC errors, track length, vias, and a composite quality. --fab
@@ -641,6 +894,24 @@ usage:
                   footprint stays intact; --rot rotates them about the origin.
                   --from applies a JSON batch
                   [{\"ref\":\"U1\",\"x\":..,\"y\":..,\"rot\":..}]. Snapshots first.
+                  A --from batch is ATOMIC: if ANY part in it is refused (see the
+                  copper contract below) nothing is written and no part moves.
+                  The refusal names refused_refs and movable_refs so you can
+                  either drop the blockers or re-run the whole batch with
+                  --rip-copper (--from and --rip-copper DO combine).
+                  ROTATION CONVENTION (--rot): degrees, ABSOLUTE (not a delta),
+                  KiCad's own sense — positive angles turn the part
+                  COUNTER-CLOCKWISE as it appears in `render`. Board coordinates
+                  have +X right and +Y DOWN, so a footprint-local point (lx,ly)
+                  lands at (lx·cos+ly·sin, -lx·sin+ly·cos) from the origin.
+                  Concretely, for a part whose pins run +Y at rot 0 (the usual
+                  vertical pin header): rot 90 -> pins run +X, rot 180 -> -Y,
+                  rot 270 -> -X. Pin 1 stays on the footprint origin if that is
+                  where the library put it; --rot rotates about the ORIGIN, not
+                  about the part's centre, so a part whose origin is off-centre
+                  also moves. `pcbr footprint --lib-id .. --rot 90` shows the
+                  exact pad coordinates a rotation produces before you commit
+                  to it, and `locate --ref R` confirms them after.
                   COPPER CONTRACT: copper does NOT move with the part. If any
                   moved part carries copper (a track/arc END or a via CENTRE on
                   one of its pads), place REFUSES by default — status
@@ -653,6 +924,11 @@ usage:
                   where it is, with a stderr WARNING and copper_left in the
                   report — check `conflicts` afterwards. Reports {moved, count,
                   copper_nets, copper_ripped, vias_kept, copper_left}.
+                  The REFUSAL keeps the same shape, so one reader handles both:
+                  {status: \"refused_carries_copper\", moved: [], count: 0,
+                  atomic: true, carries_copper:[{ref,items}], refused_refs,
+                  movable_refs, nets, copper_items, hint} — `moved` is always an
+                  array and `count` always its length.
   pcbr autoplace --board B --strategy grid [--out place.json] [--json]
                   A naive SEED placement: unstack parts onto a grid (sorted by
                   refdes, row-major, ~spacing from the largest bbox + margin,
@@ -666,8 +942,33 @@ usage:
                   already carries copper it is refused (exit 2, nothing written)
                   — it would leave every track behind. Rip first, or move parts
                   one at a time with `place --rip-copper`.
+  pcbr outline  --board B [--size WxH [--origin X,Y] | --rect x0,y0,x1,y1 |
+                --fit [--margin M]] [--allow-offboard R1,J1 [--reason TEXT]]
+                [--clear-offboard R1|all] [--dry-run] [--out FILE] [--json]
+                  Change the board outline AFTER init, keeping placement, routing
+                  and pours. RECTANGLES ONLY: the outline is redrawn as four
+                  Edge.Cuts segments; a shaped outline (rounded corners, notches)
+                  is refused, never squared off. --size keeps the current top-left
+                  corner unless --origin is given; --fit is the tightest rectangle
+                  around every footprint (pads+graphics), all copper (plus the
+                  copper-to-edge clearance) and every zone not drawn to the board
+                  edge, plus --margin (default 1.0 mm), rounded OUT to 0.1 mm.
+                  REFUSED (exit 1, nothing written, every offending item named)
+                  if any footprint, pad, track, via, zone or interior cut-out
+                  would end up outside, or copper inside the copper_edge_clearance
+                  band — unless it was ALREADY so under the current outline
+                  (listed as pre_existing: drc cannot get worse). Zones: every
+                  outline is clipped to the new edge, a pour that reached all
+                  four old edges also grows to the new ones, and filled pours are
+                  refilled. No resize flag = show the outline, the --fit size and
+                  the declared offboard parts. --allow-offboard J1 --reason TEXT
+                  RECORDS a deliberate edge part in the board file (property
+                  pcbr_allow_offboard): place-check then accepts it, outline
+                  exempts it, and drc/status/score ANNOTATE its edge violations
+                  (still counted — a decision annotates, it never hides).
+                  --clear-offboard J1 (or all) removes the decision.
   pcbr place-check --board B [--allow-overhang MM] [--allow-offboard R1,J1]
-                [--json]
+                [--except GND,+3V3] [--json]
                   Placement quality — the cheap, PRE-ROUTE routability check; run
                   it in the placement loop (see PLACEMENT WORKFLOW below). Reports
                   {overlaps (real footprint collisions, each with kind = pads |
@@ -678,10 +979,37 @@ usage:
                   part draws NO courtyard for drc to test, the pad+graphics boxes
                   — plus overlap_mm (penetration depth: move a part this far to
                   clear), courtyard_overlap_mm, courtyard_overlap_area_mm2,
-                  pads_overlap_mm, area_mm2), graphic_overlaps (pairs whose SILK
-                  or fab graphics touch but whose copper and courtyards do not —
-                  informational, NOT counted in overlaps, because it is not a
-                  placement error), offboard (refs whose geometry leaves the
+                  pads_overlap_mm, area_mm2, and — so a fix is a MEASUREMENT and
+                  not a guess — a_bbox_mm / b_bbox_mm (the two rectangles that
+                  actually collided), a_courtyard_mm / b_courtyard_mm,
+                  overlap_bbox_mm (their intersection), clear_by_mm
+                  {left,right,up,down} (how far to move part `b` each way to
+                  clear it; `up` is toward the TOP of the render, i.e. -y), and
+                  fix {move, dir, dist_mm, at, command} — the cheapest single
+                  move, as the exact `place --at` that performs it),
+                  graphic_overlaps (pairs whose SILKSCREEN graphics touch but
+                  whose copper and courtyards do not — informational, NOT counted
+                  in overlaps, because it is not a placement error; each row
+                  names its `layers`. Two classes are COUNTED in
+                  graphic_overlaps_suppressed {fab_only, no_graphic_contact}
+                  rather than listed, because no placement can clear them: a
+                  touch only on F.Fab/B.Fab (a documentation layer that is never
+                  manufactured, and a module's fab body drawing spans its whole
+                  footprint), and a pair whose overall boxes intersect while no
+                  graphic touches at all — a part sitting legally in a notched
+                  courtyard),
+                  edge_clearance_mm + edge_clearance_items (pads that are ON the
+                  board but inside the copper-edge keep-out band — {ref, what,
+                  side, clearance_mm, required_mm, short_by_mm, bbox_mm}. This is
+                  a DIFFERENT test from offboard: a part 100 % on the board can
+                  still be a drc copper_edge_clearance ERROR, and this reports it
+                  at placement time using the SAME rule value drc gates on (the
+                  sibling .kicad_pro's min_copper_edge_clearance, else the board
+                  default). It measures pad boxes against the Edge.Cuts BOUNDING
+                  BOX; for a non-rectangular outline drc is authoritative.
+                  --allow-offboard R also exempts R from this band, since a
+                  deliberate board-edge part is inside it on purpose),
+                  offboard (refs whose geometry leaves the
                   Edge.Cuts outline), offboard_items (per ref: the worst
                   offending item and every one of them — {what (pad R1.2 /
                   courtyard / graphics), side (which board edge), overhang_mm,
@@ -689,18 +1017,36 @@ usage:
                   offboard_allowed (the same rows for parts accepted by
                   --allow-overhang / --allow-offboard), ratsnest_len_mm (total
                   unrouted length, a routability proxy), crossings (ratsnest
-                  crossings, a congestion proxy), stranded_keepouts (footprint
+                  crossings over ALL edges), crossings_signal +
+                  crossings_excluded_nets, worst_edges, stranded_keepouts (footprint
                   keepout/rule areas still at library-local coordinates, outside
                   their own footprint — left behind by an older pcbr that did not
                   move them with the part; they cause phantom items_not_allowed
                   DRC errors and protect nothing; expected_bbox_mm is where they
-                  belong)}. Keep overlaps + offboard at 0 and minimize
-                  ratsnest_len_mm + crossings BEFORE routing.
+                  belong)}. Keep overlaps + offboard + edge_clearance_items at 0
+                  and minimize ratsnest_len_mm + crossings_signal BEFORE routing.
+                  WHICH CROSSING NUMBER: drive crossings_signal, not crossings. A
+                  board-wide power net contributes one ratsnest edge per pad,
+                  those edges fan across the whole board and cross everything,
+                  and NO placement removes them — on a 103-edge board GND (30
+                  edges) and +3V3 (23) were half the ratsnest, so removing an
+                  obvious fan of eight crossing signal nets moved `crossings` by
+                  3 %. crossings_signal leaves out every net named by --except
+                  plus any net carrying >=10 % of the ratsnest AND >=8 edges (a
+                  spine/power net; on a small board nothing qualifies, so
+                  crossings_signal == crossings and no signal is discarded);
+                  crossings_excluded_nets says exactly which, so the figure is
+                  never a mystery. And a TOTAL hides the one bad net:
+                  worst_edges lists the longest individual SIGNAL edges
+                  ({net,a,b,len_mm}, 5 max) — the single 49 mm connection is the
+                  thing to fix, not the sum.
                   --allow-overhang MM accepts any part hanging at most MM mm off
                   the edge; --allow-offboard R1,J1 accepts those refs by any
                   amount (a deliberate board-edge connector). Accepted parts move
                   from offboard to offboard_allowed — still reported, so the
                   decision stays visible, but no longer blocking 0.
+                  --except GND,+3V3 additionally excludes those nets from
+                  crossings_signal and worst_edges.
   pcbr partition --board B [--grid NxM] [--by-cluster] [--spine-nets G,V]
                 [--out plan.json] [--json]
                   Suggest a spatial clustering of the ratsnest for parallel
@@ -782,11 +1128,19 @@ PLACEMENT WORKFLOW — place, CHECK, SEE, then route:
   Placement decides routability: a good layout routes; a bad one fights every
   net. Treat placement as a loop and DO NOT route a placement you have not both
   CHECKED and LOOKED AT.
+    0. pcbr list --board B --json           — every part's size and courtyard in
+         one call; `pcbr footprint --lib-id <id> [--rot 90]` for a part's PAD
+         geometry (sizes, pitch, escape gap) BEFORE it is placed. Do not grep
+         `.kicad_mod` files; these two commands are the answer, and `footprint
+         --rot` shows what a rotation does before you commit to it.
     1. place / autoplace / place --from    — lay the parts out.
     2. pcbr place-check --board B --json    — run this after EVERY placement change.
-         Drive `overlaps` and `offboard` to 0, and minimize `ratsnest_len_mm` and
-         `crossings` (fewer crossings = less congestion = more routable). If they
-         are high, re-place (move/rotate parts) BEFORE you route — not after.
+         Drive `overlaps`, `offboard` and `edge_clearance_items` to 0, and minimize
+         `ratsnest_len_mm` and `crossings_signal` (NOT `crossings` — see the
+         command's help: the total is dominated by power-net edges no placement can
+         move). Each overlap row carries a `fix` with the exact `place --at` that
+         clears it, so a fix is one command, not a bisect. If the numbers are high,
+         re-place (move/rotate parts) BEFORE you route — not after.
     3. pcbr render --board B --refs --ratsnest --out place.png   — then OPEN the
          image and look: are the buses short and parallel to their connector? do
          any parts collide? does a net have no escape corridor out of its pad? The
@@ -796,9 +1150,14 @@ PLACEMENT WORKFLOW — place, CHECK, SEE, then route:
          refuses to move it unless you pass --rip-copper (rip the moved nets'
          track copper, then re-route them) or --keep-copper (move it and own the
          consequences). Converge on the placement BEFORE you route.
-  For routed boards, render the copper layers to inspect the result:
-  `render --board B --layers F.Cu,In1.Cu,In2.Cu,B.Cu --refs` (each layer a distinct
-  colour; inner-layer traces are drawn, not just vias).";
+  For routed boards, `render` already draws EVERY enabled copper layer by default
+  (each a distinct colour; inner-layer traces are drawn, not just vias) — narrow it
+  with --layers only when you want one side on its own.
+  To judge whether the board is READABLE FOR ASSEMBLY, add --refs (each part's real
+  reference silk, at the position `pcbr text` put it) or --silk (the whole
+  silkscreen: fields, fp_texts and footprint silk graphics). Both draw the stored
+  geometry, so a `text`/`silk` edit is visible in the very next render; `drc` only
+  tells you nothing COLLIDES.";
 
 /// A tiny flag bag: `--key value` and bare `--flag` toggles. A value key may
 /// REPEAT (`--waypoints A --waypoints B`); every occurrence is kept in order, so
@@ -965,6 +1324,8 @@ fn main() {
         std::process::exit(2);
     };
     let rest = &argv[1..];
+    // R3-23 — name the running command in stale-write / write-lock messages.
+    state_tag::set_command(cmd);
     // §7.2 — `<subcommand> --help` prints help and exits 0 (was: the per-command
     // parser rejected `--help` as an unknown flag, exit 2). Intercept it before
     // dispatch so EVERY subcommand answers `--help` uniformly.
@@ -996,12 +1357,14 @@ fn main() {
         "zone" => cmd_zone(rest),
         "set-zone-connect" => cmd_set_zone_connect(rest),
         "text" => cmd_text(rest),
+        "silk" => cmd_silk(rest),
         "gerbers" => cmd_gerbers(rest),
         "render-gerber" => cmd_render_gerber(rest),
         "score" => cmd_score(rest),
         "place" => cmd_place(rest),
         "autoplace" => cmd_autoplace(rest),
         "place-check" => cmd_place_check(rest),
+        "outline" => cmd_outline(rest),
         "partition" => cmd_partition(rest),
         "merge" => cmd_merge(rest),
         "freeze" => cmd_freeze(rest),
@@ -1009,11 +1372,13 @@ fn main() {
         "netclass" => cmd_netclass(rest),
         "rules" => cmd_rules(rest),
         "list" => cmd_list(rest),
+        "footprint" => cmd_footprint(rest),
         "dump" => cmd_dump(rest),
         "zones" => cmd_zones(rest),
         "remove-via" | "unvia" => cmd_remove_via(rest),
         "remove-track" | "untrack" => cmd_remove_track(rest),
         "edit-vias" => cmd_edit_vias(rest),
+        "clean" => cmd_clean(rest),
         "-h" | "--help" | "help" => println!("{USAGE}"),
         other => {
             eprintln!("pcbr: unknown command '{other}'\n\n{USAGE}");
@@ -1079,7 +1444,7 @@ fn cmd_render(rest: &[String]) {
     let args = Args::parse(
         rest,
         &["board", "out", "layers", "net", "connection", "area"],
-        &["ratsnest", "grid", "refs", "json", "no-sidecar"],
+        &["ratsnest", "grid", "refs", "silk", "json", "no-sidecar"],
     );
     let out = args.req("out");
     // F1 — check for the PNG rasteriser before loading or writing anything.
@@ -1096,6 +1461,7 @@ fn cmd_render(rest: &[String]) {
         ratsnest: args.has("ratsnest"),
         grid: args.has("grid"),
         refs: args.has("refs"),
+        silk: args.has("silk"),
         ..Default::default()
     };
     if let Some(l) = args.get("layers") {
@@ -1285,9 +1651,50 @@ fn cmd_ratsnest(rest: &[String]) {
 }
 
 fn cmd_locate(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "ref", "at"], &["json"]);
-    let board = load(args.req("board"));
+    let args = Args::parse(
+        rest,
+        &["board", "ref", "at", "region", "grid", "net", "width", "layer", "limit"],
+        &["json"],
+    );
     let as_json = args.has("json");
+    // [R3-06] --region: every copper item in a rectangle, or (--grid P) where a
+    // via / a track of --width W may legally be centred.
+    if let Some(r) = args.get("region") {
+        let region = parse_area(r);
+        let num = |k: &str| {
+            args.get(k).map(|v| v.parse::<f64>().unwrap_or_else(|_| die(&format!("bad --{k} number: {v}"))))
+        };
+        if let Some(pitch) = num("grid") {
+            query::locate_grid(
+                args.req("board"),
+                region,
+                &query::GridProbe {
+                    pitch_mm: pitch,
+                    net: args.get("net"),
+                    track_width_mm: num("width"),
+                    layer: args.get("layer"),
+                },
+                as_json,
+            );
+        } else {
+            for k in ["net", "width", "layer"] {
+                if args.get(k).is_some() {
+                    die(&format!("locate --{k} goes with --region … --grid P"));
+                }
+            }
+            let limit = args
+                .get("limit")
+                .map(|l| l.parse::<usize>().unwrap_or_else(|_| die("bad --limit number")));
+            query::locate_region(args.req("board"), region, limit, as_json);
+        }
+        return;
+    }
+    for k in ["grid", "net", "width", "layer", "limit"] {
+        if args.get(k).is_some() {
+            die(&format!("locate --{k} goes with --region x0,y0,x1,y1"));
+        }
+    }
+    let board = load(args.req("board"));
     if let Some(rp) = args.get("ref") {
         // §7.6 — a bare footprint ref (`U4`, no `.pin`) enumerates the
         // footprint's pads; `R.1` still locates the single pad. We treat a `.`
@@ -1310,7 +1717,7 @@ fn cmd_locate(rest: &[String]) {
         let y = y.trim().parse::<f64>().unwrap_or_else(|_| die("bad --at y"));
         metrics::locate_at(&board, x, y, as_json);
     } else {
-        die("locate needs --ref R.1 or --at x,y");
+        die("locate needs --ref R.1, --at x,y or --region x0,y0,x1,y1");
     }
 }
 
@@ -1391,8 +1798,11 @@ fn cmd_autoroute(rest: &[String]) {
         &[
             "board", "max-len", "nets", "except", "layer", "width", "region", "out",
             "dip-layers", "rip-up", "max-detour", "order",
+            // R3-13 / R3-02
+            "alt-pairs", "first", "last",
         ],
-        &["json", "clean", "progress"],
+        // R3-02 / R3-52
+        &["json", "clean", "progress", "no-power-last", "summary"],
     );
     let max_len = args
         .get("max-len")
@@ -1420,6 +1830,8 @@ fn cmd_autoroute(rest: &[String]) {
             }
             r
         }),
+        alt_pairs: usize_arg("alt-pairs", autoroute::DEFAULT_ALT_PAIRS),
+        progress: args.has("progress"),
     };
     let order = args.get("order").map(autoroute::Order::parse).unwrap_or(autoroute::Order::Short);
     // §9.1 — `--progress` is an opt-in observability flag: a backgrounded run's
@@ -1428,7 +1840,10 @@ fn cmd_autoroute(rest: &[String]) {
     // batch runs. The per-connection result detail is in the final report's
     // `results` array. stderr keeps stdout/`--json` clean for the summary.
     if args.has("progress") {
-        eprintln!("autoroute: starting pass (progress) — summary follows at exit");
+        eprintln!(
+            "autoroute: starting pass (progress) — one `progress k/N net NAME pair A-B STATUS` \
+             line per connection follows, then the summary"
+        );
     }
     autoroute::autoroute(autoroute::AutorouteCmd {
         board_path: args.req("board"),
@@ -1443,6 +1858,12 @@ fn cmd_autoroute(rest: &[String]) {
         as_json: args.has("json"),
         policy,
         order,
+        staging: autoroute::Staging {
+            first: args.get("first"),
+            last: args.get("last"),
+            no_power_last: args.has("no-power-last"),
+        },
+        summary: args.has("summary"),
     });
 }
 
@@ -1450,7 +1871,7 @@ fn cmd_route_net(rest: &[String]) {
     let args = Args::parse(
         rest,
         &["board", "net", "order", "width", "region", "out"],
-        &["json"],
+        &["json", "summary", "progress"],
     );
     let width = args
         .get("width")
@@ -1464,6 +1885,8 @@ fn cmd_route_net(rest: &[String]) {
         region,
         args.get("out"),
         args.has("json"),
+        args.has("summary"),
+        args.has("progress"),
     );
 }
 
@@ -1472,7 +1895,7 @@ fn cmd_via(rest: &[String]) {
     // (the inverse of placement), so `--net` is optional in the remove path.
     let args = Args::parse(
         rest,
-        &["board", "at", "net", "via-size", "via-drill"],
+        &["board", "at", "net", "via-size", "via-drill", "fab"],
         &["json", "remove", "allow-conflicts"],
     );
     if args.has("remove") {
@@ -1510,6 +1933,21 @@ fn cmd_via(rest: &[String]) {
     let via_drill_mm = args
         .get("via-drill")
         .map(|v| v.parse::<f64>().unwrap_or_else(|_| die("bad --via-drill number (mm)")));
+    // R3-05 — the via's own design rules (keepouts, annular/diameter/drill
+    // minimums) via the real DRC, and a warning for a cut in another net's pour.
+    if let Some((x, y)) = parse_xy(at) {
+        vias::via_placement_guard(&vias::ViaGuardCmd {
+            board_path,
+            x,
+            y,
+            net: args.req("net"),
+            via_size_mm,
+            via_drill_mm,
+            fab: args.get("fab"),
+            allow: args.has("allow-conflicts"),
+            as_json: args.has("json"),
+        });
+    }
     route::place_via(
         board_path,
         at,
@@ -1761,7 +2199,7 @@ fn cmd_islands(rest: &[String]) {
 fn cmd_zone(rest: &[String]) {
     let args = Args::parse(
         rest,
-        &["board", "net", "layer", "area", "priority", "set-priority", "index", "out"],
+        &["board", "net", "layer", "area", "points", "priority", "set-priority", "index", "out"],
         &["full-board", "remove", "json"],
     );
     let area = args.get("area").map(parse_area);
@@ -1786,28 +2224,29 @@ fn cmd_zone(rest: &[String]) {
                 .parse::<usize>()
                 .unwrap_or_else(|_| load::die(&format!("--index wants a zone index (got {i})")))
         });
-        zone::zone_edit(
-            args.req("board"),
+        zone::zone_edit(zone::ZoneEdit {
+            board_path: args.req("board"),
             index,
-            args.get("net"),
-            args.get("layer"),
-            args.has("remove"),
+            net_spec: args.get("net"),
+            layer_name: args.get("layer"),
+            remove: args.has("remove"),
             set_priority,
-            args.get("out"),
-            args.has("json"),
-        );
+            out: args.get("out"),
+            as_json: args.has("json"),
+        });
         return;
     }
-    zone::zone(
-        args.req("board"),
-        args.req("net"),
-        args.req("layer"),
-        args.has("full-board"),
+    zone::zone(zone::ZoneAdd {
+        board_path: args.req("board"),
+        net_spec: args.req("net"),
+        layer_name: args.req("layer"),
+        full_board: args.has("full-board"),
         area,
+        points: args.get("points"),
         priority,
-        args.get("out"),
-        args.has("json"),
-    );
+        out: args.get("out"),
+        as_json: args.has("json"),
+    });
 }
 
 /// `text` — move / rotate / hide a footprint's reference or value text, the
@@ -1835,16 +2274,39 @@ fn cmd_text(rest: &[String]) {
     });
 }
 
-fn cmd_set_zone_connect(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "ref", "mode", "net", "out"], &["json"]);
-    pad_edit::set_zone_connect(
-        args.req("board"),
-        args.req("ref"),
-        args.req("mode"),
-        args.get("net"),
-        args.get("out"),
-        args.has("json"),
+/// `silk` — the missing remedy for a footprint's own silkscreen GRAPHICS
+/// (`silk_edge_clearance` on an edge connector's body outline). [R3-17]
+fn cmd_silk(rest: &[String]) {
+    let args = Args::parse(
+        rest,
+        &["board", "ref", "index", "offset", "to-layer", "out"],
+        &["delete", "hide", "show", "json"],
     );
+    text_edit::silk(text_edit::SilkCmd {
+        board_path: args.req("board"),
+        refs: args.req("ref"),
+        index: args.get("index"),
+        offset: args.get("offset"),
+        to_layer: args.get("to-layer"),
+        delete: args.has("delete"),
+        hide: args.has("hide"),
+        show: args.has("show"),
+        out: args.get("out"),
+        as_json: args.has("json"),
+    });
+}
+
+fn cmd_set_zone_connect(rest: &[String]) {
+    let args = Args::parse(rest, &["board", "ref", "mode", "net", "out"], &["json", "dry-run"]);
+    pad_edit::set_zone_connect(pad_edit::SetZoneConnect {
+        board_path: args.req("board"),
+        ref_spec: args.req("ref"),
+        mode: args.req("mode"),
+        net_spec: args.get("net"),
+        out: args.get("out"),
+        dry_run: args.has("dry-run"),
+        as_json: args.has("json"),
+    });
 }
 
 fn cmd_gerbers(rest: &[String]) {
@@ -1858,8 +2320,14 @@ fn cmd_gerbers(rest: &[String]) {
 }
 
 fn cmd_render_gerber(rest: &[String]) {
-    let args = Args::parse(rest, &["dir", "out"], &["json"]);
-    fab::render_gerber(args.req("dir"), args.req("out"), args.has("json"));
+    let args = Args::parse(rest, &["dir", "out", "layers"], &["json", "all"]);
+    fab::render_gerber(
+        args.req("dir"),
+        args.req("out"),
+        args.get("layers"),
+        args.has("all"),
+        args.has("json"),
+    );
 }
 
 fn cmd_score(rest: &[String]) {
@@ -1905,8 +2373,43 @@ fn cmd_autoplace(rest: &[String]) {
     );
 }
 
+/// [R3-12, R3-44] `outline` — resize the board / record board-edge decisions.
+fn cmd_outline(rest: &[String]) {
+    let args = Args::parse(
+        rest,
+        &[
+            "board", "size", "origin", "rect", "margin", "allow-offboard", "reason",
+            "clear-offboard", "out",
+        ],
+        &["fit", "dry-run", "json"],
+    );
+    let margin = args.get("margin").map(|m| {
+        m.parse::<f64>().unwrap_or_else(|_| die(&format!("bad --margin: {m} (want mm)")))
+    });
+    outline::outline(
+        args.req("board"),
+        &outline::OutlineOpts {
+            size: args.get("size"),
+            origin: args.get("origin"),
+            rect: args.get("rect"),
+            fit: args.has("fit"),
+            margin,
+            allow_offboard: args.get("allow-offboard"),
+            reason: args.get("reason"),
+            clear_offboard: args.get("clear-offboard"),
+            dry_run: args.has("dry-run"),
+            out: args.get("out"),
+            json: args.has("json"),
+        },
+    );
+}
+
 fn cmd_place_check(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "allow-overhang", "allow-offboard"], &["json"]);
+    let args = Args::parse(
+        rest,
+        &["board", "allow-overhang", "allow-offboard", "except"],
+        &["json"],
+    );
     // [H2.5] A deliberate board-edge overhang can be accepted, by amount or by
     // ref, so the placement loop can actually drive `offboard` to 0.
     let opts = place::PlaceCheckOpts {
@@ -1926,7 +2429,25 @@ fn cmd_place_check(rest: &[String]) {
                     .collect()
             })
             .unwrap_or_default(),
+        // [R3-10] Nets to leave out of `crossings_signal` / `worst_edges`.
+        except_nets: args
+            .get("except")
+            .map(|s| {
+                s.split(',')
+                    .map(|r| r.trim().to_string())
+                    .filter(|r| !r.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default(),
     };
+    // [R3-44] Parts DECLARED deliberate edge parts (`outline --allow-offboard`,
+    // stored in the board) are accepted exactly like the --allow-offboard flag.
+    let mut opts = opts;
+    for r in outline::declared_offboard(&load(args.req("board"))).into_keys() {
+        if !opts.allow_offboard.contains(&r) {
+            opts.allow_offboard.push(r);
+        }
+    }
     place::place_check(args.req("board"), &opts, args.has("json"));
 }
 
@@ -2017,6 +2538,37 @@ fn cmd_list(rest: &[String]) {
     query::list(args.req("board"), args.has("json"));
 }
 
+/// [R3-01] `footprint --lib-id LIB:NAME [--rot DEG]` — a LIBRARY footprint's pad
+/// geometry, before it is on any board. The one question `locate` could not
+/// answer, which every agent answered by grepping `.kicad_mod` files.
+fn cmd_footprint(rest: &[String]) {
+    let args = Args::parse(rest, &["lib-id", "fp-dir", "rot", "board", "ref"], &["json"]);
+    // `--board B --ref R` is a convenience: look the lib-id up on a board you
+    // already have, so an agent that knows the refdes need not go and find the
+    // library name first.
+    let lib_id: String = match (args.get("lib-id"), args.get("ref")) {
+        (Some(id), _) => id.to_string(),
+        (None, Some(r)) => {
+            let board = load(args.req("board"));
+            board
+                .footprints
+                .iter()
+                .find(|fp| fp.reference() == r)
+                .map(|fp| fp.fpid.format())
+                .unwrap_or_else(|| die(&format!("no footprint '{r}' on that board")))
+        }
+        (None, None) => die(
+            "footprint needs --lib-id LIB:NAME (e.g. --lib-id Resistor_SMD:R_0603_1608Metric), \
+             or --board B --ref R to look one up on a board",
+        ),
+    };
+    let rot = args.get("rot").map(|s| {
+        s.parse::<f64>()
+            .unwrap_or_else(|_| die(&format!("bad --rot: {s} (want degrees)")))
+    });
+    footprint_query::footprint_info(&lib_id, args.get("fp-dir"), rot, args.has("json"));
+}
+
 /// §12 — `dump --net N` enumerates a net's laid segment/arc/via geometry.
 fn cmd_dump(rest: &[String]) {
     let args = Args::parse(rest, &["board", "net"], &["json"]);
@@ -2078,6 +2630,24 @@ fn cmd_edit_vias(rest: &[String]) {
         layer: args.get("layer"),
         undersized: args.has("undersized"),
         fab: args.get("fab"),
+        out: args.get("out"),
+        as_json: args.has("json"),
+    });
+}
+
+/// R3-08 — `clean --dangling`: sweep the copper the DRC reports as dangling.
+fn cmd_clean(rest: &[String]) {
+    let args = Args::parse(
+        rest,
+        &["board", "net", "out"],
+        &["dangling", "pad-stubs", "dry-run", "json"],
+    );
+    clean::clean(clean::CleanCmd {
+        board_path: args.req("board"),
+        dangling: args.has("dangling"),
+        pad_stubs: args.has("pad-stubs"),
+        net: args.get("net"),
+        dry_run: args.has("dry-run"),
         out: args.get("out"),
         as_json: args.has("json"),
     });

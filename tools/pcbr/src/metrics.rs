@@ -74,7 +74,24 @@ pub fn status(
     // "in-rect"); only the connection/unconnected completion metric is scoped.
     let len = track_len_mm(board);
     let vias = via_count(board);
-    let drc_errors = drc_error_count(board, fab, project);
+    // [R3-44] One DRC run feeds both the error count and the declared-offboard
+    // annotation (which of those errors sit on a part the agent DECLARED an
+    // edge part with `outline --allow-offboard`; they stay in `drc_errors`).
+    let drc_violations = run_drc_with_project(board, fab, project, false);
+    let drc_errors = drc_violations
+        .iter()
+        .filter(|v| v.severity == kicad_drc::drc_rule::Severity::Error)
+        .count();
+    let (offboard_rows, offboard_errors) =
+        crate::outline::offboard_decisions_json(board, &drc_violations);
+
+    // [R3-48] Per-net ELECTRICAL PIECES. `+5V 3/15 unconnected` read like
+    // "three little links left" when the net was really three separate
+    // islands — one of them the regulator output that never reached the MCU.
+    // `clusters` is the piece count and `cluster_pads` which pads are in each
+    // (largest first). Board-wide even under --region: a piece is a property of
+    // the whole net. The `unconnected` count's meaning is unchanged.
+    let clusters = crate::connect::net_clusters(board);
 
     // §6.4 — `by_net` is a JSON OBJECT keyed by net NAME (so `by_net["GND"]`
     // resolves without a list scan + code→name mapping), and each entry carries
@@ -86,6 +103,7 @@ pub fn status(
         let net_unconn = rats_per_net.get(&net).copied().unwrap_or(0);
         let net_total = pads.saturating_sub(1);
         let net_routed = net_total.saturating_sub(net_unconn);
+        let pieces = clusters.get(&net);
         by_net.insert(
             index.code_name(net),
             json!({
@@ -95,21 +113,38 @@ pub fn status(
                 "unconnected": net_unconn,
                 "total": net_total,
                 "routed": net_routed,
+                "clusters": pieces.map(|c| c.len()).unwrap_or(1),
+                "cluster_pads": pieces.cloned().unwrap_or_default(),
             }),
         );
     }
     let by_net = Value::Object(by_net);
+    // The split nets, most pieces first (ties by name) — the text summary and
+    // the `split_nets` JSON list.
+    let mut split: Vec<(String, &Vec<Vec<String>>)> = clusters
+        .iter()
+        .filter(|(n, c)| c.len() > 1 && counts.iter().any(|&(code, _)| code == **n))
+        .map(|(n, c)| (index.code_name(*n), c))
+        .collect();
+    split.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
 
     // §3.3 — a read-only check mints NO tag; it annotates the CURRENT (HEAD)
     // tag's sidecar with the metrics it measured, and reports that tag.
+    // R3-51 (J4) — a `--region`-scoped count is not the board's: record nothing
+    // then (the tag is still reported), so history never shows a tile's numbers
+    // as the whole board's.
     let current = crate::state_tag::annotate(
         board_path,
-        json!({
-            "routed": routed,
-            "connections": connections,
-            "unconnected": unconnected,
-            "drc_errors": drc_errors,
-        }),
+        if region.is_some() {
+            json!({})
+        } else {
+            json!({
+                "routed": routed,
+                "connections": connections,
+                "unconnected": unconnected,
+                "drc_errors": drc_errors,
+            })
+        },
     );
 
     if as_json {
@@ -127,6 +162,16 @@ pub fn status(
         if let Some(Rect { x0, y0, x1, y1 }) = region {
             doc["region"] = json!([x0, y0, x1, y1]);
         }
+        doc["split_nets"] = json!(split
+            .iter()
+            .map(|(n, c)| json!({
+                "net": n,
+                "clusters": c.len(),
+                "sizes": c.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            }))
+            .collect::<Vec<_>>());
+        doc["offboard_decisions"] = json!(offboard_rows);
+        doc["drc_errors_on_declared_offboard"] = json!(offboard_errors);
         if let Some(t) = &current {
             doc["tag"] = json!(t);
         }
@@ -138,6 +183,28 @@ pub fn status(
              {len:.2} mm track, {vias} vias, {drc_errors} DRC errors",
             len = len
         );
+        // [R3-48] One line naming the nets that are in several electrically
+        // separate pieces, with each piece's pad count (largest first). The
+        // pads of each piece are in `--json` `by_net[NET].cluster_pads`.
+        if !split.is_empty() {
+            const SHOW: usize = 8;
+            let parts: Vec<String> = split
+                .iter()
+                .take(SHOW)
+                .map(|(n, c)| {
+                    let sizes: Vec<String> = c.iter().map(|p| p.len().to_string()).collect();
+                    format!("{n} {} pieces ({} pads)", c.len(), sizes.join("+"))
+                })
+                .collect();
+            println!(
+                "split nets: {}{} — pads per piece: --json by_net[NET].cluster_pads",
+                parts.join(", "),
+                if split.len() > SHOW { format!(", … {} more", split.len() - SHOW) } else { String::new() }
+            );
+        }
+        if let Some(line) = crate::outline::offboard_decisions_line(&offboard_rows) {
+            println!("{line}");
+        }
         if let Some(t) = &current {
             println!("current: {t}");
         }
@@ -591,15 +658,6 @@ pub(crate) fn run_drc_result_with_project(
         .unwrap_or_else(|e| die(&format!("DRC failed: {}", e.join("; "))))
 }
 
-/// Number of `Error`-severity violations (for the status summary).
-fn drc_error_count(board: &Board, fab: Option<&str>, project: Option<&Value>) -> usize {
-    use kicad_drc::drc_rule::Severity;
-    run_drc_with_project(board, fab, project, false)
-        .iter()
-        .filter(|v| v.severity == Severity::Error)
-        .count()
-}
-
 /// Does a resolved violation touch the region rect — does ANY of its affected
 /// items sit inside the (normalized) `x0,y0,x1,y1` mm box? `ResolvedViolation`
 /// carries `affected: Vec<AffectedItem{ pos: (f64,f64) }>` (mm marker
@@ -865,6 +923,22 @@ pub fn drc(
     // Which footprint owns each graphic/text item, so a silk violation names its
     // part instead of only a coordinate. [H1.5]
     let owners = OwnerIndex::build(board);
+    // [R3-44] Parts declared deliberate board-edge parts (`outline
+    // --allow-offboard`): their EDGE violations are annotated with the decision
+    // — never removed, never un-counted.
+    let declared = crate::outline::declared_offboard(board);
+    let fp_owners = crate::outline::FootprintOwners::build(board);
+    let accepted = |v: &kicad_drc::ResolvedViolation| {
+        crate::outline::offboard_annotation(v, &fp_owners, &declared)
+    };
+    let accepted_errors = violations
+        .iter()
+        .filter(|v| v.severity == Severity::Error && accepted(v).is_some())
+        .count();
+    let accepted_warnings = violations
+        .iter()
+        .filter(|v| v.severity == Severity::Warning && accepted(v).is_some())
+        .count();
     let cap = detail_cap(limit);
     let shown_n = count.min(cap);
     let truncated = shown_n < count;
@@ -879,9 +953,15 @@ pub fn drc(
 
     // §3.3 — annotate the CURRENT (HEAD) tag with the measured DRC breakdown
     // (a check mints no tag); report that tag alongside the result.
+    // R3-51 (J4) — `--region` filters and `--quick` skips checks: neither count
+    // is the board's DRC, so record nothing on the tag (it is still reported).
     let current = crate::state_tag::annotate(
         board_path,
-        json!({ "drc_errors": errors, "drc_warnings": warnings, "unrouted": unrouted }),
+        if region.is_some() || quick {
+            json!({})
+        } else {
+            json!({ "drc_errors": errors, "drc_warnings": warnings, "unrouted": unrouted })
+        },
     );
 
     if as_json {
@@ -891,13 +971,17 @@ pub fn drc(
                 // empty for fresh violations); `type`/`message` carry the
                 // actually-informative DRC text from the item; `at` localizes
                 // it (the positions `conflicts --json` also surfaces).
-                json!({
+                let mut row = json!({
                     "severity": format!("{:?}", v.severity),
                     "comment": v.comment,
                     "type": v.item.settings_key(),
                     "message": v.item.error_message(),
                     "at": drc_affected_json(v, &owners),
-                })
+                });
+                if let Some((r, reason)) = accepted(v) {
+                    row["declared_offboard"] = json!({ "ref": r, "reason": reason });
+                }
+                row
             })
             .collect();
         let mut doc = json!({
@@ -921,6 +1005,13 @@ pub fn drc(
         });
         if let Some(Rect { x0, y0, x1, y1 }) = region {
             doc["region"] = json!([x0, y0, x1, y1]);
+        }
+        if !declared.is_empty() {
+            // Still inside `errors`/`warnings`; this says how many of them are
+            // the documented consequence of a declared edge part.
+            doc["declared_offboard"] = json!(declared);
+            doc["declared_offboard_errors"] = json!(accepted_errors);
+            doc["declared_offboard_warnings"] = json!(accepted_warnings);
         }
         if let Some(name) = fab {
             doc["fab"] = json!(name);
@@ -973,6 +1064,17 @@ pub fn drc(
             );
         }
         crate::vias::print_degenerate_warning(&degenerate);
+        if !declared.is_empty() {
+            let list: Vec<String> = declared
+                .iter()
+                .map(|(r, why)| if why.is_empty() { r.clone() } else { format!("{r} \"{why}\"") })
+                .collect();
+            println!(
+                "  declared offboard (outline --allow-offboard): {} — {accepted_errors} error(s) / \
+                 {accepted_warnings} warning(s) above are on them (still counted, marked [declared offboard])",
+                list.join(", ")
+            );
+        }
         for v in shown {
             let msg = if v.comment.is_empty() {
                 v.item.error_message()
@@ -997,7 +1099,10 @@ pub fn drc(
                 .map(|a| owners.owner_suffix(a))
                 .find(|s| !s.is_empty())
                 .unwrap_or_default();
-            println!("  [{:?}] {} — {}{loc}{owner}", v.severity, v.item.settings_key(), msg);
+            let decl = accepted(v)
+                .map(|(r, _)| format!(" [declared offboard: {r}]"))
+                .unwrap_or_default();
+            println!("  [{:?}] {} — {}{loc}{owner}{decl}", v.severity, v.item.settings_key(), msg);
         }
         if truncated {
             println!(

@@ -24,13 +24,16 @@
 //!
 //! ## Deviations (`NOTE(kicad parity)` in code)
 //!
-//! * Text/dimension/graphic-shape sync is not ported — the regression fixtures
-//!   are copper-routing cases. Board-edge solids from `Edge.Cuts` are out of
-//!   scope (`walk_drag_seg_against_board_edge` documented as gapped).
+//! * Text/dimension sync is not ported — the regression fixtures are
+//!   copper-routing cases. **Graphic shapes on `Edge.Cuts`/`Margin` ARE synced**
+//!   since R4 (see [`sync_board_edges`] and [`crate::pns_board_edges`]); copper
+//!   graphics on copper layers still are not.
 //! * `Clearance`/`QueryConstraint` delegate to `DrcEngine::eval_rules`; the
 //!   same-net / free-pad short-circuit, hole/copper double query and
-//!   clearance-epsilon are ported exactly. Physical/edge variants resolve to
-//!   "no extra constraint" headless.
+//!   clearance-epsilon are ported exactly. A pair in which exactly one side is
+//!   a board edge resolves through `EDGE_CLEARANCE` (the rule kicad-drc's
+//!   `copper_edge_clearance` test uses) instead of `CLEARANCE`; the physical
+//!   variants still resolve to "no extra constraint" headless.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -40,7 +43,7 @@ use kicad_math::{OwnedShape, Seg, ShapeArc, ShapeSegment, ShapeSimple, Vector2I}
 
 use kicad_connectivity::effective_shape::{pad_effective_shape, pad_shape_pos};
 use kicad_drc::board_adapter::PreparedDrc;
-use kicad_drc::drc_rule::DrcConstraintType;
+use kicad_drc::drc_rule::{DrcConstraintType, Severity};
 use kicad_drc::engine::match_dp_suffix;
 use kicad_drc::item::{DrcItem, KicadT, PadKind, ViaKind};
 
@@ -160,6 +163,18 @@ impl BoardWorld {
 
         let mut synced_ids = Vec::new();
         let mut next_key: u64 = 1;
+
+        // R3-24 — the board outline FIRST, so every later collision query sees
+        // it. Without this the router routed straight off the edge of the board.
+        sync_board_edges(
+            &mut world,
+            root,
+            board,
+            ccount,
+            &mut next_key,
+            &mut records,
+            &mut synced_ids,
+        );
 
         for zone in &board.zones {
             sync_zone(&mut world, root, zone, ccount, &mut next_key, &mut records, &mut synced_ids);
@@ -491,6 +506,62 @@ fn sync_zone(
     }
 }
 
+/// `syncGraphicalItem` restricted to the board OUTLINE — R3-24.
+///
+/// Every `Edge.Cuts`/`Margin` primitive (see [`crate::pns_board_edges`], the
+/// decomposition shared with kicad-drc's `copper_edge_clearance` test) becomes a
+/// `SOLID` that
+///
+/// * spans **all** copper layers (a milled edge cuts the whole stack), matching
+///   the C++ `solid->SetLayers( LAYER_RANGE( 0, copperLayerCount - 1 ) )` for an
+///   `Edge_Cuts`/`Margin` graphic;
+/// * carries **no net**, so the same-net short-circuit in `collideSimple` can
+///   never wave it through;
+/// * is **not routable**, so it never links into a joint and can never be
+///   picked as a routing anchor or shoved;
+/// * has a parent whose `on_edge_cuts` flag is **true**, which is what makes
+///   the resolver reach for `EDGE_CLEARANCE` (rather than copper `CLEARANCE`)
+///   and what arms the castellation short-circuit in `NODE::collideSimple`.
+///
+/// Castellated pads' holes are registered as `NODE::AddEdgeExclusion` shapes so
+/// the one legal way to cross the outline keeps working.
+fn sync_board_edges(
+    world: &mut World,
+    root: NodeId,
+    board: &Board,
+    ccount: i32,
+    next_key: &mut u64,
+    records: &mut HashMap<u64, BoardItemRecord>,
+    synced_ids: &mut Vec<ItemId>,
+) {
+    let model = crate::pns_board_edges::board_edge_model(board);
+    let span = LayerRange::new(0, (ccount - 1).max(0));
+
+    for item in &model.items {
+        if item.shapes.is_empty() {
+            continue;
+        }
+        // ONE record (and therefore one clearance-cache key, one reported
+        // identity) per outline shape, however many primitives it decomposes
+        // into — the DRC likewise reports per (item, edge source, position).
+        let key = alloc_record(next_key, records, item.drc.clone(), -1, item.uuid.clone());
+        for shape in &item.shapes {
+            let mut solid = Solid::new();
+            solid.base.routable = false;
+            solid.base.net = None;
+            solid.base.layers = span;
+            solid.set_shape(PnsShape::Primitive(shape.clone()));
+            solid.base.set_parent(Some(BoardItemRef { id: key, on_edge_cuts: true }));
+            let id = world.add_solid(root, solid);
+            synced_ids.push(id);
+        }
+    }
+
+    for hole in &model.castellation_holes {
+        world.add_edge_exclusion(root, PnsShape::Primitive(hole.clone()));
+    }
+}
+
 // ---- DrcItem builders ----
 
 fn lset_single(layer: PcbLayerId) -> Lset {
@@ -712,6 +783,11 @@ fn transient_drc(item: &ItemView<'_>, ccount: i32) -> DrcItem {
     }
 }
 
+/// Is this item one of the board-outline solids [`sync_board_edges`] planted?
+fn is_board_edge(item: &ItemView<'_>) -> bool {
+    item.base().parent.map(|p| p.on_edge_cuts).unwrap_or(false)
+}
+
 impl RuleResolver for BoardRuleResolver {
     fn clearance(&self, a: &ItemView, b: Option<&ItemView>, use_epsilon: bool) -> i32 {
         let ka = a.base().parent.map(|p| p.id);
@@ -721,6 +797,47 @@ impl RuleResolver for BoardRuleResolver {
             if let Some(&v) = self.clearance_cache.borrow().get(&key) {
                 return v;
             }
+        }
+
+        // R3-24 — BOARD EDGE. A pair with exactly one board-outline side is
+        // governed by `EDGE_CLEARANCE`, the same constraint kicad-drc's
+        // `copper_edge_clearance` provider evaluates (and in the same argument
+        // order, edge first, on `UndefinedLayer`) — NOT by copper `CLEARANCE`,
+        // which would silently resolve to the board-minimum copper clearance
+        // and let the router shave the outline. Two edges never collide with
+        // each other (both are static geometry), so that pair is -1.
+        let a_edge = is_board_edge(a);
+        let b_edge = b.map(is_board_edge).unwrap_or(false);
+        if a_edge || b_edge {
+            let rv = if a_edge && b_edge {
+                -1
+            } else {
+                let (edge, other) = if a_edge { (a, b) } else { (b.unwrap(), Some(a)) };
+                let drc_edge = self.drc_item_for(edge);
+                let drc_other = other.map(|v| self.drc_item_for(v));
+                let c = self.prepared.engine.eval_rules(
+                    DrcConstraintType::EdgeClearance,
+                    Some(&drc_edge),
+                    drc_other.as_ref(),
+                    PcbLayerId::UndefinedLayer,
+                );
+                // Mirrors the DRC provider's own skip: an ignored severity or a
+                // negative minimum means "no edge rule here".
+                if c.severity() == Severity::Ignore || c.value().min() < 0 {
+                    -1
+                } else {
+                    let mut v = c.value().min();
+                    if use_epsilon && v > 0 {
+                        v = (v - self.clearance_epsilon).max(0);
+                    }
+                    v
+                }
+            };
+            if let (Some(ka), Some(kb)) = (ka, kb) {
+                let key = (ka.min(kb), ka.max(kb), use_epsilon);
+                self.clearance_cache.borrow_mut().insert(key, rv);
+            }
+            return rv;
         }
 
         let ccount = self.copper_layer_count;
@@ -813,6 +930,9 @@ impl RuleResolver for BoardRuleResolver {
             ConstraintType::DiffPairGap => DrcConstraintType::DiffPairGap,
             ConstraintType::Width => DrcConstraintType::TrackWidth,
             ConstraintType::Length => DrcConstraintType::Length,
+            // R3-24 — the board-edge constraint now resolves for real (it used
+            // to fall into the "no extra constraint headless" bucket below).
+            ConstraintType::EdgeClearance => DrcConstraintType::EdgeClearance,
             _ => return false,
         };
 

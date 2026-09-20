@@ -6,8 +6,11 @@
 
 use std::fmt::Write as _;
 
+use kicad_math::shape_collisions::OwnedShape;
 use kicad_pcb::board::{Board, BoardDrawingItem, TrackItem};
+use kicad_pcb::footprint::FootprintGraphicItem;
 use kicad_pcb::padstack::{PadShape, ALL_LAYERS};
+use kicad_pcb::pcb_text::PcbText;
 use kicad_pcb::PcbLayerId;
 use kicad_eda::eda_shape::ShapeT;
 
@@ -17,10 +20,17 @@ use crate::load::{iu_mm, pad_pos};
 
 #[derive(Default)]
 pub struct RenderOpts {
-    /// Copper layers to draw (by name, e.g. "F.Cu"); empty = F.Cu + B.Cu.
+    /// Layers to draw (by name, e.g. "F.Cu", "F.SilkS"); empty = every
+    /// ENABLED copper layer of the board (R3-45: on a 4-layer board the old
+    /// F.Cu+B.Cu default silently hid the inner copper).
     pub layers: Vec<String>,
+    /// Draw the real F.SilkS/B.SilkS silkscreen (shorthand for adding both
+    /// silk layers to `layers`). [R3-25]
+    pub silk: bool,
     pub ratsnest: bool,
     pub grid: bool,
+    /// Draw each footprint's REAL reference field — its stored position, size,
+    /// rotation, layer and visibility — as stroked newstroke glyphs. [R3-25]
     pub refs: bool,
     pub net: Option<i32>,
     pub connection: Option<((usize, usize), (usize, usize))>,
@@ -52,22 +62,56 @@ fn inner_layer_color(layer: PcbLayerId) -> &'static str {
     PALETTE[idx % PALETTE.len()]
 }
 
-fn layer_color(layer: PcbLayerId) -> &'static str {
+pub(crate) fn layer_color(layer: PcbLayerId) -> &'static str {
     match layer {
         PcbLayerId::FCu => "#c0392b",
         PcbLayerId::BCu => "#2c6fb3",
+        // Silk is white on the real board; on this cream background it reads
+        // as brown — deliberately outside the copper palette (red / blue /
+        // green / purple / teal / orange) so silk is never mistaken for copper.
+        PcbLayerId::FSilkS => "#5b4636",
+        PcbLayerId::BSilkS => "#a3805c",
         // Every other copper layer is an inner layer — give it a distinct hue.
         _ => inner_layer_color(layer),
     }
 }
 
-/// Map a layer NAME to its `PcbLayerId`, restricted to COPPER layers (F.Cu,
-/// B.Cu, In1.Cu, …). Uses the canonical `Lset::name_to_layer` so any enabled
-/// copper layer name resolves — so `--layers In1.Cu,In2.Cu` draws inner-layer
-/// tracks, not just via dots. A non-copper name (or unknown name) yields `None`,
-/// keeping the layer filter copper-only.
-fn layer_from_name(name: &str) -> Option<PcbLayerId> {
-    kicad_pcb::lset::Lset::name_to_layer(name).filter(|l| l.is_copper())
+/// Map a layer NAME to a `PcbLayerId` this renderer can draw: any COPPER layer
+/// (F.Cu, B.Cu, In1.Cu, …) or either SILKSCREEN layer. Uses the canonical
+/// `Lset::name_to_layer`, so both the short form (`F.SilkS`) and the user name
+/// (`F.Silkscreen`) resolve. Any other layer yields `None`.
+pub fn layer_from_name(name: &str) -> Option<PcbLayerId> {
+    layer_from_name_any(name).filter(|l| l.is_copper() || is_silk(*l))
+}
+
+/// Resolve ANY board layer name, tolerating the spellings an agent (or a
+/// plotted gerber filename) actually carries.
+///
+/// `Lset::name_to_layer` only knows the canonical short names, but the board
+/// file, `drc` messages and the gerbers all use the USER names
+/// ("F.Silkscreen"), and the gerber filenames write `_` for `.`
+/// (`rp2040-In1_Cu.g1`). Accept all of those. `fab::render-gerber` resolves
+/// gerber filenames through this.
+pub(crate) fn layer_from_name_any(name: &str) -> Option<PcbLayerId> {
+    let n = name.trim().replace('_', ".");
+    let canon = match n.as_str() {
+        "F.Silkscreen" => "F.SilkS",
+        "B.Silkscreen" => "B.SilkS",
+        "F.Adhesive" => "F.Adhes",
+        "B.Adhesive" => "B.Adhes",
+        "F.Courtyard" => "F.CrtYd",
+        "B.Courtyard" => "B.CrtYd",
+        "User.Drawings" => "Dwgs.User",
+        "User.Comments" => "Cmts.User",
+        "User.Eco1" => "Eco1.User",
+        "User.Eco2" => "Eco2.User",
+        other => other,
+    };
+    kicad_pcb::lset::Lset::name_to_layer(canon)
+}
+
+fn is_silk(layer: PcbLayerId) -> bool {
+    matches!(layer, PcbLayerId::FSilkS | PcbLayerId::BSilkS)
 }
 
 /// A pad's absolute rotation in DEGREES (`PAD::GetOrientation()`): the value
@@ -125,6 +169,18 @@ fn board_bbox(board: &Board) -> Rect {
         }
     }
     b.union_track_segments(board);
+    // [R3-25] A refdes moved with `pcbr text --at` may land outside the pad
+    // cloud (that is often the point — you are getting it off a neighbour).
+    // Bound the visible silk text anchors too, so "I moved the label, where did
+    // it go?" is always answerable from the default view. (Edge.Cuts normally
+    // dominates, so on a normal board this changes nothing.)
+    for fp in &board.footprints {
+        for fld in &fp.fields {
+            if fld.text.text.visible && is_silk(fld.text.item.layer) {
+                b.union_point(iu_mm(fld.text.text.pos.x), iu_mm(fld.text.text.pos.y));
+            }
+        }
+    }
     if !b.valid() {
         b.union_point(0.0, 0.0);
         b.union_point(10.0, 10.0);
@@ -132,14 +188,34 @@ fn board_bbox(board: &Board) -> Rect {
     b
 }
 
-pub fn render_svg(board: &Board, opts: &RenderOpts) -> String {
-    let want_layer = |l: PcbLayerId| {
-        if opts.layers.is_empty() {
-            matches!(l, PcbLayerId::FCu | PcbLayerId::BCu)
-        } else {
-            opts.layers.iter().any(|n| layer_from_name(n) == Some(l))
-        }
+/// The set of layers a render actually draws.
+///
+/// [R3-45] With no `--layers`, the default is EVERY ENABLED COPPER LAYER of the
+/// board, not a hard-coded F.Cu+B.Cu. On a 2-layer board that is identical to
+/// the old default; on the 4-layer boards agents actually ship it stops the
+/// render from silently dropping In1.Cu/In2.Cu copper — the same class of lie
+/// as `render-gerber`'s missing inner layers (R3-07).
+///
+/// [R3-25] `--silk` (or naming a silk layer) adds F.SilkS/B.SilkS.
+fn selected_layers(board: &Board, opts: &RenderOpts) -> Vec<PcbLayerId> {
+    let mut out: Vec<PcbLayerId> = if opts.layers.is_empty() {
+        board.enabled_layers().cu_stack()
+    } else {
+        opts.layers.iter().filter_map(|n| layer_from_name(n)).collect()
     };
+    if opts.silk {
+        for l in [PcbLayerId::FSilkS, PcbLayerId::BSilkS] {
+            if !out.contains(&l) {
+                out.push(l);
+            }
+        }
+    }
+    out
+}
+
+pub fn render_svg(board: &Board, opts: &RenderOpts) -> String {
+    let selected = selected_layers(board, opts);
+    let want_layer = |l: PcbLayerId| selected.contains(&l);
 
     // viewBox: crop window, or the board bbox + a margin.
     let (vx, vy, vw, vh) = match opts.area {
@@ -191,7 +267,13 @@ pub fn render_svg(board: &Board, opts: &RenderOpts) -> String {
     draw_zones(&mut s, board, &want_layer, hl_net);
 
     draw_tracks(&mut s, board, &want_layer, hl_net);
-    draw_pads(&mut s, board, opts, &want_layer, hl_net, hl_conn);
+    draw_pads(&mut s, board, &want_layer, hl_net, hl_conn);
+
+    // --- [R3-25] the REAL silkscreen, on top of the copper ---
+    draw_silk(&mut s, board, &want_layer, opts.refs);
+    if opts.refs {
+        draw_refdes(&mut s, board);
+    }
 
     // --- ratsnest overlay ---
     if opts.ratsnest {
@@ -314,12 +396,14 @@ fn draw_tracks(s: &mut String, board: &Board, want_layer: &impl Fn(PcbLayerId) -
 
 /// Draw the pads: each pad whose copper stack intersects a drawn layer as a
 /// circle/rect in its front-layer colour (highlit if on the focused net or in
-/// the focused connection), plus the footprint refdes on pad 0 when `--refs`.
-/// Pulled out of `render_svg`. [review render split]
+/// the focused connection). Pulled out of `render_svg`. [review render split]
+///
+/// [R3-25] The refdes is NO LONGER drawn here: it used to be synthesised above
+/// pad 0 from `fp.reference()`, which ignored the field's real geometry. It is
+/// now `draw_refdes`, from the stored field.
 fn draw_pads(
     s: &mut String,
     board: &Board,
-    opts: &RenderOpts,
     want_layer: &impl Fn(PcbLayerId) -> bool,
     hl_net: Option<i32>,
     hl_conn: Option<((usize, usize), (usize, usize))>,
@@ -374,16 +458,6 @@ fn draw_pads(
                         svg_rotate(rot, x, y)
                     );
                 }
-            }
-            if opts.refs && p == 0 {
-                // Clear the pad's ROTATED extent, not its unrotated height.
-                let t = rot.to_radians();
-                let half = (w * t.sin().abs() + h * t.cos().abs()) / 2.0;
-                let _ = write!(
-                    s,
-                    r##"<text x="{:.3}" y="{:.3}" font-size="0.9" fill="#222" text-anchor="middle">{}</text>"##,
-                    x, y - half - 0.3, esc(fp.reference())
-                );
             }
         }
     }
@@ -585,6 +659,297 @@ fn draw_outline(s: &mut String, sh: &kicad_pcb::pcb_shape::PcbShape) {
                 iu_mm(st.x), iu_mm(st.y), iu_mm(en.x), iu_mm(en.y)
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// [R3-25] The REAL silkscreen.
+//
+// `render --refs` used to synthesise a label from `fp.reference()` and park it
+// above pad 0. It ignored the field's stored position, size, rotation, layer
+// and visibility, so `pcbr text --ref U1 --at …` changed the BOARD FILE and the
+// render did not move: an agent could not verify its own silk fix, and there
+// was no silk layer to ask for either.
+//
+// The fix draws the stored geometry. Glyphs come from
+// `kicad_drc::board_adapter::text_effective_shapes` — the SAME newstroke
+// (`kicad-font`) stroking DRC uses for `silk_over_copper` / `silk_overlap` — so
+// what you see is exactly what DRC collides. No glyph code is written here.
+// ---------------------------------------------------------------------------
+
+/// Emit one text item (a footprint field, an `fp_text`, or a board text) as the
+/// stroked newstroke glyphs it really is, wrapped in a `<g>` carrying the
+/// item's identity and board position so the SVG can be checked (and grepped)
+/// without a rasteriser.
+fn draw_text_item(s: &mut String, t: &PcbText, color: &str, opacity: f64, attrs: &str) {
+    let shapes = kicad_drc::board_adapter::text_effective_shapes(t);
+    if shapes.is_empty() {
+        return;
+    }
+    let _ = write!(
+        s,
+        r##"<g{attrs} data-at="{:.3},{:.3}" data-text="{}" fill="none" stroke="{color}" stroke-opacity="{opacity:.2}" stroke-linecap="round" stroke-linejoin="round">"##,
+        iu_mm(t.text.pos.x),
+        iu_mm(t.text.pos.y),
+        esc(&t.text.text),
+    );
+    for sh in &shapes {
+        match sh {
+            OwnedShape::Segment(seg) => {
+                let (a, b) = (seg.get_seg().a, seg.get_seg().b);
+                let w = iu_mm(seg.get_width()).max(0.02);
+                let _ = write!(
+                    s,
+                    r##"<line x1="{:.3}" y1="{:.3}" x2="{:.3}" y2="{:.3}" stroke-width="{w:.3}"/>"##,
+                    iu_mm(a.x), iu_mm(a.y), iu_mm(b.x), iu_mm(b.y)
+                );
+            }
+            OwnedShape::LineChain(ch) => {
+                let pts: String = ch
+                    .cpoints()
+                    .iter()
+                    .map(|p| format!("{:.3},{:.3}", iu_mm(p.x), iu_mm(p.y)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !pts.is_empty() {
+                    let _ = write!(
+                        s,
+                        r##"<polygon points="{pts}" fill="{color}" fill-opacity="{opacity:.2}" stroke="none"/>"##
+                    );
+                }
+            }
+            // `text_effective_shapes` only ever emits Segment (stroke font) and
+            // LineChain (outline font); nothing else can appear.
+            _ => {}
+        }
+    }
+    s.push_str("</g>");
+}
+
+/// Sample an arc into a polyline in SVG/board space (Y-down), going the way
+/// round that passes through the stored MID point. Silk is full of arcs (every
+/// polarity dot and pin-1 marker); the old chord approximation drew them as
+/// straight lines.
+fn arc_points(sh: &kicad_eda::eda_shape::EdaShape) -> Vec<(f64, f64)> {
+    use std::f64::consts::TAU;
+    let c = sh.get_center();
+    let r = iu_mm(sh.get_radius());
+    let (cx, cy) = (iu_mm(c.x), iu_mm(c.y));
+    let ang = |p: kicad_math::Vector2I| {
+        (iu_mm(p.y) - cy).atan2(iu_mm(p.x) - cx)
+    };
+    let a0 = ang(sh.start);
+    let am = ang(sh.get_arc_mid());
+    let a1 = ang(sh.end);
+    let norm = |x: f64| {
+        let v = x % TAU;
+        if v < 0.0 { v + TAU } else { v }
+    };
+    let ccw_mid = norm(am - a0);
+    let ccw_end = norm(a1 - a0);
+    // Sweep counter-clockwise only if the mid point is reached first that way.
+    let sweep = if ccw_mid <= ccw_end { ccw_end } else { ccw_end - TAU };
+    let n = 32;
+    (0..=n)
+        .map(|i| {
+            let a = a0 + sweep * (i as f64) / (n as f64);
+            (cx + r * a.cos(), cy + r * a.sin())
+        })
+        .collect()
+}
+
+/// Draw one silkscreen graphic (a footprint body outline, a pin-1 marker, a
+/// board-level line). Unlike `draw_outline` (Edge.Cuts, chord-approximated)
+/// this honours the shape's own stroke width and draws arcs and polygons.
+fn draw_silk_shape(s: &mut String, sh: &kicad_pcb::pcb_shape::PcbShape, color: &str) {
+    let e = &sh.shape;
+    let w = iu_mm(e.stroke.width).max(0.05);
+    // NOTE: no `fill` here — each arm sets it exactly once (a duplicate `fill`
+    // attribute is a hard XML parse error in the rasteriser, not a warning).
+    let open = format!(
+        r##" stroke="{color}" stroke-width="{w:.3}" stroke-linecap="round" stroke-linejoin="round""##
+    );
+    let fill = if e.is_filled() { color } else { "none" };
+    let (st, en) = (e.start, e.end);
+    match e.shape {
+        ShapeT::Segment => {
+            let _ = write!(
+                s,
+                r##"<line x1="{:.3}" y1="{:.3}" x2="{:.3}" y2="{:.3}"{open}/>"##,
+                iu_mm(st.x), iu_mm(st.y), iu_mm(en.x), iu_mm(en.y)
+            );
+        }
+        ShapeT::Circle => {
+            let c = e.get_center();
+            let _ = write!(
+                s,
+                r##"<circle cx="{:.3}" cy="{:.3}" r="{:.3}"{open} fill="{fill}"/>"##,
+                iu_mm(c.x), iu_mm(c.y), iu_mm(e.get_radius())
+            );
+        }
+        ShapeT::Rectangle => {
+            let _ = write!(
+                s,
+                r##"<rect x="{:.3}" y="{:.3}" width="{:.3}" height="{:.3}"{open} fill="{fill}"/>"##,
+                iu_mm(st.x.min(en.x)), iu_mm(st.y.min(en.y)),
+                iu_mm((en.x - st.x).abs()), iu_mm((en.y - st.y).abs())
+            );
+        }
+        ShapeT::Arc => {
+            let pts: String = arc_points(e)
+                .iter()
+                .map(|(x, y)| format!("{x:.3},{y:.3}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let _ = write!(s, r##"<polyline points="{pts}"{open} fill="none"/>"##);
+        }
+        ShapeT::Poly => {
+            for i in 0..e.poly.outline_count() {
+                let pts: String = e
+                    .poly
+                    .outline(i)
+                    .cpoints()
+                    .iter()
+                    .map(|p| format!("{:.3},{:.3}", iu_mm(p.x), iu_mm(p.y)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !pts.is_empty() {
+                    let _ = write!(s, r##"<polygon points="{pts}"{open} fill="{fill}"/>"##);
+                }
+            }
+        }
+        ShapeT::Bezier => {
+            // The parser flattens the curve into `bezier_points` when the file
+            // carries one; fall back to the chord when it does not.
+            if e.bezier_points.len() >= 2 {
+                let pts: String = e
+                    .bezier_points
+                    .iter()
+                    .map(|p| format!("{:.3},{:.3}", iu_mm(p.x), iu_mm(p.y)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let _ = write!(s, r##"<polyline points="{pts}"{open} fill="none"/>"##);
+            } else {
+                let _ = write!(
+                    s,
+                    r##"<line x1="{:.3}" y1="{:.3}" x2="{:.3}" y2="{:.3}"{open}/>"##,
+                    iu_mm(st.x), iu_mm(st.y), iu_mm(en.x), iu_mm(en.y)
+                );
+            }
+        }
+        ShapeT::Undefined => {}
+        // Ellipse / EllipseArc exist in the enum but not in the .kicad_pcb
+        // footprint grammar; draw their chord rather than nothing.
+        ShapeT::Ellipse | ShapeT::EllipseArc => {
+            let _ = write!(
+                s,
+                r##"<line x1="{:.3}" y1="{:.3}" x2="{:.3}" y2="{:.3}"{open}/>"##,
+                iu_mm(st.x), iu_mm(st.y), iu_mm(en.x), iu_mm(en.y)
+            );
+        }
+    }
+}
+
+/// Draw every silkscreen item on a SELECTED silk layer: board-level graphics
+/// and texts, footprint graphics and `fp_text`s, and footprint FIELDS
+/// (reference / value / user fields). Invisible text is skipped — exactly as
+/// the gerber plotter and the DRC silk tests skip it — so `text --hide` shows
+/// up here as the item disappearing.
+fn draw_silk(
+    s: &mut String,
+    board: &Board,
+    want_layer: &impl Fn(PcbLayerId) -> bool,
+    skip_reference_fields: bool,
+) {
+    let drawn = |l: PcbLayerId| is_silk(l) && want_layer(l);
+    if !(drawn(PcbLayerId::FSilkS) || drawn(PcbLayerId::BSilkS)) {
+        return;
+    }
+
+    for d in &board.drawings {
+        match d {
+            BoardDrawingItem::Shape(sh) if drawn(sh.item.layer) => {
+                draw_silk_shape(s, sh, layer_color(sh.item.layer));
+            }
+            BoardDrawingItem::Text(t) if drawn(t.item.layer) && t.text.visible => {
+                draw_text_item(s, t, layer_color(t.item.layer), 0.95, r##" class="silk-text""##);
+            }
+            _ => {}
+        }
+    }
+
+    for fp in &board.footprints {
+        let refdes = esc(fp.reference());
+        for g in &fp.drawings {
+            match g {
+                FootprintGraphicItem::Shape(sh) if drawn(sh.item.layer) => {
+                    draw_silk_shape(s, sh, layer_color(sh.item.layer));
+                }
+                FootprintGraphicItem::Text(t) if drawn(t.item.layer) && t.text.visible => {
+                    draw_text_item(
+                        s,
+                        t,
+                        layer_color(t.item.layer),
+                        0.95,
+                        &format!(r##" class="silk-text" data-ref="{refdes}""##),
+                    );
+                }
+                _ => {}
+            }
+        }
+        for fld in &fp.fields {
+            if !drawn(fld.text.item.layer) || !fld.text.text.visible {
+                continue;
+            }
+            if skip_reference_fields && fld.is_reference() {
+                continue; // already drawn by `--refs`
+            }
+            let name = if fld.is_reference() {
+                "reference"
+            } else if fld.is_value() {
+                "value"
+            } else {
+                "field"
+            };
+            draw_text_item(
+                s,
+                &fld.text,
+                layer_color(fld.text.item.layer),
+                0.95,
+                &format!(r##" class="silk-text" data-ref="{refdes}" data-field="{name}""##),
+            );
+        }
+    }
+}
+
+/// `--refs`: the agent's part-identification overlay, drawn from each
+/// footprint's REAL reference field — its stored position, size, rotation and
+/// layer. This is what makes `pcbr text --ref R1 --at 32,27` visible: the
+/// glyphs move because the field moved.
+///
+/// A HIDDEN reference is still drawn, ghosted (30% opacity): `--refs` is an
+/// overlay for identifying parts, so hiding a refdes must not make the part
+/// anonymous — but it must be obvious that it will not be on the real board.
+/// (A silk LAYER render, `--silk`, omits it entirely, as the gerber does.)
+fn draw_refdes(s: &mut String, board: &Board) {
+    for fp in &board.footprints {
+        let Some(fld) = fp.reference_field() else {
+            continue;
+        };
+        let visible = fld.text.text.visible;
+        let layer = fld.text.item.layer;
+        let col = if is_silk(layer) { layer_color(layer) } else { "#222222" };
+        let refdes = esc(fp.reference());
+        draw_text_item(
+            s,
+            &fld.text,
+            col,
+            if visible { 1.0 } else { 0.30 },
+            &format!(
+                r##" class="refdes" data-ref="{refdes}" data-visible="{visible}" data-layer="{}""##,
+                kicad_pcb::lset::Lset::name(layer)
+            ),
+        );
     }
 }
 

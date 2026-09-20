@@ -569,16 +569,13 @@ impl DpGateways {
             return;
         }
 
-        let p0_p;
-        let p0_n;
         let mut ortho_fan_distance = 0;
         let mut diag_fan_distance = 0;
 
         let pv = |k: DpPrimKind| matches!(k, DpPrimKind::Solid | DpPrimKind::Via);
 
-        if pv(pair.prim_p()) && pv(pair.prim_n()) {
-            p0_p = pair.anchor_p();
-            p0_n = pair.anchor_n();
+        let (p0_p, p0_n) = if pv(pair.prim_p()) && pv(pair.prim_n()) {
+            (pair.anchor_p(), pair.anchor_n())
         } else if matches!(pair.prim_p(), DpPrimKind::Segment | DpPrimKind::Arc)
             && matches!(pair.prim_n(), DpPrimKind::Segment | DpPrimKind::Arc)
         {
@@ -586,7 +583,7 @@ impl DpGateways {
             return;
         } else {
             return;
-        }
+        };
 
         let major_direction = (p0_p - p0_n).perpendicular();
 

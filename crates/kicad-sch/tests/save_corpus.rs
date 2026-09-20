@@ -116,6 +116,10 @@ fn roundtrip_symbol_lib_file(path: &Path) -> Result<Fixpoint, String> {
 
 #[test]
 fn schematic_roundtrip_and_fixpoint_corpus() {
+    if !save_util::corpus_available() {
+        eprintln!("C++ tree not available; skipping");
+        return;
+    }
     let files = collect_corpus("kicad_sch");
     assert!(
         files.len() >= 390,
@@ -152,6 +156,10 @@ fn schematic_roundtrip_and_fixpoint_corpus() {
 
 #[test]
 fn symbol_lib_roundtrip_and_fixpoint_corpus() {
+    if !save_util::corpus_available() {
+        eprintln!("C++ tree not available; skipping");
+        return;
+    }
     let files = collect_corpus("kicad_sym");
     assert!(
         files.len() >= 40,

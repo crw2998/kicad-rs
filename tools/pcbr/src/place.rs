@@ -160,7 +160,7 @@ pub(crate) fn translate_footprint(fp: &mut Footprint, delta: Vector2I) {
 /// ROTATE a footprint about `center` (IU) by `angle`, and bump each pad's
 /// padstack orientation + the footprint orientation by the same delta. Reuses
 /// the same point visitor as translate, so silk/pads stay coincident.
-fn rotate_footprint(fp: &mut Footprint, center: Vector2I, angle: EdaAngle) {
+pub(crate) fn rotate_footprint(fp: &mut Footprint, center: Vector2I, angle: EdaAngle) {
     transform_footprint(
         fp,
         |p| rotate_point_about(p, center, angle),
@@ -180,22 +180,47 @@ fn find_footprint(board: &Board, refdes: &str) -> Option<usize> {
     board.footprints.iter().position(|fp| fp.reference() == refdes)
 }
 
+/// ONE pad's copper extent as an axis-aligned mm box, WITH the pad's rotation
+/// applied.
+///
+/// [R3-26] `footprint_bbox` and `footprint_extents` each built this box from the
+/// raw padstack `size` and ignored `padstack.orientation`, so every pad of a
+/// 90°/270° part got a box with its width and height the wrong way round. On two
+/// 0603s rotated 270° at a 0.85 mm pad-centre gap that turned a real 0.05 mm
+/// copper GAP into a reported 0.10 mm `kind:"pads"` OVERLAP — the number
+/// `place-check` documents as "move a part this far to clear". `pad_contains_mm`
+/// (the copper-contract test) had always been rotation-aware; only the boxes
+/// were not. `Rect::from_rotated_box` is now the single source of that
+/// arithmetic, shared with `render`'s label-clearing extent.
+///
+/// `padstack.orientation` is the pad's ABSOLUTE angle on the board (the parser
+/// stores the file's `(at x y ANGLE)` verbatim and `rotate_footprint` bumps it
+/// with the part), so it already folds the footprint orientation and any per-pad
+/// angle together.
+pub(crate) fn pad_box(pad: &kicad_pcb::pad::Pad) -> Rect {
+    use kicad_pcb::padstack::ALL_LAYERS;
+    let props = pad.padstack.copper_layer(ALL_LAYERS);
+    Rect::from_rotated_box(
+        iu_mm(pad.pos.x),
+        iu_mm(pad.pos.y),
+        iu_mm(props.shape.size.x),
+        iu_mm(props.shape.size.y),
+        pad.padstack.orientation.as_degrees(),
+    )
+}
+
 /// A footprint's APPROXIMATE bounding box (mm): the union of its pad extents and
 /// its graphic (silk/courtyard/etc.) points. KiCad caches no courtyard polygon
 /// in this model, so this pad+graphics box is our courtyard stand-in — it is an
 /// over/under-approximation noted wherever it is used. Pads contribute their
-/// half-size extent; graphics (`add_shape`, which covers `Poly`) contribute
-/// their points. [review A1]
+/// ROTATED half-size extent (`pad_box`); graphics (`add_shape`, which covers
+/// `Poly`) contribute their points. [review A1, R3-26]
 pub(crate) fn footprint_bbox(fp: &Footprint) -> Rect {
-    use kicad_pcb::padstack::ALL_LAYERS;
     let mut b = Rect::empty();
     for pad in &fp.pads {
-        let props = pad.padstack.copper_layer(ALL_LAYERS);
-        let hw = iu_mm(props.shape.size.x) / 2.0;
-        let hh = iu_mm(props.shape.size.y) / 2.0;
-        let (x, y) = (iu_mm(pad.pos.x), iu_mm(pad.pos.y));
-        b.union_point(x - hw, y - hh);
-        b.union_point(x + hw, y + hh);
+        let pb = pad_box(pad);
+        b.union_point(pb.x0, pb.y0);
+        b.union_point(pb.x1, pb.y1);
     }
     for g in &fp.drawings {
         if let FootprintGraphicItem::Shape(s) = g {
@@ -515,19 +540,54 @@ pub fn place(
                 .map(|(r, n)| format!("{r}: {n} item(s)"))
                 .collect::<Vec<_>>()
                 .join("; ");
+            // [R3-46] A `--from` batch is ATOMIC: one refusing part blocks the
+            // whole batch and NOTHING is written (verified — a batch of
+            // {LED1 (clean), U3 (43 copper items)} moved neither). That is the
+            // safe contract, but the report never said so and never said which
+            // of the batch WOULD have moved, so an agent "pre-emptively went
+            // per-part" and issued 7 separate calls. Both lists are on the row
+            // now, so a retry needs no guessing.
+            let blocked: Vec<&String> = carried.per_ref.iter().map(|(r, _)| r).collect();
+            let movable: Vec<&String> =
+                refs.iter().filter(|r| !blocked.iter().any(|b| b == r)).collect();
+            let hint = if from.is_some() {
+                format!(
+                    "This --from batch is ATOMIC: one refused part blocks every part in it, \
+                     so NO part moved. Either re-run with \
+                     --rip-copper (rips those nets' track copper first, then moves the WHOLE \
+                     batch; --from and --rip-copper do combine) or --keep-copper (move anyway; \
+                     the copper stays put), or drop {} from the file and re-run to move the \
+                     other {} part(s).",
+                    blocked.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(","),
+                    movable.len()
+                )
+            } else {
+                "Re-run with --rip-copper (rips those nets' track copper first) \
+                 or --keep-copper (move anyway; the copper stays put)."
+                    .to_string()
+            };
             if as_json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "status": "refused_carries_copper",
-                        "moved": 0,
+                        // [R3-32] The refusal used to carry `moved: 0` (an
+                        // INTEGER where success carries an array) and no
+                        // `count` at all, so a script reading `count` raised
+                        // KeyError instead of seeing the refusal. Both keys now
+                        // have the same TYPE in both shapes: `moved` is always
+                        // the array of applied moves, `count` always its length.
+                        "moved": [],
+                        "count": 0,
+                        "atomic": true,
                         "carries_copper": carried.per_ref.iter()
                             .map(|(r, n)| json!({ "ref": r, "items": n }))
                             .collect::<Vec<_>>(),
+                        "refused_refs": blocked,
+                        "movable_refs": movable,
                         "nets": net_names,
                         "copper_items": carried.total,
-                        "hint": "re-run with --rip-copper (rips those nets' track copper first) \
-                                 or --keep-copper (move anyway; the copper stays put)",
+                        "hint": hint,
                     }))
                     .unwrap()
                 );
@@ -536,9 +596,8 @@ pub fn place(
             die(&format!(
                 "place: refusing to move routed part(s) — {detail} (net(s) {}). Moving a part \
                  away from its copper leaves the tracks behind, which can cross another net's \
-                 pad and SHORT the board while `status` still reads routed. Re-run with \
-                 --rip-copper to rip those nets' track copper first (the documented behaviour), \
-                 or --keep-copper to move anyway and fix the copper yourself. Nothing was written.",
+                 pad and SHORT the board while `status` still reads routed. {hint} \
+                 Nothing was written.",
                 net_names.join(",")
             ));
         }
@@ -838,18 +897,33 @@ struct FpExtents {
     courtyard: Option<Rect>,
     /// (F.CrtYd, B.CrtYd) outlines; empty polysets when the side draws none.
     crtyd_poly: (ShapePolySet, ShapePolySet),
+    /// [R3-50] The SILK-layer graphics extent, and the FAB-layer graphics
+    /// extent, kept apart so a `graphic_overlaps` row can name the layer it
+    /// comes from — and so a fab-only touch (which no placement can clear) can
+    /// be dropped instead of reported as an unactionable row.
+    silk: Option<Rect>,
+    fab: Option<Rect>,
+}
+
+/// The bbox of a footprint's graphics on the layers `pick` accepts, or `None`
+/// when it draws none there.
+fn graphics_rect(fp: &Footprint, pick: impl Fn(PcbLayerId) -> bool) -> Option<Rect> {
+    let mut r = Rect::empty();
+    for g in &fp.drawings {
+        if let FootprintGraphicItem::Shape(s) = g {
+            if pick(s.item.layer) {
+                r.add_shape(&s.shape);
+            }
+        }
+    }
+    r.valid().then_some(r)
 }
 
 fn footprint_extents(fp: &Footprint) -> FpExtents {
-    use kicad_pcb::padstack::ALL_LAYERS;
     let mut pads = Vec::with_capacity(fp.pads.len());
     let mut pad_names = Vec::with_capacity(fp.pads.len());
     for pad in &fp.pads {
-        let props = pad.padstack.copper_layer(ALL_LAYERS);
-        let hw = iu_mm(props.shape.size.x) / 2.0;
-        let hh = iu_mm(props.shape.size.y) / 2.0;
-        let (x, y) = (iu_mm(pad.pos.x), iu_mm(pad.pos.y));
-        pads.push(Rect::new(x - hw, y - hh, x + hw, y + hh));
+        pads.push(pad_box(pad));
         pad_names.push(if pad.number.is_empty() {
             "(unnumbered)".to_string()
         } else {
@@ -863,6 +937,8 @@ fn footprint_extents(fp: &Footprint) -> FpExtents {
         pad_names,
         courtyard: footprint_courtyard_rect(fp),
         crtyd_poly: footprint_courtyards(fp),
+        silk: graphics_rect(fp, |l| matches!(l, PcbLayerId::FSilkS | PcbLayerId::BSilkS)),
+        fab: graphics_rect(fp, |l| matches!(l, PcbLayerId::FFab | PcbLayerId::BFab)),
     }
 }
 
@@ -880,8 +956,17 @@ fn footprint_extents(fp: &Footprint) -> FpExtents {
 /// silently accepted by `drc` — were flagged "U1 vs R3 (1.46 mm)" forever. The
 /// depth is the smaller span of the ACTUAL intersection region, which for two
 /// rectangular courtyards is exactly the old bbox penetration depth.
-fn courtyard_overlap(a: &FpExtents, b: &FpExtents) -> Option<(f64, f64)> {
-    let mut best: Option<(f64, f64)> = None;
+/// [R3-35] The `region` is the intersection's BOUNDING RECTANGLE — the thing an
+/// agent needs to work out which WAY to move a part. It is `None` for a
+/// zero-area graze.
+struct CourtyardHit {
+    depth_mm: f64,
+    area_mm2: f64,
+    region: Option<Rect>,
+}
+
+fn courtyard_overlap(a: &FpExtents, b: &FpExtents) -> Option<CourtyardHit> {
+    let mut best: Option<CourtyardHit> = None;
     for (pa, pb) in [
         (&a.crtyd_poly.0, &b.crtyd_poly.0),
         (&a.crtyd_poly.1, &b.crtyd_poly.1),
@@ -894,18 +979,22 @@ fn courtyard_overlap(a: &FpExtents, b: &FpExtents) -> Option<(f64, f64)> {
         }
         let mut hit = ShapePolySet::new();
         hit.boolean_intersection_of(pa, pb);
-        let (depth, area) = if hit.outline_count() == 0 {
+        let cand = if hit.outline_count() == 0 {
             // Touching/grazing only: collide says yes, the boolean yields no
             // area. Report a zero-depth contact rather than dropping it.
-            (0.0, 0.0)
+            CourtyardHit { depth_mm: 0.0, area_mm2: 0.0, region: None }
         } else {
             let bb = hit.bbox(0);
             let (w, h) = (iu_mm(bb.get_width() as i32), iu_mm(bb.get_height() as i32));
-            (w.min(h), hit.area() / 1.0e12)
+            CourtyardHit {
+                depth_mm: w.min(h),
+                area_mm2: hit.area() / 1.0e12,
+                region: Some(poly_rect(&hit)),
+            }
         };
         best = Some(match best {
-            Some((d, ar)) if d >= depth => (d, ar),
-            _ => (depth, area),
+            Some(prev) if prev.depth_mm >= cand.depth_mm => prev,
+            _ => cand,
         });
     }
     best
@@ -920,8 +1009,37 @@ fn overlap_depth(a: &Rect, b: &Rect) -> Option<f64> {
     (ix > 0.0 && iy > 0.0).then(|| ix.min(iy))
 }
 
+/// The intersection RECTANGLE of two overlapping rects, or `None`.
+fn overlap_rect(a: &Rect, b: &Rect) -> Option<Rect> {
+    let r = Rect::new(a.x0.max(b.x0), a.y0.max(b.y0), a.x1.min(b.x1), a.y1.min(b.y1));
+    (r.x1 > r.x0 && r.y1 > r.y0).then_some(r)
+}
+
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
+}
+
+/// A rect as the 4-number `[x0,y0,x1,y1]` mm array every other `place-check`
+/// field uses.
+fn rect4(r: &Rect) -> Value {
+    json!([round3(r.x0), round3(r.y0), round3(r.x1), round3(r.y1)])
+}
+
+/// [R3-35] How to CLEAR an overlap, as a direction and a distance.
+///
+/// The overlap rows used to carry a penetration depth and nothing else: "R4~U1
+/// courtyard 0.2 mm" does not say whether R4 must go up, down, left or right,
+/// nor which of the two parts is cheaper to move — so every fix was a guess that
+/// had to be re-measured (3 place → place-check round trips for 5 sub-0.3 mm
+/// overlaps). Given the two colliding rectangles this returns, for MOVING `b`:
+/// the four axis distances that clear it, and the cheapest single move.
+///
+/// `left`/`right` are ±x, `up`/`down` are ∓y — `up` means TOWARD THE TOP OF THE
+/// BOARD RENDER, i.e. decreasing y, matching `offboard`'s `top`/`bottom` sides.
+fn clear_by(a: &Rect, b: &Rect) -> Option<(f64, f64, f64, f64)> {
+    overlap_rect(a, b)?;
+    // Move b left until its right edge clears a's left edge, and so on.
+    Some((b.x1 - a.x0, a.x1 - b.x0, b.y1 - a.y0, a.y1 - b.y0))
 }
 
 /// Gap (mm) between two rects; 0 when they touch or overlap.
@@ -1008,6 +1126,11 @@ pub struct PlaceCheckOpts {
     /// `--allow-offboard R1,J1`: these refs may hang off the edge by any amount
     /// (a deliberate board-edge connector).
     pub allow_offboard: Vec<String>,
+    /// [R3-10] `--except GND,+3V3`: net names to leave OUT of `crossings_signal`
+    /// (and out of `worst_edges`). The board-wide power nets' MST edges are not
+    /// a congestion signal — they dominate the crossing count and drown out the
+    /// signal fan the placement can actually fix.
+    pub except_nets: Vec<String>,
 }
 
 /// Which of a footprint's items leave the board outline, and by how much.
@@ -1095,6 +1218,8 @@ pub fn place_check(board_path: &str, opts: &PlaceCheckOpts, as_json: bool) {
     // for. Those pairs move to `graphic_overlaps`, which is informational.
     let mut overlaps: Vec<Value> = Vec::new();
     let mut graphic_overlaps: Vec<Value> = Vec::new();
+    let mut fab_only_suppressed = 0usize;
+    let mut no_graphic_contact = 0usize;
     for i in 0..ext.len() {
         for j in (i + 1)..ext.len() {
             let (a, b) = (&ext[i], &ext[j]);
@@ -1103,44 +1228,173 @@ pub fn place_check(board_path: &str, opts: &PlaceCheckOpts, as_json: bool) {
                 // Bounding boxes disjoint ⇒ nothing inside them can collide.
                 continue;
             }
-            // Deepest pad-box vs pad-box overlap between the two parts.
-            let pads = a
-                .pads
-                .iter()
-                .flat_map(|pa| b.pads.iter().filter_map(move |pb| overlap_depth(pa, pb)))
-                .fold(None, |m: Option<f64>, d| Some(m.map_or(d, |m| m.max(d))));
+            // Deepest pad-box vs pad-box overlap between the two parts, and the
+            // PAIR of pad boxes that produced it (so the row can say which way
+            // to move). [R3-35]
+            let mut pads: Option<(f64, Rect, Rect)> = None;
+            for pa in &a.pads {
+                for pb in &b.pads {
+                    if let Some(d) = overlap_depth(pa, pb) {
+                        if pads.as_ref().map(|(m, _, _)| d > *m).unwrap_or(true) {
+                            pads = Some((d, *pa, *pb));
+                        }
+                    }
+                }
+            }
             let crtyd = courtyard_overlap(a, b);
             let has_crtyd = a.courtyard.is_some() && b.courtyard.is_some();
             let all = overlap_depth(&a.all, &b.all).unwrap_or(0.0);
 
-            let (kind, depth) = match (pads, crtyd) {
-                (Some(d), _) => ("pads", d),
-                (None, Some((d, _))) => ("courtyard", d),
+            // `kind`, the depth, and the two rectangles that actually collided
+            // — the geometry the `clear_by`/`fix` advice is derived from.
+            let (kind, depth, ra, rb) = match (&pads, &crtyd) {
+                (Some((d, pa, pb)), _) => ("pads", *d, *pa, *pb),
+                (None, Some(_)) => (
+                    "courtyard",
+                    crtyd.as_ref().unwrap().depth_mm,
+                    // The courtyard BOXES are the right rectangles to report and
+                    // to move against: the depth comes from the true polygon
+                    // intersection, but "which way out" is an axis decision, and
+                    // for the concave case the box is the conservative answer.
+                    a.courtyard.unwrap_or(a.all),
+                    b.courtyard.unwrap_or(b.all),
+                ),
                 // Neither pads nor courtyards collide. If a courtyard is
                 // MISSING we cannot rule the pair out; otherwise it is
                 // silk/fab only.
-                (None, None) if !has_crtyd => ("bbox", all),
+                (None, None) if !has_crtyd => ("bbox", all, a.all, b.all),
                 (None, None) => {
-                    graphic_overlaps.push(json!({
-                        "a": a.refdes,
-                        "b": b.refdes,
-                        "kind": "graphics",
-                        "overlap_mm": round3(all),
-                        "area_mm2": round3(area),
-                    }));
+                    // [R3-50] WHICH graphic layer actually touches?
+                    //
+                    // The row used to be emitted from the pad+graphics+courtyard
+                    // BOUNDING BOXES, so it fired whenever two parts' boxes
+                    // merely overlapped. On the trail-cam board that produced 7
+                    // rows, all "U3 vs a small part beside the module": U3's
+                    // courtyard is notched, the small parts sit legally in the
+                    // notch (`drc` agrees, and H2.5 already stopped counting
+                    // them as overlaps) — but their boxes intersect, so a row
+                    // appeared that no placement could clear short of leaving a
+                    // 24 mm gap around the module. Now the row is only emitted
+                    // when SILK actually touches silk, which is the only case an
+                    // agent can act on and the only one `drc` would ever file.
+                    // F.Fab is a documentation layer: never manufactured, cannot
+                    // collide, and a module's fab body drawing spans its whole
+                    // footprint — so a fab-only touch is counted, not listed.
+                    // Both suppressed classes are counted so nothing vanishes
+                    // silently.
+                    let silk = a
+                        .silk
+                        .zip(b.silk)
+                        .and_then(|(sa, sb)| overlap_depth(&sa, &sb).map(|d| (d, sa, sb)));
+                    let fab = a
+                        .fab
+                        .zip(b.fab)
+                        .and_then(|(fa, fb)| overlap_depth(&fa, &fb).map(|d| (d, fa, fb)));
+                    match (silk, fab) {
+                        (Some((d, sa, sb)), f) => {
+                            let mut layers = vec!["F.SilkS/B.SilkS"];
+                            if f.is_some() {
+                                layers.push("F.Fab/B.Fab");
+                            }
+                            graphic_overlaps.push(json!({
+                                "a": a.refdes,
+                                "b": b.refdes,
+                                "kind": "silk",
+                                "layers": layers,
+                                "overlap_mm": round3(d),
+                                "area_mm2": round3(sa.overlap_area(&sb)),
+                                "a_bbox_mm": rect4(&sa),
+                                "b_bbox_mm": rect4(&sb),
+                            }));
+                        }
+                        // Fab only: counted, not listed. See above.
+                        (None, Some(_)) => fab_only_suppressed += 1,
+                        // No graphic touches at all — only the parts' overall
+                        // boxes (pads + courtyard extent) intersect, which is
+                        // exactly the legal-part-in-a-notched-courtyard case.
+                        (None, None) => no_graphic_contact += 1,
+                    }
                     continue;
                 }
             };
-            overlaps.push(json!({
-                "a": a.refdes,
-                "b": b.refdes,
-                "kind": kind,
-                "overlap_mm": round3(depth),
-                "courtyard_overlap_mm": crtyd.map(|(d, _)| round3(d)),
-                "courtyard_overlap_area_mm2": crtyd.map(|(_, ar)| round3(ar)),
-                "pads_overlap_mm": pads.map(round3),
-                "area_mm2": round3(area),
-            }));
+
+            // [R3-35] Direction + rectangles: move `b` by `clear_by_mm[dir]`, or
+            // `a` by the same amount the other way. `fix` picks the CHEAPEST
+            // single move — the smaller part (fewer pads), along the shorter
+            // axis — and spells out the `place --at` that performs it.
+            let (mut row, dirs) = (
+                json!({
+                    "a": a.refdes,
+                    "b": b.refdes,
+                    "kind": kind,
+                    "overlap_mm": round3(depth),
+                    "courtyard_overlap_mm": crtyd.as_ref().map(|c| round3(c.depth_mm)),
+                    "courtyard_overlap_area_mm2": crtyd.as_ref().map(|c| round3(c.area_mm2)),
+                    "pads_overlap_mm": pads.as_ref().map(|(d, _, _)| round3(*d)),
+                    "area_mm2": round3(area),
+                    // The two rectangles that collided, and their intersection.
+                    "a_bbox_mm": rect4(&ra),
+                    "b_bbox_mm": rect4(&rb),
+                    "a_courtyard_mm": a.courtyard.as_ref().map(rect4),
+                    "b_courtyard_mm": b.courtyard.as_ref().map(rect4),
+                    // For a courtyard collision this is the TRUE polygon
+                    // intersection's bounding rect (a T-shaped module courtyard
+                    // is not its box); elsewhere it is the box intersection.
+                    // `clear_by_mm` below is deliberately the more conservative
+                    // BOX-based distance — clearing the boxes always clears the
+                    // polygons, the converse is not guaranteed.
+                    "overlap_bbox_mm": crtyd
+                        .as_ref()
+                        .filter(|_| kind == "courtyard")
+                        .and_then(|c| c.region.as_ref().map(rect4))
+                        .or_else(|| overlap_rect(&ra, &rb).as_ref().map(rect4)),
+                }),
+                clear_by(&ra, &rb),
+            );
+            if let Some((left, right, up, down)) = dirs {
+                row["clear_by_mm"] = json!({
+                    "left": round3(left),
+                    "right": round3(right),
+                    "up": round3(up),
+                    "down": round3(down),
+                });
+                // Cheapest part to move: fewer pads wins, ties go to `b`.
+                let move_a = a.pads.len() < b.pads.len();
+                let (mover, origin) = if move_a {
+                    (&a.refdes, board.footprints[i].pos)
+                } else {
+                    (&b.refdes, board.footprints[j].pos)
+                };
+                // Moving `a` clears by the same distances, mirrored.
+                let opts4: [(&str, f64, f64, f64); 4] = if move_a {
+                    [
+                        ("right", left, left, 0.0),
+                        ("left", right, -right, 0.0),
+                        ("down", up, 0.0, up),
+                        ("up", down, 0.0, -down),
+                    ]
+                } else {
+                    [
+                        ("left", left, -left, 0.0),
+                        ("right", right, right, 0.0),
+                        ("up", up, 0.0, -up),
+                        ("down", down, 0.0, down),
+                    ]
+                };
+                let best = opts4
+                    .iter()
+                    .min_by(|x, y| x.1.total_cmp(&y.1))
+                    .expect("four directions");
+                let (nx, ny) = (iu_mm(origin.x) + best.2, iu_mm(origin.y) + best.3);
+                row["fix"] = json!({
+                    "move": mover,
+                    "dir": best.0,
+                    "dist_mm": round3(best.1),
+                    "at": [round3(nx), round3(ny)],
+                    "command": format!("pcbr place --board <B> --ref {mover} --at {nx:.3},{ny:.3}"),
+                });
+            }
+            overlaps.push(row);
         }
     }
 
@@ -1191,9 +1445,92 @@ pub fn place_check(board_path: &str, opts: &PlaceCheckOpts, as_json: bool) {
         }
     }
 
+    // --- edge clearance: the DRC keep-out band `offboard` does not know about ---
+    //
+    // [R3-34] `offboard` answers "does any of this part's geometry leave the
+    // Edge.Cuts outline?" — a purely topological test. `drc`'s
+    // `copper_edge_clearance` answers a different question: is any COPPER closer
+    // to the board edge than the rule allows? A part can be 100 % on-board and
+    // still be four DRC errors (rp2040: U2's four top pads sat 0.30 mm from the
+    // edge, the jlcpcb rule wants 0.50 mm — `place-check` said `offboard 0` and
+    // an agent that trusted it routed the whole board first). So place-check now
+    // reports the band too, using the SAME constraint value the DRC engine gates
+    // on: `BoardDesignSettings::copper_edge_clearance` overlaid with the sibling
+    // `.kicad_pro`'s `board.design_settings.rules.min_copper_edge_clearance`
+    // (`kicad_drc::engine` adds it as the EdgeClearance minimum;
+    // `fab_profiles::effective_board_settings` is the same overlay `rules` and
+    // `drc` use), so the two cannot disagree about the NUMBER.
+    //
+    // They can still differ in GEOMETRY: this measures pad boxes against the
+    // Edge.Cuts BOUNDING BOX, which is what `offboard` has always done, while
+    // `drc` tests true shapes against every Edge.Cuts primitive. On a
+    // rectangular outline they agree; on a rounded/cut-out outline `drc` is
+    // authoritative and may find more. That caveat is on the row.
+    let project = crate::netclass::load_sibling_project(board_path);
+    let bds = crate::fab_profiles::effective_board_settings(&board, project.as_ref());
+    let edge_clearance_mm = iu_mm(bds.copper_edge_clearance);
+    let mut edge_clearance_items: Vec<Value> = Vec::new();
+    if let (Some(ob), true) = (&outline, edge_clearance_mm > 0.0) {
+        for (e, fp) in ext.iter().zip(&board.footprints) {
+            // A part the agent has DECLARED a deliberate board-edge part
+            // (`--allow-offboard J1`) is inside the band on purpose; flagging it
+            // would be noise it cannot act on, exactly as `offboard` would be.
+            if opts.allow_offboard.iter().any(|r| r == &e.refdes) {
+                continue;
+            }
+            let mut worst: Option<(f64, &'static str, String, Rect)> = None;
+            for (n, pr) in e.pads.iter().enumerate() {
+                // A pad with no copper (a paste-only thermal, an NPTH mounting
+                // hole) cannot violate a COPPER edge clearance.
+                let cu = fp.pads[n].padstack.layer_set & board.enabled_layers();
+                if !cu.cu_stack().iter().any(|&l| cu.test(l)) {
+                    continue;
+                }
+                for (side, d) in [
+                    ("left", pr.x0 - ob.x0),
+                    ("top", pr.y0 - ob.y0),
+                    ("right", ob.x1 - pr.x1),
+                    ("bottom", ob.y1 - pr.y1),
+                ] {
+                    // Off-board pads are `offboard`'s business, not this one.
+                    if d < 0.0 || d >= edge_clearance_mm - 1e-9 {
+                        continue;
+                    }
+                    if worst.as_ref().map(|(w, _, _, _)| d < *w).unwrap_or(true) {
+                        worst = Some((
+                            d,
+                            side,
+                            format!("pad {}.{}", e.refdes, e.pad_names[n]),
+                            *pr,
+                        ));
+                    }
+                }
+            }
+            if let Some((d, side, what, pr)) = worst {
+                edge_clearance_items.push(json!({
+                    "ref": e.refdes,
+                    "what": what,
+                    "side": side,
+                    "clearance_mm": round3(d),
+                    "required_mm": round3(edge_clearance_mm),
+                    "short_by_mm": round3(edge_clearance_mm - d),
+                    "bbox_mm": rect4(&pr),
+                }));
+            }
+        }
+        edge_clearance_items.sort_by(|a, b| {
+            a["clearance_mm"]
+                .as_f64()
+                .unwrap_or(0.0)
+                .total_cmp(&b["clearance_mm"].as_f64().unwrap_or(0.0))
+        });
+    }
+
     // --- ratsnest length + crossings ---
     let rats = ratsnest(&board);
-    let ratsnest_len_mm: f64 = rats.iter().map(|e| e.len_mm).sum();
+    // `+ 0.0` normalises the IEEE negative zero an empty sum can produce, which
+    // printed a fully routed board's ratsnest as "-0.000 mm".
+    let ratsnest_len_mm: f64 = rats.iter().map(|e| e.len_mm).sum::<f64>() + 0.0;
     let segs: Vec<((f64, f64), (f64, f64))> = rats
         .iter()
         .map(|e| ((e.a.x_mm, e.a.y_mm), (e.b.x_mm, e.b.y_mm)))
@@ -1207,6 +1544,73 @@ pub fn place_check(board_path: &str, opts: &PlaceCheckOpts, as_json: bool) {
         }
     }
 
+    // [R3-10] `crossings` is a poor placement OBJECTIVE on its own: a board-wide
+    // power net contributes one MST edge per pad, those edges fan out across the
+    // whole board and cross everything, and no placement removes them. On the
+    // trailcam board GND (30 edges) and +3V3 (23) were 51 of 103 edges, so
+    // removing an obvious fan of EIGHT crossing camera nets moved `crossings` by
+    // 3 % — "I nearly re-placed the board a fourth time chasing a number that
+    // could not move". `crossings_signal` counts crossings among the SIGNAL
+    // edges only: every net named by `--except`, plus any net contributing a
+    // large share of the ratsnest (a spine/power net), is left out. The excluded
+    // list is reported so the figure is never a mystery.
+    let mut per_net: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for e in &rats {
+        *per_net.entry(e.net_name.as_str()).or_default() += 1;
+    }
+    // A net counts as a spine when it carries at least a tenth of the ratsnest
+    // AND at least `SPINE_EDGE_FLOOR` edges in absolute terms. The floor matters:
+    // on a 17-edge hobby board a 3-edge signal net is 18 % of the ratsnest and
+    // is emphatically NOT a power spine, so without it `crossings_signal` would
+    // quietly discard real signal congestion on exactly the small boards where
+    // the plain total already works.
+    const SPINE_EDGE_SHARE: f64 = 0.10;
+    const SPINE_EDGE_FLOOR: usize = 8;
+    let spine_min = ((rats.len() as f64 * SPINE_EDGE_SHARE).ceil() as usize).max(SPINE_EDGE_FLOOR);
+    let mut excluded: Vec<String> = per_net
+        .iter()
+        .filter(|(_, &n)| n >= spine_min)
+        .map(|(name, _)| (*name).to_string())
+        .collect();
+    for n in &opts.except_nets {
+        if !excluded.iter().any(|e| e == n) {
+            excluded.push(n.clone());
+        }
+    }
+    excluded.sort();
+    let signal: Vec<usize> = (0..rats.len())
+        .filter(|&i| !excluded.iter().any(|n| n == &rats[i].net_name))
+        .collect();
+    let mut crossings_signal = 0usize;
+    for (k, &i) in signal.iter().enumerate() {
+        for &j in &signal[k + 1..] {
+            if segments_cross(segs[i].0, segs[i].1, segs[j].0, segs[j].1) {
+                crossings_signal += 1;
+            }
+        }
+    }
+
+    // [R3-10] "A total hides the one 49 mm net that is the real problem." The
+    // longest individual ratsnest edges, signal nets first — the list atmega
+    // built by hand (`ratsnest --json` sorted by `len_mm`) to find `VIN
+    // D1.1 -> J2.8 at 49.1 mm`, which is what actually drove its re-placement.
+    let mut worst_order: Vec<usize> = (0..rats.len()).collect();
+    worst_order.sort_by(|&x, &y| rats[y].len_mm.total_cmp(&rats[x].len_mm));
+    let worst_edges: Vec<Value> = worst_order
+        .iter()
+        .filter(|&&i| !excluded.iter().any(|n| n == &rats[i].net_name))
+        .take(5)
+        .map(|&i| {
+            let e = &rats[i];
+            json!({
+                "net": e.net_name,
+                "a": format!("{}.{}", e.a.refdes, e.a.pin),
+                "b": format!("{}.{}", e.b.refdes, e.b.pin),
+                "len_mm": round3(e.len_mm),
+            })
+        })
+        .collect();
+
     if as_json {
         let doc = json!({
             "overlaps": overlaps,
@@ -1214,19 +1618,39 @@ pub fn place_check(board_path: &str, opts: &PlaceCheckOpts, as_json: bool) {
             "offboard": offboard,
             "offboard_items": offboard_items,
             "offboard_allowed": offboard_allowed,
+            // [R3-34] The copper-edge-clearance band drc gates on, which
+            // `offboard` (a pure inside/outside test) does not see.
+            "edge_clearance_mm": round3(edge_clearance_mm),
+            "edge_clearance_items": edge_clearance_items,
+            "edge_clearance_note": "measured pad boxes vs the Edge.Cuts BOUNDING BOX; \
+                 drc's copper_edge_clearance tests true shapes vs every Edge.Cuts primitive \
+                 and is authoritative for a non-rectangular outline. offboard is a different \
+                 test: a part fully ON the board can still break this rule.",
             "ratsnest_len_mm": (ratsnest_len_mm * 1000.0).round() / 1000.0,
             "crossings": crossings,
+            // [R3-10] The placement-actionable crossing count + what it leaves out.
+            "crossings_signal": crossings_signal,
+            "crossings_excluded_nets": excluded,
+            "worst_edges": worst_edges,
             "outline_present": outline.is_some(),
             "stranded_keepouts": stranded,
+            // [R3-50] Pairs deliberately NOT listed as graphic_overlaps, and why.
+            "graphic_overlaps_suppressed": {
+                "fab_only": fab_only_suppressed,
+                "no_graphic_contact": no_graphic_contact,
+            },
         });
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
         println!(
-            "place-check: {} overlap pair(s), {} offboard, rats {:.3} mm, {} crossings{}{}",
+            "place-check: {} overlap pair(s), {} offboard, {} edge-clearance, rats {:.3} mm, \
+             {} crossings ({} signal){}{}",
             overlaps.len(),
             offboard.len(),
+            edge_clearance_items.len(),
             ratsnest_len_mm,
             crossings,
+            crossings_signal,
             if outline.is_none() {
                 " (no board outline)"
             } else {
@@ -1252,6 +1676,23 @@ pub fn place_check(board_path: &str, opts: &PlaceCheckOpts, as_json: bool) {
                 })
                 .collect();
             println!("  overlaps: {}", pairs.join(", "));
+            // [R3-35] …and HOW TO CLEAR each one: which part, which way, how
+            // far, and the exact `place` line that does it.
+            for o in &overlaps {
+                let Some(fix) = o.get("fix").filter(|f| !f.is_null()) else { continue };
+                println!(
+                    "    fix {}~{}: move {} {} {:.3} mm -> --at {:.3},{:.3}  (its box {} vs {})",
+                    o["a"].as_str().unwrap_or("?"),
+                    o["b"].as_str().unwrap_or("?"),
+                    fix["move"].as_str().unwrap_or("?"),
+                    fix["dir"].as_str().unwrap_or("?"),
+                    fix["dist_mm"].as_f64().unwrap_or(0.0),
+                    fix["at"][0].as_f64().unwrap_or(0.0),
+                    fix["at"][1].as_f64().unwrap_or(0.0),
+                    o["a_bbox_mm"],
+                    o["b_bbox_mm"],
+                );
+            }
         }
         if !graphic_overlaps.is_empty() {
             let pairs: Vec<String> = graphic_overlaps
@@ -1261,8 +1702,33 @@ pub fn place_check(board_path: &str, opts: &PlaceCheckOpts, as_json: bool) {
                 })
                 .collect();
             println!(
-                "  silk/fab graphics touch (NOT a placement error, not counted): {}",
+                "  SILKSCREEN graphics touch (NOT a placement error, not counted): {}",
                 pairs.join(", ")
+            );
+        }
+        if fab_only_suppressed + no_graphic_contact > 0 {
+            // [R3-50] Say the number, not the rows: a module's F.Fab body
+            // drawing spans its whole footprint, so every neighbour "touches"
+            // it and no placement can clear the rows.
+            println!(
+                "  ({fab_only_suppressed} pair(s) touch only on F.Fab/B.Fab — a documentation \
+                 layer that is never manufactured — and {no_graphic_contact} pair(s) have \
+                 overlapping overall boxes but NO touching graphic at all (a part sitting \
+                 legally in a notched courtyard). Not listed: no placement can clear them.)"
+            );
+        }
+        // [R3-34] The DRC keep-out band `offboard` cannot see.
+        for row in &edge_clearance_items {
+            println!(
+                "  edge clearance: {} — {} is {:.3} mm from the {} board edge, rule wants \
+                 {:.3} mm (short by {:.3} mm). This is ON the board, so `offboard` does NOT \
+                 report it; `drc` files it as copper_edge_clearance.",
+                row["ref"].as_str().unwrap_or("?"),
+                row["what"].as_str().unwrap_or("?"),
+                row["clearance_mm"].as_f64().unwrap_or(0.0),
+                row["side"].as_str().unwrap_or("?"),
+                row["required_mm"].as_f64().unwrap_or(0.0),
+                row["short_by_mm"].as_f64().unwrap_or(0.0),
             );
         }
         // [H2.5] Say WHICH item is off the board and by how much, so the agent
@@ -1310,6 +1776,33 @@ pub fn place_check(board_path: &str, opts: &PlaceCheckOpts, as_json: bool) {
                 zb.get(2).copied().unwrap_or(0.0),
                 zb.get(3).copied().unwrap_or(0.0),
             );
+        }
+        // [R3-10] Say what `crossings_signal` leaves out, and name the longest
+        // individual edges — the total hides the one net that is the problem.
+        if !excluded.is_empty() {
+            println!(
+                "  crossings {crossings} total, {crossings_signal} among SIGNAL edges \
+                 (spine/power nets excluded: {}). Drive crossings_signal — the total barely \
+                 moves for a placement change because a power net's MST edges fan out over \
+                 the whole board whatever you do.",
+                excluded.join(",")
+            );
+        }
+        if !worst_edges.is_empty() {
+            let list: Vec<String> = worst_edges
+                .iter()
+                .take(3)
+                .map(|e| {
+                    format!(
+                        "{} {}->{} {:.1} mm",
+                        e["net"].as_str().unwrap_or("?"),
+                        e["a"].as_str().unwrap_or("?"),
+                        e["b"].as_str().unwrap_or("?"),
+                        e["len_mm"].as_f64().unwrap_or(0.0)
+                    )
+                })
+                .collect();
+            println!("  longest signal ratsnest edges: {}", list.join(", "));
         }
     }
 }

@@ -355,8 +355,12 @@ pub fn new_kiid() -> String {
 mod tests {
     use super::*;
 
-    const CORPUS: &str =
-        include_str!("../../../../../kicad/qa/data/pcbnew/issue24474/common.kicad_jobset");
+    /// Vendored byte-for-byte copy of KiCad's own
+    /// `qa/data/pcbnew/issue24474/common.kicad_jobset` (see
+    /// `tests/data/jobset/`). Checked in so this crate compiles without the
+    /// upstream C++ tree present: `include_str!` of an out-of-workspace path is
+    /// a hard build error rather than a skippable test.
+    const CORPUS: &str = include_str!("../../tests/data/jobset/common.kicad_jobset");
 
     #[test]
     fn parse_corpus() {

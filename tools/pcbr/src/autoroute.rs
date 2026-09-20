@@ -63,26 +63,46 @@ use crate::route::{
 /// route whose link a later shove broke is counted honestly — that sweep is the
 /// authoritative measure, not the per-route tally.
 struct Record {
-    /// `"R1.2-C1.1"` — the `from`/`to` ref.pin pair.
+    /// `"R1.2-C1.1"` — the `from`/`to` ref.pin pair the copper ACTUALLY joins:
+    /// the planned (MST) pair, or the alternative pair that succeeded (R3-13).
     connection: String,
+    /// R3-13 — the planned ratsnest (MST) pair this row stands for. Equal to
+    /// `connection` unless an alternative pair was used.
+    planned: String,
+    /// R3-13 — 0 when the planned pair was routed (or nothing was), else the
+    /// 1-based rank of the alternative pair that succeeded (1 = nearest).
+    alt_rank: usize,
+    /// R3-13 — every alternative pair tried for this row, with its outcome.
+    alt_tried: Vec<(String, RouteStatus)>,
     net: i32,
     net_name: String,
+    /// R3-02 — the stage this connection was committed in.
+    stage: Stage,
+    /// R3-36 — 1-based position in the pass's commit order: a miss's reason
+    /// describes the board as it stood at THIS attempt (everything committed
+    /// before it, nothing committed after it).
+    seq: usize,
+    /// R3-36 — which board state the reason was measured against.
+    reason_as_of: ReasonAsOf,
     /// The per-route honest status from `route_one` (e.g. the route did lay
     /// copper but did not join the pads at the moment it ran).
     status: RouteStatus,
     /// The per-route actionable reason (surfaced per-result in the rollup).
     reason: String,
+    /// R3-36 — what the miss hit (conflicts / blockers / edge violations).
+    detail: MissDetail,
     length_mm: f64,
     vias: usize,
     shoved: usize,
     /// `"F.Cu"` or `"F.Cu->B.Cu"` (the report layer `route_one` resolved).
     layer: String,
-    /// D4 — the straight-line pad-to-pad distance (the ratsnest edge length), the
-    /// denominator of the row's `detour_ratio`.
+    /// D4 — the straight-line pad-to-pad distance of the pair actually routed,
+    /// the denominator of the row's `detour_ratio`.
     straight_mm: f64,
-    /// The two pads this edge connects, for the single post-loop connectivity
-    /// sweep that yields the REAL connected count. A `Connection` newtype rather
-    /// than the nested `((usize,usize),(usize,usize))` tuple. [review A7]
+    /// The two PLANNED pads this edge connects, for the single post-loop
+    /// connectivity sweep that yields the REAL connected count. (An alternative
+    /// pair joins the same two clusters, so the planned pads are joined exactly
+    /// when the alternative is.) [review A7]
     pads: Connection,
     /// H4 — the index into the pass's `edges` list, so the rip-up pass can
     /// RE-ROUTE the connection a record stands for after ripping its copper.
@@ -93,17 +113,45 @@ struct Record {
     added: Vec<String>,
 }
 
+/// R3-36 — the board state a row's `status`/`reason` was measured against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReasonAsOf {
+    /// The main pass: the board as it stood when this connection was tried.
+    Attempt,
+    /// Re-measured by the rip-up pass (after the main pass finished).
+    RipUp,
+    /// Re-measured by the end-of-pass dead-copper sweep.
+    Sweep,
+}
+
+impl ReasonAsOf {
+    fn as_str(self) -> &'static str {
+        match self {
+            ReasonAsOf::Attempt => "attempt",
+            ReasonAsOf::RipUp => "rip_up",
+            ReasonAsOf::Sweep => "end_of_pass",
+        }
+    }
+}
+
 impl Record {
     /// Overwrite the routing outcome (not the identity) from a fresh attempt —
     /// what the rip-up pass does when it re-routes a connection.
-    fn apply(&mut self, a: Attempt) {
+    fn apply(&mut self, o: ConnOutcome, as_of: ReasonAsOf) {
+        let a = o.attempt;
+        self.connection = pair_label(&o.used);
+        self.straight_mm = o.used.len_mm;
+        self.alt_rank = o.alt_rank;
+        self.alt_tried = o.tried;
         self.status = a.status;
         self.reason = a.reason;
+        self.detail = a.detail;
         self.length_mm = a.length_mm;
         self.vias = a.vias;
         self.shoved = a.shoved;
         self.layer = a.layer;
         self.added = a.added;
+        self.reason_as_of = as_of;
     }
 }
 
@@ -111,7 +159,7 @@ impl Record {
     /// `status` is the EFFECTIVE status `report` resolved from the authoritative
     /// post-loop connectivity sweep (not the provisional per-route `self.status`),
     /// so the emitted `results` agree with the real outcome. [#1]
-    fn to_json(&self, status: RouteStatus) -> Value {
+    fn to_json(&self, status: RouteStatus, total: usize, cap: Option<usize>) -> Value {
         // H4.5 — a row NEVER contradicts itself. If the post-loop sweep demoted a
         // route that succeeded when it was laid (a later route's shove broke the
         // link), its success reason ("routed … and the pads are connected") is
@@ -126,8 +174,12 @@ impl Record {
         };
         let mut row = json!({
             "connection": self.connection,
+            "planned_connection": self.planned,
+            "alt_pair": self.alt_rank,
             "net": self.net,
             "net_name": self.net_name,
+            "stage": self.stage.as_str(),
+            "attempt": self.seq,
             "status": status.as_str(),
             "reason": reason,
             "length_mm": self.length_mm,
@@ -135,12 +187,44 @@ impl Record {
             "shoved": self.shoved,
             "layer": self.layer,
         });
+        if !self.alt_tried.is_empty() {
+            row["alt_pairs_tried"] = Value::Array(
+                self.alt_tried
+                    .iter()
+                    .map(|(c, s)| json!({"connection": c, "status": s.as_str()}))
+                    .collect(),
+            );
+        }
+        if status != RouteStatus::Connected {
+            // R3-36 — the miss detail `route` gives, and WHEN it was true.
+            self.detail.put(&mut row, cap);
+            row["reason_as_of"] = json!(self.reason_as_of.as_str());
+            row["reason_note"] = json!(match self.reason_as_of {
+                ReasonAsOf::Attempt => format!(
+                    "measured against the board as it stood at attempt {} of {total} (the \
+                     connections committed before it); copper committed later in the pass is \
+                     not reflected",
+                    self.seq
+                ),
+                ReasonAsOf::RipUp => "re-measured by the rip-up pass, after the main pass".to_string(),
+                ReasonAsOf::Sweep => "re-measured at the end of the pass".to_string(),
+            });
+        }
         // D4 — `straight_mm`, `detour_ratio` (length_mm / straight_mm, null when
         // nothing was kept) and `detour_excessive`, so an order-ruined wrap-around
         // is visible per connection without rendering.
         crate::route::detour(self.length_mm, self.straight_mm).put(&mut row);
         row
     }
+}
+
+/// `"R1.2-C1.1"` for a ratsnest edge.
+fn pair_label(e: &RatEdge) -> String {
+    format!("{}.{}-{}.{}", e.a.refdes, e.a.pin, e.b.refdes, e.b.pin)
+}
+
+fn clone_edge(e: &RatEdge) -> RatEdge {
+    RatEdge { net: e.net, net_name: e.net_name.clone(), a: e.a.clone(), b: e.b.clone(), len_mm: e.len_mm }
 }
 
 /// Is a ratsnest edge fully inside the region rect — BOTH endpoints in the
@@ -171,13 +255,38 @@ pub(crate) struct Policy {
     /// than R× the straight-line pad distance (and at least
     /// `DETOUR_FLAG_EXCESS_MM` longer). `None` keeps every route that connects.
     pub(crate) max_detour: Option<f64>,
+    /// R3-13 — `--alt-pairs K`: when a connection's planned (MST) pad pair will
+    /// not route on any layer, retry up to K OTHER pad pairs joining the same two
+    /// clusters of the net, nearest first. 0 disables.
+    pub(crate) alt_pairs: usize,
+    /// R3-39 — `--progress`: one stderr line per connection as it is committed or
+    /// given up (and per rip-up / sweep decision).
+    pub(crate) progress: bool,
 }
 
 impl Default for Policy {
     fn default() -> Self {
-        Policy { clean: false, dip_layers: DEFAULT_DIP_LAYERS, rip_up: DEFAULT_RIP_UP, max_detour: None }
+        Policy {
+            clean: false,
+            dip_layers: DEFAULT_DIP_LAYERS,
+            rip_up: DEFAULT_RIP_UP,
+            max_detour: None,
+            alt_pairs: DEFAULT_ALT_PAIRS,
+            progress: false,
+        }
     }
 }
+
+/// R3-13 — how many alternative pad pairs a failed connection is retried on by
+/// default. Each alternative costs up to (1 + dip layers) router passes and is
+/// paid ONLY by connections whose planned pair already failed, so the common
+/// case costs nothing: the worst case is (1 + K) x (1 + dip layers) router
+/// passes for a connection that fails every way. 3 bounds that at 4x for a
+/// failing connection while still reaching past the pads immediately beside
+/// the planned one (the next-nearest pad of a cluster is usually a neighbour
+/// on the same part, boxed in by the same copper); the atmega328p field agent
+/// closed 5 of its 7 residuals by hand with alternative pairs.
+pub(crate) const DEFAULT_ALT_PAIRS: usize = 3;
 
 /// How many alternate copper layers a stuck connection is retried on by default.
 /// 2 covers both useful cases without doubling the pass: on a 2-layer board there
@@ -228,6 +337,90 @@ struct Attempt {
     /// uuids of the copper this attempt ADDED (empty unless it was kept).
     added: Vec<String>,
     detour: Detour,
+    /// R3-36 — WHAT a miss hit, in the same shapes `route --json` uses, so a
+    /// failed batch row is actionable without re-running the pair as a
+    /// standalone `route --dry-run`: `new_conflicts` (a `refused_conflict`),
+    /// `blockers` (a `no_copper`/`no_path` miss, J1/R3-15) and
+    /// `edge_violations` (a `refused_edge`, R3-24). Empty on a success.
+    detail: MissDetail,
+}
+
+/// R3-36 — the structured "what did this miss hit" a batch row carries.
+#[derive(Clone, Debug, Default)]
+struct MissDetail {
+    /// `conflicts --json` items the refused route would have added.
+    new_conflicts: Vec<Value>,
+    /// The copper boxing a pad in (`route`'s `blockers` shape).
+    blockers: Vec<Value>,
+    /// The board-edge spots a `refused_edge` route would have violated.
+    edge_violations: Vec<Value>,
+    /// The (x, y) mm points of every item above — the rip-up pass's evidence of
+    /// WHICH committed copper is actually in the way (R3-03).
+    hot: Vec<(f64, f64)>,
+}
+
+impl MissDetail {
+    fn from_result(r: &crate::route::RouteResult) -> MissDetail {
+        let mut d = MissDetail::default();
+        for b in &r.blockers {
+            d.blockers.push(json!({
+                "pad": b.pad,
+                "net": b.net,
+                "layer": b.layer,
+                "kind": b.kind,
+                "ref": b.reference,
+                "x": b.x,
+                "y": b.y,
+                "gap_mm": b.gap_mm,
+                "side": b.side,
+            }));
+            d.hot.push((b.x, b.y));
+        }
+        for h in &r.edge_hits {
+            d.edge_violations.push(json!({
+                "net": h.net,
+                "layer": h.layer,
+                "kind": h.kind,
+                "x": h.x,
+                "y": h.y,
+                "clearance_mm": h.clearance_mm,
+                "actual_mm": h.actual_mm,
+            }));
+        }
+        d
+    }
+
+    fn from_conflicts(delta: &crate::conflicts::ConflictDelta) -> MissDetail {
+        let mut d = MissDetail { new_conflicts: delta.new_conflicts.clone(), ..Default::default() };
+        for c in &delta.new_conflicts {
+            for a in c["at"].as_array().into_iter().flatten() {
+                if let (Some(x), Some(y)) = (a["x"].as_f64(), a["y"].as_f64()) {
+                    d.hot.push((x, y));
+                }
+            }
+        }
+        d
+    }
+
+    /// Stamp the non-empty lists onto a row (keys match `route --json`).
+    /// `cap` (the `--summary` mode) keeps only the first few items of each list
+    /// and records the full count, so one refused dip via cannot put twenty
+    /// conflict objects into an agent's context.
+    fn put(&self, row: &mut Value, cap: Option<usize>) {
+        let take = |v: &[Value]| -> Value {
+            Value::Array(v.iter().take(cap.unwrap_or(usize::MAX)).cloned().collect())
+        };
+        if !self.new_conflicts.is_empty() {
+            row["new_conflicts"] = take(&self.new_conflicts);
+            row["new_conflicts_count"] = json!(self.new_conflicts.len());
+        }
+        if !self.blockers.is_empty() {
+            row["blockers"] = take(&self.blockers);
+        }
+        if !self.edge_violations.is_empty() {
+            row["edge_violations"] = take(&self.edge_violations);
+        }
+    }
 }
 
 impl Attempt {
@@ -325,7 +518,11 @@ fn seg_seg_mm(a: ((f64, f64), (f64, f64)), b: ((f64, f64), (f64, f64))) -> f64 {
 /// a structurally unroutable pad.
 fn miss_rank(s: RouteStatus) -> u8 {
     match s {
-        RouteStatus::Connected => 6,
+        RouteStatus::Connected => 7,
+        // R3-24 — a route that exists but sits over the board edge is the most
+        // informative miss there is: the agent's fix is to move the part or the
+        // outline, which no other status hints at.
+        RouteStatus::RefusedEdge => 6,
         RouteStatus::SkippedDetour => 5,
         RouteStatus::RefusedConflict => 4,
         RouteStatus::CommittedNotConnected => 3,
@@ -401,7 +598,7 @@ fn attempt_edge(
     };
     let (result, layer) = route_one(board, &req);
     let report_layer = layer.clone();
-    let miss = |board: &mut Board, status: RouteStatus, reason: String| {
+    let miss = |board: &mut Board, status: RouteStatus, reason: String, detail: MissDetail| {
         board.tracks = base.to_vec();
         Attempt {
             status,
@@ -413,6 +610,7 @@ fn attempt_edge(
             tracks: base.to_vec(),
             added: Vec::new(),
             detour: crate::route::detour(0.0, e.len_mm),
+            detail,
         }
     };
     if result.status != RouteStatus::Connected {
@@ -431,10 +629,11 @@ fn attempt_edge(
              that broke an existing trace); the attempt was discarded and nothing was committed"
                 .to_string()
         } else {
-            result.reason
+            result.reason.clone()
         };
         debug_edge(e, layer_name, result.status, &layer, result.vias, result.length_mm, "miss");
-        return miss(board, result.status, reason);
+        let detail = MissDetail::from_result(&result);
+        return miss(board, result.status, reason, detail);
     }
 
     // CONFLICT-AWARE BACK-OUT: a route that genuinely connected but pushed the
@@ -451,7 +650,7 @@ fn attempt_edge(
         // refused. (Pre-H4 this was reported as `unroutable`, a status the
         // summary had no bucket for, so the row vanished from every total.)
         debug_edge(e, layer_name, RouteStatus::RefusedConflict, &layer, result.vias, result.length_mm, &format!("+{} conflicts", delta.added()));
-        return miss(board, RouteStatus::RefusedConflict, reason);
+        return miss(board, RouteStatus::RefusedConflict, reason, MissDetail::from_conflicts(&delta));
     }
 
     let d = crate::route::detour(result.length_mm, e.len_mm);
@@ -464,7 +663,7 @@ fn attempt_edge(
             d.ratio.unwrap_or(0.0),
             policy.max_detour.unwrap_or(0.0)
         );
-        return miss(board, RouteStatus::SkippedDetour, reason);
+        return miss(board, RouteStatus::SkippedDetour, reason, MissDetail::default());
     }
 
     let added: Vec<String> = board
@@ -484,6 +683,7 @@ fn attempt_edge(
         tracks: board.tracks.clone(),
         added,
         detour: d,
+        detail: MissDetail::default(),
     }
 }
 
@@ -565,6 +765,191 @@ fn route_edge(
     }
 }
 
+/// R3-13 — one connection's outcome after the alternative-pair retry: the
+/// attempt to install, the pad pair it actually routed, that pair's rank (0 =
+/// the planned MST pair) and every alternative tried.
+struct ConnOutcome {
+    attempt: Attempt,
+    used: RatEdge,
+    alt_rank: usize,
+    tried: Vec<(String, RouteStatus)>,
+}
+
+/// R3-13 — the `k` nearest OTHER pad pairs that would join the same two
+/// clusters of `e`'s net as `e` does, measured on `board` (the board as it
+/// stands at this attempt, so clusters grown by earlier routes of the net are
+/// used). Nearest first; exact distance ties break on the canonical
+/// `(refdes, pin)` keys, so the list is deterministic. Each edge is oriented
+/// with the canonically-smaller pad first, like the ratsnest's.
+fn alt_pairs(board: &Board, e: &RatEdge, k: usize) -> Vec<RatEdge> {
+    if k == 0 {
+        return Vec::new();
+    }
+    let index = crate::netindex::NetIndex::build(board);
+    let Some(pads) = index.pads_by_net().get(&e.net) else {
+        return Vec::new();
+    };
+    let mut data = ConnectivityData::build(board);
+    let mut cluster_of = |f: usize, p: usize| -> Vec<(usize, usize)> {
+        let items = data.connected_items(BoardItemRef::Pad(f, p), 0);
+        pads.iter()
+            .copied()
+            .filter(|&(pf, pp)| (pf, pp) == (f, p) || items.contains(&BoardItemRef::Pad(pf, pp)))
+            .collect()
+    };
+    let ca = cluster_of(e.a.f, e.a.p);
+    let cb = cluster_of(e.b.f, e.b.p);
+    if ca.iter().any(|x| cb.contains(x)) {
+        // Already one cluster: there is nothing left to join.
+        return Vec::new();
+    }
+    let end = |f: usize, p: usize| {
+        let pos = crate::load::pad_pos(board, f, p);
+        crate::connect::PadEnd {
+            refdes: board.footprints[f].reference().to_string(),
+            pin: crate::load::pad_pin_token(board, f, p),
+            f,
+            p,
+            x_mm: iu_mm(pos.x),
+            y_mm: iu_mm(pos.y),
+        }
+    };
+    let mut cands: Vec<(f64, (String, String), (String, String), RatEdge)> = Vec::new();
+    for &(af, ap) in &ca {
+        for &(bf, bp) in &cb {
+            if (af, ap, bf, bp) == (e.a.f, e.a.p, e.b.f, e.b.p)
+                || (af, ap, bf, bp) == (e.b.f, e.b.p, e.a.f, e.a.p)
+            {
+                continue;
+            }
+            let (x, y) = (end(af, ap), end(bf, bp));
+            let (x, y) = if (y.refdes.as_str(), y.pin.as_str()) < (x.refdes.as_str(), x.pin.as_str()) {
+                (y, x)
+            } else {
+                (x, y)
+            };
+            let d = (x.x_mm - y.x_mm).hypot(x.y_mm - y.y_mm);
+            let kx = (x.refdes.clone(), x.pin.clone());
+            let ky = (y.refdes.clone(), y.pin.clone());
+            cands.push((
+                d,
+                kx,
+                ky,
+                RatEdge { net: e.net, net_name: e.net_name.clone(), a: x, b: y, len_mm: d },
+            ));
+        }
+    }
+    cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    cands.into_iter().take(k).map(|c| c.3).collect()
+}
+
+/// Route ONE planned connection: its planned pad pair on every layer
+/// (`route_edge`), then — R3-13 — up to `policy.alt_pairs` alternative pairs
+/// joining the same two clusters, nearest first, each on every layer. The
+/// first alternative that connects is kept. When nothing connects, the PLANNED
+/// pair's miss is reported (its reason and detail describe the connection the
+/// agent sees in `ratsnest`), with the alternatives' outcomes alongside.
+#[allow(clippy::too_many_arguments)]
+fn route_conn(
+    board: &mut Board,
+    before_board: &Board,
+    base: &[TrackItem],
+    e: &RatEdge,
+    layer_name: &str,
+    width_iu: Option<i32>,
+    project: Option<&Value>,
+    policy: Policy,
+) -> ConnOutcome {
+    let first = route_edge(board, before_board, base, e, layer_name, width_iu, project, policy);
+    if first.connected() || policy.alt_pairs == 0 {
+        return ConnOutcome { attempt: first, used: clone_edge(e), alt_rank: 0, tried: Vec::new() };
+    }
+    let mut tried = Vec::new();
+    for (k, alt) in alt_pairs(before_board, e, policy.alt_pairs).into_iter().enumerate() {
+        let a = route_edge(board, before_board, base, &alt, layer_name, width_iu, project, policy);
+        tried.push((pair_label(&alt), a.status));
+        if a.connected() {
+            return ConnOutcome { attempt: a, used: alt, alt_rank: k + 1, tried };
+        }
+    }
+    board.tracks = base.to_vec();
+    ConnOutcome { attempt: first, used: clone_edge(e), alt_rank: 0, tried }
+}
+
+/// R3-02 — the stage a connection is committed in. Stages run in this order;
+/// within a stage the `--order` sort applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Stage {
+    /// `--first` nets.
+    First,
+    /// Everything not classified otherwise.
+    Signal,
+    /// Nets classified as power (see [`classify_power`]), routed after the
+    /// signals unless `--no-power-last`.
+    Power,
+    /// `--last` nets.
+    Last,
+}
+
+impl Stage {
+    fn as_str(self) -> &'static str {
+        match self {
+            Stage::First => "first",
+            Stage::Signal => "signal",
+            Stage::Power => "power",
+            Stage::Last => "last",
+        }
+    }
+}
+
+/// R3-39 — one flushed stderr progress line (stdout stays clean for `--json`).
+fn progress_line(policy: Policy, line: &str) {
+    if policy.progress {
+        use std::io::Write;
+        let mut err = std::io::stderr().lock();
+        let _ = writeln!(err, "progress {line}");
+        let _ = err.flush();
+    }
+}
+
+/// R3-03 — what the rip-up pass did with each still-stuck connection, so its
+/// cost can be judged against what it recovered (it is reported as `rip_up`).
+#[derive(Clone, Copy, Debug, Default)]
+struct RipStats {
+    /// Stuck connections the pass looked at.
+    stuck: usize,
+    /// …skipped: a `skipped_detour` (deliberate) or `unroutable` (structural —
+    /// no copper is in the way) miss.
+    not_eligible: usize,
+    /// …no committed copper of another net found in the way.
+    no_victims: usize,
+    /// …still would not route with the victims ripped.
+    still_blocked: usize,
+    /// …routed, but a ripped victim could not be put back.
+    victim_lost: usize,
+    /// …would add an inter-net conflict.
+    conflict: usize,
+    /// …no strict whole-board gain (a re-route broke something else).
+    no_gain: usize,
+    /// …kept: the board strictly gained.
+    recovered: usize,
+}
+
+impl RipStats {
+    fn to_json(self) -> Value {
+        json!({
+            "stuck": self.stuck,
+            "not_eligible": self.not_eligible,
+            "no_victims": self.no_victims,
+            "still_blocked": self.still_blocked,
+            "victim_lost": self.victim_lost,
+            "conflict": self.conflict,
+            "no_gain": self.no_gain,
+            "recovered": self.recovered,
+        })
+    }
+}
+
 /// The shared greedy loop: walk a pre-filtered/sorted `edges` list and ask PNS
 /// to close each connection on the in-memory `board` (no I/O — the caller owns
 /// load/snapshot/write). A miss leaves the board untouched (the attempt's copper
@@ -573,16 +958,110 @@ fn route_edge(
 /// obstacle. `width_iu` is the explicit `--width` (IU) or `None` ("use each
 /// routed net's class width, else the default"); `project` is the parsed sibling
 /// `.kicad_pro` so per-class clearances (shove) and widths bind per net.
+/// `stages[i]` is edge i's stage (empty = all `Signal`); `edges` must already be
+/// sorted by stage.
 ///
 /// H4 — three passes, in order:
 ///  1. the greedy pass, each connection tried on its home layer and then DIPPED
-///     onto other copper layers (`Policy::dip_layers`);
+///     onto other copper layers (`Policy::dip_layers`), then — R3-13 — on up to
+///     `Policy::alt_pairs` alternative pad pairs;
 ///  2. RIP-UP-AND-RETRY for what is still stuck (`Policy::rip_up`): delete the
 ///     committed copper blocking it, route it, put the ripped connections back,
 ///     and roll the whole transaction back unless it strictly gained;
 ///  3. a dead-copper sweep: copper a later route's shove disconnected joins
 ///     nothing, so it is re-routed or removed rather than left on the board with
 ///     a row claiming it.
+fn run_pass(
+    board: &mut Board,
+    edges: &[RatEdge],
+    stages: &[Stage],
+    layer_name: &str,
+    width_iu: Option<i32>,
+    project: Option<&Value>,
+    policy: Policy,
+) -> (Vec<Record>, RipStats) {
+    let total = edges.len();
+    let stage_of = |i: usize| stages.get(i).copied().unwrap_or(Stage::Signal);
+    let mut records: Vec<Record> = Vec::with_capacity(total);
+    let mut current: Option<Stage> = None;
+    for (ix, e) in edges.iter().enumerate() {
+        let stage = stage_of(ix);
+        if current != Some(stage) {
+            current = Some(stage);
+            let n = (ix..total).take_while(|&j| stage_of(j) == stage).count();
+            progress_line(policy, &format!("stage {}: {n} connection(s)", stage.as_str()));
+        }
+        // The pre-attempt board, used BOTH as the conflict-delta baseline and as
+        // the restore point. A full clone (not just the tracks) because
+        // `ConflictDelta::measure` needs two whole boards; it replaces the two
+        // whole-board refill+DRC passes the pre-H4 loop ran per kept route.
+        let before_board = board.clone();
+        let base = before_board.tracks.clone();
+        let base_len = base.len();
+        let o = route_conn(board, &before_board, &base, e, layer_name, width_iu, project, policy);
+        if o.attempt.connected() {
+            lock_from(board, base_len);
+        }
+        if std::env::var("PCBR_DEBUG_EDGES").is_ok() {
+            let a = &o.attempt;
+            eprintln!(
+                "DBG edge {}.{}-{}.{} status={:?} layer={} vias={} len={:.3} reason={:?}",
+                e.a.refdes, e.a.pin, e.b.refdes, e.b.pin,
+                a.status, a.layer, a.vias, a.length_mm, a.reason
+            );
+        }
+        let used = pair_label(&o.used);
+        let planned = pair_label(e);
+        progress_line(
+            policy,
+            &format!(
+                "{}/{total} net {} pair {used} {}{}",
+                ix + 1,
+                e.net_name,
+                o.attempt.status.as_str(),
+                if o.alt_rank > 0 {
+                    format!(" (alternative pair {} for planned {planned})", o.alt_rank)
+                } else if !o.tried.is_empty() {
+                    format!(" (+{} alternative pair(s) also failed)", o.tried.len())
+                } else {
+                    String::new()
+                }
+            ),
+        );
+        let a = o.attempt;
+        records.push(Record {
+            connection: used,
+            planned,
+            alt_rank: o.alt_rank,
+            alt_tried: o.tried,
+            net: e.net,
+            net_name: e.net_name.clone(),
+            stage,
+            seq: ix + 1,
+            reason_as_of: ReasonAsOf::Attempt,
+            status: a.status,
+            reason: a.reason,
+            detail: a.detail,
+            length_mm: a.length_mm,
+            vias: a.vias,
+            shoved: a.shoved,
+            layer: a.layer,
+            straight_mm: o.used.len_mm,
+            pads: Connection::new(PadIdx::new(e.a.f, e.a.p), PadIdx::new(e.b.f, e.b.p)),
+            edge: ix,
+            added: a.added,
+        });
+    }
+    let mut rip = RipStats::default();
+    if policy.rip_up > 0 {
+        rip = rip_up_retry(board, edges, &mut records, layer_name, width_iu, project, policy);
+    }
+    sweep_dead_copper(board, edges, &mut records, layer_name, width_iu, project, policy);
+    (records, rip)
+}
+
+/// [`run_pass`] without stages or rip-up statistics (the unit tests' entry).
+#[cfg(test)]
 fn run_edges(
     board: &mut Board,
     edges: &[RatEdge],
@@ -591,47 +1070,7 @@ fn run_edges(
     project: Option<&Value>,
     policy: Policy,
 ) -> Vec<Record> {
-    let mut records: Vec<Record> = Vec::with_capacity(edges.len());
-    for (ix, e) in edges.iter().enumerate() {
-        // The pre-attempt board, used BOTH as the conflict-delta baseline and as
-        // the restore point. A full clone (not just the tracks) because
-        // `ConflictDelta::measure` needs two whole boards; it replaces the two
-        // whole-board refill+DRC passes the pre-H4 loop ran per kept route.
-        let before_board = board.clone();
-        let base = before_board.tracks.clone();
-        let base_len = base.len();
-        let a = route_edge(board, &before_board, &base, e, layer_name, width_iu, project, policy);
-        if a.connected() {
-            lock_from(board, base_len);
-        }
-        if std::env::var("PCBR_DEBUG_EDGES").is_ok() {
-            eprintln!(
-                "DBG edge {}.{}-{}.{} status={:?} layer={} vias={} len={:.3} reason={:?}",
-                e.a.refdes, e.a.pin, e.b.refdes, e.b.pin,
-                a.status, a.layer, a.vias, a.length_mm, a.reason
-            );
-        }
-        records.push(Record {
-            connection: format!("{}.{}-{}.{}", e.a.refdes, e.a.pin, e.b.refdes, e.b.pin),
-            net: e.net,
-            net_name: e.net_name.clone(),
-            status: a.status,
-            reason: a.reason,
-            length_mm: a.length_mm,
-            vias: a.vias,
-            shoved: a.shoved,
-            layer: a.layer,
-            straight_mm: e.len_mm,
-            pads: Connection::new(PadIdx::new(e.a.f, e.a.p), PadIdx::new(e.b.f, e.b.p)),
-            edge: ix,
-            added: a.added,
-        });
-    }
-    if policy.rip_up > 0 {
-        rip_up_retry(board, edges, &mut records, layer_name, width_iu, project, policy);
-    }
-    sweep_dead_copper(board, edges, &mut records, layer_name, width_iu, project, policy);
-    records
+    run_pass(board, edges, &[], layer_name, width_iu, project, policy).0
 }
 
 /// Freeze-as-you-go: lock the copper at and after `from` so a LATER route in the
@@ -667,16 +1106,18 @@ fn connected_now(board: &Board, records: &[Record]) -> Vec<bool> {
 /// field agent reported "boxed in" pins and hand-routed the board instead).
 ///
 /// For each still-stuck connection, in ratsnest order:
-///  * pick the committed connections of OTHER nets whose copper lies across the
-///    straight pad-to-pad corridor (nearest first, at most `policy.rip_up`);
-///  * delete their copper, route the stuck connection, then put each ripped
-///    connection back (on any layer, same as the main pass);
+///  * pick the committed connections of OTHER nets that are actually in its way
+///    (at most `policy.rip_up`, see [`pick_blockers`]);
+///  * delete their copper, route the stuck connection (planned pair, then its
+///    alternative pairs), then put each ripped connection back (same options);
 ///  * KEEP the transaction only if it strictly gained — the stuck connection is
 ///    joined and EVERY ripped connection came back — and added no inter-net
 ///    conflict. Otherwise restore the board exactly as it was.
 ///
 /// The strict-gain rule is what makes this safe to run unattended: the pass can
 /// only ever raise the connected count, never trade one connection for another.
+/// R3-03 — every stuck connection's fate is counted in the returned
+/// [`RipStats`], so the pass's cost can be judged against what it recovered.
 #[allow(clippy::too_many_arguments)]
 fn rip_up_retry(
     board: &mut Board,
@@ -686,19 +1127,31 @@ fn rip_up_retry(
     width_iu: Option<i32>,
     project: Option<&Value>,
     policy: Policy,
-) {
+) -> RipStats {
+    let mut stats = RipStats::default();
     let mut connected = connected_now(board, records);
+    let stuck_total = connected.iter().filter(|c| !**c).count();
     for i in 0..records.len() {
         if connected[i] {
             continue;
         }
+        stats.stuck += 1;
+        let tag = format!(
+            "rip-up {}/{stuck_total} net {} pair {}",
+            stats.stuck, records[i].net_name, records[i].planned
+        );
         // A connection the caller's `--max-detour` deliberately skipped is not
-        // "stuck"; ripping the board apart to force it in defeats the flag.
-        if records[i].status == RouteStatus::SkippedDetour {
+        // "stuck"; ripping the board apart to force it in defeats the flag. A
+        // STRUCTURAL miss has no copper in its way to rip.
+        if matches!(records[i].status, RouteStatus::SkippedDetour | RouteStatus::Unroutable) {
+            stats.not_eligible += 1;
+            progress_line(policy, &format!("{tag}: not eligible ({})", records[i].status.as_str()));
             continue;
         }
         let blockers = pick_blockers(board, records, &connected, i, policy.rip_up);
         if blockers.is_empty() {
+            stats.no_victims += 1;
+            progress_line(policy, &format!("{tag}: nothing committed in its way to rip"));
             continue;
         }
         let snapshot = board.clone();
@@ -709,7 +1162,7 @@ fn rip_up_retry(
         // 1. the stuck connection, on the freed board.
         let base = board.tracks.clone();
         let before_board = board.clone();
-        let a = route_edge(
+        let a = route_conn(
             board,
             &before_board,
             &base,
@@ -719,18 +1172,23 @@ fn rip_up_retry(
             project,
             policy,
         );
-        if !a.connected() {
+        if !a.attempt.connected() {
             *board = snapshot;
+            stats.still_blocked += 1;
+            progress_line(
+                policy,
+                &format!("{tag}: still {} with {} victim(s) ripped; restored", a.attempt.status.as_str(), blockers.len()),
+            );
             continue;
         }
         lock_from(board, base.len());
         // 2. every ripped connection back again.
-        let mut redone: Vec<Attempt> = Vec::with_capacity(blockers.len());
+        let mut redone: Vec<ConnOutcome> = Vec::with_capacity(blockers.len());
         let mut lost = 0usize;
         for &b in &blockers {
             let base = board.tracks.clone();
             let before_board = board.clone();
-            let r = route_edge(
+            let r = route_conn(
                 board,
                 &before_board,
                 &base,
@@ -740,7 +1198,7 @@ fn rip_up_retry(
                 project,
                 policy,
             );
-            if r.connected() {
+            if r.attempt.connected() {
                 lock_from(board, base.len());
             } else {
                 lost += 1;
@@ -752,10 +1210,18 @@ fn rip_up_retry(
         // re-routes shove copper, so the transaction is judged on a fresh
         // connectivity sweep over EVERY recorded connection. `lost` short-circuits
         // the obvious loss before paying for that sweep.
+        if lost > 0 {
+            *board = snapshot;
+            stats.victim_lost += 1;
+            progress_line(policy, &format!("{tag}: routed, but {lost} ripped victim(s) would not go back; restored"));
+            continue;
+        }
         let delta = crate::conflicts::ConflictDelta::measure(&snapshot, board, project);
         let worse = if policy.clean { delta.shorts_added() > 0 } else { delta.added() > 0 };
-        if lost > 0 || worse {
+        if worse {
             *board = snapshot;
+            stats.conflict += 1;
+            progress_line(policy, &format!("{tag}: would add {} conflict(s); restored", delta.added()));
             continue;
         }
         let after = connected_now(board, records);
@@ -763,10 +1229,14 @@ fn rip_up_retry(
             - connected.iter().filter(|c| **c).count() as i64;
         if gained <= 0 {
             *board = snapshot;
+            stats.no_gain += 1;
+            progress_line(policy, &format!("{tag}: no net gain ({gained}); restored"));
             continue;
         }
+        stats.recovered += 1;
+        progress_line(policy, &format!("{tag}: RECOVERED by ripping {} connection(s)", blockers.len()));
         connected = after;
-        records[i].apply(a);
+        records[i].apply(a, ReasonAsOf::RipUp);
         records[i].reason = format!(
             "{} (after ripping up {} blocking connection{})",
             records[i].reason,
@@ -774,15 +1244,29 @@ fn rip_up_retry(
             if blockers.len() == 1 { "" } else { "s" }
         );
         for (&b, r) in blockers.iter().zip(redone) {
-            records[b].apply(r);
+            records[b].apply(r, ReasonAsOf::RipUp);
         }
     }
+    stats
 }
 
-/// The committed connections whose copper blocks connection `i` — another net's
-/// track lying across (or within [`BLOCK_CORRIDOR_MM`] of) the straight
-/// pad-to-pad line the stuck connection needs. Nearest first; ties break on the
-/// record index, so the choice is deterministic for a fixed board.
+/// How close (mm) a committed connection's copper must come to a point the
+/// stuck connection's miss NAMED (a blocker beside its pad, or the spot of a
+/// conflict its route would have made) to count as that miss's cause.
+const HOT_RADIUS_MM: f64 = 0.5;
+
+/// The committed connections whose copper blocks connection `i`, best victim
+/// first, at most `limit`.
+///
+/// R3-03 — victims are first taken from the miss's own EVIDENCE: the copper
+/// `route` named as boxing the pad in (`blockers`) and the copper its refused
+/// route would have collided with (`new_conflicts`). Only when the miss named
+/// nothing ripable does it fall back to the pre-R3-03 geometric guess —
+/// another net's track lying across (or within [`BLOCK_CORRIDOR_MM`] of) the
+/// straight pad-to-pad line. That guess alone picked whichever tracks CROSSED
+/// the line (many at distance 0, tie-broken by record index), which on a real
+/// board are rarely the ones walling the pad in. Ties break on the record
+/// index, so the choice is deterministic for a fixed board.
 fn pick_blockers(
     board: &Board,
     records: &[Record],
@@ -797,24 +1281,34 @@ fn pick_blockers(
     let pa = crate::load::pad_pos(board, a.fp, a.pad);
     let pb = crate::load::pad_pos(board, b.fp, b.pad);
     let line = ((iu_mm(pa.x), iu_mm(pa.y)), (iu_mm(pb.x), iu_mm(pb.y)));
-    let mut cands: Vec<(u64, usize)> = Vec::new();
+    let hot = &records[i].detail.hot;
+    let corridor_only = std::env::var("PCBR_RIPUP_CORRIDOR_ONLY").is_ok();
+    // (evidence tier, micron distance, record): tier 0 = named by the miss,
+    // tier 1 = geometric corridor guess.
+    let mut cands: Vec<(u8, u64, usize)> = Vec::new();
     for (j, r) in records.iter().enumerate() {
         if j == i || r.net == records[i].net || !connected[j] || r.added.is_empty() {
             continue;
         }
-        let mut best = f64::MAX;
-        for u in &r.added {
-            if let Some(t) = by_uuid.get(u) {
-                best = best.min(seg_seg_mm(line, track_span(t)));
-            }
-        }
-        if best <= BLOCK_CORRIDOR_MM {
-            // Integer micron key: a total order with no float comparator.
-            cands.push(((best * 1000.0) as u64, j));
+        let spans: Vec<((f64, f64), (f64, f64))> =
+            r.added.iter().filter_map(|u| by_uuid.get(u)).map(|t| track_span(t)).collect();
+        let near_hot = if corridor_only {
+            f64::MAX
+        } else {
+            hot.iter()
+                .flat_map(|&p| spans.iter().map(move |s| point_seg_mm(p, s.0, s.1)))
+                .fold(f64::MAX, f64::min)
+        };
+        let near_line = spans.iter().map(|s| seg_seg_mm(line, *s)).fold(f64::MAX, f64::min);
+        // Integer micron key: a total order with no float comparator.
+        if near_hot <= HOT_RADIUS_MM {
+            cands.push((0, (near_hot * 1000.0) as u64, j));
+        } else if near_line <= BLOCK_CORRIDOR_MM {
+            cands.push((1, (near_line * 1000.0) as u64, j));
         }
     }
     cands.sort();
-    cands.into_iter().take(limit).map(|(_, j)| j).collect()
+    cands.into_iter().take(limit).map(|(_, _, j)| j).collect()
 }
 
 /// H4.5 — the dead-copper sweep, and the end of the `committed_not_connected`
@@ -849,6 +1343,7 @@ fn sweep_dead_copper(
         if connected[i] {
             continue;
         }
+        let tag = format!("sweep net {} pair {}", records[i].net_name, records[i].connection);
         // Re-route it on the finished board first — the honest repair.
         let base = board.tracks.clone();
         let before_board = board.clone();
@@ -857,7 +1352,7 @@ fn sweep_dead_copper(
             base.iter().filter(|t| !doomed.contains(&track_uuid(t))).cloned().collect();
         let mut freed_board = before_board.clone();
         freed_board.tracks = freed.clone();
-        let a = route_edge(
+        let a = route_conn(
             board,
             &freed_board,
             &freed,
@@ -867,9 +1362,10 @@ fn sweep_dead_copper(
             project,
             policy,
         );
-        if a.connected() {
+        if a.attempt.connected() {
             lock_from(board, freed.len());
-            records[i].apply(a);
+            records[i].apply(a, ReasonAsOf::Sweep);
+            progress_line(policy, &format!("{tag}: shoved apart earlier, re-routed"));
             continue;
         }
         // It will not route. Drop the orphaned copper, unless some other
@@ -877,6 +1373,7 @@ fn sweep_dead_copper(
         board.tracks = freed;
         let after = connected_now(board, records);
         let broke_something = (0..records.len()).any(|j| j != i && connected[j] && !after[j]);
+        records[i].reason_as_of = ReasonAsOf::Sweep;
         if broke_something {
             board.tracks = base;
             records[i].reason =
@@ -884,15 +1381,18 @@ fn sweep_dead_copper(
                  link apart); it was kept because other connections now ride on it — rip it and \
                  route this connection deliberately"
                     .to_string();
+            progress_line(policy, &format!("{tag}: shoved apart; copper kept (others ride on it)"));
         } else {
             records[i].length_mm = 0.0;
             records[i].vias = 0;
             records[i].added.clear();
             records[i].status = RouteStatus::CommittedNotConnected;
+            records[i].detail = MissDetail::default();
             records[i].reason =
                 "laid copper did not join the pads (a later route in this pass shoved the link \
                  apart); the orphaned copper was removed, so this connection is simply unrouted"
                     .to_string();
+            progress_line(policy, &format!("{tag}: shoved apart; orphaned copper removed"));
         }
     }
 }
@@ -900,7 +1400,7 @@ fn sweep_dead_copper(
 
 /// Greedily route as many of the board's still-needed connections as PNS will
 /// close. Loads once, takes the ratsnest, applies the `nets`/`max_len`/`region`
-/// filters, sorts shortest-first (greedy), snapshots, runs the loop, and writes
+/// filters, stages and sorts them (R3-02), snapshots, runs the loop, and writes
 /// once. `region` (x0,y0,x1,y1 mm) is the fan-out scope: when set, only
 /// connections with BOTH endpoints inside the tile are routed, so a cluster
 /// agent stays in its lane.
@@ -930,17 +1430,35 @@ pub struct AutorouteCmd<'a> {
     pub region: Option<Rect>,
     pub out: Option<&'a str>,
     pub as_json: bool,
-    /// H4 — `--dip-layers K` / `--rip-up K` / `--max-detour R` / `--order`.
+    /// H4 — `--dip-layers K` / `--rip-up K` / `--max-detour R` / `--order` /
+    /// R3-13 `--alt-pairs K` / R3-39 `--progress`.
     pub policy: Policy,
-    /// `--order short|long` — which connection the greedy pass commits first.
+    /// `--order short|long` — which connection the greedy pass commits first
+    /// WITHIN a stage.
     pub order: Order,
+    /// R3-02 staging: `--first` / `--last` net names and `--no-power-last`.
+    pub staging: Staging<'a>,
+    /// R3-52 — `--summary`: totals + buckets + only the FAILED rows.
+    pub summary: bool,
+}
+
+/// R3-02 — which nets go in which stage.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Staging<'a> {
+    /// `--first N1,N2` — routed before everything else.
+    pub first: Option<&'a str>,
+    /// `--last N1,N2` — routed after everything else.
+    pub last: Option<&'a str>,
+    /// `--no-power-last` — do NOT defer nets classified as power (the default
+    /// routes them after the signal nets).
+    pub no_power_last: bool,
 }
 
 /// `--order` — the greedy pass's commit order. Which connection is routed first
 /// decides what stays possible for the rest, so it is exposed rather than baked
-/// in. MEASURED on this project's benchmark boards: ordering REDISTRIBUTES which
-/// connections succeed far more than it changes the total, which is why `short`
-/// (the historic default) stays the default.
+/// in. MEASURED (R3-19, trailcam field board, same placement and flags):
+/// `short` 46/50 connected in 4m05s vs `long` 41/50 in 7m36s — so `short` stays
+/// the default. Order applies WITHIN a stage (R3-02).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Order {
     /// Shortest straight-line connection first: the easy copper lands first and
@@ -971,6 +1489,102 @@ fn sort_edges(edges: &mut [RatEdge], order: Order) {
     }
 }
 
+/// Pad count at or above which a net is treated as a distribution (power) net
+/// for staging: a signal rarely touches 8 pads, a supply rail almost always
+/// does (rp2040 `+3V3` 22 pads, trailcam `+3V3` 24, atmega328p `+5V` 16).
+const POWER_PAD_COUNT: usize = 8;
+
+/// Does a net NAME read as a supply rail? `+3V3`, `-5V`, `3V3`, `12V`, `VCC…`,
+/// `VDD…`, `VBUS`, `VIN`, `VBAT`, `VSYS`, `AVCC`, `AVDD`, `DVDD`, `IOVDD`,
+/// `PWR…`, and grounds (`GND`, `AGND`, `DGND`, `PGND`, `VSS…`). The final path
+/// segment of a hierarchical name is what is tested.
+fn power_name(name: &str) -> bool {
+    let n = name.rsplit('/').next().unwrap_or(name).to_ascii_uppercase();
+    let b = n.as_bytes();
+    if b.len() >= 2 && (b[0] == b'+' || b[0] == b'-') && b[1].is_ascii_digit() {
+        return true;
+    }
+    // `3V3`, `5V`, `12V`, `1V8` — digits, a V, optional digits, nothing else.
+    if let Some(v) = n.find('V') {
+        let (lhs, rhs) = (&n[..v], &n[v + 1..]);
+        if !lhs.is_empty()
+            && lhs.bytes().all(|c| c.is_ascii_digit())
+            && rhs.bytes().all(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    const PREFIXES: [&str; 18] = [
+        "VCC", "VDD", "VSS", "VBUS", "VIN", "VBAT", "VSYS", "AVCC", "AVDD", "DVDD", "IOVDD",
+        "PWR", "GND", "AGND", "DGND", "PGND", "VMOT", "VLED",
+    ];
+    PREFIXES.iter().any(|p| n.starts_with(p))
+}
+
+/// R3-02 — which nets count as POWER for staging, each with the reason it was
+/// classified. A net is power when ANY of:
+///  * its resolved net class lays a WIDER track than the Default class (the
+///    agent already declared it a power net with `netclass`);
+///  * its name reads as a supply rail ([`power_name`]);
+///  * it has at least [`POWER_PAD_COUNT`] pads (a distribution star).
+///
+/// Why these nets go last: they are long, many-pad and FLEXIBLE (any path of
+/// the right width will do), while a fine-pitch signal escape has one or two
+/// legal corridors. Routed shortest-first among everything else, a power star
+/// crosses the board early and walls those corridors off (rp2040: `+3V3`
+/// through the QSPI escapes; trailcam: a `+3V3` wall across six camera nets).
+fn classify_power(board: &Board, project: Option<&Value>) -> std::collections::BTreeMap<String, String> {
+    let index = crate::netindex::NetIndex::build(board);
+    let widths = class_widths(board, project);
+    let mut out = std::collections::BTreeMap::new();
+    for (&net, pads) in index.pads_by_net() {
+        let name = index.code_name(net);
+        if name.is_empty() {
+            continue;
+        }
+        let why = if let Some((class, w, dw)) = widths.get(&name).filter(|(_, w, dw)| w > dw) {
+            format!("net class {class} track width {:.3} mm > Default {:.3} mm", iu_mm(*w), iu_mm(*dw))
+        } else if power_name(&name) {
+            "name reads as a supply rail".to_string()
+        } else if pads.len() >= POWER_PAD_COUNT {
+            format!("{} pads (>= {POWER_PAD_COUNT})", pads.len())
+        } else {
+            continue;
+        };
+        out.insert(name, why);
+    }
+    out
+}
+
+/// Net name → (effective class, class track width, Default track width) in IU,
+/// for the nets whose class and the Default class both set a width. Resolved
+/// through the same `resolve_netclasses` the router and DRC use.
+fn class_widths(board: &Board, project: Option<&Value>) -> std::collections::HashMap<String, (String, i32, i32)> {
+    let mut out = std::collections::HashMap::new();
+    let Some(doc) = project else { return out };
+    let mut net_settings = kicad_settings::net_settings::NetSettings::new("net_settings");
+    let mut parent =
+        kicad_settings::json_settings::JsonSettings::new("project", kicad_settings::SettingsLoc::Project, 3);
+    parent.internals_mut().set_doc(doc.clone());
+    net_settings.load_from_parent(&parent);
+    let names: Vec<String> = board.net_info.iter().map(|n| n.net_name.clone()).collect();
+    let resolved = kicad_drc::board_adapter::resolve_netclasses(&net_settings, &names);
+    let width_of = |class: &str| resolved.infos.iter().find(|i| i.name == class).and_then(|i| i.track_width);
+    let Some(default_w) = width_of("Default") else { return out };
+    for name in names {
+        let class = resolved.by_net.get(&name).cloned().unwrap_or_else(|| "Default".to_string());
+        if let Some(w) = width_of(&class) {
+            out.insert(name, (class, w, default_w));
+        }
+    }
+    out
+}
+
+fn name_list(s: Option<&str>) -> Vec<String> {
+    s.map(|s| s.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect())
+        .unwrap_or_default()
+}
+
 pub fn autoroute(cmd: AutorouteCmd) {
     let AutorouteCmd {
         board_path,
@@ -985,6 +1599,8 @@ pub fn autoroute(cmd: AutorouteCmd) {
         as_json,
         policy,
         order,
+        staging,
+        summary,
     } = cmd;
     let layer_name = layer.unwrap_or("F.Cu");
     // Explicit `--width` wins; `None` lets each routed net's class width (or the
@@ -994,20 +1610,28 @@ pub fn autoroute(cmd: AutorouteCmd) {
     // `except` is a comma-separated set to SKIP (e.g. a poured GND net).
     let net_filter: Option<Vec<String>> =
         nets.map(|s| s.split(',').map(|n| n.trim().to_string()).collect());
-    let except_filter: Vec<String> = except
-        .map(|s| s.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect())
-        .unwrap_or_default();
+    let except_filter = name_list(except);
+    let first = name_list(staging.first);
+    let last = name_list(staging.last);
+    if let Some(n) = first.iter().find(|n| last.contains(n)) {
+        die(&format!("net {n} is in both --first and --last"));
+    }
 
     let mut board = load(board_path);
     // Net classes are project-scoped: load the sibling `.kicad_pro` once so
     // every connection's class clearance (shove) + width bind.
     let project = crate::netclass::load_sibling_project(board_path);
 
+    // A --first/--last name that is no net on the board is a typo, and a typo
+    // here silently drops the staging the agent asked for: refuse it.
+    let known: HashSet<String> = board.net_info.iter().map(|n| n.net_name.clone()).collect();
+    if let Some(n) = first.iter().chain(last.iter()).find(|n| !known.contains(*n)) {
+        die(&format!("--first/--last net {n:?} is not a net on this board"));
+    }
+
     // The still-needed connections (per-net MST). Keep only those passing the
-    // filters (net, length, and the region tile — both endpoints in-rect), then
-    // route short ones first so the easy copper lands first and seeds obstacles
-    // for the harder connections.
-    let mut edges: Vec<RatEdge> = ratsnest(&board)
+    // filters (net, length, and the region tile — both endpoints in-rect).
+    let edges: Vec<RatEdge> = ratsnest(&board)
         .into_iter()
         .filter(|e| {
             net_filter
@@ -1019,10 +1643,62 @@ pub fn autoroute(cmd: AutorouteCmd) {
         .filter(|e| max_len.map(|m| e.len_mm <= m).unwrap_or(true))
         .filter(|e| region.map(|r| edge_in_region(e, r)).unwrap_or(true))
         .collect();
-    sort_edges(&mut edges, order);
+
+    // R3-02 — stage them: --first, signals, power (unless --no-power-last),
+    // --last; each stage sorted by --order.
+    let power = classify_power(&board, project.as_ref());
+    let stage_for = |e: &RatEdge| {
+        if first.contains(&e.net_name) {
+            Stage::First
+        } else if last.contains(&e.net_name) {
+            Stage::Last
+        } else if !staging.no_power_last && power.contains_key(&e.net_name) {
+            Stage::Power
+        } else {
+            Stage::Signal
+        }
+    };
+    let mut buckets: std::collections::BTreeMap<Stage, Vec<RatEdge>> = Default::default();
+    for e in edges {
+        buckets.entry(stage_for(&e)).or_default().push(e);
+    }
+    let mut edges: Vec<RatEdge> = Vec::new();
+    let mut stages: Vec<Stage> = Vec::new();
+    for (stage, mut group) in buckets {
+        sort_edges(&mut group, order);
+        stages.extend(std::iter::repeat_n(stage, group.len()));
+        edges.extend(group);
+    }
+    let routed_power: std::collections::BTreeSet<&str> = edges
+        .iter()
+        .filter(|e| power.contains_key(&e.net_name))
+        .map(|e| e.net_name.as_str())
+        .collect();
+    let stage_counts: Vec<Value> = [Stage::First, Stage::Signal, Stage::Power, Stage::Last]
+        .iter()
+        .map(|s| json!({"stage": s.as_str(), "connections": stages.iter().filter(|x| *x == s).count()}))
+        .collect();
+    let power_rows: Vec<Value> = routed_power
+        .iter()
+        .map(|n| {
+            let explicit = first.iter().chain(last.iter()).any(|x| x == n);
+            json!({"net": n, "why": power[*n], "deferred": !staging.no_power_last && !explicit})
+        })
+        .collect();
+    let order_name = match order {
+        Order::Short => "short",
+        Order::Long => "long",
+    };
+    let staging_json = json!({
+        "power_last": !staging.no_power_last,
+        "order": order_name,
+        "stages": stage_counts,
+        "power_nets": power_rows,
+    });
 
     let policy = Policy { clean, ..policy };
-    let records = run_edges(&mut board, &edges, layer_name, width_iu, project.as_ref(), policy);
+    let (records, rip) =
+        run_pass(&mut board, &edges, &stages, layer_name, width_iu, project.as_ref(), policy);
 
     let dest = out.unwrap_or(board_path);
     let in_place = out.is_none();
@@ -1033,12 +1709,14 @@ pub fn autoroute(cmd: AutorouteCmd) {
     let args = nets.map(|n| format!("nets={n}")).unwrap_or_else(|| "nets=all".to_string());
     let minted = in_place.then(|| state_tag::mint(board_path, "autoroute", &args));
 
-    report("autoroute", &board, &records, as_json, minted.as_ref());
+    let extra = Extra { staging: Some(staging_json), rip, policy };
+    report("autoroute", &board, &records, as_json, summary, &extra, minted.as_ref());
 }
 
 /// Route a single net by NAME — the same greedy loop pre-filtered to that net.
 /// `order` is accepted for forward compatibility; `mst` (route the ratsnest's
 /// MST edges, which is what we already have) is the default and only order.
+#[allow(clippy::too_many_arguments)]
 pub fn route_net(
     board_path: &str,
     net_name: &str,
@@ -1047,6 +1725,8 @@ pub fn route_net(
     region: Option<Rect>,
     out: Option<&str>,
     as_json: bool,
+    summary: bool,
+    progress: bool,
 ) {
     if order != "mst" {
         die(&format!("--order {order} not supported (only 'mst', the default)"));
@@ -1070,8 +1750,9 @@ pub fn route_net(
         .collect();
     sort_edges(&mut edges, Order::Short);
 
-    let records =
-        run_edges(&mut board, &edges, "F.Cu", width_iu, project.as_ref(), Policy::default());
+    let policy = Policy { progress, ..Policy::default() };
+    let (records, rip) =
+        run_pass(&mut board, &edges, &[], "F.Cu", width_iu, project.as_ref(), policy);
 
     let dest = out.unwrap_or(board_path);
     let in_place = out.is_none();
@@ -1081,7 +1762,18 @@ pub fn route_net(
     write_board(&board, dest);
     let minted = in_place.then(|| state_tag::mint(board_path, "route-net", &format!("net={net_name}")));
 
-    report("route-net", &board, &records, as_json, minted.as_ref());
+    let extra = Extra { staging: None, rip, policy };
+    report("route-net", &board, &records, as_json, summary, &extra, minted.as_ref());
+}
+
+/// R3-52 — how many items of each miss-detail list a `--summary` row keeps.
+const SUMMARY_DETAIL_CAP: usize = 3;
+
+/// The pass-level facts `report` adds beside the per-row results.
+struct Extra {
+    staging: Option<Value>,
+    rip: RipStats,
+    policy: Policy,
 }
 
 /// Report the pass. The HEADLINE `connected` count is the honest one: a single
@@ -1092,9 +1784,21 @@ pub fn route_net(
 /// so the agent can see WHY the misses missed. H4 — there is one bucket per
 /// status and they SUM to `unconnected`, so no row falls through the report.
 /// Emits `{attempted,connected,unconnected,no_path,no_copper,laid_not_connected,
-/// refused_conflict,unroutable,skipped_detour,length_mm_total,vias_total,
-/// excessive_detours,results}` JSON, or a one-line human summary.
-fn report(cmd: &str, board: &Board, records: &[Record], as_json: bool, minted: Option<&state_tag::Minted>) {
+/// refused_conflict,refused_edge,unroutable,skipped_detour,length_mm_total,vias_total,
+/// excessive_detours,alt_pairs,rip_up,staging,results}` JSON, or a one-line human
+/// summary. R3-52 — `summary` replaces `results` with `failed` (only the rows
+/// that did not connect).
+#[allow(clippy::too_many_arguments)]
+fn report(
+    cmd: &str,
+    board: &Board,
+    records: &[Record],
+    as_json: bool,
+    summary: bool,
+    extra: &Extra,
+    minted: Option<&state_tag::Minted>,
+) {
+
     let attempted = records.len();
     // REAL connectivity, built ONCE. Per recorded pad-pair: are the two pads now in
     // the same cluster? This gives the honest headline count AND the EFFECTIVE
@@ -1135,9 +1839,18 @@ fn report(cmd: &str, board: &Board, records: &[Record], as_json: bool, minted: O
     let refused_conflict = count(RouteStatus::RefusedConflict);
     let unroutable = count(RouteStatus::Unroutable);
     let skipped_detour = count(RouteStatus::SkippedDetour);
+    // R3-24 — its own bucket, because its fix is its own: the copper is fine,
+    // its PLACEMENT is off the board.
+    let refused_edge = count(RouteStatus::RefusedEdge);
     debug_assert_eq!(
         unconnected,
-        no_path + no_copper + laid_not_connected + refused_conflict + unroutable + skipped_detour,
+        no_path
+            + no_copper
+            + laid_not_connected
+            + refused_conflict
+            + unroutable
+            + skipped_detour
+            + refused_edge,
         "every non-connected row must land in exactly one summary bucket"
     );
     let length_mm_total: f64 = records.iter().map(|r| r.length_mm).sum();
@@ -1150,9 +1863,32 @@ fn report(cmd: &str, board: &Board, records: &[Record], as_json: bool, minted: O
         .filter(|(_, d)| d.excessive)
         .collect();
 
+    // R3-13 — how many rows were closed by an alternative pad pair.
+    let alt_used = records
+        .iter()
+        .zip(&effective)
+        .filter(|(r, s)| **s == RouteStatus::Connected && r.alt_rank > 0)
+        .count();
+    let alt_json = json!({
+        "k": extra.policy.alt_pairs,
+        "used": alt_used,
+        "tried_rows": records.iter().filter(|r| !r.alt_tried.is_empty()).count(),
+    });
+    let rip_json = {
+        let mut v = extra.rip.to_json();
+        v["k"] = json!(extra.policy.rip_up);
+        v
+    };
+
     if as_json {
-        let results: Vec<Value> =
-            records.iter().zip(&effective).map(|(r, s)| r.to_json(*s)).collect();
+        let rows = records.iter().zip(&effective);
+        let results: Vec<Value> = if summary {
+            rows.filter(|(_, s)| **s != RouteStatus::Connected)
+                .map(|(r, s)| r.to_json(*s, attempted, Some(SUMMARY_DETAIL_CAP)))
+                .collect()
+        } else {
+            rows.map(|(r, s)| r.to_json(*s, attempted, None)).collect()
+        };
         let mut doc = json!({
             "attempted": attempted,
             "connected": connected,
@@ -1161,13 +1897,21 @@ fn report(cmd: &str, board: &Board, records: &[Record], as_json: bool, minted: O
             "no_copper": no_copper,
             "laid_not_connected": laid_not_connected,
             "refused_conflict": refused_conflict,
+            "refused_edge": refused_edge,
             "unroutable": unroutable,
             "skipped_detour": skipped_detour,
             "length_mm_total": length_mm_total,
             "vias_total": vias_total,
             "excessive_detours": detours.len(),
-            "results": results,
+            "alt_pairs": alt_json,
+            "rip_up": rip_json,
         });
+        if let Some(st) = &extra.staging {
+            doc["staging"] = st.clone();
+        }
+        // R3-52 — `--summary` carries only the rows that did not connect, under
+        // a different key so a consumer can never mistake it for every row.
+        doc[if summary { "failed" } else { "results" }] = Value::Array(results);
         if let Some(m) = minted {
             state_tag::put(&mut doc, m);
         }
@@ -1177,10 +1921,25 @@ fn report(cmd: &str, board: &Board, records: &[Record], as_json: bool, minted: O
         println!(
             "{cmd}: {connected}/{attempted} connected, {unconnected} not \
              ({no_path} no-path / {no_copper} boxed-in / {laid_not_connected} laid-but-unjoined / \
-             {refused_conflict} refused-conflict / {unroutable} unroutable / \
-             {skipped_detour} skipped-detour), \
-             {length_mm_total:.1} mm, {vias_total} {via_word}"
+             {refused_conflict} refused-conflict / {refused_edge} refused-board-edge / \
+             {unroutable} unroutable / {skipped_detour} skipped-detour), \
+             {length_mm_total:.1} mm, {vias_total} {via_word}; {alt_used} closed by an alternative \
+             pad pair; rip-up recovered {} of {} stuck",
+            extra.rip.recovered,
+            extra.rip.stuck
         );
+        if summary {
+            for (r, s) in records.iter().zip(&effective).filter(|(_, s)| **s != RouteStatus::Connected) {
+                println!(
+                    "  FAILED {} [{}] {} (attempt {}/{attempted}): {}",
+                    r.planned,
+                    r.net_name,
+                    s.as_str(),
+                    r.seq,
+                    r.reason
+                );
+            }
+        }
         for (r, d) in &detours {
             println!(
                 "  WARNING egregious detour: {} [{}] {:.1} mm laid for pads {:.1} mm apart ({:.2}x)",
@@ -1496,10 +2255,17 @@ mod tests {
     fn rec(status: RouteStatus, length_mm: f64, vias: usize) -> Record {
         Record {
             connection: "A.1-B.1".into(),
+            planned: "A.1-B.1".into(),
+            alt_rank: 0,
+            alt_tried: Vec::new(),
             net: 1,
             net_name: "N".into(),
+            stage: Stage::Signal,
+            seq: 1,
+            reason_as_of: ReasonAsOf::Attempt,
             status,
             reason: String::new(),
+            detail: MissDetail::default(),
             length_mm,
             vias,
             shoved: 0,

@@ -485,7 +485,7 @@ mod tests {
         let power = classes.iter().find(|c| c["name"] == "Power").unwrap();
         assert_eq!(power["track_width"].as_f64(), Some(0.4), "Power fields untouched");
         assert!(
-            power.get("via_diameter").map_or(true, Value::is_null),
+            power.get("via_diameter").is_none_or(Value::is_null),
             "Power keeps NO via override (so it inherits the Default via)"
         );
 

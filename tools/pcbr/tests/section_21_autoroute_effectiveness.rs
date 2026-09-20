@@ -43,12 +43,21 @@ fn claimed_laid_mm(reason: &str) -> f64 {
     worst
 }
 
-/// Sum the six miss buckets of an `autoroute --json` report.
+/// Sum the miss buckets of an `autoroute --json` report (R4/J1 added the
+/// seventh, `refused_edge` — board-edge refusals, R3-24).
 fn bucket_sum(v: &serde_json::Value) -> i64 {
-    ["no_path", "no_copper", "laid_not_connected", "refused_conflict", "unroutable", "skipped_detour"]
-        .iter()
-        .map(|k| v[k].as_i64().unwrap_or(-1_000_000))
-        .sum()
+    [
+        "no_path",
+        "no_copper",
+        "laid_not_connected",
+        "refused_conflict",
+        "unroutable",
+        "skipped_detour",
+        "refused_edge",
+    ]
+    .iter()
+    .map(|k| v[k].as_i64().unwrap_or(-1_000_000))
+    .sum()
 }
 
 /// The copper GEOMETRY of a board, uuid-free: one sorted line per segment/arc/via
@@ -179,6 +188,7 @@ fn autoroute_rows_never_contradict_their_status() {
         "unroutable",
         "refused_conflict",
         "skipped_detour",
+        "refused_edge",
     ];
     for r in results {
         let status = r["status"].as_str().unwrap_or("?");

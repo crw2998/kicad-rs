@@ -350,7 +350,6 @@ pub fn hull_intersection(
     for p in ips_raw.iter_mut() {
         let mut d1: [Seg; 2] = [Seg::new(Vector2I::new(0, 0), Vector2I::new(0, 0)); 2];
         let mut d2: [Vector2I; 2] = [Vector2I::new(0, 0); 2];
-        let d1_idx;
         let mut d2_idx = 0usize;
 
         let mut ipp = *p;
@@ -366,14 +365,14 @@ pub fn hull_intersection(
             p.index_our -= hull.segment_count();
         }
 
-        if p.is_corner_our {
+        let d1_idx = if p.is_corner_our {
             d1[0] = hull.csegment(p.index_our);
             d1[1] = hull.csegment(p.index_our - 1);
-            d1_idx = 2;
+            2
         } else {
             d1[0] = hull.csegment(p.index_our);
-            d1_idx = 1;
-        }
+            1
+        };
 
         if p.is_corner_their {
             if p.index_their > 0 {
