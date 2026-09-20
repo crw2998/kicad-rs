@@ -292,15 +292,23 @@ first stored instance.
     geometry — the model does not retain the payload (parser deviation
     12); no released file contains them.
 24. **`SHAPE_T::SEGMENT` is written as a two-point `(polyline …)`**
-    (`format_segment_as_poly`).  The C++ `saveShape()` /
-    `saveSymbolDrawItem()` hit `UNIMPLEMENTED_FOR( "SEGMENT" )` — assert,
-    write nothing — on the reasoning that the parser never yields a
-    SEGMENT (`(polyline …)` parses into `SHAPE_T::POLY`).  That holds for
-    round-tripping files but not for programmatic authors, who can build a
-    SEGMENT through the public API; dropping it is silent geometry loss, so
-    the port emits the two-point polyline the parser would have produced
-    for the same geometry.  A schematic-level two-point polyline is read
-    back as a `SCH_LINE` (legacy-line conversion), exactly as a two-point
+    (`format_segment_as_poly`).  **Verified against the C++** at the pinned
+    corpus commit `87de73b20bb971b71dcf7f67d54867249acbeb98`: SEGMENT falls
+    into the `default:` arm of `SCH_IO_KICAD_SEXPR::saveShape`
+    (`sch_io_kicad_sexpr.cpp:1484-1486`) and
+    `SCH_IO_KICAD_SEXPR_LIB_CACHE::saveSymbolDrawItem`
+    (`…_lib_cache.cpp:654-655`); both arms contain only
+    `UNIMPLEMENTED_FOR( … )`, i.e. `wxFAIL_MSG` (`include/macros.h:96-97`),
+    so no formatter is reached and nothing is written whatever the build's
+    assertion level.  Upstream gets away with it because the parser never
+    yields a SEGMENT: `(polyline …)` parses into `SHAPE_T::POLY` in symbols
+    (`sch_io_kicad_sexpr_parser.cpp:1882`) and on sheets (`:4300`).  That
+    holds for round-tripping files but not for programmatic authors, who can
+    build a SEGMENT through the public API; dropping it is silent geometry
+    loss, so the port emits the two-point polyline the parser would have
+    produced for the same geometry.  A schematic-level two-point polyline is
+    read back as a `SCH_LINE` (legacy-line conversion at
+    `sch_io_kicad_sexpr_parser.cpp:3002-3027`), exactly as a two-point
     `SHAPE_T::POLY` already was.  `SHAPE_T::UNDEFINED` still writes nothing
     (there is no geometry to write) but now carries a `debug_assert!`, so a
     bad construction fails loudly in debug as the C++ assertion does.

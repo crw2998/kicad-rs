@@ -2,9 +2,23 @@
 //! `%ADD` parameters, and build the flash polygon.
 //!
 //! Counterpart of gerbview's `am_param.cpp` / `am_primitive.cpp` /
-//! `aperture_macro.cpp`, written from the Gerber format specification (the
-//! C++ sources are not available here) and checked against what this
-//! workspace's own plotter (`kicad-plot/src/gerber_plotter.rs`) emits:
+//! `aperture_macro.cpp`.  It was written from the Gerber format specification
+//! and checked against what this workspace's own plotter
+//! (`kicad-plot/src/gerber_plotter.rs`) emits — **not** derived from the C++.
+//!
+//! NOTE(kicad parity): an earlier version of this note said the C++ sources
+//! "are not available here".  That was wrong — they are fetchable at the
+//! pinned corpus commit `87de73b20bb971b71dcf7f67d54867249acbeb98`
+//! (`gerbview/am_param.cpp`, `gerbview/am_primitive.cpp`,
+//! `gerbview/aperture_macro.cpp`).  This module has **not** yet been audited
+//! against them; treat the parity of the details below as spec-derived, not
+//! C++-derived.  One spot check was done: rotation about the macro origin
+//! rather than the primitive centre is confirmed by `am_primitive.cpp:95`
+//! ("rotation of primitives inside a macro must be always done around the
+//! macro origin") and the per-primitive `RotatePoint( …, -rotation )` calls at
+//! `:117-122`, `:144-149`, `:168-173`, `:189-194`, `:215-225`.
+//!
+//! Shapes exercised:
 //!
 //! | macro | primitives | expressions |
 //! |---|---|---|

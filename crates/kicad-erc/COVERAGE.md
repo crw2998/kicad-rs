@@ -91,7 +91,7 @@ fires with default settings, and that matches KiCad:
 | Global label text that occurs exactly once in the whole schematic, connected or not | `ErceT::SingleGlobalLabel` / `single_global_label` | **Ignore** | `erc_check_single_global_label` |
 
 `single_global_label` is fully ported, but `ERC_SETTINGS::ERC_SETTINGS`
-(`erc_settings.cpp:98`) defaults it to `RPT_SEVERITY_IGNORE`, so
+(`eeschema/erc/erc_settings.cpp:105`) defaults it to `RPT_SEVERITY_IGNORE`, so
 `RunERC`/`run_erc` skips the check unless the project turns it on. Because
 `--severity-all` only widens the *report* mask, `kicad-cli sch erc
 --severity-all` does not resurrect an ignored check either — the text report
@@ -104,7 +104,19 @@ sibling `.kicad_pro`:
 
 `load_settings_for_schematic` reads that block, so the CLI honours it.
 
-Evidence for the ignore default, since the C++ is not on this box: of the 104
+**Verified against the C++** at the pinned corpus commit
+`87de73b20bb971b71dcf7f67d54867249acbeb98`:
+
+```cpp
+// eeschema/erc/erc_settings.cpp:105
+m_ERCSeverities[ERCE_SINGLE_GLOBAL_LABEL] = RPT_SEVERITY_IGNORE;
+```
+
+The whole non-error default block (`erc_settings.cpp:97-126`) was compared
+line for line against `ErcSettings::new()`; every entry matches, in the same
+order.  The corpus argument below is kept only as corroboration — it was the
+sole evidence when this was written, on a wrong premise that the C++ could not
+be read.  Of the 104
 corpus `.kicad_pro` files at settings `meta.version` 3 whose
 `erc.rule_severities` block records `single_global_label`, 88 record `ignore`
 and 16 record `warning`/`error`; the latter are legacy demos and fixtures whose

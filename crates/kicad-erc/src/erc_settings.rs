@@ -256,7 +256,9 @@ impl ErcSettings {
             }
         }
 
-        // Non-error defaults (erc_settings.cpp:98).
+        // Non-error defaults (erc_settings.cpp:97-126, pinned corpus commit
+        // 87de73b20bb971b71dcf7f67d54867249acbeb98).  This block is a
+        // line-for-line mirror of the C++ list, in the same order.
         s.insert(Unspecified, Undefined);
         s.insert(EndpointOffGrid, Warning);
         s.insert(PinToPinWarning, Warning);
@@ -264,7 +266,11 @@ impl ErcSettings {
         s.insert(SimilarLabels, Warning);
         s.insert(SimilarPower, Warning);
         s.insert(SimilarLabelAndPower, Warning);
-        // NOTE(kicad parity): `single_global_label` is IGNORE by default, so
+        // NOTE(kicad parity): `single_global_label` is IGNORE by default —
+        // `erc_settings.cpp:105`,
+        // `m_ERCSeverities[ERCE_SINGLE_GLOBAL_LABEL] = RPT_SEVERITY_IGNORE;`
+        // (read at the pinned commit; an earlier note here inferred this from
+        // corpus `.kicad_pro` files instead).  So
         // `run_erc` skips `ercCheckSingleGlobalLabel` unless a project's
         // `erc.rule_severities` raises it. A global label used exactly once is
         // still reported by default as `isolated_pin_label` (LabelSinglePin,

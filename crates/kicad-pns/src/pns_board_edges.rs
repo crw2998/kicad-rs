@@ -18,22 +18,49 @@
 //! DRC checks is just a new bug. The decomposition therefore mirrors
 //! `kicad-drc`'s `drc_test_provider_edge_clearance.cpp` port
 //! (`crates/kicad-drc/src/providers/edge_clearance.rs::decompose_edges`)
-//! primitive for primitive:
+//! primitive for primitive.
+//!
+//! All C++ line references below are at the pinned corpus commit
+//! `87de73b20bb971b71dcf7f67d54867249acbeb98` (also checked against tag
+//! `9.0.2`, where every cited construct is byte-identical — see COVERAGE.md).
 //!
 //! * every `PCB_SHAPE` on `Edge.Cuts` or `Margin` (board drawings *and*
 //!   footprint drawings) is expanded with the same
-//!   [`pcb_shape_collision_shapes`] the DRC snapshot uses;
+//!   [`pcb_shape_collision_shapes`] the DRC snapshot uses.
+//!   `drc_test_provider_edge_clearance.cpp:307`
+//!   (`forEachGeometryItem( { PCB_SHAPE_T }, LSET( { Edge_Cuts, Margin } ), … )`);
+//!   PNS agrees — `pns_kicad_iface.cpp:2023` (`syncGraphicalItem`, the
+//!   `Edge_Cuts || Margin` arm) and `:2359`/`:2284` for footprint vs. board
+//!   drawings;
 //! * `Edge.Cuts` strokes are forced to width 0 (`force_zero`), `Margin` strokes
-//!   keep their width;
+//!   keep their width. `drc_test_provider_edge_clearance.cpp:313`
+//!   (`if( item->IsOnLayer( Edge_Cuts ) ) stroke.SetWidth( 0 );`) and the
+//!   identical `Edge_Cuts`-only rule in `pns_kicad_iface.cpp:2044`;
 //! * closed outlines (`Simple`/`LineChain`/`Rect`) become their boundary
 //!   segments, so a one-piece board rectangle behaves as an outline and not as
-//!   a filled plate that swallows the whole board;
+//!   a filled plate that swallows the whole board.
+//!   `drc_test_provider_edge_clearance.cpp:316`
+//!   (`SHAPE_T::RECTANGLE && !shape->IsSolidFill()` → one `PCB_SHAPE` per
+//!   boundary segment, "a single rectangle for the board would defeat the
+//!   RTree"). NOTE(kicad parity / deviation): the C++ gates this on
+//!   `!IsSolidFill()` and applies it to `RECTANGLE` only; we apply it to every
+//!   closed primitive unconditionally. Only a *solid-filled* outline shape can
+//!   tell the difference, which no manufacturable board carries;
 //! * a slotted NPTH pad hole (`drill.x != drill.y`) is a milled edge and counts
-//!   as one;
+//!   as one. `drc_test_provider_edge_clearance.cpp:404-409`
+//!   ("edge-clearances are for milling tolerances"); PNS reaches the same
+//!   constraint through `PNS_PCBNEW_RULE_RESOLVER::IsNonPlatedSlot`
+//!   (`pns_kicad_iface.cpp:478-497`, the same `NPTH && DrillSizeX != DrillSizeY`
+//!   test) rather than through the outline sync;
 //! * castellated pads' holes are collected separately: they are the documented
-//!   *exemption* — copper is allowed to cross the outline inside a castellation
-//!   (the DRC skips such a violation, and PNS excludes it through
-//!   `NODE::AddEdgeExclusion` / `QueryEdgeExclusions`).
+//!   *exemption* — copper is allowed to cross the outline inside a castellation.
+//!   DRC: collected at `drc_test_provider_edge_clearance.cpp:412-413`, skipped
+//!   at `:217-225`. PNS: `pns_kicad_iface.cpp:2342-2346`
+//!   (`pad->GetProperty() == PAD_PROP::CASTELLATED` →
+//!   `aWorld->AddEdgeExclusion( pad->GetEffectiveHoleShape()->Clone() )`),
+//!   stored by `NODE::AddEdgeExclusion` (`pns_node.cpp:791`) and consumed by
+//!   `NODE::QueryEdgeExclusions` (`pns_node.cpp:797`) from
+//!   `ITEM::collideSimple` (`pns_item.cpp:229`, `:251`).
 //!
 //! Known gaps, inherited from the DRC port itself: the rounded-rectangle
 //! corner-radius special case, and `Circle` outlines modelled as disks rather
@@ -368,9 +395,17 @@ fn probe_item(
 ///
 /// The rule is evaluated exactly as `drc_test_provider_edge_clearance` does it:
 /// constraint `EDGE_CLEARANCE`, edge item first, on `UndefinedLayer` (the edge
-/// test is not a per-layer work unit). That is also why a single resolution per
-/// net is faithful rather than an approximation: the DRC itself never varies
-/// this constraint by copper layer.
+/// test is not a per-layer work unit). Verified:
+/// `drc_test_provider_edge_clearance.cpp:208`
+/// — `m_drcEngine->EvalRules( aConstraintType, edge, item, UNDEFINED_LAYER )`
+/// — and the class comment at `:92-96` says so in as many words ("For edge
+/// clearance, EvalRules is layer-agnostic (UNDEFINED_LAYER), so per-layer
+/// reports for the same (item, edge, pos) are redundant"). That is also why a
+/// single resolution per net is faithful rather than an approximation: the DRC
+/// itself never varies this constraint by copper layer.
+///
+/// The skip conditions mirror `:213` /
+/// `constraint.GetSeverity() != RPT_SEVERITY_IGNORE && minClearance >= 0`.
 pub fn resolve_board_edges(
     board: &Board,
     prepared: &PreparedDrc,
@@ -431,8 +466,21 @@ impl ResolvedBoardEdges {
     ///
     /// Castellated pads are the one legal way for copper to reach the outline:
     /// a hit whose contact point falls inside a castellation hole is skipped,
-    /// mirroring the DRC provider's `castellated_pads` exemption (which, like
-    /// this, applies to TRACKS only).
+    /// mirroring the DRC provider's exemption (which, like this, applies to
+    /// TRACKS and ARCS only, never to vias).
+    ///
+    /// Verified at `drc_test_provider_edge_clearance.cpp:217-225`: the loop
+    /// over `m_castellatedPads` is guarded by
+    /// `item->Type() == PCB_TRACE_T || item->Type() == PCB_ARC_T`, so a via
+    /// inside a castellation hole *is* reported. Note that the DRC applies the
+    /// exemption whatever layer the offending edge is on — `testAgainstEdge` is
+    /// called for edges on both `Edge_Cuts` and `Margin` (`:513`) and the
+    /// exemption does not look at the edge's layer. PNS is narrower here; see
+    /// the version note on `sync_board_edges` in `pns_board_iface.rs`.
+    ///
+    /// The collision test itself is `:215`,
+    /// `itemShape->Collide( shape, std::max( 0, minClearance - m_epsilon ), … )`
+    /// — hence `(clearance - epsilon).max(0)` below.
     pub fn check(&self, item: &TrackItem) -> Option<EdgeHit> {
         let (clearance_of, is_track): (fn(&ResolvedEdgeItem) -> i32, bool) = match item {
             TrackItem::Via(_) => ((|i| i.via_clearance) as fn(&ResolvedEdgeItem) -> i32, false),

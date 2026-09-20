@@ -787,8 +787,10 @@ fn save_shape(shape: &SchShape, out: &mut dyn OutputFormatter, write_locked: boo
             out, s, false, &s.stroke, s.fill, &s.fill_color, false, uuid, locked,
         ),
         // NOTE(kicad parity / deviation): see `format_segment_as_poly` —
-        // the C++ asserts and writes nothing, which silently drops geometry
-        // a programmatic author can legitimately build.
+        // `saveShape`'s `default:` arm (`sch_io_kicad_sexpr.cpp:1484-1486`)
+        // is `UNIMPLEMENTED_FOR( … )` = `wxFAIL_MSG` (`include/macros.h:96`)
+        // and nothing else, so the C++ asserts and writes nothing, silently
+        // dropping geometry a programmatic author can legitimately build.
         ShapeT::Segment => format_segment_as_poly(
             out, s, false, &s.stroke, s.fill, &s.fill_color, false, uuid, locked,
         ),

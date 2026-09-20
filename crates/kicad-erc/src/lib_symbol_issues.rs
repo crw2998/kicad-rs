@@ -143,15 +143,38 @@ pub fn expand_uri_vars(uri: &str) -> String {
 
 /// [`expand_uri_vars`] with the project directory that `${KIPRJMOD}` names.
 ///
-/// NOTE(kicad parity): `ExpandEnvVarSubstitutions( str, project )` resolves
-/// `PROJECT_VAR_NAME` from the loaded `PROJECT` rather than the environment;
-/// `SETTINGS_MANAGER::LoadProject` additionally exports it. kicad-rs has no
-/// `PROJECT` object, so the schematic's own directory — the same directory the
-/// project-local `sym-lib-table` is read from — stands in for it, and an
-/// exported `KIPRJMOD` is used when no directory is supplied. The exact C++
-/// precedence between the two could not be checked (the C++ is not in this
-/// tree); project-first is the behaviour that makes a project-local table
-/// resolve, which is the case that matters here.
+/// NOTE(kicad parity): **verified against the C++** at the pinned corpus commit
+/// `87de73b20bb971b71dcf7f67d54867249acbeb98` (an earlier note here said the
+/// precedence "could not be checked"; it can, and here it is).
+///
+/// `ExpandEnvVarSubstitutions( str, project )` delegates to `KIwxExpandEnvVars`
+/// (`common/common.cpp:708-718`, `:480`), whose per-variable resolution order is
+/// `common/common.cpp:579-588`:
+///
+/// ```text
+/// if( aProject && aProject->TextVarResolver( &tmp ) )  { … }
+/// else if( wxGetEnv( strVarName, &tmp ) )              { … }
+/// ```
+///
+/// So the loaded `PROJECT` is tried **first** and the environment is the
+/// fallback — project-first, as assumed here.
+///
+/// For `KIPRJMOD` specifically the two do not actually compete:
+/// `PROJECT::TextVarResolver` (`common/project.cpp:85-127`) knows only
+/// `PROJECTNAME`, `CURRENT_DATE`, `CURRENT_TIME_*`, `VCS(SHORT)HASH` and the
+/// project file's own `m_TextVars` — never `PROJECT_VAR_NAME`. `KIPRJMOD` is
+/// resolved through the *environment*, which
+/// `SETTINGS_MANAGER::LoadProject` exports
+/// (`common/settings/settings_manager.cpp:1021`,
+/// `wxSetEnv( PROJECT_VAR_NAME, projectPath.GetPath() )`; cleared to `""` at
+/// `:1129`). The only way the project side can win is a user-defined text
+/// variable literally named `KIPRJMOD`.
+///
+/// kicad-rs has no `PROJECT` object, so the schematic's own directory — the
+/// same directory the project-local `sym-lib-table` is read from — stands in
+/// for what `LoadProject` would have exported, and an exported `KIPRJMOD` is
+/// used when no directory is supplied. Net effect matches the C++ for every
+/// case that arises here.
 ///
 /// Without this, every `${KIPRJMOD}/…` row — 34 of the 39 `sym-lib-table`
 /// files in the pinned corpus — fails to load and the schematic reports

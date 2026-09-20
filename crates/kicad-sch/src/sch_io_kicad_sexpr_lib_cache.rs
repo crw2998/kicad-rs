@@ -509,13 +509,18 @@ fn save_symbol_draw_item(item: &LibSymbolDrawing, out: &mut dyn OutputFormatter)
                 ShapeT::EllipseArc => format_ellipse_arc(
                     out, s, is_private, &s.stroke, s.fill, &s.fill_color, true, None, false,
                 ),
-                // NOTE(kicad parity / deviation): the C++ hits
-                // UNIMPLEMENTED_FOR here and writes nothing.  That is only
-                // safe for symbols that came from a file (the parser turns
-                // `(polyline …)` into POLY and never yields SEGMENT); a
-                // programmatic author can build one, so we write the
-                // equivalent two-point polyline instead of silently dropping
-                // the geometry.  See `format_segment_as_poly`.
+                // NOTE(kicad parity / deviation): the C++ falls into
+                // `saveSymbolDrawItem`'s `default:` arm
+                // (`sch_io_kicad_sexpr_lib_cache.cpp:654-655`), whose whole
+                // body is `UNIMPLEMENTED_FOR( … )` = `wxFAIL_MSG`
+                // (`include/macros.h:96`), so nothing is written.  That is
+                // only safe for symbols that came from a file (the parser
+                // turns `(polyline …)` into POLY at
+                // `sch_io_kicad_sexpr_parser.cpp:1882` and never yields
+                // SEGMENT); a programmatic author can build one, so we write
+                // the equivalent two-point polyline instead of silently
+                // dropping the geometry.  See `format_segment_as_poly` for
+                // the full citation set.
                 ShapeT::Segment => format_segment_as_poly(
                     out, s, is_private, &s.stroke, s.fill, &s.fill_color, true, None, false,
                 ),

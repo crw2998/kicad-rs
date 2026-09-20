@@ -198,8 +198,9 @@ kicad-math untouched.
 * `QueryJoints` returns joint clones (C++ returns pointers into the maps);
   the never-true `Overrides(&joint)` filter is ported as a no-op (comment).
 * `BOARD_ITEM*` parent links are `BoardItemRef { id, on_edge_cuts }` —
-  an opaque KIID-like id plus the single flag `collideSimple` needs
-  (`GetLayer() == Edge_Cuts`).
+  an opaque KIID-like id plus one flag. Upstream reads the parent's layer for
+  *two* different predicates that we collapse into that one flag; see
+  "Board-edge deviations from upstream PNS" below.
 * `NearestObstacle` runs sequentially (C++ uses a thread pool); results are
   identical.
 * Bug-for-bug ports worth knowing: `ITEM_SET::FilterMarker` ignores
@@ -326,6 +327,44 @@ kicad-math untouched.
   `drag_segment`) are ready.
 * Debug decorators/logger (`PNS_DBG`) were dropped; add a trait if needed.
 
+### Board-edge deviations from upstream PNS (R4 / finding R3-24)
+
+All line numbers are at the pinned corpus commit
+`87de73b20bb971b71dcf7f67d54867249acbeb98`, and every construct cited here was
+read (not inferred). Each was also checked at tag `9.0.2`
+(`pns_kicad_iface.cpp:494`/`:557`, `pns_item.cpp:230`/`:249`,
+`drc_test_provider_edge_clearance.cpp:90`/`:103-108`) and is unchanged, so
+**none of these is a master-vs-9.0.2 version gap** — they are deliberate
+choices to follow kicad-drc's `drc_test_provider_edge_clearance.cpp` where it
+and `pns_kicad_iface.cpp` disagree, because this crate's contract is that the
+router avoids exactly what `pcbr drc` will later flag.
+
+| # | Upstream PNS (`pns_kicad_iface.cpp` / `pns_item.cpp`) | Upstream DRC (`drc_test_provider_edge_clearance.cpp`) | kicad-rs | Observable when |
+|---|---|---|---|---|
+| 1 | `QueryConstraint( …, aA, aB, layer )` in natural caller order (`:940` → `EvalRules( hostType, parentA, parentB, … )`, `:749`) | edge first: `EvalRules( aConstraintType, edge, item, … )` (`:208`) | edge first | a custom `edge_clearance` rule whose condition distinguishes `A.` from `B.` |
+| 2 | loops the non-edge item's copper layers (`:893-896`, `:906`) and takes the max | `UNDEFINED_LAYER`, with the reason stated at `:92-96` ("For edge clearance, EvalRules is layer-agnostic") | `UndefinedLayer`, one resolution per net | a layer-conditional `edge_clearance` rule |
+| 3 | drilled hole vs. edge takes `max( CT_HOLE_CLEARANCE, CT_EDGE_CLEARANCE )` — the hole branch `:918-925` has no `else` before `:938` (see its own comment at `:937`) | never tests a plated via hole against an edge at all | `EDGE_CLEARANCE` alone | `hole_clearance > edge_clearance` and a via hole near the outline; upstream PNS is stricter than its own DRC here |
+| 4 | suppresses EDGE_CLEARANCE when either side is a free pad (`freePad`, `:904`, gating `:908`) | no free-pad concept | not suppressed | routing to an unassigned ("free") pad near the outline |
+| 5 | castellation exemption armed by `m_parent->GetLayer() == Edge_Cuts \|\| IsNonPlatedSlot( this )` — **`Margin` excluded** (`pns_item.cpp:229-230`) | exemption does not look at the edge's layer at all; `testAgainstEdge` runs for `Margin` edges too (`:513`, exemption at `:217-225`) | armed for `Edge.Cuts`, `Margin` and slotted NPTH alike | a `Margin` graphic crossing a castellated pad's hole |
+
+Two further points that are **not** deviations, both now verified:
+
+* `EDGE_CLEARANCE` (not copper `CLEARANCE`) really is the governing constraint
+  for an edge/copper pair. `CT_CLEARANCE` at `pns_kicad_iface.cpp:928` is gated
+  on `isCopper( aA ) && ( !aB || isCopper( aB ) )`, and `isCopper` (`:433-441`)
+  is `!parent || parent->IsOnCopperLayer()`, which an `Edge_Cuts`/`Margin`
+  `PCB_SHAPE` parent fails from either side.
+* The castellation exemption applies to **tracks and arcs only**, never to
+  vias: `drc_test_provider_edge_clearance.cpp:217` guards the
+  `m_castellatedPads` loop with
+  `item->Type() == PCB_TRACE_T || item->Type() == PCB_ARC_T`. Our
+  `ResolvedBoardEdges::check` matches (`is_track`).
+
+Physical-clearance constraints (`CT_PHYSICAL_CLEARANCE`,
+`CT_PHYSICAL_HOLE_CLEARANCE`, `pns_kicad_iface.cpp:948-962`) are net-blind upstream
+and are folded into the max even on the edge path; headless they resolve to "no
+extra constraint" here, as already noted above.
+
 ## Placer/Dragger/Optimizer (wave 4, this agent)
 
 | C++ source | Rust module | Status |
@@ -432,7 +471,7 @@ single-item dragger, and the end-to-end `pns_regressions` replay harness.
 
 | C++ source | Rust module | Status |
 |---|---|---|
-| `pns_kicad_iface.cpp` (`PNS_KICAD_IFACE_BASE` sync + `PNS_PCBNEW_RULE_RESOLVER`, 3270 lines, headless subset) | `pns_board_iface.rs` | **ported (headless)**. `SyncWorld` (`syncPad`/`syncTrack`/`syncArc`/`syncVia`/`syncZone`) over a kicad-pcb `Board`: pad effective shapes per copper layer via **kicad-connectivity** (`pad_effective_shape`/`pad_shape_pos`), padstack-aware via stacks (`NORMAL`/`FRONT_INNER_BACK`/`CUSTOM`, blind/buried inner-diameter rule), pad holes (circular + oblong slot), rule-area keepouts → non-routable solids per copper layer (filled zones are *not* obstacles, exactly as C++). `GetPNSLayerFromBoardLayer`/`GetBoardLayerFromPNSLayer` (the `F_Cu→0`/`B_Cu→last`/`In{n}→L/2-1` mapping) + `SetLayersFromPCBNew`, net-handle↔net-code mapping (`net_code+1` so net 0 → `None`). `BoardRuleResolver` over **kicad-drc**'s `DrcEngine::eval_rules` implementing `Clearance` (the exact same-net / free-pad short-circuit, drilled-hole `HOLE_TO_HOLE`, hole `HOLE_CLEARANCE`, copper `CLEARANCE` double-query aggregation, clearance-epsilon, and the `(uid,uid,epsilon)` clearance cache), `QueryConstraint`, `DpCoupledNet`/`DpNetPolarity` via `match_dp_suffix`, `NetName`/`NetCode`. `BoardIface` impl of `BoardRouterIface`. `CommitRouting` (`commit_routing`): world added-item deltas → `PcbTrack`/`PcbArc`/`PcbVia` appended to the board. `build_from_board` wires it all (probe-sync to harvest board-item records → DRC-backed resolver → final sync). **Board edges (R4/J1, finding R3-24):** `syncGraphicalItem` for `Edge.Cuts`/`Margin` shapes (board and footprint drawings) plus slotted-NPTH milled edges IS ported, via the shared decomposition in `pns_board_edges.rs` (mirrors kicad-drc's `edge_clearance.rs::decompose_edges`: Edge.Cuts strokes forced to width 0, closed outlines → boundary segments): one non-routable, net-less `SOLID` per primitive spanning every copper layer, parent `on_edge_cuts = true`; castellated-pad holes → `NODE::AddEdgeExclusion`. The resolver answers a pair with exactly one edge side through `EDGE_CLEARANCE` (edge first, `UndefinedLayer`, ignored severity / negative min → `-1`), two edges → `-1`; `QueryConstraint(EDGE_CLEARANCE)` resolves too. The KiCad C++ was not available when this was ported, so the edge-vs-copper resolver dispatch is written to agree with kicad-drc's `copper_edge_clearance` provider rather than from a C++ citation. **Deviations (`NOTE(kicad parity)`):** text/dimension/barcode sync and copper-layer graphic shapes are **not** ported; physical-clearance constraint variants resolve to "no extra constraint" headless (no `physical_clearance` rules in the fixtures). |
+| `pns_kicad_iface.cpp` (`PNS_KICAD_IFACE_BASE` sync + `PNS_PCBNEW_RULE_RESOLVER`, 3270 lines, headless subset) | `pns_board_iface.rs` | **ported (headless)**. `SyncWorld` (`syncPad`/`syncTrack`/`syncArc`/`syncVia`/`syncZone`) over a kicad-pcb `Board`: pad effective shapes per copper layer via **kicad-connectivity** (`pad_effective_shape`/`pad_shape_pos`), padstack-aware via stacks (`NORMAL`/`FRONT_INNER_BACK`/`CUSTOM`, blind/buried inner-diameter rule), pad holes (circular + oblong slot), rule-area keepouts → non-routable solids per copper layer (filled zones are *not* obstacles, exactly as C++). `GetPNSLayerFromBoardLayer`/`GetBoardLayerFromPNSLayer` (the `F_Cu→0`/`B_Cu→last`/`In{n}→L/2-1` mapping) + `SetLayersFromPCBNew`, net-handle↔net-code mapping (`net_code+1` so net 0 → `None`). `BoardRuleResolver` over **kicad-drc**'s `DrcEngine::eval_rules` implementing `Clearance` (the exact same-net / free-pad short-circuit, drilled-hole `HOLE_TO_HOLE`, hole `HOLE_CLEARANCE`, copper `CLEARANCE` double-query aggregation, clearance-epsilon, and the `(uid,uid,epsilon)` clearance cache), `QueryConstraint`, `DpCoupledNet`/`DpNetPolarity` via `match_dp_suffix`, `NetName`/`NetCode`. `BoardIface` impl of `BoardRouterIface`. `CommitRouting` (`commit_routing`): world added-item deltas → `PcbTrack`/`PcbArc`/`PcbVia` appended to the board. `build_from_board` wires it all (probe-sync to harvest board-item records → DRC-backed resolver → final sync). **Board edges (R4/J1, finding R3-24):** `syncGraphicalItem` for `Edge.Cuts`/`Margin` shapes (board and footprint drawings) plus slotted-NPTH milled edges IS ported, via the shared decomposition in `pns_board_edges.rs` (mirrors kicad-drc's `edge_clearance.rs::decompose_edges`: Edge.Cuts strokes forced to width 0, closed outlines → boundary segments): one non-routable, net-less `SOLID` per primitive spanning every copper layer, parent `on_edge_cuts = true`; castellated-pad holes → `NODE::AddEdgeExclusion`. The resolver answers a pair with exactly one edge side through `EDGE_CLEARANCE` (edge first, `UndefinedLayer`, ignored severity / negative min → `-1`), two edges → `-1`; `QueryConstraint(EDGE_CLEARANCE)` resolves too. **Verified against the real C++** (pinned commit `87de73b20bb971b71dcf7f67d54867249acbeb98`; the R4 port note that claimed no C++ citation was available is withdrawn — the sources are fetchable and were read). The edge-vs-copper dispatch is confirmed by `PNS_PCBNEW_RULE_RESOLVER::Clearance` (`pcbnew/router/pns_kicad_iface.cpp:865`), whose line 938 queries `CT_EDGE_CLEARANCE` for any pair with an `isEdge` or `IsNonPlatedSlot` side, while copper `CT_CLEARANCE` at `:928` is gated on `isCopper` (`:433-441`) and therefore never fires for an `Edge_Cuts`/`Margin` parent. The sync itself is `syncGraphicalItem` (`:2021-2053`: all-copper-layer span `:2035`, `SetRoutable(false)` `:2036`, `Edge_Cuts`-only zero stroke width `:2044`) and the castellation exclusion is `:2342-2346` → `NODE::AddEdgeExclusion`/`QueryEdgeExclusions` (`pns_node.cpp:791`/`:797`) consumed by `ITEM::collideSimple` (`pns_item.cpp:229`, `:251`). All of the above is byte-identical at tag `9.0.2` (`pns_kicad_iface.cpp:494`/`:557`, `pns_item.cpp:230`/`:249`), so **none of this is a version gap**. See "Board-edge deviations from upstream PNS" above for the five places where we deliberately follow kicad-drc instead. **Deviations (`NOTE(kicad parity)`):** text/dimension/barcode sync and copper-layer graphic shapes are **not** ported; physical-clearance constraint variants resolve to "no extra constraint" headless (no `physical_clearance` rules in the fixtures). |
 | `pns_dragger.cpp/.h` (`DRAGGER`) | `pns_dragger.rs` | **ported**. `Start` (kind dispatch: `startDragSegment`/`startDragArc`/`startDragVia`, distance-to-endpoint corner/segment-mode selection, `AssembleLine`, `MakeHandle`), `Drag` (mode dispatch + first-drag→mark-obstacles fallback), `dragMarkObstacles` / `dragShove` (`SHP_SHOVE|SHP_DONT_LOCK_ENDPOINTS`, `SHP_REVERSED` for corner-0, `shove_dragging_via` for via drags) / `dragWalkaround` (via the existing `Walkaround` all-policy `route`), `FixRoute`, `CurrentNode`/`Traces`/`Mode`/`SetMode`. Node lifecycle threaded as `NodeId`s through `&mut World`. **Deviations:** `optimizeAndUpdateDraggedLine` post-shove trim dropped (cosmetic; the OPTIMIZER queue is maintained); `checkVirtualVia` VVIA pickup is the common-case only; the `tryWalkaround` 4-attempt loop folds into one `Walkaround::route` (it already runs all policies). |
 | `pns_multi_dragger.cpp`, `pns_component_dragger.cpp` | — | **not ported** (gap). The single-item `DRAGGER` covers segment/corner/via/arc; multi-line and component (footprint) drag are de-scoped. The `MULTI_DRAGGER` is only reached by `EVT_START_MULTIDRAG` (none of the 8 fixtures use it). |
 | `pns_diff_pair_placer.cpp`, `pns_meander_placer*.cpp`, `pns_dp_meander_placer.cpp` | — | **not ported** (gap). The DP/meander **geometry + fitting** they drive is fully ported and unit-tested (`pns_diff_pair.rs`, `pns_meander.rs`, `Topology::assemble_diff_pair`/`assemble_tuning_path`); the placer *shells* that sequence them through `PlacementAlgo` remain. None of the 8 `pns_regressions` fixtures are diff-pair or tuning cases (all are `mode = 1`, `PNS_MODE_ROUTE_SINGLE`), so this gap does not block the replay harness. |

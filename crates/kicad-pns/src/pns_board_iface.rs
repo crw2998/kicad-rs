@@ -31,8 +31,11 @@
 //! * `Clearance`/`QueryConstraint` delegate to `DrcEngine::eval_rules`; the
 //!   same-net / free-pad short-circuit, hole/copper double query and
 //!   clearance-epsilon are ported exactly. A pair in which exactly one side is
-//!   a board edge resolves through `EDGE_CLEARANCE` (the rule kicad-drc's
-//!   `copper_edge_clearance` test uses) instead of `CLEARANCE`; the physical
+//!   a board edge resolves through `EDGE_CLEARANCE` instead of `CLEARANCE`,
+//!   matching `PNS_PCBNEW_RULE_RESOLVER::Clearance`
+//!   (`pns_kicad_iface.cpp:938`); four narrow differences in *how* that query
+//!   is shaped (argument order, layer argument, hole+edge aggregation, free
+//!   pads) are enumerated at the call site and in COVERAGE.md. The physical
 //!   variants still resolve to "no extra constraint" headless.
 
 use std::cell::RefCell;
@@ -513,18 +516,47 @@ fn sync_zone(
 /// `SOLID` that
 ///
 /// * spans **all** copper layers (a milled edge cuts the whole stack), matching
-///   the C++ `solid->SetLayers( LAYER_RANGE( 0, copperLayerCount - 1 ) )` for an
-///   `Edge_Cuts`/`Margin` graphic;
+///   `solid->SetLayers( PNS_LAYER_RANGE( 0, m_board->GetCopperLayerCount() - 1 ) )`
+///   at `pns_kicad_iface.cpp:2035` for an `Edge_Cuts`/`Margin` graphic;
 /// * carries **no net**, so the same-net short-circuit in `collideSimple` can
-///   never wave it through;
-/// * is **not routable**, so it never links into a joint and can never be
-///   picked as a routing anchor or shoved;
+///   never wave it through. NOTE(kicad parity / deviation): the C++ writes
+///   `solid->SetNet( aItem->GetNet() )` (`pns_kicad_iface.cpp:2056`), which for
+///   an outline shape is the board's net-0 `NETINFO_ITEM` — a non-null handle.
+///   This port maps net code 0 to `None` everywhere (see the net-handle mapping
+///   in COVERAGE.md), so the outline ends up net-less. The two agree except for
+///   copper that is *itself* on net 0, which the C++ would treat as same-net
+///   with the outline and wave through;
+/// * is **not routable** (`solid->SetRoutable( false )`,
+///   `pns_kicad_iface.cpp:2036`), so it never links into a joint and can never
+///   be picked as a routing anchor or shoved;
 /// * has a parent whose `on_edge_cuts` flag is **true**, which is what makes
 ///   the resolver reach for `EDGE_CLEARANCE` (rather than copper `CLEARANCE`)
-///   and what arms the castellation short-circuit in `NODE::collideSimple`.
+///   and what arms the castellation short-circuit in `ITEM::collideSimple`
+///   (`pns_item.cpp:229`, `:251`).
 ///
-/// Castellated pads' holes are registered as `NODE::AddEdgeExclusion` shapes so
-/// the one legal way to cross the outline keeps working.
+/// Castellated pads' holes are registered as `NODE::AddEdgeExclusion` shapes
+/// (`pns_kicad_iface.cpp:2342-2346`, `pns_node.cpp:791`) so the one legal way
+/// to cross the outline keeps working.
+///
+/// NOTE(kicad parity / deviation): `on_edge_cuts` carries *two* C++ predicates
+/// that are not the same predicate upstream, and we set it for both `Edge.Cuts`
+/// and `Margin` shapes plus slotted-NPTH milled edges:
+///
+/// * the resolver's `isEdge()` (`pns_kicad_iface.cpp:453-461`) is
+///   `Edge_Cuts || Margin` — we match it;
+/// * `checkCastellation` in `ITEM::collideSimple` (`pns_item.cpp:229-230`) is
+///   `m_parent->GetLayer() == Edge_Cuts || IsNonPlatedSlot( this )` —
+///   **`Margin` is excluded there**. So for a `Margin` graphic overlapping a
+///   castellated pad's hole, upstream PNS still collides while we wave the
+///   track through.
+///
+/// We deliberately keep the wider (DRC-shaped) predicate: upstream PNS and
+/// upstream DRC genuinely disagree on this case — the DRC's exemption does not
+/// look at the edge's layer at all
+/// (`drc_test_provider_edge_clearance.cpp:217-225`, reached for `Margin` edges
+/// via `:513`) — and this crate's contract is that the router avoids exactly
+/// what `pcbr drc` will flag. Narrowing to `Edge_Cuts` would make the router
+/// refuse routes the DRC accepts. Recorded in COVERAGE.md.
 fn sync_board_edges(
     world: &mut World,
     root: NodeId,
@@ -800,12 +832,60 @@ impl RuleResolver for BoardRuleResolver {
         }
 
         // R3-24 — BOARD EDGE. A pair with exactly one board-outline side is
-        // governed by `EDGE_CLEARANCE`, the same constraint kicad-drc's
-        // `copper_edge_clearance` provider evaluates (and in the same argument
-        // order, edge first, on `UndefinedLayer`) — NOT by copper `CLEARANCE`,
-        // which would silently resolve to the board-minimum copper clearance
-        // and let the router shave the outline. Two edges never collide with
-        // each other (both are static geometry), so that pair is -1.
+        // governed by `EDGE_CLEARANCE` — NOT by copper `CLEARANCE`, which would
+        // silently resolve to the board-minimum copper clearance and let the
+        // router shave the outline.
+        //
+        // Verified against `PNS_PCBNEW_RULE_RESOLVER::Clearance`
+        // (`pns_kicad_iface.cpp:865`, pinned commit
+        // 87de73b20bb971b71dcf7f67d54867249acbeb98; the same code at tag 9.0.2,
+        // `pns_kicad_iface.cpp:494`, so this is NOT a version gap): line 938
+        // queries `CT_EDGE_CLEARANCE` whenever `isEdge( aA ) ||
+        // IsNonPlatedSlot( aA ) || isEdge( aB ) || IsNonPlatedSlot( aB )`
+        // (9.0.2: `:557`), and copper `CT_CLEARANCE` at line 928 is gated on
+        // `isCopper( aA ) && ( !aB || isCopper( aB ) )` — which an
+        // `Edge_Cuts`/`Margin` parent fails (`isCopper`,
+        // `pns_kicad_iface.cpp:433-441`: `!parent || parent->IsOnCopperLayer()`).
+        // So an edge/copper pair really does get EDGE_CLEARANCE and never
+        // copper CLEARANCE. The finding is confirmed.
+        //
+        // NOTE(kicad parity / deviation): the *shape* of the query differs
+        // from upstream PNS in four ways, all of them deliberate and all of
+        // them in the direction of agreeing with kicad-drc's
+        // `copper_edge_clearance` provider, which is what `pcbr drc` runs
+        // against the committed copper:
+        //
+        //  1. ARGUMENT ORDER. Upstream PNS passes the pair in its natural
+        //     order (`QueryConstraint( …, aA, aB, layer, … )`,
+        //     `pns_kicad_iface.cpp:940` → `EvalRules( hostType, parentA,
+        //     parentB, board_layer )`, `:749`), so which side a custom rule
+        //     sees as `A.` depends on the caller. The DRC provider always puts
+        //     the edge first (`drc_test_provider_edge_clearance.cpp:208`,
+        //     `EvalRules( aConstraintType, edge, item, UNDEFINED_LAYER )`). We
+        //     follow the DRC.
+        //  2. LAYER. Upstream PNS loops the non-edge item's copper layers
+        //     (`pns_kicad_iface.cpp:893-896` picks `aB->Layers()` when `aA` is
+        //     the edge) and takes the max. The DRC uses `UNDEFINED_LAYER` and
+        //     says why (`drc_test_provider_edge_clearance.cpp:92-96`: the
+        //     constraint is layer-agnostic). We follow the DRC. Observable
+        //     only with a layer-conditional `edge_clearance` rule.
+        //  3. HOLE + EDGE. When the copper side is a drilled hole, upstream
+        //     PNS takes `max( CT_HOLE_CLEARANCE, CT_EDGE_CLEARANCE )` — the
+        //     hole branch at `:918-925` has no `else` before `:938`, as its own
+        //     comment at `:937` says. We return EDGE_CLEARANCE alone. Upstream
+        //     is stricter here than its own DRC, which never tests a plated via
+        //     hole against an edge.
+        //  4. FREE PAD. Upstream suppresses EDGE_CLEARANCE entirely when
+        //     either side is a free pad (`freePad` at `:904` gating the whole
+        //     block at `:908`); we do not.
+        //
+        // Two edges never collide with each other (both are static,
+        // non-routable geometry and PNS only ever tests world-vs-head), so
+        // that pair is -1; upstream would fall into the `isEdge( aA ) ||
+        // isEdge( aB )` branch, but the call cannot arise.
+        //
+        // Physical-clearance constraints are not folded in either — see the
+        // crate-level deviation list.
         let a_edge = is_board_edge(a);
         let b_edge = b.map(is_board_edge).unwrap_or(false);
         if a_edge || b_edge {

@@ -229,24 +229,45 @@ pub fn format_poly(
 /// Writes a `SHAPE_T::SEGMENT` as the two-point `(polyline …)` the
 /// schematic/symbol s-expression formats use for straight graphic lines.
 ///
-/// NOTE(kicad parity / deviation): the C++ `saveShape()` /
-/// `saveSymbolDrawItem()` hit `UNIMPLEMENTED_FOR( "SEGMENT" )` — an
-/// assertion, then nothing written — because the eeschema parser never
-/// produces a SEGMENT: `(polyline …)` is parsed into `SHAPE_T::POLY`, so a
-/// SEGMENT cannot survive a file load. That reasoning does not hold for a
-/// *programmatic* author: `SchShape::new(ShapeT::Segment, …)` is a
-/// perfectly ordinary public-API construction and the plotter already draws
-/// it (`kicad-sch-plot/src/items.rs`, `plot_shape_geometry`), so silently
-/// writing nothing is geometry loss through a public API.
+/// NOTE(kicad parity / deviation): **verified against the C++** at the pinned
+/// corpus commit `87de73b20bb971b71dcf7f67d54867249acbeb98` (an earlier note
+/// here reasoned this out without the source; it was right, and the citations
+/// below replace the inference).
+///
+/// `SHAPE_T::SEGMENT` falls into the `default:` arm of both writers —
+/// `SCH_IO_KICAD_SEXPR::saveShape` (`eeschema/sch_io/kicad_sexpr/
+/// sch_io_kicad_sexpr.cpp:1484-1486`) and
+/// `SCH_IO_KICAD_SEXPR_LIB_CACHE::saveSymbolDrawItem`
+/// (`…_lib_cache.cpp:654-655`).  Both arms consist of nothing but
+/// `UNIMPLEMENTED_FOR( shape->SHAPE_T_asString() )`, which is
+/// `wxFAIL_MSG( … )` (`include/macros.h:96-97`) — a diagnostic, not a write.
+/// Whatever the build's assertion level, **no formatter call is reached and
+/// nothing is emitted**; the shape is dropped.
+///
+/// The reason upstream can get away with that is also confirmed: the eeschema
+/// parser never produces a `SHAPE_T::SEGMENT`.  `(polyline …)` becomes
+/// `SHAPE_T::POLY` in a symbol (`sch_io_kicad_sexpr_parser.cpp:1882`,
+/// `parseSymbolPolyLine`) and on a sheet (`:4300`, `parseSchPolyLine`), so a
+/// SEGMENT cannot survive a file load.  (`SHAPE_T::SEGMENT` is nonetheless a
+/// legal `SCH_SHAPE` state upstream — `sch_shape.cpp:209`, `:488` handle it.)
+///
+/// That reasoning does not hold for a *programmatic* author:
+/// `SchShape::new(ShapeT::Segment, …)` is a perfectly ordinary public-API
+/// construction and the plotter already draws it
+/// (`kicad-sch-plot/src/items.rs`, `plot_shape_geometry`), so silently writing
+/// nothing is geometry loss through a public API.
 ///
 /// A segment is exactly a two-point open polyline, so emitting
 /// `(polyline (pts (xy start) (xy end)) …)` is the file the parser would
 /// have produced for the same geometry.  In a **library symbol** it reads
 /// back as a two-point `SHAPE_T::POLY` with the identical endpoints,
-/// stroke and fill.  On a **sheet** it reads back as a `SCH_LINE`, because
-/// eeschema treats a two-point schematic `(polyline …)` as a legacy line —
-/// which is already what a two-point `SHAPE_T::POLY` written by
-/// `save_shape()` does, so this introduces no new asymmetry.
+/// stroke and fill.  On a **sheet** it reads back as a `SCH_LINE`:
+/// `sch_io_kicad_sexpr_parser.cpp:3002-3027` parses the `(polyline …)` into a
+/// `SCH_SHAPE` and then, "For SCH_SHAPE having only 2 points, this is a 'old'
+/// SCH_LINE entity", rebuilds it as a `SCH_LINE` carrying the start/end,
+/// stroke, locked flag and KIID (the fill is dropped — a segment has none).
+/// That is already what a two-point `SHAPE_T::POLY` written by `save_shape()`
+/// does, so this introduces no new asymmetry.
 #[allow(clippy::too_many_arguments)]
 pub fn format_segment_as_poly(
     out: &mut dyn OutputFormatter,
