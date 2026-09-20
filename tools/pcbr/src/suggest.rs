@@ -471,10 +471,58 @@ fn drop_collinear(pts: &[(usize, usize)]) -> Vec<(usize, usize)> {
 // Public entry
 // ---------------------------------------------------------------------------
 
+/// R3-04 — WHY the hint list came back the way it did.
+///
+/// `--suggest` used to answer an empty `suggested_waypoints` list to two
+/// opposite questions — "the direct shot is clear, you need no hint" and "there
+/// is no corridor at all, I have nothing to offer" — and three round-3 agents
+/// independently called that out: the hint mechanism was silent in exactly the
+/// case it exists for. Every outcome now carries its own token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuggestStatus {
+    /// A corridor was found and is proposed as waypoints.
+    Corridor,
+    /// A straight line between the pads is clear on the grid — no hint needed.
+    Direct,
+    /// The grid search found NO free path between the pads on this layer: the
+    /// obstacle map has no corridor. This is the case an empty list used to hide.
+    NoCorridor,
+    /// The pads are in the same grid cell (nothing to steer).
+    SameCell,
+    /// The hint grid does not cover this layer (it is built for one outer
+    /// copper layer), or a pad did not resolve — no hint was computed at all.
+    NotComputed,
+}
+
+impl SuggestStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SuggestStatus::Corridor => "corridor",
+            SuggestStatus::Direct => "direct",
+            SuggestStatus::NoCorridor => "no_corridor",
+            SuggestStatus::SameCell => "same_cell",
+            SuggestStatus::NotComputed => "not_computed",
+        }
+    }
+}
+
+/// The full answer of one `--suggest` run: the proposed waypoints AND why there
+/// are (or are not) any.
+#[derive(Clone, Debug)]
+pub struct Suggestion {
+    pub status: SuggestStatus,
+    pub waypoints: Vec<(f64, f64)>,
+    /// The layer the corridor was searched on.
+    pub layer: String,
+    /// One actionable line for the agent.
+    pub reason: String,
+}
+
 /// Propose interior waypoints (mm) steering a route from `from` to `to` on
 /// `layer` around existing obstacles, via a coarse-grid A*. A HINT: returns the
 /// turning points only (not the pads), simplified; empty if start==goal is
 /// clear or no path is found (caller then routes direct). Bounded + cheap.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn suggest_waypoints(
     board: &Board,
     from: (&str, &str),
@@ -482,14 +530,47 @@ pub fn suggest_waypoints(
     layer: &str,
     net_code: i32,
 ) -> Vec<(f64, f64)> {
+    suggest(board, from, to, layer, net_code).waypoints
+}
+
+/// [`suggest_waypoints`] with the OUTCOME attached (R3-04).
+pub fn suggest(
+    board: &Board,
+    from: (&str, &str),
+    to: (&str, &str),
+    layer: &str,
+    net_code: i32,
+) -> Suggestion {
+    let out = |status: SuggestStatus, waypoints: Vec<(f64, f64)>, reason: String| Suggestion {
+        status,
+        waypoints,
+        layer: layer.to_string(),
+        reason,
+    };
     let Some(pl) = layer_id(layer) else {
-        return Vec::new(); // unknown layer → no hint, route direct
+        return out(
+            SuggestStatus::NotComputed,
+            Vec::new(),
+            format!(
+                "no corridor search was run: the hint grid covers the outer copper layers \
+                 (F.Cu / B.Cu) and this route resolves to '{layer}'. Route it and read the \
+                 `blockers` list, or hint it by hand with --waypoints."
+            ),
+        );
     };
     let Some((ff, fp)) = find_pad(board, from.0, from.1) else {
-        return Vec::new();
+        return out(
+            SuggestStatus::NotComputed,
+            Vec::new(),
+            format!("no corridor search was run: pad {}.{} does not resolve.", from.0, from.1),
+        );
     };
     let Some((tf, tp)) = find_pad(board, to.0, to.1) else {
-        return Vec::new();
+        return out(
+            SuggestStatus::NotComputed,
+            Vec::new(),
+            format!("no corridor search was run: pad {}.{} does not resolve.", to.0, to.1),
+        );
     };
 
     let g = build_grid(board, pl, net_code);
@@ -500,7 +581,13 @@ pub fn suggest_waypoints(
     let goal = g.cell_of(iu_mm(tpos.x), iu_mm(tpos.y));
 
     if start == goal {
-        return Vec::new(); // same cell — nothing to steer
+        // Same cell — nothing to steer.
+        return out(
+            SuggestStatus::SameCell,
+            Vec::new(),
+            "the two pads fall in the same grid cell: there is nothing to steer around."
+                .to_string(),
+        );
     }
 
     // The pads sit on their own copper; force their cells walkable so A* can
@@ -511,11 +598,30 @@ pub fn suggest_waypoints(
 
     // Already a clear straight shot? No detour needed — route direct.
     if line_of_sight(&g, start, goal) {
-        return Vec::new();
+        return out(
+            SuggestStatus::Direct,
+            Vec::new(),
+            format!(
+                "the straight line between the pads is clear of other copper on {layer} (hint \
+                 grid, {CELL_MM:.2} mm cells + {CLEARANCE_MM:.2} mm inflation) — no waypoints \
+                 needed. If the route still misses, the obstruction is finer than the grid: \
+                 read the `blockers` list."
+            ),
+        );
     }
 
     let Some(raw) = astar(&g, start, goal) else {
-        return Vec::new(); // no path found — degrade to direct
+        // R3-04 — the case an empty list used to hide: there is NO corridor.
+        return out(
+            SuggestStatus::NoCorridor,
+            Vec::new(),
+            format!(
+                "NO corridor exists on {layer}: the grid search found no free path between the \
+                 pads at all (not 'the direct shot is clear'). Rip one of the nets named in \
+                 `blockers`, route this pair on another --layer (a via dip), route a different \
+                 pad pair on the same net, or move a part."
+            ),
+        );
     };
 
     // Simplify: string-pull to long runs, then drop collinear residue.
@@ -525,12 +631,24 @@ pub fn suggest_waypoints(
     // Emit the INTERIOR turning points (exclude the two endpoints = the pads),
     // at cell centres, in mm.
     if simplified.len() <= 2 {
-        return Vec::new();
+        return out(
+            SuggestStatus::Direct,
+            Vec::new(),
+            format!(
+                "a path exists on {layer} and it needs no turning points — route it direct."
+            ),
+        );
     }
-    simplified[1..simplified.len() - 1]
+    let waypoints: Vec<(f64, f64)> = simplified[1..simplified.len() - 1]
         .iter()
         .map(|&(cx, cy)| g.center_of(cx, cy))
-        .collect()
+        .collect();
+    let reason = format!(
+        "a corridor exists on {layer}: {} waypoint(s) proposed (a HINT — the router may \
+         adjust or abandon them; `waypoints_dropped` says which).",
+        waypoints.len()
+    );
+    out(SuggestStatus::Corridor, waypoints, reason)
 }
 
 /// Map a copper-layer name to its id (only the outer layers the harness routes).

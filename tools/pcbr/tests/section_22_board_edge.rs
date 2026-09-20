@@ -153,6 +153,16 @@ fn route_never_persists_copper_steered_off_the_board() {
 /// net, layer, kind, position and side. U1.1 sits inside a closed GND track
 /// ring 0.85 mm from each face; before the fix the reason said only "boxed in
 /// by existing copper … rip an adjacent net" and the JSON had no `blockers`.
+///
+/// R4/J2: the `boxed_pad` fixture gained a SECOND closed GND ring, on B.Cu at
+/// 3 mm radius. R3-14's escape retry (route now tries a via dip off a clear
+/// side of a boxed pad before giving up) legitimately escaped the F.Cu-only
+/// ring by dropping a via inside it and running on B.Cu — a good route, and a
+/// fixture that no longer boxed anything in. The B.Cu ring closes that door
+/// (there is no legal via site with an escape on either layer), so the refusal
+/// path this test is about is exercised again. The B.Cu ring sits 2.5 mm from
+/// the pad's copper, outside the 2.0 mm blocker probe, so the blockers named
+/// below are still exactly the four F.Cu ring sides.
 #[test]
 fn a_boxed_in_route_names_the_blocking_copper_and_its_side() {
     let b = Board::fixture("boxed_pad");

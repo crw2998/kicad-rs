@@ -263,6 +263,7 @@ usage:
                 [--waypoints \"x,y;x,y\"] [--waypoint-leg from|middle|to]
                 [--via-at \"x,y\"] [--via2-at \"x,y\"]
                 [--via-size D_mm] [--via-drill d_mm] [--allow-conflicts]
+                [--max-detour R|off] [--parallel] [--no-retry]
                 [--suggest] [--dry-run] [--out FILE] [--json]
                   Route from-pad to to-pad with PNS shove. On a completing
                   route, commits copper + writes the board (snapshots first);
@@ -352,11 +353,55 @@ usage:
                   (text: \"reused N existing same-net via(s)\"). `via --at` on an
                   occupied point is refused. --suggest runs a cheap grid A* first to
                   propose waypoints that steer the route around obstacles (a
-                  HINT — empty if a direct shot is clear); reports
-                  suggested_waypoints. With --out FILE.png|svg it also writes
-                  an overlay image of the proposed corridor (.png needs cairosvg,
-                  checked before routing; see `render`). Explicit
+                  HINT); reports suggested_waypoints PLUS suggest_status, which
+                  says which kind of empty list you got: corridor (waypoints
+                  proposed), direct (the straight line is clear — no hint
+                  needed), no_corridor (NO free path exists on that layer; the
+                  copper in the way is in suggest_blockers), same_cell, or
+                  not_computed (the hint grid covers F.Cu/B.Cu only).
+                  suggest_reason spells it out. With --out FILE.png|svg it also
+                  writes an overlay image of the proposed corridor (.png needs
+                  cairosvg, checked before routing; see `render`). Explicit
                   --waypoints win, but suggest still prints its proposal.
+                  PINNING: --via-at pins the VIA, not the track. The copper
+                  reaching that via is whatever PNS routes — `dump` will show a
+                  track on a different x/y than the pin. The only way to steer
+                  the TRACK is --waypoints, and those are hints the router may
+                  abandon (waypoints_dropped says when it did).
+                  ALREADY CONNECTED: if the two pads are already in one cluster,
+                  nothing is laid and the result is status already_connected
+                  (exit 0) — not a silent `connected` with length_mm 0.
+                  --parallel (alias --force-new) routes an ADDITIONAL conductor
+                  anyway, alongside the existing copper: the deliberate
+                  redundant path for current capacity (e.g. a connector's second
+                  VBUS contact). The net's existing copper is hidden for the
+                  routing pass, so `connected` means the NEW conductor joins the
+                  pads by itself; it is put back before the board is written.
+                  DETOUR BUDGET: --max-detour R refuses to commit a route longer
+                  than R x the straight-line pad distance (and >= 3 mm longer):
+                  status skipped_detour, nothing written, exit 1 — the same flag
+                  name and semantics as `autoroute --max-detour`. An UNSTEERED
+                  route (no --waypoints/--suggest/--via-at) is held to a DEFAULT
+                  budget of 3.0; --max-detour off lifts it, a number sets it. A
+                  steered route has no default (the hint IS the detour).
+                  BOXED-IN PADS: when the route misses, `route` retries a small,
+                  bounded set of alternative escapes — a via dip off a clear side
+                  of the boxed pad, or a same-layer escape past it — each held to
+                  the same conflict, board-edge and detour guards as a normal
+                  route. escape_retry says which one connected (kind, pad, side,
+                  at, layer) and escape_attempts lists everything tried.
+                  --no-retry turns it off; a route with --via-at/--waypoints is
+                  never retried (you pinned the geometry).
+                  PATH TRUTH: length_mm / segments / vias count the copper THIS
+                  connection committed ON ITS OWN NET — the same items
+                  `dump --net` lists (copper the router SHOVED aside is counted
+                  as `shoved`, never as this route's length). Copper that ends up
+                  off the pad-to-pad path (a spur out to a waypoint the router
+                  abandoned, one side of a copper ring) is trimmed before the
+                  write and reported as trimmed_mm / trimmed_items, so a
+                  connection never commits a closed loop. A route that did NOT
+                  connect reports length_mm 0 (nothing is on the board) and puts
+                  what the attempt reached in attempt_length_mm.
                   Via size is declarative: the routed net's class via (the fab
                   seed) else the board-current via; --via-size/--via-drill (mm)
                   override for this route.
@@ -389,21 +434,31 @@ usage:
                   nearest point beside the pad that does not short anything, so a
                   fine-pitch part (USB-C, QFN, FFC) no longer forces the whole
                   route to be thrown away.
-                  RIP-UP AND RETRY: after the greedy pass, each still-stuck
-                  connection may RIP up to --rip-up K already-committed
-                  connections whose copper lies across its corridor (default 3;
-                  0 disables), route itself, and put the ripped ones back. The
+                  RIP-UP AND RETRY (--rip-up K, default 3; 0 disables): after
+                  the greedy pass, each still-stuck connection may RIP up to K
+                  already-committed connections of OTHER nets that are in its
+                  way, route itself, and put the ripped ones back. The
                   transaction is KEPT only if it strictly gained -- the stuck
                   connection is joined AND every ripped connection came back --
                   and added no inter-net conflict; otherwise the board is
                   restored exactly. It can only raise the connected count.
-                  COST: the retries are extra router passes. Measured on the H4
-                  benchmark (2 cores, debug build), rp2040 94 connections:
-                  --dip-layers 0 --rip-up 0 -> 77 connected / 0 vias / 249 s;
-                  --rip-up 0 -> 81 / 12 vias / 583 s; defaults -> 82 / 12 / 1027 s.
-                  Use --rip-up 0 when the pass is on the clock; --dip-layers 0
-                  --rip-up 0 is the fastest pass there is (and still ~2x faster
-                  than the pre-H4 loop, which re-ran a whole-board DRC per route).
+                  R3-03 -- field agents measured the old pass recovering
+                  ~nothing (0 of 9, 0 of 4) for a LOT of time. Two things were
+                  wrong and are fixed: it ripped whatever CROSSED the straight
+                  pad-to-pad line (rarely the copper actually boxing the pad
+                  in) -- victims now come from the miss's own evidence, the
+                  `blockers` / `new_conflicts` it reported -- and it ripped the
+                  whole budget at once although every victim then has to come
+                  BACK; it now escalates 1 victim, then 2, then K. Measured on
+                  the stripped round-3 boards (--except GND, 2 shared cores):
+                  rp2040 recovered 2 of 7 stuck, trailcam 4 of 9 -- three of
+                  those four by ripping a SINGLE connection.
+                  COST: it is still the most expensive part of the pass
+                  (rp2040 644 s with everything off, 1850 s with --rip-up 3).
+                  The report's rip_up block says what happened to every stuck
+                  connection (still_blocked / victim_lost / conflict / no_gain /
+                  recovered), so you can see whether it earns its time on YOUR
+                  board and pass --rip-up 0 when it does not.
                   --max-detour R refuses to KEEP a connection routed longer than
                   R x its straight-line pad distance (and >= 3 mm longer) on every
                   layer tried: status skipped_detour, no copper, so a gross
@@ -453,9 +508,24 @@ usage:
                   Reports {attempted, connected, unconnected, no_path, no_copper,
                   laid_not_connected, refused_conflict, refused_edge, unroutable,
                   skipped_detour, length_mm_total, vias_total,
-                  excessive_detours, results:[{connection, net, net_name, status,
-                  reason, length_mm, vias, shoved, layer, straight_mm,
-                  detour_ratio, detour_excessive}]}. connected = attempted pad
+                  excessive_detours, alt_pairs:{k,used,tried_rows},
+                  rip_up:{k,enabled,stuck,not_eligible,no_victims,
+                  still_blocked,victim_lost,conflict,no_gain,recovered},
+                  staging:{power_last,order,stages,power_nets},
+                  results:[{connection, planned_connection, alt_pair, net,
+                  net_name, stage, attempt, status, reason, length_mm, vias,
+                  shoved, layer, straight_mm, detour_ratio,
+                  detour_excessive}]}.
+                  With --summary the same document carries `failed` (only the
+                  rows that did not connect) instead of `results`.
+                  rip_up's outcome counts SUM to stuck, so the retry's cost is
+                  visible against what it recovered. A row that did NOT connect
+                  carries extra keys: reason_as_of + reason_note (which board
+                  state the reason describes) and whichever of new_conflicts,
+                  blockers and edge_violations its status has, each with a
+                  _count sibling (--summary keeps the first 3 of each list,
+                  the count is the full length); a row that tried other pad
+                  pairs also carries alt_pairs_tried. connected = attempted pad
                   pairs actually joined after the pass; unconnected = attempted -
                   connected, and the seven buckets SUM to it (no row falls through;
                   refused_edge = the route would have put copper off the board).
@@ -476,11 +546,11 @@ usage:
                   restricts it to connections wholly inside the tile. Same report
                   shape as autoroute, and the same defaults: a blocked connection
                   is retried as a via dip onto the 2 emptiest other copper layers,
-                  and up to 3 blocking connections may be ripped up and re-routed
-                  to free it (both only ever raise the connected count), and a
-                  connection whose pad pair will not route is retried on up to
-                  3 alternative pad pairs of the same two clusters (see
-                  autoroute). --progress / --summary as for autoroute.
+                  and a connection whose pad pair will not route is retried on up
+                  to 3 alternative pad pairs of the same two clusters (see
+                  autoroute), and up to 3 blocking connections may be ripped up
+                  and re-routed to free it (all of these only ever raise the
+                  connected count). --progress / --summary as for autoroute.
                   Snapshots before an in-place write.
   pcbr via      --board B --at X,Y --net NAME|CODE [--via-size D_mm]
                 [--via-drill d_mm] [--fab PROFILE] [--allow-conflicts] [--json]
@@ -522,7 +592,7 @@ usage:
                   holes_co_located.) `route` never stacks either: a via it would
                   plant on an existing SAME-NET via reuses it (vias_reused).
   pcbr rip      --board B (--net NAME|CODE [--include-vias] | --connection R.1-C.2
-                [--keep-orphans]) [--out FILE] [--json]
+                [--keep-orphans]) [--dry-run] [--out FILE] [--json]
                   --net removes the net's track segments and arcs but KEEPS its
                   vias (often hand-placed GND stitches); --include-vias removes
                   the vias too. Reports tracks_removed / vias_removed / vias_kept
@@ -535,7 +605,17 @@ usage:
                   touches ends this rip freed, so copper that was already dangling
                   (e.g. a track ending inside a pour) is left alone;
                   --keep-orphans disables it.
-  pcbr remove-track --board B --at X,Y [--layer L] [--net NAME|CODE] [--json]
+                  WHAT WENT: every removed item is listed (items, and orphans for
+                  the sweep) as {kind,net,layer,start,end,length_mm}, with the
+                  total length_mm — `orphans_removed: 2` used to be the only
+                  clue. The REACH of the rip is reported too: stranded_pads
+                  (pads of the net that lost an electrical partner — a trunk
+                  segment on the A-B path can be the only link a third pad had)
+                  and floating_vias (vias left with nothing attached; they are
+                  NOT removed, a stitch into a pour is legitimately alone).
+                  --dry-run reports exactly that WITHOUT writing anything.
+  pcbr remove-track --board B --at X,Y [--layer L] [--net NAME|CODE]
+                [--dry-run] [--force] [--json]
                   Delete the SINGLE track/arc segment under (X,Y) mm — also
                   `untrack`, and the segment-level twin of `via --remove`. The
                   point must lie ON the copper (within the segment's half-width,
@@ -545,7 +625,19 @@ usage:
                   lowest track index, so repeats are deterministic). Use it to
                   clear an orphan stub `rip` could not (a DRC unconnected_items
                   error `status` reports as 0 unconnected) instead of hand-editing
-                  the .kicad_pcb. `pcbr dump --net N` lists every segment's
+                  the .kicad_pcb.
+                  LOOK BEFORE YOU CUT: --dry-run reports exactly what WOULD be
+                  removed ({kind,net,layer,start,end,length_mm,dist_mm}) plus
+                  every other candidate under the point, and writes nothing. A
+                  candidate longer than 1.0 mm is NOT a stub, so it is REFUSED
+                  by default (status refused_not_a_stub, exit 2, file untouched)
+                  — pass --force to delete it anyway. When several candidates lie
+                  under one point, the SHORTEST wins the tie (that is the stub),
+                  and `ambiguous: true` + `candidates` name the rest; if the two
+                  nearest are equally close AND of comparable length the point
+                  does not identify one piece of copper, so that is refused too
+                  (status refused_ambiguous) — narrow it with --net/--layer.
+                  `pcbr dump --net N` lists every segment's
                   endpoints to pick a point from. Reports {removed, kind, at, net,
                   layer, width_mm, length_mm, start, end}. Snapshots; run `fill`
                   after to re-pour.
@@ -1752,9 +1844,9 @@ fn cmd_route(rest: &[String]) {
         rest,
         &[
             "board", "from", "to", "layer", "width", "waypoints", "waypoint-leg", "via-at",
-            "via2-at", "via-size", "via-drill", "out",
+            "via2-at", "via-size", "via-drill", "out", "max-detour",
         ],
-        &["dry-run", "suggest", "json", "allow-conflicts"],
+        &["dry-run", "suggest", "json", "allow-conflicts", "parallel", "force-new", "no-retry"],
     );
     let board_path = args.req("board");
     let from = args.req("from");
@@ -1789,6 +1881,10 @@ fn cmd_route(rest: &[String]) {
         suggest: args.has("suggest"),
         waypoint_leg: args.get("waypoint-leg"),
         allow_conflicts: args.has("allow-conflicts"),
+        // R3-11 / R3-14 / R3-16.
+        max_detour: args.get("max-detour"),
+        parallel: args.has("parallel") || args.has("force-new"),
+        no_retry: args.has("no-retry"),
     });
 }
 
@@ -1995,7 +2091,7 @@ fn cmd_rip(rest: &[String]) {
     let args = Args::parse(
         rest,
         &["board", "net", "connection", "out"],
-        &["json", "include-vias", "keep-orphans"],
+        &["json", "include-vias", "keep-orphans", "dry-run"],
     );
     let board_path = args.req("board");
     // Load ONCE and hand the loaded board to the rip routine so it does not parse
@@ -2023,6 +2119,7 @@ fn cmd_rip(rest: &[String]) {
                 code,
                 &net_label,
                 args.has("include-vias"),
+                args.has("dry-run"),
                 args.get("out"),
                 args.has("json"),
             );
@@ -2051,6 +2148,7 @@ fn cmd_rip(rest: &[String]) {
                 route::RefPin::new(ar, ap),
                 route::RefPin::new(br, bp),
                 args.has("keep-orphans"),
+                args.has("dry-run"),
                 args.get("out"),
                 args.has("json"),
             );
@@ -2596,12 +2694,14 @@ fn cmd_remove_via(rest: &[String]) {
 /// net), the `remove-via` precedent applied to the other half of the copper.
 /// [H1.3]
 fn cmd_remove_track(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "at", "layer", "net"], &["json"]);
+    let args = Args::parse(rest, &["board", "at", "layer", "net"], &["json", "dry-run", "force"]);
     route::remove_track(
         args.req("board"),
         args.req("at"),
         args.get("layer"),
         args.get("net"),
+        args.has("dry-run"),
+        args.has("force"),
         args.has("json"),
     );
 }

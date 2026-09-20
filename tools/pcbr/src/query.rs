@@ -103,6 +103,42 @@ pub fn list(board_path: &str, as_json: bool) {
     }
 }
 
+/// A via's REAL geometry, in one place. [H2.1]
+///
+/// A via's copper diameter is its PADSTACK size, not `track.width` — `PCB_VIA`
+/// inherits `PCB_TRACK` but keeps its diameter in the padstack
+/// (`PCB_VIA::GetWidth( layer )`) and its hole in `padstack.drill`
+/// (`GetDrillValue`), and the layers it spans are `layer_pair()` (the drill
+/// start/end), NOT an assumed F.Cu/B.Cu. `dump` used to print `track.width`
+/// (0.200 for a 0.6/0.3 via) and `locate --at` used `track.width` as the via's
+/// RADIUS for its hit test AND hardcoded the layer string `"F.Cu<->B.Cu"`, so
+/// the two commands disagreed about the same via and a blind/buried via on a
+/// 4-layer board read as through-hole. Both now go through this.
+pub(crate) struct ViaGeometry {
+    pub diameter_mm: f64,
+    pub drill_mm: Option<f64>,
+    pub top: String,
+    pub bottom: String,
+}
+
+impl ViaGeometry {
+    pub(crate) fn of(v: &kicad_pcb::pcb_track::PcbVia) -> ViaGeometry {
+        let (top, bot) = v.layer_pair();
+        ViaGeometry {
+            diameter_mm: iu_mm(v.width(top.unwrap_or(PcbLayerId::FCu))),
+            drill_mm: v.drill_value().map(iu_mm),
+            top: top.map(Lset::name).unwrap_or_default(),
+            bottom: bot.map(Lset::name).unwrap_or_default(),
+        }
+    }
+
+    /// The `layer` string a point query reports for a via: `F.Cu<->B.Cu`,
+    /// `F.Cu<->In1.Cu`, … — the pair it actually spans.
+    pub(crate) fn layer_span(&self) -> String {
+        format!("{}<->{}", self.top, self.bottom)
+    }
+}
+
 /// `dump --net N` (§12) — enumerate the net's LAID copper geometry: every
 /// segment, arc and via carrying the net, with mm endpoints / centre, width and
 /// layer. The structured form of what agents regex'd out of the file.
@@ -144,24 +180,13 @@ pub fn dump(board_path: &str, net: &str, as_json: bool) {
             }
             TrackItem::Via(v) => {
                 vias += 1;
-                let (top, bot) = v.layer_pair();
-                // [H2.1] A via's diameter is its PADSTACK size, not
-                // `track.width` — `PCB_VIA` inherits `PCB_TRACK` but keeps its
-                // copper diameter in the padstack (`PCB_VIA::GetWidth(layer)`)
-                // and its hole in `padstack.drill` (`GetDrillValue`). `dump`
-                // used to print `track.width` (the routing track width, e.g.
-                // 0.200) for every via, so a 0.6/0.3 via reported `d=0.200` and
-                // agents re-read the board file to check their vias were real.
-                let dia = v.width(top.unwrap_or(PcbLayerId::FCu));
+                let g = ViaGeometry::of(v);
                 items.push(json!({
                     "kind": "via",
                     "at": [iu_mm(v.track.start.x), iu_mm(v.track.start.y)],
-                    "diameter_mm": iu_mm(dia),
-                    "drill_mm": v.drill_value().map(iu_mm),
-                    "layers": [
-                        top.map(Lset::name).unwrap_or_default(),
-                        bot.map(Lset::name).unwrap_or_default(),
-                    ],
+                    "diameter_mm": g.diameter_mm,
+                    "drill_mm": g.drill_mm,
+                    "layers": [g.top.clone(), g.bottom.clone()],
                 }));
             }
         }
@@ -450,8 +475,8 @@ pub fn locate_region(board_path: &str, region: crate::geom::Rect, limit: Option<
                 ));
             }
             TrackItem::Via(v) => {
-                let (top, bot) = v.layer_pair();
-                let dia = iu_mm(v.width(top.unwrap_or(PcbLayerId::FCu)));
+                let g = ViaGeometry::of(v);
+                let dia = g.diameter_mm;
                 let (x, y) = (iu_mm(v.track.start.x), iu_mm(v.track.start.y));
                 let bb = Rect::new(x - dia / 2.0, y - dia / 2.0, x + dia / 2.0, y + dia / 2.0);
                 if !rects_touch(&bb, &reg) {
@@ -463,13 +488,10 @@ pub fn locate_region(board_path: &str, region: crate::geom::Rect, limit: Option<
                     json!({
                         "kind": "via",
                         "net": net_of(v.track.connected.net_code),
-                        "layers": [
-                            top.map(Lset::name).unwrap_or_default(),
-                            bot.map(Lset::name).unwrap_or_default(),
-                        ],
+                        "layers": [g.top, g.bottom],
                         "at": [r3(x), r3(y)],
                         "diameter_mm": r3(dia),
-                        "drill_mm": v.drill_value().map(|d| r3(iu_mm(d))),
+                        "drill_mm": g.drill_mm.map(r3),
                     }),
                 ));
             }

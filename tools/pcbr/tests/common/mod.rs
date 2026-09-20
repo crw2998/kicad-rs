@@ -23,8 +23,17 @@ use std::process::Command;
 pub const BOARD: &str = "board.kicad_pcb";
 
 /// Path to the freshly-built `pcbr` binary under test.
+///
+/// `PCBR_BIN=/path/to/pcbr` overrides it at RUN time. That is how a fix is shown
+/// to be a fix: run the new section against a binary built before the change and
+/// watch the same tests fail. Unset (the normal case) it is exactly
+/// `CARGO_BIN_EXE_pcbr`, the freshly-built binary.
 pub fn pcbr_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_pcbr")
+    use std::sync::OnceLock;
+    static BIN: OnceLock<String> = OnceLock::new();
+    BIN.get_or_init(|| {
+        std::env::var("PCBR_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_pcbr").to_string())
+    })
 }
 
 /// `tests/fixtures/` (committed board data taken from the trail-camera project).

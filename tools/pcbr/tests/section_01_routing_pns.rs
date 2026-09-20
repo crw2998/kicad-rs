@@ -242,7 +242,11 @@ fn route_into_boxed_pad_is_honest_failure_with_no_phantom_copper() {
 
     // Honest labelling: a non-connecting route is a FAILURE, never a success.
     assert!(!run.ok(), "a non-connecting route must exit non-zero; json: {v}");
-    assert_eq!(v["status"], "committed_not_connected", "json: {v}");
+    // R4/J2 (R3-30): this state has ONE name now — `laid_not_connected`, the
+    // name `autoroute`'s summary bucket already used. (Nothing is *committed* in
+    // this state: the copper is rolled back, which is what the rest of this test
+    // asserts.) The old token `committed_not_connected` is retired.
+    assert_eq!(v["status"], "laid_not_connected", "json: {v}");
     assert_eq!(v["completed"], serde_json::json!(false), "json: {v}");
     assert_eq!(v["connected"], serde_json::json!(false), "json: {v}");
     assert_eq!(

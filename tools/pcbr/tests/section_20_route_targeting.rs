@@ -478,7 +478,12 @@ fn a_route_reuses_an_existing_via_instead_of_stacking_a_drill() {
     let vias_before = dump_items(&b, "PWR").iter().filter(|i| i["kind"] == "via").count();
     assert_eq!(vias_before, 2, "setup: the dip plants two vias");
 
-    let again = pcbr_board(&b, "route", &dip_args(&["--json"]));
+    // R4/J2 (R3-16): the two pads are now JOINED by the first route, so a plain
+    // second `route` is an explicit `already_connected` no-op (it used to be a
+    // silent one reported as `connected`). `--parallel` is the flag that asks
+    // for a second conductor anyway — which is exactly the situation this test
+    // is about, because that conductor's dip lands on the SAME via points.
+    let again = pcbr_board(&b, "route", &dip_args(&["--parallel", "--json"]));
     let v = again.json();
     assert!(again.ok(), "the second route should still succeed: {v}");
     assert_eq!(v["status"], "connected", "{v}");

@@ -37,11 +37,30 @@ GUI_BOARDS = os.path.join(HERE, "..", "gui-parity")
 NOOP_ACTION = "common.Interactive.duplicate"  # registered no-op: re-serialize only
 
 
+# The three stock fixtures were recorded against an *installed* KiCad's
+# /usr/share/kicad/demos. Those same demo projects live in the upstream tree
+# CONVENTIONS.md pins as the corpus, so on a box with no KiCad installed we fall
+# back to the corpus copy. This matters for project_for(): without the sibling
+# .kicad_pro, netclass-dependent actions (changeTrackWidth) silently lose the
+# netclass width and mismatch the oracle. Install path first; corpus only as a
+# fallback. NOTE: custom_pads_test has NO corpus equivalent (it is not in the
+# upstream demos/), so it keeps the install-only path.
+CORPUS_DEMOS = os.environ.get("KICAD_SRC", "/root/workspace/kicad") + "/demos"
+CORPUS_FALLBACK = {
+    "interf_u": CORPUS_DEMOS + "/interf_u/interf_u.kicad_pcb",
+    "pic_programmer": CORPUS_DEMOS + "/pic_programmer/pic_programmer.kicad_pcb",
+}
+
+
 def board_path(key):
     b = FIXTURES[key]
     p = b["path"]
     if b.get("path_relative_to") == "gui-parity-boards":
         return os.path.abspath(os.path.join(GUI_BOARDS, p))
+    if not os.path.exists(p) and key in CORPUS_FALLBACK:
+        alt = CORPUS_FALLBACK[key]
+        if os.path.exists(alt):
+            return alt
     return p
 
 

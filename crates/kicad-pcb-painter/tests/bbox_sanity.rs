@@ -10,11 +10,31 @@ use kicad_pcb_painter::draw_panel::gal_set_default_visible;
 use kicad_pcb_painter::items::{BoardCtx, ItemRef, PcbItem};
 use kicad_view::view_item::ViewItem;
 
-const DEMO: &str = "/usr/share/kicad/demos/interf_u/interf_u.kicad_pcb";
+/// `interf_u` is the classic 2-layer THT demo. It ships with an installed KiCad
+/// (`/usr/share/kicad/demos`), but it also lives in the upstream tree that
+/// CONVENTIONS.md pins as the corpus — the installed copy is built *from* that
+/// one, so either is equally valid for this bbox range check. Prefer the
+/// install when present, fall back to the corpus so the test is real coverage
+/// on boxes with no KiCad installed rather than a failure or a skip.
+const DEMO_CANDIDATES: [&str; 2] = [
+    "/usr/share/kicad/demos/interf_u/interf_u.kicad_pcb",
+    "/root/workspace/kicad/demos/interf_u/interf_u.kicad_pcb",
+];
+
+fn demo_path() -> &'static str {
+    DEMO_CANDIDATES
+        .iter()
+        .copied()
+        .find(|p| std::path::Path::new(p).is_file())
+        .unwrap_or_else(|| {
+            panic!("interf_u demo board not found, looked in: {DEMO_CANDIDATES:?}")
+        })
+}
 
 fn load_ctx() -> Rc<BoardCtx> {
-    let data = std::fs::read(DEMO).expect("demo board exists");
-    let board = kicad_pcb::load_board_bytes(&data, DEMO).expect("board parses");
+    let demo = demo_path();
+    let data = std::fs::read(demo).expect("demo board exists");
+    let board = kicad_pcb::load_board_bytes(&data, demo).expect("board parses");
     let mut all = Lset::new();
     all.parse_hex("ffffffff_ffffffff_ffffffff_ffffffff");
     let elements: BTreeSet<i32> = gal_set_default_visible();

@@ -184,7 +184,10 @@ fn autoroute_rows_never_contradict_their_status() {
         "connected",
         "no_path",
         "no_copper",
-        "committed_not_connected",
+        // R4/J2 (R3-30): the per-row token for this state is now the same name
+        // as the summary bucket below (`laid_not_connected`); the old
+        // `committed_not_connected` is retired.
+        "laid_not_connected",
         "unroutable",
         "refused_conflict",
         "skipped_detour",
@@ -229,16 +232,25 @@ fn autoroute_rows_never_contradict_their_status() {
 /// the SAME connection routed without one, so the test states the router's
 /// actual numbers rather than hard-coding a length that a router change would
 /// invalidate.
+///
+/// R4/J2 (R3-28): the net this test uses changed from `CAM_D0` to `CAM_PCLK`.
+/// `CAM_D0`'s reported length used to include copper the router SHOVED (other
+/// nets' items, re-added under fresh uuids), which inflated its "detour" past
+/// the 3 mm excess the budget needs; measured honestly it is 37.54 mm for a
+/// 35.37 mm straight line (+2.16 mm), so there is no gross detour to refuse and
+/// the SETUP assertion below could no longer hold. `CAM_PCLK` on the same
+/// fixture really is +3.57 mm (1.10x), so the test still exercises the budget —
+/// against a detour that is real.
 #[test]
 fn autoroute_max_detour_skips_instead_of_committing() {
-    // 1. route CAM_D0 with no budget and measure what it costs.
+    // 1. route CAM_PCLK with no budget and measure what it costs.
     let (ratio, excess) = {
         let b = Board::fixture("partial");
-        let v = pcbr_board(&b, "autoroute", &["--nets", "CAM_D0", "--json"]).json();
+        let v = pcbr_board(&b, "autoroute", &["--nets", "CAM_PCLK", "--json"]).json();
         assert_eq!(
             v["connected"].as_i64(),
             Some(1),
-            "setup: CAM_D0 must route when no detour budget is given; got {v}"
+            "setup: CAM_PCLK must route when no detour budget is given; got {v}"
         );
         let r = &v["results"][0];
         let len = r["length_mm"].as_f64().expect("length_mm");
@@ -254,7 +266,7 @@ fn autoroute_max_detour_skips_instead_of_committing() {
     // 2. the same connection with a budget just under what it needs.
     let budget = format!("{:.3}", ratio - 0.02);
     let b = Board::fixture("partial");
-    let v = pcbr_board(&b, "autoroute", &["--nets", "CAM_D0", "--max-detour", &budget, "--json"])
+    let v = pcbr_board(&b, "autoroute", &["--nets", "CAM_PCLK", "--max-detour", &budget, "--json"])
         .json();
     assert_eq!(
         v["connected"].as_i64(),

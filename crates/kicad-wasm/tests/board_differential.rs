@@ -334,16 +334,22 @@ fn export_fab_equals_direct_writers() {
         w.set_format(true, ZerosFmt::Decimal, 3, 3);
         w.set_options(false, false, kicad_math::vector2d::Vector2I::new(0, 0), true);
         w.set_route_mode_for_oval_holes(false);
-        let expected: Vec<(String, Vec<u8>)> = w
+        // Normalize the embedded wall-clock timestamp (the Excellon header's
+        // `; DRILL file {KiCad …} date <ISO-8601>` line) so a 1-second boundary
+        // between the two runs can't flake the byte comparison — same reasoning
+        // as the SVG plot test above, which has always used `strip_ts`.
+        let expected: Vec<(String, String)> = w
             .create_drill_files()
             .into_iter()
-            .map(|f| (f.filename, f.contents.into_bytes()))
+            .map(|f| (f.filename, strip_ts(&f.contents)))
             .collect();
 
         let (sess, h) = open_session(&dir, &stem);
         let got = sess.export_fab(h, FabOutput::DrillExcellon).expect("export_fab");
-        let got_pairs: Vec<(String, Vec<u8>)> =
-            got.into_iter().map(|o| (o.file_name, o.bytes)).collect();
+        let got_pairs: Vec<(String, String)> = got
+            .into_iter()
+            .map(|o| (o.file_name, strip_ts(&String::from_utf8_lossy(&o.bytes))))
+            .collect();
         assert_eq!(got_pairs, expected, "excellon drill mismatch for {stem}");
     }
 }

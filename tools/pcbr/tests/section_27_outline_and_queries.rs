@@ -332,3 +332,84 @@ fn netclass_nets_matches_kicad9_project_format() {
     assert!(ns["meta"]["version"].as_i64().unwrap() >= 4);
     assert!(ns["classes"].as_array().unwrap().iter().any(|c| c["name"] == "Sig"));
 }
+
+// ---------------------------------------------------------------------------
+// H2.1 follow-up — `locate --at` must agree with `dump` about a via
+// ---------------------------------------------------------------------------
+
+/// `locate --at` took a via's hit RADIUS from `track.width` (the routing width,
+/// which the file parser never sets for a via — the copper diameter lives in the
+/// padstack) and reported a hardcoded `F.Cu<->B.Cu` layer string. So a point on
+/// a real via's annulus answered "no trace/via at point", and a blind/buried via
+/// was reported as through-hole. Both commands now go through the one shared
+/// `query::ViaGeometry`, so they report the same diameter, drill and layer pair.
+#[test]
+fn locate_at_reports_the_same_via_geometry_as_dump() {
+    let b = Board::fixture("smoke555");
+
+    // The GND stitching via at (12,22): 0.8 mm copper, 0.4 mm drill, through.
+    let d = pcbr_board(&b, "dump", &["--net", "GND", "--json"]).json();
+    let dumped = d["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "via" && i["at"][0] == 12.0 && i["at"][1] == 22.0)
+        .expect("smoke555 has a GND via at (12,22)")
+        .clone();
+    assert_eq!(dumped["diameter_mm"], 0.8, "fixture sanity: {dumped}");
+
+    let at_via = |x: f64, y: f64| -> Value {
+        let v = pcbr_board(&b, "locate", &["--at", &format!("{x},{y}"), "--json"]).json();
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["kind"] == "via")
+            .unwrap_or_else(|| panic!("no via reported at ({x},{y}): {v}"))
+            .clone()
+    };
+    // At the centre, and 0.3 mm off it — still inside the 0.8 mm copper, which
+    // the old `track.width` radius missed entirely ("no trace/via at point").
+    for (x, y) in [(12.0, 22.0), (12.3, 22.0)] {
+        let got = at_via(x, y);
+        assert_eq!(got["diameter_mm"], dumped["diameter_mm"], "at ({x},{y}): {got}");
+        assert_eq!(got["drill_mm"], dumped["drill_mm"], "at ({x},{y}): {got}");
+        assert_eq!(got["layers"], dumped["layers"], "at ({x},{y}): {got}");
+        assert_eq!(got["layer"], "F.Cu<->B.Cu", "at ({x},{y}): {got}");
+    }
+
+    // A BLIND via (F.Cu -> In1.Cu) on a 4-layer board: no fixture ships one,
+    // so write one into the board, carrying an existing via's net token
+    // verbatim (the file spells it `(net 3)` or `(net "GND")` by version).
+    assert!(pcbr_board(&b, "relayer", &["--layers", "4"]).ok());
+    let text = b.text();
+    let i = text.find("\t(via\n").expect("a via entry");
+    let j = text[i..].find("\n\t)\n").expect("via entry end") + i + 4;
+    let net_line = text[i..j]
+        .lines()
+        .find(|l| l.trim_start().starts_with("(net "))
+        .expect("a via carries a net")
+        .trim()
+        .to_string();
+    let blind = format!(
+        "\t(via blind\n\t\t(at 30 5)\n\t\t(size 0.6)\n\t\t(drill 0.3)\n\t\t         (layers \"F.Cu\" \"In1.Cu\")\n\t\t{net_line}\n\t\t         (uuid \"11111111-2222-3333-4444-555555555555\")\n\t)"
+    );
+    let end = text.rfind("\n)").expect("board close");
+    std::fs::write(&b.path, format!("{}\n{blind}{}", &text[..end], &text[end..])).unwrap();
+
+    let net = net_line.trim_start_matches("(net ").trim_end_matches(')').trim_matches('"').to_string();
+    let d = pcbr_board(&b, "dump", &["--net", &net, "--json"]).json();
+    let dumped = d["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["at"][0] == 30.0 && i["at"][1] == 5.0)
+        .unwrap_or_else(|| panic!("the blind via must parse: {d}"))
+        .clone();
+    assert_eq!(dumped["layers"], serde_json::json!(["F.Cu", "In1.Cu"]), "{dumped}");
+    let got = at_via(30.0, 5.0);
+    assert_eq!(got["layers"], dumped["layers"], "locate --at must not assume F.Cu/B.Cu: {got}");
+    assert_eq!(got["layer"], "F.Cu<->In1.Cu", "{got}");
+    assert_eq!(got["diameter_mm"], dumped["diameter_mm"], "{got}");
+    assert_eq!(got["drill_mm"], dumped["drill_mm"], "{got}");
+}

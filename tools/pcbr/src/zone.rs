@@ -584,10 +584,14 @@ pub fn zone(cmd: ZoneAdd) {
              priority {}. Where two different-net pours overlap at equal priority the filler \
              decides by comparing their random UUIDs: today {winner} takes the overlap and \
              {loser} loses it (DRC does not flag this). Settle it explicitly by giving the pour \
-             that must win a higher priority, e.g. `pcbr zone --board {board_path} --index N --set-priority {}`.",
+             that must win a higher priority: \
+             `pcbr zone --board {board_path} --index {new_index} --set-priority {}` for the new \
+             {net_name} pour, or `--index {ti} --set-priority {}` for {}.",
             t.net_name,
             t.priority,
             t.priority + 1,
+            t.priority + 1,
+            t.net_name,
         );
     }
 
@@ -1474,12 +1478,15 @@ pub(crate) fn starved_thermal_diagnoses(
             .iter()
             .enumerate()
             .flat_map(|(f2, fp2)| {
-                fp2.pads.iter().enumerate().filter_map(move |(p2, pd2)| {
-                    ((f2, p2) != (f, p)
-                        && (pd2.pos.x - center.x).abs() <= 1
-                        && (pd2.pos.y - center.y).abs() <= 1)
-                        .then(|| pad_name(fp2, &pd2.number))
-                })
+                fp2.pads
+                    .iter()
+                    .enumerate()
+                    .filter(move |(p2, pd2)| {
+                        (f2, *p2) != (f, p)
+                            && (pd2.pos.x - center.x).abs() <= 1
+                            && (pd2.pos.y - center.y).abs() <= 1
+                    })
+                    .map(move |(_, pd2)| pad_name(fp2, &pd2.number))
             })
             .collect();
 

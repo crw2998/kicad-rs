@@ -510,15 +510,28 @@ fn items_at(board: &Board, x: f64, y: f64) -> Vec<Value> {
     let idx = crate::netindex::NetIndex::build(board);
     let mut out: Vec<(f64, Value)> = Vec::new();
     for t in board.tracks.iter() {
+        // `via_geom` carries the via's real padstack geometry to the row below.
+        let mut via_geom: Option<crate::query::ViaGeometry> = None;
         let (kind, net_code, layer, hit_dist) = match t {
             TrackItem::Via(v) => {
+                // [H2.1] The via's REAL diameter and layer pair, through the one
+                // shared `query::ViaGeometry` that `dump` uses. This used to take
+                // the hit RADIUS from `track.width` (the ROUTING width, not the
+                // padstack diameter — so a 0.6 mm via was probed as a 0.2 mm one
+                // and a point on its annulus reported "no trace/via at point")
+                // and report the layer as a hardcoded `F.Cu<->B.Cu`, which is
+                // simply wrong for a blind/buried via on a 4-layer board.
+                // `locate --at` and `dump` now report the same numbers for one via.
+                let g = crate::query::ViaGeometry::of(v);
                 let c = v.track.start;
                 let d = ((iu_mm(c.x) - x).powi(2) + (iu_mm(c.y) - y).powi(2)).sqrt();
-                let r = iu_mm(v.track.width).max(0.0) / 2.0;
+                let r = g.diameter_mm.max(0.0) / 2.0;
                 if d > r {
                     continue;
                 }
-                ("via", v.track.connected.net_code, "F.Cu<->B.Cu".to_string(), d)
+                let span = g.layer_span();
+                via_geom = Some(g);
+                ("via", v.track.connected.net_code, span, d)
             }
             TrackItem::Track(s) => {
                 let d = point_to_seg_mm(s.start, s.end, x, y);
@@ -540,7 +553,15 @@ fn items_at(board: &Board, x: f64, y: f64) -> Vec<Value> {
             }
         };
         let net = if net_code > 0 { idx.code_name(net_code) } else { String::new() };
-        out.push((hit_dist, json!({ "kind": kind, "net": net, "layer": layer })));
+        let mut row = json!({ "kind": kind, "net": net, "layer": layer });
+        if let Some(g) = via_geom {
+            // The same fields, with the same names and values, `dump --json`
+            // gives for this via.
+            row["diameter_mm"] = json!(g.diameter_mm);
+            row["drill_mm"] = json!(g.drill_mm);
+            row["layers"] = json!([g.top, g.bottom]);
+        }
+        out.push((hit_dist, row));
     }
     out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     out.into_iter().map(|(_, v)| v).collect()

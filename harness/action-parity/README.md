@@ -133,3 +133,16 @@ python3 verify-rust.py
 # regenerate the keystone doc + ACTIONS-PARITY statuses
 python3 verify-rust.py --json verify-rust.json && python3 gen_m4_keystone.py
 ```
+
+`verify-rust.py` needs **no KiCad install** — it replays recorded pre-states.
+It does still read each fixture's sibling `.kicad_pro` for netclass-dependent
+actions (`changeTrackWidth`), and those live next to the board in
+`/usr/share/kicad/demos`. On a box with no KiCad installed, `board_path()`
+falls back to the same demo project in the pinned corpus tree
+(`$KICAD_SRC/demos`, default `/root/workspace/kicad/demos`; see
+`../../CONVENTIONS.md`) for **`interf_u`** and **`pic_programmer`** — the
+install path is always preferred when it exists. **`custom_pads_test` has no
+corpus equivalent** (it is not in the upstream `demos/`), so it keeps the
+install-only path; its recorded cases still verify, since only the `.kicad_pro`
+lookup depends on the board path. Without the fallback, `ie-changetrackwidth`
+mismatches the oracle (after 43/45 instead of 44/45).

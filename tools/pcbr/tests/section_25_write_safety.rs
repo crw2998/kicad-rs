@@ -343,7 +343,11 @@ fn orphan_board() -> Board {
     assert!(pcbr_board(&b, "route", &["--from", "P1.1", "--to", "P2.1"]).ok());
     let r = pcbr_board(&b, "route", &["--from", "S1.1", "--to", "S2.1", "--waypoints", "105,107;115,107"]);
     assert!(r.ok(), "{}", r.out());
-    assert!(pcbr_board(&b, "remove-track", &["--at", "110,107"]).ok());
+    // R4/J2 (R3-33): `remove-track` now REFUSES a candidate longer than 1.0 mm
+    // without `--force` (an agent deleted a live 20.9 mm trace this way). This
+    // scenario deliberately cuts a live conductor to manufacture the orphans, so
+    // it is the explicit-override case the flag exists for.
+    assert!(pcbr_board(&b, "remove-track", &["--at", "110,107", "--force"]).ok());
     assert!(pcbr_board(&b, "via", &["--at", "110,105", "--net", "SIG"]).ok());
     assert!(pcbr_board(&b, "via", &["--at", "110,116", "--net", "GND"]).ok());
     b

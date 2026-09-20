@@ -606,7 +606,15 @@ impl RouteStatus {
             RouteStatus::Connected => "connected",
             RouteStatus::NoPath => "no_path",
             RouteStatus::NoCopper => "no_copper",
-            RouteStatus::CommittedNotConnected => "committed_not_connected",
+            // R3-30 — ONE name for one state. The per-row token used to be
+            // `committed_not_connected` while `autoroute`'s summary bucket for
+            // the same rows was `laid_not_connected`, so a scripted consumer had
+            // to know both. `laid_not_connected` wins: it is the name the
+            // aggregate report already used, and nothing is ever *committed* in
+            // this state (both `route` and `autoroute` roll the copper back).
+            // `committed_not_connected` is the documented OLD name; nothing in
+            // the tool parses either token back, so there is no alias to keep.
+            RouteStatus::CommittedNotConnected => "laid_not_connected",
             RouteStatus::Unroutable => "unroutable",
             RouteStatus::RefusedConflict => "refused_conflict",
             RouteStatus::RefusedEdge => "refused_edge",
@@ -763,9 +771,16 @@ fn reason_for(status: RouteStatus, length_mm: f64) -> String {
              boxed in by existing copper. Route from the less-congested pad, rip an adjacent net, \
              or open a corridor."
             .to_string(),
+        // R3-29 — this reason used to say "laid 6.809 mm" in the same JSON object
+        // whose `length_mm` was 0.0, because the copper is ROLLED BACK when the
+        // route does not connect. State both numbers explicitly instead: the
+        // committed length is zero (that is what `length_mm` reports) and the
+        // attempt's length rides in `attempt_length_mm`.
         RouteStatus::CommittedNotConnected => format!(
-            "laid {length_mm:.3} mm but the pads are still electrically separate — likely a \
-             missing via (pads on different copper layers) or a shove that broke an existing trace."
+            "the attempt reached {length_mm:.3} mm of copper (attempt_length_mm) but the pads \
+             stayed electrically separate, so it was ROLLED BACK — length_mm is 0 because \
+             nothing was committed. Likely a missing via (pads on different copper layers) or \
+             a shove that broke an existing trace."
         ),
         // `Unroutable` reasons are structural and pad-specific, so they are built
         // at the miss site (`RouteResult::unroutable`) — this generic fallback is
@@ -1370,6 +1385,11 @@ impl RouteCtx {
     /// sizes. Returns `Err(RouteResult::unroutable(..))` for a structural pad miss
     /// (no copper anchor) so the batch records and continues instead of `die`ing
     /// the whole pass. [review C1]
+    // The `Err` variant is deliberately a whole `RouteResult`: a structural miss
+    // rides back to the caller as the connection's RESULT (so a batch records it
+    // and continues) rather than as an error code, and R4/J2 added the path /
+    // trim facts to that result. clippy measures the variant, not the intent.
+    #[allow(clippy::result_large_err)]
     fn new(board: &mut Board, req: &RouteRequest) -> Result<RouteCtx, RouteResult> {
         let prepared = prepare_drc_with_project(board, req.project);
         // R3-24 — resolve the outline against THIS net before `prepared` is
@@ -1437,6 +1457,7 @@ impl RouteCtx {
     /// to (`end`, `end_id`). Returns `Err(RouteResult::failed())` (a `NoPath`
     /// result) if PNS will not start or close the leg. The single shared body of
     /// every leg in all three paths. [review A6]
+    #[allow(clippy::result_large_err)] // see `RouteCtx::new` — Err IS the result
     fn route_leg(
         &mut self,
         pns_layer: i32,
@@ -2408,6 +2429,8 @@ pub fn remove_track(
     at: &str,
     layer: Option<&str>,
     net: Option<&str>,
+    dry_run: bool,
+    force: bool,
     as_json: bool,
 ) {
     let mut board = load(board_path);
@@ -2423,7 +2446,11 @@ pub fn remove_track(
     });
     let want_code = net.map(|n| crate::netindex::NetIndex::build(&board).resolve(n));
 
-    let mut best: Option<(usize, f64)> = None;
+    // R3-33 — collect EVERY candidate under the point, not just the winner: the
+    // agent that deleted a live 20.9 mm +3V3 trace had a 0.026 mm stub and that
+    // trace both under the same point, and no way to see the second one coming.
+    let names = crate::netindex::NetIndex::build(&board);
+    let mut cands: Vec<(usize, f64, f64)> = Vec::new(); // (index, distance, length)
     for (i, t) in board.tracks.iter().enumerate() {
         let Some((pts, width, lay, code)) = track_geometry(t) else { continue };
         if want_layer.map(|l| l != lay).unwrap_or(false) {
@@ -2437,12 +2464,23 @@ pub fn remove_track(
             .map(|w| point_seg_dist_mm(x, y, w[0].0, w[0].1, w[1].0, w[1].1))
             .fold(f64::INFINITY, f64::min);
         let tol = (width / 2.0).max(0.1);
-        if d <= tol && best.map(|b| d < b.1).unwrap_or(true) {
-            best = Some((i, d));
+        if d <= tol {
+            let len: f64 = pts.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum();
+            cands.push((i, d, len));
         }
     }
+    // Nearest first; on a near-tie (both under the point) the SHORTER one wins —
+    // that is the orphan stub this command exists to clear, and it is what an
+    // agent clicking the same point twice expects to go first.
+    cands.sort_by(|a, b| {
+        if (a.1 - b.1).abs() <= 0.01 {
+            a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal)
+        } else {
+            a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
+        }
+    });
 
-    let Some((idx_rm, dist)) = best else {
+    let Some(&(idx_rm, dist, length)) = cands.first() else {
         die(&format!(
             "remove-track: no track/arc segment at ({x:.3}, {y:.3}){}{} (the point must lie ON \
              the copper — `pcbr dump --net N` lists every segment's endpoints)",
@@ -2452,10 +2490,148 @@ pub fn remove_track(
     };
 
     let (pts, width, lay, code) = track_geometry(&board.tracks[idx_rm]).unwrap();
-    let length: f64 = pts.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum();
-    let removed_net = crate::netindex::NetIndex::build(&board).code_name(code);
+    let removed_net = names.code_name(code);
     let layer_name = kicad_pcb::lset::Lset::name(lay);
     let kind = if matches!(board.tracks[idx_rm], TrackItem::Arc(_)) { "arc" } else { "segment" };
+    let describe = |i: usize, d: f64, l: f64| {
+        let (p, w, la, c) = track_geometry(&board.tracks[i]).unwrap();
+        json!({
+            "kind": if matches!(board.tracks[i], TrackItem::Arc(_)) { "arc" } else { "segment" },
+            "net": names.code_name(c),
+            "code": c,
+            "layer": kicad_pcb::lset::Lset::name(la),
+            "width_mm": w,
+            "length_mm": l,
+            "start": [p[0].0, p[0].1],
+            "end": [p[p.len() - 1].0, p[p.len() - 1].1],
+            "dist_mm": d,
+        })
+    };
+    let candidates: Vec<Value> = cands.iter().map(|&(i, d, l)| describe(i, d, l)).collect();
+    let ambiguous = cands.len() > 1;
+    // GENUINELY ambiguous: a second candidate is just as near AND of comparable
+    // length, so "the nearest" does not identify one piece of copper. (A stub
+    // sitting on top of a long trace is NOT this case — that is what the
+    // shortest-wins tie-break above is for, and refusing it would have made the
+    // trailcam agent pass --force on the very call that was correct.)
+    let ambiguous_pick = cands
+        .get(1)
+        .map(|&(_, d2, l2)| (d2 - dist).abs() <= 0.01 && l2 <= length * 1.5)
+        .unwrap_or(false);
+
+    // R3-33 — REFUSE a cut that is not a stub unless the caller says so.
+    //
+    // Why 1.0 mm: this command exists to clear the fragments `rip` orphans —
+    // the ones agents measured were 0.026, 0.07 and 0.127 mm, and a pad-escape
+    // stub is well under a millimetre at any normal pitch. A candidate longer
+    // than that is a real conductor, and deleting one by accident (the trailcam
+    // incident) costs more than one extra call. `--dry-run` shows what would go;
+    // `--force` deletes it anyway.
+    let too_long = length > STUB_MAX_MM;
+    if (too_long || ambiguous_pick) && !force && !dry_run {
+        let reason = if too_long {
+            format!(
+                "the nearest copper at ({x:.3}, {y:.3}) is a {length:.3} mm {kind} on net \
+                 '{removed_net}' [{layer_name}] — that is a CONDUCTOR, not the sub-{STUB_MAX_MM:.1} mm \
+                 orphan stub `remove-track` is for{}. NOT removed. Run with --dry-run to see exactly \
+                 what would go, narrow it with --net/--layer, or pass --force to delete it anyway \
+                 (`undo` restores the previous state).",
+                if ambiguous {
+                    format!(", and {} candidate(s) lie under that point", cands.len())
+                } else {
+                    String::new()
+                }
+            )
+        } else {
+            format!(
+                "{} candidate(s) lie under ({x:.3}, {y:.3}) and the nearest two are equally close \
+                 and of comparable length, so the point does not identify ONE piece of copper. \
+                 NOT removed. Narrow it with --net/--layer, pick a point that is only on the \
+                 segment you mean (`pcbr dump --net N` lists every endpoint), use --dry-run to \
+                 see the candidates, or pass --force to delete the nearest anyway.",
+                cands.len()
+            )
+        };
+        if as_json {
+            let doc = json!({
+                "removed": 0,
+                "status": if too_long { "refused_not_a_stub" } else { "refused_ambiguous" },
+                "reason": reason,
+                "at": [x, y],
+                "ambiguous": ambiguous,
+                "would_remove": describe(idx_rm, dist, length),
+                "candidates": candidates,
+            });
+            println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+        } else {
+            println!(
+                "remove-track: {} — {reason}",
+                if too_long { "REFUSED_NOT_A_STUB" } else { "REFUSED_AMBIGUOUS" }
+            );
+            for c in &candidates {
+                println!("  candidate: {c}");
+            }
+        }
+        std::process::exit(2);
+    }
+
+    if dry_run {
+        // R3-33 — say exactly what WOULD be removed, before anything is cut.
+        if as_json {
+            let doc = json!({
+                "removed": 0,
+                "dry_run": true,
+                "status": if too_long {
+                    "would_refuse_not_a_stub"
+                } else if ambiguous_pick {
+                    "would_refuse_ambiguous"
+                } else {
+                    "would_remove"
+                },
+                "at": [x, y],
+                "ambiguous": ambiguous,
+                "ambiguous_pick": ambiguous_pick,
+                "would_remove": describe(idx_rm, dist, length),
+                "candidates": candidates,
+                "reason": if too_long {
+                    format!(
+                        "this {length:.3} mm {kind} is longer than the {STUB_MAX_MM:.1} mm stub \
+                         threshold — without --dry-run this command would REFUSE it; pass --force \
+                         to remove it."
+                    )
+                } else {
+                    format!("would remove 1 {kind}, {length:.3} mm on net '{removed_net}'.")
+                },
+            });
+            println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+        } else {
+            println!(
+                "remove-track: [dry-run] would remove 1 {kind} on net '{removed_net}' \
+                 [{layer_name}] ({:.3},{:.3})->({:.3},{:.3}) len={length:.3} mm w={width:.3} mm \
+                 ({dist:.3} mm from the point); nothing was deleted",
+                pts[0].0,
+                pts[0].1,
+                pts[pts.len() - 1].0,
+                pts[pts.len() - 1].1,
+            );
+            if ambiguous {
+                println!(
+                    "  {} candidate(s) lie under that point — narrow with --net/--layer:",
+                    cands.len()
+                );
+                for c in &candidates {
+                    println!("  candidate: {c}");
+                }
+            }
+            if too_long {
+                println!(
+                    "  NOTE: at {length:.3} mm this is not a stub; the real run would REFUSE it \
+                     (pass --force)"
+                );
+            }
+        }
+        return;
+    }
 
     state_tag::seed_baseline(board_path);
     board.tracks.remove(idx_rm);
@@ -2479,6 +2655,9 @@ pub fn remove_track(
             "start": [pts[0].0, pts[0].1],
             "end": [pts[pts.len() - 1].0, pts[pts.len() - 1].1],
             "dist_mm": dist,
+            "ambiguous": ambiguous,
+            "candidates": candidates,
+            "forced": force && too_long,
         });
         state_tag::put(&mut doc, &minted);
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
@@ -2495,6 +2674,11 @@ pub fn remove_track(
         println!("{}", state_tag::line(&minted));
     }
 }
+
+/// R3-33 — the longest copper `remove-track` will delete without `--force`.
+/// `remove-track` is the orphan-stub tool (`rip`'s leftovers measured 0.026 to
+/// 0.127 mm); anything longer is a conductor and gets an explicit refusal.
+pub(crate) const STUB_MAX_MM: f64 = 1.0;
 
 /// `--waypoints "x,y;x,y"` → [(x,y), ...] in mm.
 fn parse_waypoints(s: &str) -> Vec<(f64, f64)> {
@@ -2572,6 +2756,14 @@ pub(crate) fn route_one(board: &mut Board, req: &RouteRequest) -> (RouteResult, 
         Err(reason) => return (RouteResult::unroutable(reason), req.layer.to_string()),
     };
 
+    // R3-28 — the uuids on the board BEFORE this attempt. Everything the attempt
+    // is answerable for is measured against this ONE snapshot, at the ONE place
+    // every routing path funnels through, so the three `run_route*` paths (and
+    // the dip's escape repair) can never report their copper differently.
+    let before_uuids: std::collections::HashSet<String> =
+        board.tracks.iter().map(track_uuid).collect();
+    let net = from_pad_net(board, req.from);
+
     let mut result = match &shape {
         // Same home pads, dipped middle leg: home → via → req.layer → via → home.
         RouteShape::Dip { outer, inner } => run_route_via_inner(board, req, outer, inner),
@@ -2583,12 +2775,89 @@ pub(crate) fn route_one(board: &mut Board, req: &RouteRequest) -> (RouteResult, 
         RouteShape::SameLayer { layer } => run_route(board, req, layer),
     };
 
+    // R3-27 / R3-28 — the honest accounting tail, run once for every path.
+    //
+    // R3-27: take the shortest pad-to-pad path through the copper THIS attempt
+    // added on THIS net, and trim whatever hangs off it (a spur out to an
+    // abandoned waypoint, the redundant half of a closed copper ring) before
+    // anything downstream can see it. Trimming only ever REMOVES copper, so it
+    // cannot introduce a conflict or an edge violation; connectivity is
+    // re-verified and the untrimmed copper restored if the trim broke it.
+    //
+    // R3-28: then re-measure `length_mm`/`segments`/`vias` from the copper the
+    // board actually carries on this net — the same items, summed the same way,
+    // that `dump --net` lists. (`account_additions` counted every new track item
+    // regardless of net, and `commit_routing` re-adds each SHOVED item under a
+    // fresh uuid, so a neighbour's shoved copper was billed to this connection.)
+    if matches!(
+        result.status,
+        RouteStatus::Connected | RouteStatus::CommittedNotConnected | RouteStatus::NoCopper
+    ) {
+        let from_ix = pad_idx(board, req.from);
+        let to_ix = pad_idx(board, req.to);
+        let mut path = crate::route_path::connection_path(board, &before_uuids, net, from_ix, to_ix);
+        if req.verify_connectivity && result.status == RouteStatus::Connected {
+            if let Some(p) = &path {
+                let laid = crate::route_path::net_copper(board, &before_uuids, net).0;
+                if laid > p.length_mm + STRAY_COPPER_MM {
+                    let snapshot = board.tracks.clone();
+                    let trimmed = crate::route_path::trim_to_path(board, p);
+                    if pads_connected(board, from_ix, to_ix) {
+                        result.trimmed = trimmed;
+                        // The path indices refer to the pre-trim track list —
+                        // re-derive it over the trimmed copper.
+                        path = crate::route_path::connection_path(
+                            board,
+                            &before_uuids,
+                            net,
+                            from_ix,
+                            to_ix,
+                        );
+                    } else {
+                        board.tracks = snapshot;
+                    }
+                }
+            }
+        }
+        let (length_mm, segments, vias) =
+            crate::route_path::net_copper(board, &before_uuids, net);
+        result.length_mm = length_mm;
+        result.segments = segments;
+        result.vias = vias;
+        result.copper_added = segments > 0 || vias > 0;
+        result.path = path;
+        // The reason quotes the length, so rebuild it from the honest number.
+        if matches!(
+            result.status,
+            RouteStatus::Connected | RouteStatus::CommittedNotConnected
+        ) {
+            result.reason = reason_for(result.status, result.length_mm);
+        }
+        // Copper that measured as nothing is a `no_copper` miss, whatever the
+        // pre-measurement classification said. (In the batch path `Connected` is
+        // provisional — it was derived from the old any-net copper tally, so a
+        // connection whose "copper" was really a neighbour's shove reported as a
+        // success. Only the per-route verified `Connected` is authoritative.)
+        if (result.status == RouteStatus::CommittedNotConnected
+            || (result.status == RouteStatus::Connected && !req.verify_connectivity))
+            && !result.copper_added
+        {
+            result.status = RouteStatus::NoCopper;
+            result.reason = reason_for(RouteStatus::NoCopper, 0.0);
+        }
+    }
+
     // R3-15 — the ONE choke point every routing path funnels through, so a miss
     // is named here once instead of at each of the three `run_route*` tails.
     annotate_blockers(board, req, &mut result);
 
     (result, shape.report_layer())
 }
+
+/// R3-27 — how much copper off the connecting path is worth trimming. Below
+/// this (1 µm) the difference is the floating-point residue of measuring the
+/// same copper two ways, not a spur.
+const STRAY_COPPER_MM: f64 = 0.001;
 
 /// H3.2 / H3.3 — the SHAPE a `route` request resolves to: how many legs it has,
 /// which layer each runs on, and therefore how many vias it plants and which
@@ -2815,6 +3084,7 @@ pub(crate) fn waypoint_visits(
     net: i32,
     waypoints: &[Waypoint],
     shape: &RouteShape,
+    path: Option<&crate::route_path::ConnPath>,
 ) -> Vec<WaypointVisit> {
     waypoints
         .iter()
@@ -2824,6 +3094,22 @@ pub(crate) fn waypoint_visits(
                 .unwrap_or_else(|| shape.leg_layer(shape.default_waypoint_leg()).unwrap_or("F.Cu"))
                 .to_string();
             let want = kicad_pcb::lset::Lset::name_to_layer(&layer_name);
+            // R3-27 — measure against the CONNECTING path when we have one: a
+            // waypoint that only a spur (or one side of a copper ring) reaches
+            // was never honoured, and reporting it as visited is exactly how a
+            // 13-segment loop came back as `waypoints_dropped: 0`.
+            if let Some(p) = path {
+                let hit = crate::route_path::distance_to_path(board, p, want, x, y);
+                return WaypointVisit {
+                    x,
+                    y,
+                    distance_mm: hit.map(|(d, _)| d),
+                    tolerance_mm: hit.map(|(_, t)| t).unwrap_or(0.0),
+                    visited: hit.map(|(d, t)| d <= t).unwrap_or(false),
+                    leg: leg.as_str(),
+                    layer: layer_name,
+                };
+            }
             let mut best: Option<(f64, f64)> = None; // (distance, tolerance)
             for t in &board.tracks {
                 if track_net(t) != net || before_uuids.contains(&track_uuid(t)) {
@@ -2913,6 +3199,19 @@ pub struct RouteCmd<'a> {
     /// mark-obstacles + "allow DRC violations"). The delta is still measured and
     /// reported as a warning.
     pub allow_conflicts: bool,
+    /// R3-11 — `--max-detour R`: refuse to COMMIT a route longer than R x the
+    /// straight-line pad distance (and >= 3 mm longer). Same flag name and
+    /// semantics as `autoroute --max-detour`. `off`/`none` lifts the default
+    /// budget ([`ROUTE_DEFAULT_MAX_DETOUR`], applied to unsteered routes).
+    pub max_detour: Option<&'a str>,
+    /// R3-16 — `--parallel`: lay an ADDITIONAL conductor between two pads that
+    /// are ALREADY on the same connected net (a deliberate redundant path for
+    /// current capacity). Without it, an already-connected pair is reported as
+    /// `already_connected` and nothing is laid.
+    pub parallel: bool,
+    /// R3-14 — `--no-retry`: do not try alternative pad escapes when the route
+    /// misses (the bounded retry is on by default).
+    pub no_retry: bool,
 }
 
 pub fn route(cmd: RouteCmd) {
@@ -2933,6 +3232,9 @@ pub fn route(cmd: RouteCmd) {
         suggest,
         waypoint_leg,
         allow_conflicts,
+        max_detour,
+        parallel,
+        no_retry,
     } = cmd;
     let (from_ref, from_pin) = split_ref_pin(from_spec)
         .unwrap_or_else(|| die(&format!("bad --from ref.pin: {from_spec}")));
@@ -3060,6 +3362,40 @@ pub fn route(cmd: RouteCmd) {
         None => shape.default_waypoint_leg(),
     };
 
+    // R3-16 — ARE THEY ALREADY CONNECTED? `route` lays nothing between two pads
+    // that already share a cluster (PNS "reaches" a same-net target at once), and
+    // it used to report that as a plain `connected` with `length_mm: 0` — so an
+    // agent routing the second of a connector's two VBUS contacts got a silent
+    // no-op and "would have silently shipped half the connector's current
+    // rating". Say it instead, and offer the explicit opt-in.
+    let net_code = from_pad_net(&board, from);
+    let pre_connected = match (find_pad(&board, from.refdes, from.pin), find_pad(&board, to.refdes, to.pin)) {
+        (Some((ff, fp)), Some((tf, tp))) => {
+            pads_connected(&board, PadIdx::new(ff, fp), PadIdx::new(tf, tp))
+        }
+        _ => false,
+    };
+    if pre_connected && !parallel {
+        report_already_connected(from_spec, to_spec, &board, net_code, dry_run, as_json);
+        return;
+    }
+    // `--parallel` on an already-connected pair: hide the net's existing copper
+    // for the routing pass so PNS has a pad-to-pad job to do, then put it back.
+    // (The pads, pours and every other net stay in place, so the new conductor is
+    // still routed against the real board.) The copper it lays is a genuine
+    // second path: `route_one` classifies it on the board WITHOUT the old copper,
+    // so `connected` means this conductor joins the pads by itself.
+    let original = board.clone();
+    let hidden: Vec<TrackItem> = if pre_connected && parallel {
+        let (mine, rest): (Vec<TrackItem>, Vec<TrackItem>) = std::mem::take(&mut board.tracks)
+            .into_iter()
+            .partition(|t| track_net(t) == net_code);
+        board.tracks = rest;
+        mine
+    } else {
+        Vec::new()
+    };
+
     // D4 — the straight-line pad-centre distance the detour ratio is measured
     // against (None if a pad does not resolve; `route_one` reports that miss).
     let straight_mm: Option<f64> = match (find_pad(&board, from.refdes, from.pin), find_pad(&board, to.refdes, to.pin)) {
@@ -3075,21 +3411,25 @@ pub fn route(cmd: RouteCmd) {
     // the actual route — the suggestion is then printed only for comparison. The
     // obstacle map needs the connection's net (the from-pad's), so foreign
     // copper blocks while our own net does not.
-    let suggested: Vec<(f64, f64)> = if suggest {
+    // R3-04 — the suggestion now carries its OUTCOME (`corridor` / `direct` /
+    // `no_corridor` / …), because an empty list used to mean two opposite things.
+    let suggestion: Option<suggest::Suggestion> = if suggest {
         // The hint is single-layer; steer on the from-pad's routing layer.
         let from_layer =
             pad_outer_layer(&board, from, layer_name).unwrap_or_else(|| layer_name.to_string());
         let net_code = from_pad_net(&board, from);
-        suggest::suggest_waypoints(
+        Some(suggest::suggest(
             &board,
             (from.refdes, from.pin),
             (to.refdes, to.pin),
             &from_layer,
             net_code,
-        )
+        ))
     } else {
-        Vec::new()
+        None
     };
+    let suggested: Vec<(f64, f64)> =
+        suggestion.as_ref().map(|s| s.waypoints.clone()).unwrap_or_default();
 
     // The route uses explicit waypoints if given, else the suggested ones. Each
     // one is tagged with the leg it steers (H3.2): `--waypoint-leg` when given,
@@ -3171,10 +3511,145 @@ pub fn route(cmd: RouteCmd) {
         }
     }
 
+    // R3-11 — the detour budget this route is held to: `--max-detour R`, else
+    // the default for an UNSTEERED route (a hint the agent gave is a detour it
+    // asked for), else none.
+    // "Steered" = the agent gave the router geometry of its own: waypoints it is
+    // actually using (explicit, or a corridor `--suggest` found) or a pinned via.
+    // A `--suggest` that found NO corridor steers nothing, so it stays unsteered
+    // — that is precisely the case where the escape retry earns its keep.
+    let steered = !wps.is_empty() || via_at_mm.is_some() || via2_at_mm.is_some();
+    let detour_budget: Option<f64> = match max_detour {
+        Some("off") | Some("none") | Some("0") => None,
+        Some(v) => {
+            let r = v.parse::<f64>().unwrap_or_else(|_| {
+                die("bad --max-detour (want a RATIO >= 1.0, or 'off')")
+            });
+            if r < 1.0 {
+                die("--max-detour must be >= 1.0 (a ratio of routed length to straight-line distance)");
+            }
+            Some(r)
+        }
+        None if steered => None,
+        None => Some(ROUTE_DEFAULT_MAX_DETOUR),
+    };
+
+    // R3-14 — the bounded escape retry. The normal path (both directions) missed;
+    // before reporting that, try a few alternative ways OUT of the boxed-in pad:
+    // a via dip off a clear side, or a same-layer escape past it. Skipped when the
+    // agent pinned the geometry itself (--via-at/--via2-at/--waypoints), and with
+    // --no-retry.
+    //
+    // A route that CONNECTS but would add an inter-net conflict counts as a miss
+    // here: that is the other half of the trailcam symptom ("when it dipped,
+    // refused_conflict with the new copper crossing three other nets"), and an
+    // escape off a different side is exactly the answer. The real conflict guard
+    // below is still the authority — this is only the decision to look further.
+    let mut escape_attempts: Vec<Value> = Vec::new();
+    let mut escape_used: Option<Value> = None;
+    let conflicted = result.completed
+        && !allow_conflicts
+        && crate::conflicts::ConflictDelta::measure(&pristine, &board, project.as_ref())
+            .increased();
+    if (!result.completed || conflicted)
+        && !no_retry
+        && result.status != RouteStatus::Unroutable
+        && !steered
+    {
+        // What the normal path selected, to fall back to if no retry is better.
+        let selected = board.clone();
+        let cands = escape_candidates(&pristine, &req, &shape, project.as_ref());
+        for (n, c) in cands.iter().enumerate() {
+            let mut probe = pristine.clone();
+            let wps2: Vec<Waypoint> = if c.kind == "waypoint" {
+                let leg = if c.on_from { RouteLeg::From } else { RouteLeg::To };
+                let leg = if shape.leg_layer(leg).is_some() { leg } else { RouteLeg::From };
+                vec![Waypoint { x: c.at.0, y: c.at.1, leg }]
+            } else {
+                Vec::new()
+            };
+            let (v1, v2) = if c.kind == "waypoint" {
+                (None, None)
+            } else if c.on_from || matches!(shape, RouteShape::CrossLayer { .. }) {
+                (Some(c.at), None)
+            } else {
+                (None, Some(c.at))
+            };
+            let req2 = RouteRequest {
+                from,
+                to,
+                layer: &c.layer,
+                width_iu,
+                waypoints: &wps2,
+                via_at: v1,
+                via2_at: v2,
+                via_size_iu,
+                via_drill_iu,
+                project: project.as_ref(),
+                verify_connectivity: true,
+            };
+            let (r2, layer2) = route_one(&mut probe, &req2);
+            // A retry must clear EVERY guard a normal route clears: the board-edge
+            // guard (inside `route_one`), the inter-net conflict guard, and the
+            // detour budget. `--allow-conflicts` deliberately does NOT relax the
+            // retry: an escape the agent did not ask for may not add conflicts.
+            let mut verdict = r2.status.as_str().to_string();
+            let mut ok = r2.status == RouteStatus::Connected;
+            if ok {
+                let d = crate::conflicts::ConflictDelta::measure(&pristine, &probe, project.as_ref());
+                if d.increased() {
+                    ok = false;
+                    verdict = "refused_conflict".to_string();
+                }
+            }
+            if ok {
+                if let (Some(max), Some(st)) = (detour_budget, straight_mm) {
+                    if over_detour(r2.length_mm, st, max) {
+                        ok = false;
+                        verdict = "skipped_detour".to_string();
+                    }
+                }
+            }
+            let row = json!({
+                "attempt": n + 1,
+                "kind": c.kind,
+                "pad": c.pad,
+                "side": c.side,
+                "at": [c.at.0, c.at.1],
+                "layer": c.layer,
+                "status": verdict,
+                "length_mm": if ok { r2.length_mm } else { 0.0 },
+                "vias": if ok { r2.vias } else { 0 },
+            });
+            escape_attempts.push(row.clone());
+            if ok {
+                board = probe;
+                result = r2;
+                report_layer = layer2;
+                escape_used = Some(row);
+                break;
+            }
+        }
+        if escape_used.is_none() {
+            // Nothing better: put back exactly what the normal path selected (for
+            // a miss that is the pristine board, since a miss persists nothing).
+            board = selected;
+        }
+    }
+
     if !result.completed {
         // Do not write anything; report and exit non-zero (no tag — no write).
         let path = PathReport { detour: straight_mm.map(|s| detour(0.0, s)), waypoints: Vec::new() };
-        report_route(&result, &report_layer, dry_run, as_json, suggest, &suggested, None, None, &path);
+        let extras = RouteExtras {
+            suggestion: suggestion.as_ref(),
+            attempt_length_mm: result.length_mm,
+            trimmed: result.trimmed,
+            escape_attempts: &escape_attempts,
+            escape_used: escape_used.as_ref(),
+            parallel: parallel && pre_connected,
+            parallel_overlap_mm: 0.0,
+        };
+        report_route(&result, &report_layer, dry_run, as_json, suggest, &suggested, None, None, &path, &extras);
         std::process::exit(1);
     }
 
@@ -3188,7 +3663,14 @@ pub fn route(cmd: RouteCmd) {
         let waypoints = if wps.is_empty() {
             Vec::new()
         } else {
-            waypoint_visits(&board, &before_uuids, from_pad_net(&board, from), &wps, &shape)
+            waypoint_visits(
+                &board,
+                &before_uuids,
+                from_pad_net(&board, from),
+                &wps,
+                &shape,
+                result.path.as_ref(),
+            )
         };
         PathReport { detour: straight_mm.map(|s| detour(result.length_mm, s)), waypoints }
     };
@@ -3203,8 +3685,70 @@ pub fn route(cmd: RouteCmd) {
     // nothing (no write, no snapshot, no tag), reports `refused_conflict`, and
     // exits non-zero. `--allow-conflicts` commits anyway, with a warning. Applied
     // to `--dry-run` too, so a dry run predicts the real outcome.
-    let delta = crate::conflicts::ConflictDelta::measure(&pristine, &board, project.as_ref());
+    // R3-16 — `--parallel`: put the net's existing copper back before anything is
+    // measured or written, so the board keeps BOTH conductors.
+    let parallel_used = parallel && pre_connected;
+    let mut parallel_overlap = 0.0;
+    if parallel_used {
+        let before_uuids: std::collections::HashSet<String> =
+            pristine.tracks.iter().map(track_uuid).collect();
+        parallel_overlap = parallel_overlap_mm(&board, &before_uuids, net_code, &hidden);
+        board.tracks.extend(hidden.iter().cloned());
+        // H3.4 still holds across the merge: the conductor we put back may
+        // already carry a via at the exact point the new one drilled (the dip
+        // via-point search is deterministic, so the second conductor tends to
+        // pick the same spot). Reuse it instead of stacking two drills.
+        let orig_uuids: std::collections::HashSet<String> =
+            original.tracks.iter().map(track_uuid).collect();
+        let reused = drop_stacked_vias(&mut board, &orig_uuids);
+        result.vias_reused += reused;
+        result.vias = result.vias.saturating_sub(reused);
+    }
     drop(pristine);
+    // The conflict guard measures against the ORIGINAL board — for a --parallel
+    // route that is the board including the copper we hid, so the new conductor
+    // is checked against everything that is really there.
+    let baseline = &original;
+
+    // R3-11 — the detour guard: a route that CONNECTS but wanders is refused
+    // before it is written, the same way `autoroute --max-detour` refuses one.
+    if let (Some(max), Some(st)) = (detour_budget, straight_mm) {
+        if over_detour(result.length_mm, st, max) {
+            let ratio = result.length_mm / st;
+            let defaulted = max_detour.is_none();
+            result.status = RouteStatus::SkippedDetour;
+            result.completed = false;
+            result.connected = false;
+            result.copper_added = false;
+            result.reason = format!(
+                "a route EXISTS but it is a {ratio:.2}x detour ({:.3} mm laid for pads {st:.3} mm \
+                 apart), over the --max-detour {max:.2} budget{} — NOT committed. A gross detour \
+                 eats the corridor later connections need. Raise the budget (--max-detour {:.1}), \
+                 lift it (--max-detour off), steer it with --waypoints/--suggest, route it on \
+                 another --layer, or clear the obstacle it is walking around.",
+                result.length_mm,
+                if defaulted {
+                    " (the default for an unsteered route; `--max-detour off` lifts it)"
+                } else {
+                    ""
+                },
+                (ratio + 0.5).ceil()
+            );
+            let extras = RouteExtras {
+                suggestion: suggestion.as_ref(),
+                attempt_length_mm: result.length_mm,
+                trimmed: result.trimmed,
+                escape_attempts: &escape_attempts,
+                escape_used: escape_used.as_ref(),
+                parallel: parallel_used,
+                parallel_overlap_mm: parallel_overlap,
+            };
+            report_route(&result, &report_layer, dry_run, as_json, suggest, &suggested, None, None, &path, &extras);
+            std::process::exit(1);
+        }
+    }
+
+    let delta = crate::conflicts::ConflictDelta::measure(baseline, &board, project.as_ref());
     if delta.increased() && !allow_conflicts {
         result.status = RouteStatus::RefusedConflict;
         result.completed = false;
@@ -3218,7 +3762,16 @@ pub fn route(cmd: RouteCmd) {
             delta.added(),
             delta.summary()
         );
-        report_route(&result, &report_layer, dry_run, as_json, suggest, &suggested, None, Some(&delta), &path);
+        let extras = RouteExtras {
+            suggestion: suggestion.as_ref(),
+            attempt_length_mm: result.length_mm,
+            trimmed: result.trimmed,
+            escape_attempts: &escape_attempts,
+            escape_used: escape_used.as_ref(),
+            parallel: parallel_used,
+            parallel_overlap_mm: parallel_overlap,
+        };
+        report_route(&result, &report_layer, dry_run, as_json, suggest, &suggested, None, Some(&delta), &path, &extras);
         std::process::exit(1);
     }
     if delta.increased() {
@@ -3262,6 +3815,15 @@ pub fn route(cmd: RouteCmd) {
         render_suggestion(&board, &suggested, out.unwrap());
     }
 
+    let extras = RouteExtras {
+        suggestion: suggestion.as_ref(),
+        attempt_length_mm: result.length_mm,
+        trimmed: result.trimmed,
+        escape_attempts: &escape_attempts,
+        escape_used: escape_used.as_ref(),
+        parallel: parallel_used,
+        parallel_overlap_mm: parallel_overlap,
+    };
     report_route(
         &result,
         &report_layer,
@@ -3272,7 +3834,115 @@ pub fn route(cmd: RouteCmd) {
         minted.as_ref(),
         Some(&delta),
         &path,
+        &extras,
     );
+}
+
+/// R3-16 — how much of the copper a `--parallel` route laid runs ON TOP of the
+/// conductor it was meant to double (mm, sampled at 20 points per segment).
+///
+/// The point of `--parallel` is a SECOND conductor: two paths carrying the
+/// current, not one trace drawn twice. PNS, routing on a board where we hid the
+/// first conductor, can pick exactly the same corridor — so measure it and say
+/// so, rather than letting an agent believe it doubled the ampacity.
+fn parallel_overlap_mm(
+    board: &Board,
+    before: &std::collections::HashSet<String>,
+    net: i32,
+    hidden: &[TrackItem],
+) -> f64 {
+    let mut overlap = 0.0;
+    for t in &board.tracks {
+        if track_net(t) != net || before.contains(&track_uuid(t)) {
+            continue;
+        }
+        let TrackItem::Track(seg) = t else { continue };
+        let (a, b) = (seg.start, seg.end);
+        let len = track_len_mm(t);
+        if len <= 0.0 {
+            continue;
+        }
+        const N: usize = 20;
+        let mut hits = 0usize;
+        for i in 0..N {
+            let f = (i as f64 + 0.5) / N as f64;
+            let x = iu_mm(a.x) + (iu_mm(b.x) - iu_mm(a.x)) * f;
+            let y = iu_mm(a.y) + (iu_mm(b.y) - iu_mm(a.y)) * f;
+            let near = hidden.iter().any(|o| {
+                let Some((pts, w, layer, _)) = track_geometry(o) else { return false };
+                layer == seg.item.layer
+                    && pts.windows(2).any(|s| {
+                        point_seg_dist_mm(x, y, s[0].0, s[0].1, s[1].0, s[1].1)
+                            <= (w / 2.0 + iu_mm(seg.width) / 2.0).max(0.05)
+                    })
+            });
+            if near {
+                hits += 1;
+            }
+        }
+        overlap += len * hits as f64 / N as f64;
+    }
+    overlap
+}
+
+/// R3-16 — the honest answer when the two pads are ALREADY on the same
+/// connected net: nothing was laid, and that is not a failure. (It used to come
+/// back as `status: connected, length_mm: 0.0`, indistinguishable from a route
+/// that actually did something.)
+fn report_already_connected(
+    from_spec: &str,
+    to_spec: &str,
+    board: &Board,
+    net_code: i32,
+    dry_run: bool,
+    as_json: bool,
+) {
+    let net = crate::netindex::NetIndex::build(board).code_name(net_code);
+    let reason = format!(
+        "{from_spec} and {to_spec} are ALREADY electrically connected on net '{net}' — nothing \
+         was laid and nothing was written. This is a no-op, not a route: pass --parallel to lay \
+         an ADDITIONAL conductor anyway (a deliberate redundant path for current capacity), or \
+         `pcbr rip --connection {from_spec}-{to_spec}` first to re-route the existing one."
+    );
+    if as_json {
+        let doc = json!({
+            "status": "already_connected",
+            "completed": true,
+            "connected": true,
+            "copper_added": false,
+            "reason": reason,
+            "length_mm": 0.0,
+            "segments": 0,
+            "vias": 0,
+            "shoved": 0,
+            "net": net,
+            "dry_run": dry_run,
+        });
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+    } else {
+        println!("route: ALREADY_CONNECTED — {reason}");
+    }
+}
+
+/// The R4/J2 additions a route report carries beyond the historic fields,
+/// bundled so `report_route` does not grow another six positional arguments.
+struct RouteExtras<'a> {
+    /// R3-04 — the `--suggest` outcome (status + why), not just its waypoints.
+    suggestion: Option<&'a suggest::Suggestion>,
+    /// R3-29 — what the ATTEMPT laid, for a result whose copper was rolled back
+    /// (`length_mm` reports the COMMITTED copper, which is then 0).
+    attempt_length_mm: f64,
+    /// R3-27 — copper trimmed off the connecting path before committing.
+    trimmed: crate::route_path::Trimmed,
+    /// R3-14 — the alternative escapes tried, in order.
+    escape_attempts: &'a [Value],
+    /// R3-14 — the retry that succeeded, if any.
+    escape_used: Option<&'a Value>,
+    /// R3-16 — TRUE when this route laid a deliberate parallel conductor.
+    parallel: bool,
+    /// R3-16 — mm of that conductor that runs on top of the copper it doubles
+    /// (0.0 when it took an independent corridor).
+    parallel_overlap_mm: f64,
 }
 
 /// A human name for a route shape, for the refusal messages.
@@ -3353,6 +4023,263 @@ fn render_suggestion(board: &Board, waypoints: &[(f64, f64)], path: &str) {
     crate::write_render(&svg, path);
 }
 
+// ---------------------------------------------------------------------------
+// R3-11 — a detour budget for the single `route` command.
+//
+// `autoroute --max-detour R` existed; `route` had nothing, so an agent could not
+// say "refuse a route this bad" for one connection. Same flag name, same
+// semantics (ratio over the straight-line pad distance AND at least
+// DETOUR_FLAG_EXCESS_MM longer), same status token (`skipped_detour`).
+// ---------------------------------------------------------------------------
+
+/// The DEFAULT budget an UNSTEERED `route` is held to.
+///
+/// Why a default at all: pdtrigger committed a 3.18x route that ran between a
+/// capacitor's two pads and through a 0.75 mm channel beside a thermal pad, and
+/// only found out by reading `dump` afterwards — "no human would ship it, and
+/// `status` would have called the board 100 % routed". The detour was already
+/// REPORTED (`detour_excessive`), and reporting was not enough.
+///
+/// Why 3.0 and not the 2.0 report threshold: 2x with 3 mm of excess is a
+/// wrap-around worth LOOKING at, but it is still routinely the only way round a
+/// connector; 3x is where the path has gone somewhere else entirely. Measured on
+/// the round-3 trailcam board, the worst of its 17 routable connections was
+/// 2.05x, so this default refuses none of them.
+///
+/// Why only when UNSTEERED: `--waypoints` / `--suggest` / `--via-at` are the
+/// agent deliberately making the path longer than the straight line, so a budget
+/// it did not ask for would fight its own hint. Pass `--max-detour R` to set
+/// one anyway, or `--max-detour off` to lift it.
+pub(crate) const ROUTE_DEFAULT_MAX_DETOUR: f64 = 3.0;
+
+/// Is this route longer than the budget allows? Mirrors `autoroute`'s
+/// `Policy::over_detour` exactly (ratio strictly over `max`, and at least
+/// [`DETOUR_FLAG_EXCESS_MM`] of excess so a 1 mm link laid as 2.5 mm is not
+/// refused for being 2.5x).
+pub(crate) fn over_detour(length_mm: f64, straight_mm: f64, max: f64) -> bool {
+    length_mm > 0.0
+        && straight_mm > 1e-6
+        && length_mm / straight_mm > max
+        && length_mm - straight_mm >= DETOUR_FLAG_EXCESS_MM
+}
+
+// ---------------------------------------------------------------------------
+// R3-14 — try the pad's OTHER sides (and one via down) before giving up.
+//
+// trailcam lost ~1.5 h — its single biggest cost — to this shape: `route` came
+// back `no_copper` ("the source/target pad is boxed in"), `locate --at` then
+// found empty board 2 mm the OTHER way, and `--layer In2.Cu --via-at 39,36.45`
+// connected instantly. It did that by hand seven times. So on a miss we now do
+// it ourselves: a small, ranked, bounded set of alternative escapes, each one
+// run through the SAME `route_one` (board-edge guard included) and then held to
+// the SAME conflict and detour guards as a normal route, so a retry can never
+// commit something the normal path would have refused.
+// ---------------------------------------------------------------------------
+
+/// How many alternative escapes to try before giving up. Six covers "two spots
+/// on each pad, each as a via dip and as a same-layer escape" for the more
+/// boxed-in pad plus one spot on the other.
+const MAX_ESCAPE_ATTEMPTS: usize = 6;
+
+/// How far outside a blocked pad an escape spot may sit (mm beyond the pad
+/// edge). The first ring is just clear of the pad; the others step out past a
+/// neighbouring track or pad row. (trailcam's hand-found escapes sat 1.0–1.5 mm
+/// beyond the pad edge.)
+const ESCAPE_RINGS_MM: [f64; 3] = [0.45, 1.05, 1.95];
+
+/// How many escape spots to consider per pad before interleaving the two pads'
+/// lists. Both pads must get a turn: the pad that is boxed in is not always the
+/// one the ranking likes.
+const ESCAPES_PER_PAD: usize = 3;
+
+/// One alternative escape to try.
+#[derive(Clone, Debug)]
+struct EscapeCandidate {
+    /// `via_dip` (drop a via at the spot and route the bulk on another layer)
+    /// or `waypoint` (stay on the layer, but leave the pad via the spot).
+    kind: &'static str,
+    /// The pad this escape is for (`U3.11`).
+    pad: String,
+    /// Which side of that pad the spot sits on.
+    side: &'static str,
+    at: (f64, f64),
+    /// The `--layer` the retry runs with.
+    layer: String,
+    /// TRUE when the pad is the request's `from` pad.
+    on_from: bool,
+    /// Ranking key (lower is better).
+    score: f64,
+}
+
+/// The copper layer with the least track copper on it, other than `home` —
+/// where an escape is most likely to find a corridor. (Same reasoning as
+/// `autoroute`'s dip-layer choice, computed locally so this does not reach into
+/// a module another agent owns.)
+fn emptiest_other_layer(board: &Board, home: &str) -> Option<String> {
+    let enabled = board.enabled_layers();
+    let mut best: Option<(f64, i32, String)> = None;
+    for l in enabled.cu_stack() {
+        let name = kicad_pcb::lset::Lset::name(l);
+        if name == home {
+            continue;
+        }
+        let len: f64 = board
+            .tracks
+            .iter()
+            .filter(|t| match t {
+                TrackItem::Track(x) => x.item.layer == l,
+                TrackItem::Arc(x) => x.track.item.layer == l,
+                TrackItem::Via(_) => false,
+            })
+            .map(track_len_mm)
+            .sum();
+        let key = (len, l as i32, name);
+        if best.as_ref().map(|b| (key.0, key.1) < (b.0, b.1)).unwrap_or(true) {
+            best = Some(key);
+        }
+    }
+    best.map(|(_, _, n)| n)
+}
+
+/// Rank alternative escape spots around the two pads: points just off each pad,
+/// on sides that nothing is blocking, where a via can actually be dropped
+/// without adding a conflict (the same local guard `via --at` uses).
+fn escape_candidates(
+    board: &Board,
+    req: &RouteRequest,
+    shape: &RouteShape,
+    project: Option<&Value>,
+) -> Vec<EscapeCandidate> {
+    // The eight compass directions as unit vectors (north = smaller y, the
+    // convention the blocker list already uses).
+    const D: f64 = std::f64::consts::FRAC_1_SQRT_2;
+    let compass8: [(&str, f64, f64); 8] = [
+        ("east", 1.0, 0.0),
+        ("west", -1.0, 0.0),
+        ("north", 0.0, -1.0),
+        ("south", 0.0, 1.0),
+        ("northeast", D, -D),
+        ("northwest", -D, -D),
+        ("southeast", D, D),
+        ("southwest", -D, D),
+    ];
+    // One list per pad, so the more boxed-in pad is guaranteed its turns.
+    let mut per_pad: Vec<(f64, Vec<EscapeCandidate>)> = Vec::new();
+    let net = from_pad_net(board, req.from);
+    let (via_d, via_dr) =
+        resolve_via_size(board, project, net, req.via_size_iu, req.via_drill_iu);
+    let via_r_mm = iu_mm(via_d) / 2.0;
+
+    for (on_from, pin) in [(true, req.from), (false, req.to)] {
+        let Some((f, p)) = find_pad(board, pin.refdes, pin.pin) else { continue };
+        let pad_ix = PadIdx::new(f, p);
+        let label = pin.to_string();
+        let pad = &board.footprints[f].pads[p];
+        let (cx, cy) = (iu_mm(pad.pos.x), iu_mm(pad.pos.y));
+        let props = pad.padstack.copper_layer(kicad_pcb::padstack::ALL_LAYERS);
+        let reach = (iu_mm(props.shape.size.x).max(iu_mm(props.shape.size.y))) / 2.0;
+        let blockers = blockers_around(board, pad_ix, &label);
+        // How boxed in is this pad? (The tightest gap any blocker leaves.)
+        let tightest = blockers.iter().map(|b| b.gap_mm).fold(f64::INFINITY, f64::min);
+        let mut mine: Vec<EscapeCandidate> = Vec::new();
+        // The other pad, for the "does this spot head the right way?" tiebreak.
+        let other = match find_pad(board, req.to.refdes, req.to.pin) {
+            Some((of, op)) if on_from => {
+                let q = board.footprints[of].pads[op].pos;
+                (iu_mm(q.x), iu_mm(q.y))
+            }
+            _ => match find_pad(board, req.from.refdes, req.from.pin) {
+                Some((of, op)) => {
+                    let q = board.footprints[of].pads[op].pos;
+                    (iu_mm(q.x), iu_mm(q.y))
+                }
+                None => (cx, cy),
+            },
+        };
+        // The dip layer for this pad's escape: the emptiest OTHER copper layer.
+        let home = shape.leg_layer(if on_from { RouteLeg::From } else { RouteLeg::To })
+            .unwrap_or(req.layer)
+            .to_string();
+        let dip_layer = match shape {
+            // A dip was already requested — keep the agent's layer.
+            RouteShape::Dip { inner, .. } => inner.clone(),
+            _ => match emptiest_other_layer(board, &home) {
+                Some(l) => l,
+                None => continue,
+            },
+        };
+
+        // One probe board, reused: only the candidate via's position changes.
+        let mut probe = board.clone();
+        probe.tracks.push(TrackItem::Via(Box::new(through_via(net, 0.0, 0.0, via_d, via_dr))));
+        let via_ix = probe.tracks.len() - 1;
+
+        for ring in ESCAPE_RINGS_MM {
+            for (side, ux, uy) in compass8 {
+                let d = reach + via_r_mm + ring;
+                let (x, y) = (cx + ux * d, cy + uy * d);
+                if let TrackItem::Via(v) = &mut probe.tracks[via_ix] {
+                    v.track.start = Vector2I::new(mm_to_iu(x), mm_to_iu(y));
+                    v.track.end = v.track.start;
+                }
+                if crate::conflicts::ConflictDelta::measure(board, &probe, project).increased() {
+                    continue; // a via cannot even sit here
+                }
+                // Prefer sides nothing is blocking, then spots that head toward
+                // the other pad, then the inner ring.
+                let blocked = blockers
+                    .iter()
+                    .any(|b| b.side == side && b.gap_mm <= reach + ring + 0.5);
+                let toward = (x - other.0).hypot(y - other.1);
+                let score = if blocked { 1000.0 } else { 0.0 } + toward + ring;
+                mine.push(EscapeCandidate {
+                    kind: "via_dip",
+                    pad: label.clone(),
+                    side,
+                    at: (x, y),
+                    layer: dip_layer.clone(),
+                    on_from,
+                    score,
+                });
+                mine.push(EscapeCandidate {
+                    kind: "waypoint",
+                    pad: label.clone(),
+                    side,
+                    at: (x, y),
+                    layer: home.clone(),
+                    on_from,
+                    // A same-layer escape past the spot is cheaper (no via), but
+                    // it is the thing that already failed, so it ranks second.
+                    score: score + 0.25,
+                });
+            }
+        }
+        mine.sort_by(|a, b| a.score.partial_cmp(&b.score).unwrap_or(std::cmp::Ordering::Equal));
+        // One try per (kind, side) for this pad — the rings of one side are the
+        // same idea at two distances, and the probe already dropped the ones a
+        // via cannot sit on.
+        let mut seen: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
+        mine.retain(|c| seen.insert((c.kind, c.side)));
+        mine.truncate(ESCAPES_PER_PAD);
+        per_pad.push((tightest, mine));
+    }
+    // Interleave the two pads' shortlists, the more boxed-in pad first: an
+    // escape is only worth trying on the side of the pad that is actually
+    // walled in, and ranking the two pads against each other used to let the
+    // (roomier) pad nearest the target take every slot.
+    per_pad.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut out: Vec<EscapeCandidate> = Vec::new();
+    for i in 0..ESCAPES_PER_PAD {
+        for (_, list) in per_pad.iter() {
+            if let Some(c) = list.get(i) {
+                out.push(c.clone());
+            }
+        }
+    }
+    out.truncate(MAX_ESCAPE_ATTEMPTS);
+    out
+}
+
 /// `--via-at "x,y"` → (x, y) in mm.
 fn parse_via_at(s: &str) -> (f64, f64) {
     let (x, y) = s
@@ -3380,6 +4307,7 @@ fn report_route(
     minted: Option<&state_tag::Minted>,
     conflicts: Option<&crate::conflicts::ConflictDelta>,
     path: &PathReport,
+    extras: &RouteExtras,
 ) {
     // Did this command actually WRITE the copper it computed? A `--dry-run` never
     // does, and a non-completing route exits without persisting — in BOTH cases the
@@ -3447,13 +4375,52 @@ fn report_route(
             doc["waypoints_dropped"] = json!(dropped);
         }
         if suggest {
-            // The proposed corridor (empty ⇒ a direct route was suggested).
+            // The proposed corridor. R3-04 — an EMPTY list no longer has to be
+            // read as two opposite things: `suggest_status` says which.
             doc["suggested_waypoints"] = Value::Array(
                 suggested
                     .iter()
                     .map(|&(x, y)| json!([x, y]))
                     .collect(),
             );
+            if let Some(sg) = extras.suggestion {
+                doc["suggest_status"] = json!(sg.status.as_str());
+                doc["suggest_reason"] = json!(sg.reason);
+                doc["suggest_layer"] = json!(sg.layer);
+                // When there is NO corridor, the copper in the way is the
+                // actionable part of the answer (R3-15's blockers list).
+                if sg.status == suggest::SuggestStatus::NoCorridor && !r.blockers.is_empty() {
+                    doc["suggest_blockers"] =
+                        Value::Array(r.blockers.iter().map(Blocker::to_json).collect());
+                }
+            }
+        }
+        // R3-29 — a result whose copper was rolled back reports `length_mm: 0`
+        // (nothing is on the board); the attempt's own length rides here, so the
+        // object never contradicts its own `reason`.
+        if !r.completed && extras.attempt_length_mm > 0.0 {
+            doc["attempt_length_mm"] = json!(extras.attempt_length_mm);
+        }
+        // R3-27 — copper the attempt laid off the connecting path (a spur to an
+        // abandoned waypoint, one side of a ring) and that was trimmed away.
+        if extras.trimmed.items_removed > 0 {
+            doc["trimmed_mm"] = json!(extras.trimmed.length_mm);
+            doc["trimmed_items"] = json!(extras.trimmed.items_removed);
+        }
+        if let Some(p) = &r.path {
+            doc["path_length_mm"] = json!(p.length_mm);
+        }
+        // R3-14 — which alternative escape closed it (and what else was tried).
+        if !extras.escape_attempts.is_empty() {
+            doc["escape_attempts"] = Value::Array(extras.escape_attempts.to_vec());
+            doc["escape_retry"] = match extras.escape_used {
+                Some(u) => (*u).clone(),
+                None => Value::Null,
+            };
+        }
+        if extras.parallel {
+            doc["parallel"] = json!(true);
+            doc["parallel_overlap_mm"] = json!(extras.parallel_overlap_mm);
         }
         if let Some(d) = conflicts {
             d.put(&mut doc);
@@ -3476,7 +4443,44 @@ fn report_route(
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
         if suggest {
-            report_suggestion(suggested);
+            report_suggestion(suggested, extras.suggestion);
+        }
+        if let Some(u) = extras.escape_used {
+            println!(
+                "route: escape retry {} of {} succeeded: {} off {} on the {} side at ({:.3}, {:.3}) \
+                 [layer {}] — the direct escape was blocked (R3-14)",
+                u["attempt"], extras.escape_attempts.len(), u["kind"].as_str().unwrap_or(""),
+                u["pad"].as_str().unwrap_or(""), u["side"].as_str().unwrap_or(""),
+                u["at"][0].as_f64().unwrap_or(0.0), u["at"][1].as_f64().unwrap_or(0.0),
+                u["layer"].as_str().unwrap_or(""),
+            );
+        } else if !extras.escape_attempts.is_empty() {
+            println!(
+                "route: tried {} alternative pad escape(s) (other sides / a via dip); none \
+                 connected cleanly — see escape_attempts in --json",
+                extras.escape_attempts.len()
+            );
+        }
+        if extras.parallel {
+            println!(
+                "route: --parallel — the pads were already connected; this is an ADDITIONAL \
+                 conductor laid alongside the existing copper"
+            );
+            if extras.parallel_overlap_mm > 0.05 {
+                println!(
+                    "route: WARNING {:.3} mm of it runs ON TOP of the copper it doubles — that \
+                     is one wider trace, not two paths; steer it with --waypoints or route it \
+                     on another --layer if you meant to double the current capacity",
+                    extras.parallel_overlap_mm
+                );
+            }
+        }
+        if extras.trimmed.items_removed > 0 {
+            println!(
+                "route: trimmed {:.3} mm ({} item(s)) of copper that hung off the connecting \
+                 path (spur / loop) before committing",
+                extras.trimmed.length_mm, extras.trimmed.items_removed
+            );
         }
         if r.connected {
             println!(
@@ -3507,7 +4511,7 @@ fn report_route(
             // copper actually laid (so an agent sees a `committed_not_connected`
             // route DID lay metal but did not join the pads).
             println!(
-                "route: {} — {} ({:.3} mm, {} seg, {} via laid, not persisted; layer {layer})",
+                "route: {} — {} ({:.3} mm, {} seg, {} via attempted, NOT persisted; layer {layer})",
                 r.status.as_str().to_uppercase(),
                 r.reason,
                 r.length_mm,
@@ -3556,9 +4560,14 @@ fn report_route(
 
 /// Print the suggested-waypoint line for the human report: the corridor, or a
 /// note that a direct route needs no detour.
-fn report_suggestion(suggested: &[(f64, f64)]) {
+fn report_suggestion(suggested: &[(f64, f64)], outcome: Option<&suggest::Suggestion>) {
+    if let Some(sg) = outcome {
+        println!("suggest: {} — {}", sg.status.as_str(), sg.reason);
+    }
     if suggested.is_empty() {
-        println!("suggest: no detour needed (direct)");
+        if outcome.is_none() {
+            println!("suggest: no detour needed (direct)");
+        }
     } else {
         let pts: Vec<String> = suggested
             .iter()
@@ -3620,17 +4629,60 @@ fn rip_net(board: &mut Board, net_code: i32, include_vias: bool) -> RipCounts {
 /// and persist. Takes the ALREADY-LOADED board (the caller resolved the net code
 /// from it) plus `board_path` for the snapshot / write target — so the file is
 /// parsed once, not twice. [review cmd_rip double-parse]
+#[allow(clippy::too_many_arguments)]
 pub fn rip(
     mut board: Board,
     board_path: &str,
     net_code: i32,
     net_label: &str,
     include_vias: bool,
+    dry_run: bool,
     out: Option<&str>,
     as_json: bool,
 ) {
+    // R3-37 — what exactly is about to go (and, with --dry-run, what WOULD go).
+    let doomed: Vec<Value> = (0..board.tracks.len())
+        .filter(|&i| {
+            track_net(&board.tracks[i]) == net_code
+                && (include_vias || !matches!(board.tracks[i], TrackItem::Via(_)))
+        })
+        .map(|i| describe_track(&board, i))
+        .collect();
+    let removed_length: f64 = doomed
+        .iter()
+        .map(|d| d["length_mm"].as_f64().unwrap_or(0.0))
+        .sum();
     let counts = rip_net(&mut board, net_code, include_vias);
     let removed = counts.tracks_removed + counts.vias_removed;
+
+    if dry_run {
+        if as_json {
+            let doc = json!({
+                "dry_run": true,
+                "net": net_code,
+                "net_label": net_label,
+                "removed": 0,
+                "would_remove": removed,
+                "tracks_removed": counts.tracks_removed,
+                "vias_removed": counts.vias_removed,
+                "vias_kept": counts.vias_kept,
+                "length_mm": removed_length,
+                "items": doomed,
+                "include_vias": include_vias,
+            });
+            println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+        } else {
+            println!(
+                "rip: [dry-run] would remove {} track/arc segment(s) and {} via(s) \
+                 ({removed_length:.3} mm) on net {net_code} [{net_label}]; nothing was written",
+                counts.tracks_removed, counts.vias_removed
+            );
+            for d in &doomed {
+                println!("  would remove: {d}");
+            }
+        }
+        return;
+    }
 
     let dest = out.unwrap_or(board_path);
     let in_place = out.is_none();
@@ -3652,6 +4704,8 @@ pub fn rip(
             "vias_removed": counts.vias_removed,
             "vias_kept": counts.vias_kept,
             "include_vias": include_vias,
+            "length_mm": removed_length,
+            "items": doomed,
         });
         if let Some(m) = &minted {
             state_tag::put(&mut doc, m);
@@ -3720,7 +4774,7 @@ fn track_ends_mm(t: &TrackItem) -> Vec<(f64, f64)> {
 /// track count.
 ///
 /// Returns the number of orphans removed.
-fn cleanup_orphans(board: &mut Board, net: i32, freed: &[(f64, f64)]) -> usize {
+fn cleanup_orphans(board: &mut Board, net: i32, freed: &[(f64, f64)]) -> Vec<Value> {
     // Tolerance: a tenth of a mm covers KiCad's endpoint snapping without
     // reaching a neighbouring feature.
     const TOL: f64 = 0.01;
@@ -3741,7 +4795,10 @@ fn cleanup_orphans(board: &mut Board, net: i32, freed: &[(f64, f64)]) -> usize {
     };
 
     let mut freed: Vec<(f64, f64)> = freed.to_vec();
-    let mut removed = 0usize;
+    // R3-37 — WHAT the sweep took, not just how many: an agent saw
+    // `orphans_removed: 2` and only found out from the next `islands` run that
+    // the sweep had re-stranded two pads and floated a via.
+    let mut removed: Vec<Value> = Vec::new();
     loop {
         // Every endpoint of the copper still on the board, by item.
         let ends: Vec<Vec<(f64, f64)>> = board.tracks.iter().map(track_ends_mm).collect();
@@ -3794,18 +4851,113 @@ fn cleanup_orphans(board: &mut Board, net: i32, freed: &[(f64, f64)]) -> usize {
         for e in track_ends_mm(&board.tracks[i]) {
             freed.push(e);
         }
+        removed.push(describe_track(board, i));
         board.tracks.remove(i);
-        removed += 1;
     }
     removed
 }
 
+/// One track item as an agent-facing row: what it is, where it is, how long.
+/// Shared by `rip`'s removal lists (R3-37).
+fn describe_track(board: &Board, i: usize) -> Value {
+    let t = &board.tracks[i];
+    let names = crate::netindex::NetIndex::build(board);
+    let ends = track_ends_mm(t);
+    json!({
+        "kind": track_kind_str(t),
+        "net": names.code_name(track_net(t)),
+        "code": track_net(t),
+        "layer": track_layer_name(board, t),
+        "start": [ends[0].0, ends[0].1],
+        "end": [ends[ends.len() - 1].0, ends[ends.len() - 1].1],
+        "length_mm": track_len_mm(t),
+    })
+}
+
+/// R3-37 — the pads this edit STRANDED: pads on the net (other than the two the
+/// caller named) that lost an electrical partner. `rip --connection` walks the
+/// from/to path, and a trunk segment on that path can be the only link a third
+/// pad had, so the reach of a rip is genuinely wider than "the A-B leg".
+fn stranded_pads(before: &Board, after: &Board, net: i32, skip: &[String]) -> Vec<Value> {
+    use kicad_connectivity::{BoardItemRef, ConnectivityData};
+    let pads: Vec<(usize, usize, String)> = before
+        .footprints
+        .iter()
+        .enumerate()
+        .flat_map(|(fi, fp)| {
+            fp.pads
+                .iter()
+                .enumerate()
+                .filter(move |(_, pad)| pad.connected.net_code == net)
+                .map(move |(pi, pad)| (fi, pi, format!("{}.{}", fp.reference(), pad.number)))
+        })
+        .collect();
+    if pads.is_empty() {
+        return Vec::new();
+    }
+    let count = |b: &Board, fi: usize, pi: usize| {
+        let mut data = ConnectivityData::build(b);
+        data.connected_items(BoardItemRef::Pad(fi, pi), 0)
+            .iter()
+            .filter(|r| matches!(r, BoardItemRef::Pad(..)))
+            .count()
+    };
+    let mut out = Vec::new();
+    for (fi, pi, label) in pads {
+        if skip.contains(&label) {
+            continue;
+        }
+        let (b, a) = (count(before, fi, pi), count(after, fi, pi));
+        if a < b {
+            out.push(json!({ "pad": label, "partners_before": b, "partners_after": a }));
+        }
+    }
+    out
+}
+
+/// R3-37 — vias on the net that this edit left with nothing attached: no track
+/// end within the via's own radius and not sitting in a pad. They are not
+/// removed (a stitch via into a pour is legitimately alone), but an agent that
+/// floated one wants to be told.
+fn floating_vias(board: &Board, net: i32) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (i, t) in board.tracks.iter().enumerate() {
+        let TrackItem::Via(v) = t else { continue };
+        if v.track.connected.net_code != net {
+            continue;
+        }
+        let c = (iu_mm(v.track.start.x), iu_mm(v.track.start.y));
+        let r = (iu_mm(v.track.width) / 2.0).max(0.05);
+        let touched = board.tracks.iter().enumerate().any(|(j, o)| {
+            j != i
+                && !matches!(o, TrackItem::Via(_))
+                && track_net(o) == net
+                && track_ends_mm(o).iter().any(|e| (e.0 - c.0).hypot(e.1 - c.1) <= r)
+        });
+        let in_pad = board.footprints.iter().any(|fp| {
+            fp.pads
+                .iter()
+                .any(|p| p.connected.net_code == net && crate::place::pad_contains_mm(p, c.0, c.1))
+        });
+        if !touched && !in_pad {
+            out.push(json!({
+                "at": [c.0, c.1],
+                "diameter_mm": iu_mm(v.track.width),
+                "net": crate::netindex::NetIndex::build(board).code_name(net),
+            }));
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn rip_connection(
     mut board: Board,
     board_path: &str,
     from: RefPin,
     to: RefPin,
     keep_orphans: bool,
+    dry_run: bool,
     out: Option<&str>,
     as_json: bool,
 ) {
@@ -3850,6 +5002,9 @@ pub fn rip_connection(
         .filter(|&&i| matches!(board.tracks[i], TrackItem::Via(_)))
         .count();
     let tracks_removed = removed - vias_removed;
+    // R3-37 — name what goes: the path items here, the swept orphans below.
+    let removed_items: Vec<Value> = remove.iter().map(|&i| describe_track(&board, i)).collect();
+    let before_board = board.clone();
     // The endpoints this rip is about to free — the anchor for the orphan sweep.
     let freed: Vec<(f64, f64)> = remove
         .iter()
@@ -3868,11 +5023,62 @@ pub fn rip_connection(
 
     // §H1.3 — sweep up the fragments the rip just orphaned (opt out with
     // --keep-orphans).
-    let orphans_removed = if keep_orphans || net_code <= 0 {
-        0
+    let orphans: Vec<Value> = if keep_orphans || net_code <= 0 {
+        Vec::new()
     } else {
         cleanup_orphans(&mut board, net_code, &freed)
     };
+    let orphans_removed = orphans.len();
+    // R3-37 — the REACH of the rip: pads it stranded, vias it left floating.
+    let skip = vec![format!("{from}"), format!("{to}")];
+    let stranded = stranded_pads(&before_board, &board, net_code, &skip);
+    let floating = floating_vias(&board, net_code);
+    let removed_length: f64 = removed_items
+        .iter()
+        .chain(orphans.iter())
+        .map(|d| d["length_mm"].as_f64().unwrap_or(0.0))
+        .sum();
+
+    if dry_run {
+        if as_json {
+            let doc = json!({
+                "dry_run": true,
+                "connection": format!("{from_name}-{to_name}"),
+                "net_label": net_label,
+                "removed": 0,
+                "would_remove": removed,
+                "tracks_removed": tracks_removed,
+                "vias_removed": vias_removed,
+                "orphans_removed": orphans_removed,
+                "length_mm": removed_length,
+                "items": removed_items,
+                "orphans": orphans,
+                "stranded_pads": stranded,
+                "floating_vias": floating,
+            });
+            println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+        } else {
+            println!(
+                "rip: [dry-run] would remove {tracks_removed} track/arc segment(s), \
+                 {vias_removed} via(s) and sweep {orphans_removed} orphan(s) \
+                 ({removed_length:.3} mm) on connection {from}-{to} [{net_label}]; \
+                 nothing was written"
+            );
+            for d in removed_items.iter() {
+                println!("  would remove: {d}");
+            }
+            for d in orphans.iter() {
+                println!("  would sweep (orphan): {d}");
+            }
+            for d in stranded.iter() {
+                println!("  would strand: {d}");
+            }
+            for d in floating.iter() {
+                println!("  would float a via: {d}");
+            }
+        }
+        return;
+    }
 
     let dest = out.unwrap_or(board_path);
     let in_place = out.is_none();
@@ -3891,6 +5097,12 @@ pub fn rip_connection(
             "tracks_removed": tracks_removed,
             "vias_removed": vias_removed,
             "orphans_removed": orphans_removed,
+            "length_mm": removed_length,
+            // R3-37 — WHICH items went, so `orphans_removed: 2` is actionable.
+            "items": removed_items,
+            "orphans": orphans,
+            "stranded_pads": stranded,
+            "floating_vias": floating,
         });
         if let Some(m) = &minted {
             state_tag::put(&mut doc, m);
@@ -3902,6 +5114,15 @@ pub fn rip_connection(
                 "rip: swept up {orphans_removed} orphaned fragment(s) the rip left dangling \
                  (pass --keep-orphans to leave them)"
             );
+            for d in orphans.iter() {
+                println!("  orphan removed: {d}");
+            }
+        }
+        for d in stranded.iter() {
+            println!("  WARNING stranded by this rip: {d}");
+        }
+        for d in floating.iter() {
+            println!("  WARNING via left floating (nothing attached): {d}");
         }
         if removed == 0 {
             println!(
@@ -4414,7 +5635,7 @@ mod tests {
         let shape = RouteShape::Dip { outer: "F.Cu".into(), inner: "B.Cu".into() };
         let wp = |leg| vec![Waypoint { x: 110.0, y: 100.0, leg }];
 
-        let mid = waypoint_visits(&board, &before, net, &wp(RouteLeg::Middle), &shape);
+        let mid = waypoint_visits(&board, &before, net, &wp(RouteLeg::Middle), &shape, None);
         assert_eq!(mid[0].layer, "B.Cu", "the dip leg runs on B.Cu");
         assert_eq!(mid[0].leg, "middle");
         assert!(
@@ -4422,7 +5643,7 @@ mod tests {
             "an F.Cu trace passing UNDER a B.Cu waypoint is not a visit; got {mid:?}"
         );
 
-        let outer = waypoint_visits(&board, &before, net, &wp(RouteLeg::From), &shape);
+        let outer = waypoint_visits(&board, &before, net, &wp(RouteLeg::From), &shape, None);
         assert_eq!(outer[0].layer, "F.Cu");
         assert!(outer[0].visited, "the same point on the F.Cu leg IS visited; got {outer:?}");
         assert_eq!(outer[0].distance_mm, Some(0.0));

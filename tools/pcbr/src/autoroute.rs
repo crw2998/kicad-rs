@@ -294,9 +294,20 @@ pub(crate) const DEFAULT_ALT_PAIRS: usize = 3;
 /// are the two inner planes, which is where a dip wants to go.
 pub(crate) const DEFAULT_DIP_LAYERS: usize = 2;
 /// How many committed connections may be ripped to free one stuck connection by
-/// default. Each rip costs a re-route of everything ripped, so the pass stays
-/// bounded at (1 + K) extra routes per stuck connection; 3 was enough to clear
-/// the boxed-in fan-outs on the benchmark boards without a runtime blow-up.
+/// default. Each stuck connection costs up to K transactions (it escalates 1 →
+/// 2 → … → K victims), each a re-route of the stuck connection AND of every
+/// victim, so this is the most expensive thing the pass does.
+///
+/// R3-03 — three field agents measured the pre-R4 pass recovering ~nothing for
+/// that time (0 of 9, 2 in ~12 min, 0 of 4). The cause was WHICH copper it
+/// ripped and HOW MUCH at once (see [`pick_blockers`] and [`rip_up_retry`]);
+/// with the victims taken from the miss's own evidence and the rip escalated
+/// one at a time, the same boards recover connections the pass otherwise
+/// leaves open (stripped rp2040 `--except GND`: 2 of 7 stuck; trailcam: 4 of 9,
+/// three of them by ripping a SINGLE connection, which the all-at-once rip
+/// could not do). So it stays ON — but the `rip_up` block in the report now
+/// says exactly what it did with every stuck connection, so an agent can see
+/// whether it earned its time on THIS board and pass `--rip-up 0` if not.
 pub(crate) const DEFAULT_RIP_UP: usize = 3;
 /// How far (mm) off the straight pad-to-pad line another net's copper still
 /// counts as BLOCKING a stuck connection, for rip-up candidate selection. Wide
@@ -416,9 +427,11 @@ impl MissDetail {
         }
         if !self.blockers.is_empty() {
             row["blockers"] = take(&self.blockers);
+            row["blockers_count"] = json!(self.blockers.len());
         }
         if !self.edge_violations.is_empty() {
             row["edge_violations"] = take(&self.edge_violations);
+            row["edge_violations_count"] = json!(self.edge_violations.len());
         }
     }
 }
@@ -775,6 +788,11 @@ struct ConnOutcome {
     tried: Vec<(String, RouteStatus)>,
 }
 
+/// One alternative-pair candidate: `(distance mm, canonical key of each end,
+/// the edge)` — the sort key is the distance, then the two `(refdes, pin)`
+/// keys, so exact distance ties are broken deterministically.
+type AltCandidate = (f64, (String, String), (String, String), RatEdge);
+
 /// R3-13 — the `k` nearest OTHER pad pairs that would join the same two
 /// clusters of `e`'s net as `e` does, measured on `board` (the board as it
 /// stands at this attempt, so clusters grown by earlier routes of the net are
@@ -814,7 +832,7 @@ fn alt_pairs(board: &Board, e: &RatEdge, k: usize) -> Vec<RatEdge> {
             y_mm: iu_mm(pos.y),
         }
     };
-    let mut cands: Vec<(f64, (String, String), (String, String), RatEdge)> = Vec::new();
+    let mut cands: Vec<AltCandidate> = Vec::new();
     for &(af, ap) in &ca {
         for &(bf, bp) in &cb {
             if (af, ap, bf, bp) == (e.a.f, e.a.p, e.b.f, e.b.p)
@@ -1148,103 +1166,137 @@ fn rip_up_retry(
             progress_line(policy, &format!("{tag}: not eligible ({})", records[i].status.as_str()));
             continue;
         }
-        let blockers = pick_blockers(board, records, &connected, i, policy.rip_up);
-        if blockers.is_empty() {
+        let ranked = pick_blockers(board, records, &connected, i, policy.rip_up);
+        if ranked.is_empty() {
             stats.no_victims += 1;
             progress_line(policy, &format!("{tag}: nothing committed in its way to rip"));
             continue;
         }
-        let snapshot = board.clone();
-        let doomed: HashSet<String> =
-            blockers.iter().flat_map(|&b| records[b].added.iter().cloned()).collect();
-        board.tracks.retain(|t| !doomed.contains(&track_uuid(t)));
+        // R3-03 — ESCALATE: rip the single best victim first, then two, then
+        // three. Ripping the caller's whole budget at once was the pass's main
+        // self-defeat: every ripped connection has to come BACK for the
+        // transaction to be kept, and the more copper is torn out at once (most
+        // of it not actually in the way) the less likely that is — measured on
+        // rp2040/trailcam, "routed, but a ripped victim would not go back" was
+        // half of all failures.
+        let mut outcome: Option<&str> = None;
+        // Measurement knob (not a CLI flag): `PCBR_RIPUP_NO_ESCALATE=1` restores
+        // the pre-R4 behaviour of ripping the whole budget in one go, so the
+        // escalation can be measured against it on one build.
+        let steps: Vec<usize> = if std::env::var("PCBR_RIPUP_NO_ESCALATE").is_ok() {
+            vec![ranked.len()]
+        } else {
+            (1..=ranked.len()).collect()
+        };
+        for n in steps {
+            let blockers = &ranked[..n];
+            let snapshot = board.clone();
+            let doomed: HashSet<String> =
+                blockers.iter().flat_map(|&b| records[b].added.iter().cloned()).collect();
+            board.tracks.retain(|t| !doomed.contains(&track_uuid(t)));
 
-        // 1. the stuck connection, on the freed board.
-        let base = board.tracks.clone();
-        let before_board = board.clone();
-        let a = route_conn(
-            board,
-            &before_board,
-            &base,
-            &edges[records[i].edge],
-            layer_name,
-            width_iu,
-            project,
-            policy,
-        );
-        if !a.attempt.connected() {
-            *board = snapshot;
-            stats.still_blocked += 1;
-            progress_line(
-                policy,
-                &format!("{tag}: still {} with {} victim(s) ripped; restored", a.attempt.status.as_str(), blockers.len()),
-            );
-            continue;
-        }
-        lock_from(board, base.len());
-        // 2. every ripped connection back again.
-        let mut redone: Vec<ConnOutcome> = Vec::with_capacity(blockers.len());
-        let mut lost = 0usize;
-        for &b in &blockers {
+            // 1. the stuck connection, on the freed board.
             let base = board.tracks.clone();
             let before_board = board.clone();
-            let r = route_conn(
+            let a = route_conn(
                 board,
                 &before_board,
                 &base,
-                &edges[records[b].edge],
+                &edges[records[i].edge],
                 layer_name,
                 width_iu,
                 project,
                 policy,
             );
-            if r.attempt.connected() {
-                lock_from(board, base.len());
-            } else {
-                lost += 1;
+            if !a.attempt.connected() {
+                *board = snapshot;
+                outcome = Some("still_blocked");
+                progress_line(
+                    policy,
+                    &format!(
+                        "{tag}: still {} with {n} victim(s) ripped; restored",
+                        a.attempt.status.as_str()
+                    ),
+                );
+                continue;
             }
-            redone.push(r);
+            lock_from(board, base.len());
+            // 2. every ripped connection back again.
+            let mut redone: Vec<ConnOutcome> = Vec::with_capacity(n);
+            let mut lost = 0usize;
+            for &b in blockers {
+                let base = board.tracks.clone();
+                let before_board = board.clone();
+                let r = route_conn(
+                    board,
+                    &before_board,
+                    &base,
+                    &edges[records[b].edge],
+                    layer_name,
+                    width_iu,
+                    project,
+                    policy,
+                );
+                if r.attempt.connected() {
+                    lock_from(board, base.len());
+                } else {
+                    lost += 1;
+                }
+                redone.push(r);
+            }
+            // 3. keep only a STRICT WHOLE-BOARD gain that introduced no new
+            // conflict. Counting the ripped connections back is not enough on
+            // its own: the re-routes shove copper, so the transaction is judged
+            // on a fresh connectivity sweep over EVERY recorded connection.
+            // `lost` short-circuits the obvious loss before paying for it.
+            if lost > 0 {
+                *board = snapshot;
+                outcome = Some("victim_lost");
+                progress_line(
+                    policy,
+                    &format!("{tag}: routed with {n} ripped, but {lost} victim(s) would not go back; restored"),
+                );
+                continue;
+            }
+            let delta = crate::conflicts::ConflictDelta::measure(&snapshot, board, project);
+            let worse = if policy.clean { delta.shorts_added() > 0 } else { delta.added() > 0 };
+            if worse {
+                *board = snapshot;
+                outcome = Some("conflict");
+                progress_line(policy, &format!("{tag}: would add {} conflict(s); restored", delta.added()));
+                continue;
+            }
+            let after = connected_now(board, records);
+            let gained = after.iter().filter(|c| **c).count() as i64
+                - connected.iter().filter(|c| **c).count() as i64;
+            if gained <= 0 {
+                *board = snapshot;
+                outcome = Some("no_gain");
+                progress_line(policy, &format!("{tag}: no net gain ({gained}); restored"));
+                continue;
+            }
+            outcome = Some("recovered");
+            progress_line(policy, &format!("{tag}: RECOVERED by ripping {n} connection(s)"));
+            connected = after;
+            records[i].apply(a, ReasonAsOf::RipUp);
+            records[i].reason = format!(
+                "{} (after ripping up {n} blocking connection{})",
+                records[i].reason,
+                if n == 1 { "" } else { "s" }
+            );
+            for (&b, r) in blockers.iter().zip(redone) {
+                records[b].apply(r, ReasonAsOf::RipUp);
+            }
+            break;
         }
-        // 3. keep only a STRICT WHOLE-BOARD gain that introduced no new conflict.
-        // Counting the ripped connections back is not enough on its own: the
-        // re-routes shove copper, so the transaction is judged on a fresh
-        // connectivity sweep over EVERY recorded connection. `lost` short-circuits
-        // the obvious loss before paying for that sweep.
-        if lost > 0 {
-            *board = snapshot;
-            stats.victim_lost += 1;
-            progress_line(policy, &format!("{tag}: routed, but {lost} ripped victim(s) would not go back; restored"));
-            continue;
-        }
-        let delta = crate::conflicts::ConflictDelta::measure(&snapshot, board, project);
-        let worse = if policy.clean { delta.shorts_added() > 0 } else { delta.added() > 0 };
-        if worse {
-            *board = snapshot;
-            stats.conflict += 1;
-            progress_line(policy, &format!("{tag}: would add {} conflict(s); restored", delta.added()));
-            continue;
-        }
-        let after = connected_now(board, records);
-        let gained = after.iter().filter(|c| **c).count() as i64
-            - connected.iter().filter(|c| **c).count() as i64;
-        if gained <= 0 {
-            *board = snapshot;
-            stats.no_gain += 1;
-            progress_line(policy, &format!("{tag}: no net gain ({gained}); restored"));
-            continue;
-        }
-        stats.recovered += 1;
-        progress_line(policy, &format!("{tag}: RECOVERED by ripping {} connection(s)", blockers.len()));
-        connected = after;
-        records[i].apply(a, ReasonAsOf::RipUp);
-        records[i].reason = format!(
-            "{} (after ripping up {} blocking connection{})",
-            records[i].reason,
-            blockers.len(),
-            if blockers.len() == 1 { "" } else { "s" }
-        );
-        for (&b, r) in blockers.iter().zip(redone) {
-            records[b].apply(r, ReasonAsOf::RipUp);
+        // The fate of this stuck connection is its LAST attempt's: a rip that
+        // escalated 1 → 2 → 3 victims is one stuck connection, not three.
+        match outcome {
+            Some("recovered") => stats.recovered += 1,
+            Some("victim_lost") => stats.victim_lost += 1,
+            Some("conflict") => stats.conflict += 1,
+            Some("no_gain") => stats.no_gain += 1,
+            _ => stats.still_blocked += 1,
         }
     }
     stats
@@ -1282,6 +1334,9 @@ fn pick_blockers(
     let pb = crate::load::pad_pos(board, b.fp, b.pad);
     let line = ((iu_mm(pa.x), iu_mm(pa.y)), (iu_mm(pb.x), iu_mm(pb.y)));
     let hot = &records[i].detail.hot;
+    // Measurement knob (not a CLI flag): restores the pre-R4 victim choice, so
+    // the two can be compared on one build. See the module tests / the R4
+    // report for the numbers.
     let corridor_only = std::env::var("PCBR_RIPUP_CORRIDOR_ONLY").is_ok();
     // (evidence tier, micron distance, record): tier 0 = named by the miss,
     // tier 1 = geometric corridor guess.
@@ -1877,6 +1932,9 @@ fn report(
     let rip_json = {
         let mut v = extra.rip.to_json();
         v["k"] = json!(extra.policy.rip_up);
+        // `--rip-up 0` never LOOKS at a stuck connection, so its zero counts
+        // mean "not attempted", not "attempted and got nowhere". Say which.
+        v["enabled"] = json!(extra.policy.rip_up > 0);
         v
     };
 

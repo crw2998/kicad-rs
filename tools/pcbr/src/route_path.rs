@@ -75,6 +75,10 @@ pub(crate) struct ConnPath {
     /// Every new same-net item in the contact component that holds the path —
     /// the only items [`trim_to_path`] may touch.
     pub(crate) component: Vec<usize>,
+    /// Items that land on a same-net pad OTHER than this connection's two.
+    /// Never trimmed: copper that reaches a third pad of the net is somebody
+    /// else's connection, not this one's spur.
+    pub(crate) protects: Vec<usize>,
 }
 
 /// A track item reduced to what the graph needs: a centreline (one chord, or
@@ -201,7 +205,8 @@ fn seg_intersection(p: (f64, f64), p2: (f64, f64), q: (f64, f64), q2: (f64, f64)
     let qp = (q.0 - p.0, q.1 - p.1);
     let t = (qp.0 * s.1 - qp.1 * s.0) / den;
     let u = (qp.0 * r.1 - qp.1 * r.0) / den;
-    ((0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u)).then(|| (p.0 + t * r.0, p.1 + t * r.1))
+    ((0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u))
+        .then_some((p.0 + t * r.0, p.1 + t * r.1))
 }
 
 /// Do the copper of `a` and `b` share a layer?
@@ -356,6 +361,11 @@ pub(crate) fn connection_path(
     let mut u = 1usize;
     while u != 0 {
         let p = prev[u];
+        if p == usize::MAX {
+            // Defensive: a finite distance always has a predecessor chain back to
+            // the source, but never index on the sentinel.
+            break;
+        }
         on_path_nodes.insert(u);
         if let Some(&(k, t0, t1)) = along.get(&(u.min(p), u.max(p))) {
             length_mm += (t1 - t0) * poly_len(&geos[k].pts);
@@ -387,7 +397,41 @@ pub(crate) fn connection_path(
         .map(|k| items[k])
         .collect();
 
-    Some(ConnPath { pieces, length_mm, component })
+    // Copper that reaches a THIRD pad of this net is not a spur of this
+    // connection — leave it alone whatever the path says.
+    let mut protects: Vec<usize> = Vec::new();
+    for (k, g) in geos.iter().enumerate() {
+        let mut hit = false;
+        for (fi, fp) in board.footprints.iter().enumerate() {
+            for (pi, pad) in fp.pads.iter().enumerate() {
+                if pad.connected.net_code != net
+                    || (fi == from.fp && pi == from.pad)
+                    || (fi == to.fp && pi == to.pad)
+                {
+                    continue;
+                }
+                if let Some(l) = g.layer {
+                    if !pad.padstack.layer_set.test(l) {
+                        continue;
+                    }
+                }
+                let c = (iu_mm(pad.pos.x), iu_mm(pad.pos.y));
+                let (_, p, _) = nearest_on(&g.pts, c);
+                if crate::place::pad_contains_mm(pad, p.0, p.1) {
+                    hit = true;
+                    break;
+                }
+            }
+            if hit {
+                break;
+            }
+        }
+        if hit {
+            protects.push(items[k]);
+        }
+    }
+
+    Some(ConnPath { pieces, length_mm, component, protects })
 }
 
 /// Distance (mm) from `(x, y)` to the connecting path's copper on `layer`
@@ -436,6 +480,7 @@ pub(crate) struct Trimmed {
 /// caller MUST re-verify connectivity and restore on failure.
 pub(crate) fn trim_to_path(board: &mut Board, path: &ConnPath) -> Trimmed {
     let comp: HashSet<usize> = path.component.iter().copied().collect();
+    let protects: HashSet<usize> = path.protects.iter().copied().collect();
     let mut keep: HashMap<usize, Vec<(f64, f64)>> = HashMap::new();
     for p in &path.pieces {
         keep.entry(p.item).or_default().push((p.t0.min(p.t1), p.t0.max(p.t1)));
@@ -444,7 +489,7 @@ pub(crate) fn trim_to_path(board: &mut Board, path: &ConnPath) -> Trimmed {
     let mut trimmed = Trimmed::default();
     let old = std::mem::take(&mut board.tracks);
     for (i, t) in old.into_iter().enumerate() {
-        if !comp.contains(&i) {
+        if !comp.contains(&i) || protects.contains(&i) {
             out.push(t);
             continue;
         }
