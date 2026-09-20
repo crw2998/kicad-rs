@@ -43,12 +43,12 @@ unsupported (`SchPlotError::Unsupported`).
 | `sch_screen.cpp::Plot` | **partial** | item classification + background/foreground/junction passes; symbols + rule areas plotted in both passes; `SCH_TEXT` / `SCH_LABEL` / `SCH_GLOBAL_LABEL` / `SCH_HIER_LABEL` text now over-plotted in the foreground pass. The hop-over wire shaping (`m_plotHopOver`) is **not** ported. |
 | `eda_text.cpp::GetTextBox`, `GetLinePositions` | **ported** | `text.rs::get_text_box` / `line_positions` — font-measured bounding box (newstroke `StringBoundaryLimits` + 0.17 fudge + overbar + per-justify origin) and the multiline rotate-about-centre layout.  Unit-tested. |
 | `sch_symbol.cpp::Plot`, `lib_symbol.cpp::Plot` | **ported** | `symbol.rs`: lib body graphics via the symbol `TRANSFORM` + `m_pos` offset (both passes), per-unit/body-style filtering; instance **field text** (reference/value/user) via the bbox-centre path; pin name/number text.  Lib **text** drawings (`LAYER_DEVICE`) still deferred. |
-| `sch_symbol.cpp::PlotDNP` | **ported (master, behind switch)** | `symbol.rs::plot_dnp` — body-bbox-inflated cross on `LAYER_DNP_MARKER`, computed from `GetBodyBoundingBox`/`GetBodyAndPinsBoundingBox` (geometry-only port: lib-shape extents + pin endpoints under transform).  Gated on `SchPlotOpts::plot_dnp_master` (default **off** = 9.0.2 oracle behaviour, which omits DNP entirely).  Unit-tested. |
+| `sch_symbol.cpp::PlotDNP` | **ported (master, behind switch)** | `symbol.rs::plot_dnp` — body-bbox-inflated cross on `LAYER_DNP_MARKER`, computed from `GetBodyBoundingBox`/`GetBodyAndPinsBoundingBox` (geometry-only port: lib-shape extents + pin endpoints under transform).  The pin far end comes from `pin_unit_direction`, shared with `pin_draw_orient`, so the box cannot disagree with the pin line `plot_pin_type` draws; the signs are `SCH_PIN::GetPinRoot`'s (`sch_pin.cpp:791`, `PIN_UP => (0, -len)`).  Gated on `SchPlotOpts::plot_dnp_master` (default **off** = 9.0.2 oracle behaviour, which omits DNP entirely).  Unit-tested. |
 | `sch_pin.cpp::PlotPinType` | **ported** | pin line + all `GRAPHIC_PINSHAPE` decorations + N.C. cross.  Orientation via `PinDrawOrient(transform)`; deco sizing via `m_PinSymbolSize`; hidden pins skipped. |
 | `sch_pin.cpp::PlotPinTexts` | **ported (9.0.2 path)** | `text.rs::plot_pin_texts` — name/number placement (inside vs above-line via `GetPinNameOffset`, `PIN_TEXT_MARGIN` = 4 mils, all 4 orientations).  The master stacked-pin *brace* path (`plotMultiLineWithBraces` for `[...]`-bracketed multiline numbers) is a master-only feature 9.0.2 lacks — not ported (the non-bracket branch, used by the oracle, is exact).  Pin-number text is **oracle-exact**; pin-name placement for vertical pins shares the rotated-field offset gap. |
 | `sch_field.cpp::Plot` | **ported** | `text.rs::plot_symbol_field` — SCH_SYMBOL parent: forced CENTER/CENTER on `GetBoundingBox().Centre()` (font-measured), orientation swap via `m_Transform.y1`.  The bbox-centre anchor reconstructs the C++ in-memory `m_Pos` (the parser stores symbol-field positions *inverse-transformed*, `SCH_FIELD::SetPosition`) before applying the `RotatePoint(GetTextAngle())` ∘ symbol-`TRANSFORM` composition — **rotated / mirrored symbols are now oracle-exact** (verified against `kicad-cli` 9.0.2 on `qa/data/cli/basic_test` and the jetson demo).  `GetTextBox(nullptr)` thickness uses `GetEffectiveTextPenWidth(0)` (size/8 fallback), not the schematic default pen.  The REFERENCE field resolves through `GetRef(sheet, true)`: instance reference per current sheet path + `SubReference` unit letter for multi-unit symbols.  Intersheet-ref hyperlinks not emitted. |
 | `sch_text.cpp::Plot`, `sch_textbox.cpp::Plot` | **ported** | `SCH_TEXT` schematic-layer branch ported (`items.rs::plot_text_item` → `text.rs::plot_sch_text`, `(0,-2500)` fudge + `GetLinePositions`); **oracle-exact** for local-label text.  `SCH_TEXTBOX` ported (`items.rs::plot_textbox`): border/fill via `SCH_SHAPE::Plot`, text wrapped with `FONT::LinebreakText` to the box column width, anchored per `GetDrawPos()` (justification + margins) — verified against the upstream `basic_test` goldens.  `LAYER_DEVICE` (lib-embedded) text still deferred. |
-| `sch_label.cpp::Plot` (all 4 kinds, directive, intersheet refs) | **ported (text + shapes)** | label **text** for local / global / hier / sheet-pin labels via the kind-specific `GetSchematicTextOffset` (`items.rs`): base (`dist = textOffset + penWidth`), `SCH_HIERLABEL` (`+ GetTextWidth()`), `SCH_GLOBALLABEL` (`GetLabelBoxExpansion` + triangle proxy).  Hier-label / sheet-pin graphic shapes ported.  **Local-label text oracle-exact; hier-label text positioning exact** (only the bus-vs-hier *colour* differs, a connectivity gap).  Global-label body outline + directive-label `F_DOT`/`F_ROUND` shapes + field text still pending. |
+| `sch_label.cpp::Plot` (all 4 kinds, directive, intersheet refs) | **ported (text + shapes)** | label **text** for local / global / hier / sheet-pin labels via the kind-specific `GetSchematicTextOffset` (`items.rs`): base (`dist = textOffset + penWidth`), `SCH_HIERLABEL` (`+ GetTextWidth()`), `SCH_GLOBALLABEL` (`GetLabelBoxExpansion` + triangle proxy).  Hier-label / sheet-pin graphic shapes ported.  **Local-label text oracle-exact; hier-label text positioning exact** (only the bus-vs-hier *colour* differs, a connectivity gap).  The **global-label body outline** (`SCH_GLOBALLABEL::CreateGraphicShape`, `sch_label.cpp:2305`) is now ported too — `items.rs::global_label_graphic_shape`, the six-point flag scaled by `GetTextBox().GetWidth() + 2*margin` with the INPUT/OUTPUT/BIDI/TRISTATE arrow variants and the spin rotation.  **9.0.2 is character-identical** to the pinned master revision here (only `GetTextBox()` gains a settings argument), so there is no version gap.  Verified against KiCad's own stored output: `tests/items.rs::global_label_body_length_matches_kicad_autoplace` reproduces every autoplaced intersheet-ref field offset in the corpus **exactly** (`AutoplaceFields`, `sch_label.cpp:652`, places it at `GetBodyBoundingBox().GetSizeMax() + 2*GetTextOffset()`).  Directive-label `F_DOT`/`F_ROUND` shapes + label field text still pending. |
 | `sch_sheet_pin.cpp::CreateGraphicShape` | **ported (shape + text)** | sheet-pin graphic outline (INPUT/OUTPUT swap) + sheet-pin text (hier offset). |
 | `sch_table.cpp`, `sch_tablecell.cpp::Plot` | **not ported** | |
 | `sch_sheet.cpp::Plot` | **partial** | sheet pins' graphic shapes + text ported; sheet rectangle/background and sheet name/file fields not yet wired. |
@@ -103,9 +103,12 @@ positioning (`#725600`, modulo the bus-colour connectivity gap).
    `SCH_SHEET_PATH::UpdateAllScreenReferences`), with the multi-unit
    `SubReference` letter appended.  Multi-instance hierarchies plot the
    correct unit per sheet (previously always the first instance's unit).
-3. **DNP symbols** — plotted (body + `PlotDNP` cross) **only** with
-   `SchPlotOpts::plot_dnp_master = true` (KiCad master behaviour, unit-tested).
-   Default off matches the 9.0.2 oracle, which omits DNP entirely.
+3. **DNP symbols** — plotted (body + pins + fields + the `PlotDNP` cross)
+   **only** with `SchPlotOpts::plot_dnp_master = true` (KiCad master behaviour,
+   unit-tested).  Default off matches the 9.0.2 oracle, which omits DNP
+   entirely.  Reachable from the CLI as
+   `kicad-cli-rs sch export {svg,pdf,ps,dxf,png} --plot-dnp`
+   (a kicad-cli-rs extension; upstream has no such arg).
 4. **Connectivity-dependent colour/width** — the connection graph *is* now run
    once per `plot()` (`compute_bus_items`) and **label text** (local / global /
    hier / sheet-pin) takes the bus colour exactly like the oracle.  Remaining
@@ -116,9 +119,10 @@ positioning (`#725600`, modulo the bus-colour connectivity gap).
    available).
 6. **Symbol-body arcs/ellipses under transform** — geometry is emitted but
    ellipse(-arc) and hatch fills are not; arcs go through `arc_3pt`.
-7. **Global / local / directive label graphic *shapes*** — only the hier-label /
-   sheet-pin template outline + label *text* are ported; global-label body
-   outline and directive-label `F_DOT`/`F_ROUND` shapes are pending.
+7. **Directive-label graphic *shapes*** — the hier-label / sheet-pin template
+   outline, the global-label flag outline and all label *text* are ported;
+   directive-label `F_DOT`/`F_ROUND` shapes (`sch_label.cpp:1512`/`:1521`) are
+   pending.
 8. **`SCH_SHEET` rectangle / `SCH_BITMAP`** — not wired.
 9. **Drawing sheet** — no-op pending the kicad-wks `SyncDrawItems` draw-item
    port (above).  The drawing-sheet oracle path therefore confirms only that

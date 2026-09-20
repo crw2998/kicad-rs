@@ -342,6 +342,107 @@ fn erc_default_output_and_summary() {
     assert!(dir.path().join("design-erc.rpt").exists());
 }
 
+/// The stdout error/warning split (kicad-cli-rs extension, see
+/// `handlers/sch_erc.rs`).  `Found N violations` stays byte-faithful to
+/// upstream; the split is an *additional* line, sourced from
+/// `ErcReport::counts()` so it cannot drift from the `.rpt` footer.
+#[test]
+fn erc_stdout_splits_errors_from_warnings() {
+    let sch = format!("{QA_SCH}/erc_label_test.kicad_sch");
+    if !Path::new(&sch).is_file() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let copied = dir.path().join("design.kicad_sch");
+    std::fs::copy(&sch, &copied).unwrap();
+    let (o, _e, c) = run_bin(&["sch", "erc", copied.to_str().unwrap()]);
+    assert_eq!(c, 0);
+
+    // Upstream line unchanged.
+    let total: usize = o
+        .lines()
+        .find_map(|l| l.strip_prefix("Found ")?.strip_suffix(" violations")?.parse().ok())
+        .expect("upstream 'Found N violations' line");
+
+    let split = o
+        .lines()
+        .find(|l| l.starts_with("Errors "))
+        .expect("stdout must split errors from warnings");
+    let nums: Vec<usize> = split
+        .split_whitespace()
+        .filter_map(|t| t.parse().ok())
+        .collect();
+    assert_eq!(nums.len(), 2, "expected 'Errors E  Warnings W', got {split:?}");
+    assert!(nums[0] > 0 && nums[1] > 0, "fixture should have both: {split:?}");
+
+    // Consistent with the report footer, which is what `counts()` feeds.
+    let rpt = std::fs::read_to_string(dir.path().join("design-erc.rpt")).unwrap();
+    assert!(
+        rpt.contains(&format!(
+            "** ERC messages: {total}  Errors {}  Warnings {}",
+            nums[0], nums[1]
+        )),
+        "stdout split must match the .rpt footer:\n{rpt}"
+    );
+}
+
+/// `--erc-severity <rule_id>=level` (kicad-cli-rs extension): the CLI spelling
+/// of a `.kicad_pro` `erc.rule_severities` entry.
+#[test]
+fn erc_severity_override_suppresses_a_rule() {
+    let sch = format!("{QA_SCH}/erc_label_test.kicad_sch");
+    if !Path::new(&sch).is_file() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let copied = dir.path().join("design.kicad_sch");
+    std::fs::copy(&sch, &copied).unwrap();
+
+    let (base, _e, c) = run_bin(&["sch", "erc", copied.to_str().unwrap()]);
+    assert_eq!(c, 0);
+    let base_rpt = std::fs::read_to_string(dir.path().join("design-erc.rpt")).unwrap();
+    assert!(
+        base_rpt.contains("[lib_symbol_issues]"),
+        "fixture must raise lib_symbol_issues to make this test meaningful"
+    );
+
+    let (muted, _e, c) = run_bin(&[
+        "sch",
+        "erc",
+        "--erc-severity",
+        "lib_symbol_issues=ignore",
+        copied.to_str().unwrap(),
+    ]);
+    assert_eq!(c, 0);
+    let muted_rpt = std::fs::read_to_string(dir.path().join("design-erc.rpt")).unwrap();
+    assert!(
+        !muted_rpt.contains("[lib_symbol_issues]"),
+        "--erc-severity ...=ignore must suppress the rule:\n{muted_rpt}"
+    );
+
+    let n = |s: &str| -> usize {
+        s.lines()
+            .find_map(|l| l.strip_prefix("Found ")?.strip_suffix(" violations")?.parse().ok())
+            .unwrap()
+    };
+    assert!(n(&muted) < n(&base), "suppressing a rule must lower the count");
+}
+
+/// Bad `--erc-severity` input fails loudly (ERR_ARGS) rather than silently
+/// doing nothing.
+#[test]
+fn erc_severity_override_rejects_bad_input() {
+    let sch = format!("{QA_SCH}/erc_label_test.kicad_sch");
+    if !Path::new(&sch).is_file() {
+        return;
+    }
+    for spec in ["lib_symbol_issues=nope", "bogus_rule=ignore", "no_equals_sign"] {
+        let (_o, e, c) = run_bin(&["sch", "erc", "--erc-severity", spec, &sch]);
+        assert_eq!(c, 1, "{spec}: expected ERR_ARGS");
+        assert!(!e.is_empty(), "{spec}: expected a diagnostic on stderr");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // pcb drc
 // ---------------------------------------------------------------------------

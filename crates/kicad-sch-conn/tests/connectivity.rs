@@ -309,3 +309,169 @@ fn shorted_bus_nets_have_deterministic_name() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Junction-at-wire-midpoint: BEHAVIOUR PIN (master-only rule, no oracle)
+// ---------------------------------------------------------------------------
+//
+// These three tests are **behaviour pins**, not oracle-derived assertions.
+// They exist because `updateItemConnectivity`'s junction rule
+// (`GetBusesAndWires( point, aIgnoreEndpoints = true )`) is master-only:
+// upstream added it in 6b8479c967c8709ff34a5e7a8e7154e56e7dc275 ("Fix pin
+// connectivity when junction is at wire midpoint", kicad#23143), which is in
+// the pinned corpus revision 87de73b but NOT in the 9.0 branch.  `kicad-cli`
+// 9.0.2 therefore reports the `unsplit + junction` case as OPEN where we
+// report one net, and no corpus schematic contains the geometry, so
+// `tests/oracle.rs` cannot cover it.  See COVERAGE.md
+// ("Version-gap behaviours").
+//
+// If one of these starts failing, the junction rule changed — check it against
+// master's `connection_graph.cpp` before touching the assertion.
+
+/// Trunk between R1.2 (50.8, 54.61) and R2.1 (50.8, 67.31); branch from
+/// R3.2 (71.12, 44.45) arriving at the trunk's midpoint (50.8, 60.96).
+///
+/// * `split`    — trunk emitted as two segments meeting at the tee.
+/// * `junction` — a `(junction)` placed at the tee.
+fn tee_schematic(split: bool, junction: bool) -> String {
+    let mut s = String::from(
+        r#"(kicad_sch (version 20250114) (generator "eeschema")
+  (uuid "0726da34-7ebd-4ee8-b505-b058585346ad")
+  (paper "A4")
+  (lib_symbols
+    (symbol "tee:R"
+      (pin_numbers (hide yes)) (pin_names (offset 0))
+      (exclude_from_sim no) (in_bom yes) (on_board yes)
+      (property "Reference" "R" (at 2.032 0 90) (effects (font (size 1.27 1.27))))
+      (property "Value" "R" (at 0 0 90) (effects (font (size 1.27 1.27))))
+      (symbol "R_0_1"
+        (rectangle (start -1.016 -2.54) (end 1.016 2.54)
+          (stroke (width 0.254) (type default)) (fill (type none))))
+      (symbol "R_1_1"
+        (pin passive line (at 0 3.81 270) (length 1.27)
+          (name "~" (effects (font (size 1.524 1.524))))
+          (number "1" (effects (font (size 1.524 1.524)))))
+        (pin passive line (at 0 -3.81 90) (length 1.27)
+          (name "~" (effects (font (size 1.524 1.524))))
+          (number "2" (effects (font (size 1.524 1.524))))))))
+"#,
+    );
+
+    // R1 body at (50.8, 50.8): pin 2 at (50.8, 54.61).
+    // R2 body at (50.8, 71.12): pin 1 at (50.8, 67.31).
+    // R3 body at (71.12, 40.64): pin 2 at (71.12, 44.45).
+    for (idx, (reference, x, y)) in [("R1", 50.8, 50.8), ("R2", 50.8, 71.12), ("R3", 71.12, 40.64)]
+        .into_iter()
+        .enumerate()
+    {
+        s.push_str(&format!(
+            r#"  (symbol (lib_id "tee:R") (at {x} {y} 0) (unit 1)
+    (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no)
+    (uuid "09b6e442-c8fa-4f1b-ae39-afc57361{idx:04}")
+    (property "Reference" "{reference}" (at {x} {y} 0) (effects (font (size 1.27 1.27))))
+    (property "Value" "10k" (at {x} {y} 0) (effects (font (size 1.27 1.27))))
+    (pin "1" (uuid "eea5c65f-6caa-4daf-bd3f-39d88757{idx:04}"))
+    (pin "2" (uuid "39d136bc-b6e1-4656-a684-c7060908{idx:04}"))
+    (instances (project "tee"
+      (path "/0726da34-7ebd-4ee8-b505-b058585346ad" (reference "{reference}") (unit 1)))))
+"#
+        ));
+    }
+
+    let trunk: &[(f64, f64, f64, f64)] = if split {
+        &[(50.8, 54.61, 50.8, 60.96), (50.8, 60.96, 50.8, 67.31)]
+    } else {
+        &[(50.8, 54.61, 50.8, 67.31)]
+    };
+
+    for (i, &(x1, y1, x2, y2)) in trunk
+        .iter()
+        .chain([(71.12, 44.45, 71.12, 60.96), (71.12, 60.96, 50.8, 60.96)].iter())
+        .enumerate()
+    {
+        s.push_str(&format!(
+            r#"  (wire (pts (xy {x1} {y1}) (xy {x2} {y2}))
+    (stroke (width 0) (type default))
+    (uuid "e45b6e84-7826-4c03-aa1e-da41cb3b{i:04}"))
+"#
+        ));
+    }
+
+    if junction {
+        s.push_str(
+            r#"  (junction (at 50.8 60.96) (diameter 0) (color 0 0 0 0)
+    (uuid "268242b7-ef53-4ab2-9a11-735fdf450001"))
+"#,
+        );
+    }
+
+    s.push_str("  (sheet_instances (path \"/\" (page \"1\")))\n)\n");
+    s
+}
+
+/// Nodes (`ref:pin`) of the net that R1 pin 2 belongs to.
+fn trunk_net_nodes(path: &Path) -> Vec<String> {
+    let sch = Schematic::load(path).expect("load");
+    let graph = ConnectionGraph::calculate(&sch);
+
+    let mut nodes: Vec<String> = kicad_sch_conn::netlist_nets(&graph)
+        .into_iter()
+        .find(|net| {
+            net.nodes
+                .iter()
+                .any(|n| n.reference == "R1" && n.pin == "2")
+        })
+        .map(|net| {
+            net.nodes
+                .iter()
+                .map(|n| format!("{}:{}", n.reference, n.pin))
+                .collect()
+        })
+        .expect("a net containing R1 pin 2");
+
+    nodes.sort();
+    nodes
+}
+
+/// BEHAVIOUR PIN. Unsplit trunk + junction at the tee: master connects
+/// (kicad#23143); `kicad-cli` 9.0.2 reports this as two nets. We follow
+/// master. See COVERAGE.md "Version-gap behaviours".
+#[test]
+fn junction_at_wire_midpoint_connects_master_only() {
+    let path = write_sch("tee-unsplit-junction", &tee_schematic(false, true));
+
+    assert_eq!(
+        trunk_net_nodes(&path),
+        vec!["R1:2", "R2:1", "R3:2"],
+        "master's junction-midpoint rule must pull R3 onto the trunk net \
+         (9.0.2 would report R3:2 as unconnected)"
+    );
+}
+
+/// BEHAVIOUR PIN (control). Unsplit trunk, *no* junction: open in master and
+/// in 9.0.2 alike. A wire END landing mid-segment never connects on its own.
+#[test]
+fn junction_at_wire_midpoint_without_junction_stays_open() {
+    let path = write_sch("tee-unsplit-nojunction", &tee_schematic(false, false));
+
+    assert_eq!(
+        trunk_net_nodes(&path),
+        vec!["R1:2", "R2:1"],
+        "an unsplit tee with no junction must stay open"
+    );
+}
+
+/// BEHAVIOUR PIN (control). Trunk split at the tee: connected everywhere,
+/// with or without the junction dot. This is the geometry the GUI produces.
+#[test]
+fn junction_at_wire_midpoint_split_trunk_connects_either_way() {
+    for (name, junction) in [("tee-split-junction", true), ("tee-split-nojunction", false)] {
+        let path = write_sch(name, &tee_schematic(true, junction));
+
+        assert_eq!(
+            trunk_net_nodes(&path),
+            vec!["R1:2", "R2:1", "R3:2"],
+            "{name}: coincident endpoints connect with or without a junction"
+        );
+    }
+}

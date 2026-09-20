@@ -173,6 +173,41 @@ impl GraphicPinShape {
 }
 
 /// `PIN_ORIENTATION` (`pin_type.h:104`).
+///
+/// # `Inherit` is a sentinel, not an orientation
+///
+/// Four of the five variants are real geometry; [`PinOrientation::Inherit`]
+/// is the "ask the library pin" sentinel and has no direction of its own.
+/// It appears **only** on the sparse schematic-side proxy pin
+/// ([`crate::SchPin::new_symbol_pin`], which is what the schematic parser
+/// builds for every pin of a placed symbol): a pin parsed out of a
+/// `.kicad_sym` body always carries a concrete orientation, because the
+/// parser maps the `(at … angle)` token through
+/// [`PinOrientation::from_angle_degrees`].
+///
+/// Consumers should therefore resolve before they match, rather than
+/// carrying a dead arm:
+///
+/// ```ignore
+/// // `resolved_orientation` is documented never to return `Inherit`.
+/// match pin.resolved_orientation(lib_pin) {
+///     PinOrientation::Right => …,
+///     PinOrientation::Left  => …,
+///     PinOrientation::Up    => …,
+///     PinOrientation::Down  => …,
+///     // Still required by the compiler — the enum is one type — but
+///     // unreachable; `unreachable!()` is a correct body here.
+///     PinOrientation::Inherit => unreachable!(),
+/// }
+/// ```
+///
+/// [`PinOrientation::ALL`] is the four concrete orientations, for callers
+/// that want to iterate or build a lookup table without the sentinel.
+///
+/// NOTE(kicad parity): the C++ `PIN_ORIENTATION` has the same five values
+/// and the same sentinel; `SCH_PIN::GetOrientation()` (`sch_pin.cpp:344`)
+/// is the resolver. Splitting `Inherit` into a separate type would deviate
+/// from the C++ data model, so it is kept and documented instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum PinOrientation {
@@ -188,11 +223,34 @@ pub enum PinOrientation {
     /// The pin extends downwards from the connection point (top side of the
     /// symbol).
     Down,
-    /// `INHERIT` — resolve through the library pin.
+    /// `INHERIT` — **not a direction**: the sentinel meaning "resolve
+    /// through the library pin".  Call
+    /// [`crate::SchPin::resolved_orientation`] (or check
+    /// [`PinOrientation::is_inherit`]) before interpreting an orientation
+    /// geometrically; see the type-level docs.
     Inherit,
 }
 
+/// The number of real (non-sentinel) pin orientations.
+pub const PIN_ORIENTATIONS_TOTAL: usize = PinOrientation::Down as usize + 1;
+
 impl PinOrientation {
+    /// The four concrete orientations, in enum order — the `Inherit`
+    /// sentinel is excluded (same convention as [`ElectricalPinType::ALL`]
+    /// and [`GraphicPinShape::ALL`]).
+    pub const ALL: [PinOrientation; PIN_ORIENTATIONS_TOTAL] = [
+        PinOrientation::Right,
+        PinOrientation::Left,
+        PinOrientation::Up,
+        PinOrientation::Down,
+    ];
+
+    /// True for the `Inherit` sentinel, i.e. "this pin has no orientation of
+    /// its own; resolve it through the library pin".
+    pub fn is_inherit(self) -> bool {
+        self == PinOrientation::Inherit
+    }
+
     /// `getPinAngle( PIN_ORIENTATION )`
     /// (`sch_io_kicad_sexpr_common.cpp:156`) — the angle in degrees the
     /// kicad_sym format stores for a pin orientation.
@@ -284,5 +342,22 @@ mod tests {
             );
         }
         assert_eq!(PinOrientation::from_angle_degrees(45.0), None);
+    }
+
+    /// B5 behaviour pin: `PinOrientation::ALL` is the four real
+    /// orientations and excludes the `Inherit` sentinel, and `is_inherit`
+    /// agrees with it.  `from_angle_degrees` (the only way the parser
+    /// produces an orientation) never yields `Inherit` either.
+    #[test]
+    fn pin_orientation_all_excludes_the_inherit_sentinel() {
+        assert_eq!(PinOrientation::ALL.len(), PIN_ORIENTATIONS_TOTAL);
+        assert!(!PinOrientation::ALL.contains(&PinOrientation::Inherit));
+
+        for o in PinOrientation::ALL {
+            assert!(!o.is_inherit());
+            assert_eq!(PinOrientation::from_angle_degrees(o.angle_degrees()), Some(o));
+        }
+
+        assert!(PinOrientation::Inherit.is_inherit());
     }
 }

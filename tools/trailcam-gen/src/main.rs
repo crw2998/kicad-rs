@@ -19,8 +19,12 @@ fn main() {
     camera::build(&mut b); // OV2640 camera module on the DVP bus
     sdcard::build(&mut b); // microSD socket on the SD bus
 
-    let text = b.finish();
-    let path = "/root/workspace/scratch/out/trailcam.kicad_sch";
-    fs::write(path, &text).unwrap();
-    println!("wrote {path} ({} bytes)", text.len());
+    // `save` writes the schematic AND a project `sym-lib-table` + a
+    // `.kicad_sym` for the synthetic symbols, so `sch erc` can resolve every
+    // library nickname instead of raising one `lib_symbol_issues` warning per
+    // placed symbol.
+    let dir = std::path::Path::new("/root/workspace/scratch/out");
+    let path = b.save(dir, "trailcam").unwrap();
+    let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    println!("wrote {} ({len} bytes) + sym-lib-table", path.display());
 }

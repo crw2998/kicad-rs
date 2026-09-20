@@ -96,6 +96,32 @@ pub struct ErcReport {
 }
 
 impl ErcReport {
+    /// `(total, errors, warnings)` over the violations the report includes,
+    /// using the same tally the text report's
+    /// `" ** ERC messages: N  Errors E  Warnings W"` footer prints
+    /// (`erc_report.cpp` `GetTextReport`).
+    ///
+    /// Exposed so hosts can print an error/warning split without re-deriving
+    /// severities: `kicad-cli sch erc`'s stdout summary is only
+    /// `Found N violations` (byte-faithful to `command_sch_erc.cpp`), which
+    /// gives no way to tell a real error from library-table noise.
+    pub fn counts(&self) -> (usize, usize, usize) {
+        let mut total = 0;
+        let mut errors = 0;
+        let mut warnings = 0;
+        for (_path, _uuid, vios) in &self.sheets {
+            for v in vios {
+                total += 1;
+                match v.severity {
+                    Severity::Error => errors += 1,
+                    Severity::Warning => warnings += 1,
+                    _ => {}
+                }
+            }
+        }
+        (total, errors, warnings)
+    }
+
     fn to_json_violation(v: &ResolvedViolation, json_divisor: f64) -> JsonViolation {
         JsonViolation {
             violation_type: item_info(v.violation.code).settings_key.to_string(),
@@ -191,19 +217,11 @@ impl ErcReport {
             format_severities(&self.reported_severities)
         ));
 
-        let mut total = 0;
-        let mut errs = 0;
-        let mut warns = 0;
+        let (total, errs, warns) = self.counts();
 
         for (path, _uuid, vios) in &self.sheets {
             out.push_str(&format!("\n***** Sheet {}\n", path));
             for v in vios {
-                total += 1;
-                match v.severity {
-                    Severity::Error => errs += 1,
-                    Severity::Warning => warns += 1,
-                    _ => {}
-                }
                 let info = item_info(v.violation.code);
                 let msg = if v.violation.message.is_empty() {
                     info.message.to_string()
@@ -609,5 +627,7 @@ mod tests {
         assert!(text.starts_with("ERC report ("));
         assert!(text.contains("***** Sheet /"));
         assert!(text.contains("ERC messages: 1  Errors 1  Warnings 0"));
+        // `counts()` is the same tally the footer prints.
+        assert_eq!(report.counts(), (1, 1, 0));
     }
 }

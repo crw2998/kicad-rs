@@ -128,9 +128,35 @@ pub fn parse_lib_table(text: &str) -> Vec<LibTableRow> {
     rows
 }
 
+/// `PROJECT_VAR_NAME` — the project-directory substitution variable KiCad
+/// writes into every project-local library table.
+pub const PROJECT_VAR_NAME: &str = "KIPRJMOD";
+
 /// `ExpandEnvVarSubstitutions` subset: `${NAME}` from the environment, with
 /// the `KICAD*_SUFFIX` versioned fallback.
+///
+/// `${KIPRJMOD}` is only resolvable against a loaded project; use
+/// [`expand_uri_vars_in_project`] when the project directory is known.
 pub fn expand_uri_vars(uri: &str) -> String {
+    expand_uri_vars_in_project(uri, None)
+}
+
+/// [`expand_uri_vars`] with the project directory that `${KIPRJMOD}` names.
+///
+/// NOTE(kicad parity): `ExpandEnvVarSubstitutions( str, project )` resolves
+/// `PROJECT_VAR_NAME` from the loaded `PROJECT` rather than the environment;
+/// `SETTINGS_MANAGER::LoadProject` additionally exports it. kicad-rs has no
+/// `PROJECT` object, so the schematic's own directory — the same directory the
+/// project-local `sym-lib-table` is read from — stands in for it, and an
+/// exported `KIPRJMOD` is used when no directory is supplied. The exact C++
+/// precedence between the two could not be checked (the C++ is not in this
+/// tree); project-first is the behaviour that makes a project-local table
+/// resolve, which is the case that matters here.
+///
+/// Without this, every `${KIPRJMOD}/…` row — 34 of the 39 `sym-lib-table`
+/// files in the pinned corpus — fails to load and the schematic reports
+/// `lib_symbol_issues` for each of its symbols.
+pub fn expand_uri_vars_in_project(uri: &str, project_dir: Option<&Path>) -> String {
     let mut out = String::new();
     let mut rest = uri;
 
@@ -144,7 +170,10 @@ pub fn expand_uri_vars(uri: &str) -> String {
         };
 
         let name = &after[..end];
-        let value = std::env::var(name).ok().or_else(|| {
+        let project = project_dir
+            .filter(|_| name == PROJECT_VAR_NAME)
+            .map(|d| d.to_string_lossy().into_owned());
+        let value = project.or_else(|| std::env::var(name).ok()).or_else(|| {
             // Versioned fallback: KICAD<n>_<base> matches any KICAD*_<base>.
             let base = name
                 .strip_prefix("KICAD")
@@ -209,12 +238,18 @@ pub fn test_lib_symbol_issues(
         }
     }
 
-    if let Some(root) = sch.screens.first() {
-        if let Some(dir) = root.abs_path.parent() {
-            if let Ok(text) = std::fs::read_to_string(dir.join("sym-lib-table")) {
-                for row in parse_lib_table(&text) {
-                    rows.insert(row.nickname.clone(), row);
-                }
+    // The project directory: `${KIPRJMOD}` and the project-local table both
+    // resolve against the root schematic's directory.
+    let project_dir: Option<PathBuf> = sch
+        .screens
+        .first()
+        .and_then(|root| root.abs_path.parent())
+        .map(|d| d.to_path_buf());
+
+    if let Some(dir) = project_dir.as_deref() {
+        if let Ok(text) = std::fs::read_to_string(dir.join("sym-lib-table")) {
+            for row in parse_lib_table(&text) {
+                rows.insert(row.nickname.clone(), row);
             }
         }
     }
@@ -268,7 +303,7 @@ pub fn test_lib_symbol_issues(
             };
 
             let names = loaded.entry(lib_name.clone()).or_insert_with(|| {
-                let path = expand_uri_vars(&row.uri);
+                let path = expand_uri_vars_in_project(&row.uri, project_dir.as_deref());
                 let bytes = std::fs::read(Path::new(&path)).ok()?;
                 let lib = kicad_sch::sch_io_kicad_sexpr_lib_cache::load_symbol_lib(
                     &bytes,
@@ -279,7 +314,7 @@ pub fn test_lib_symbol_issues(
             });
 
             let Some(names) = names else {
-                let uri = expand_uri_vars(&row.uri);
+                let uri = expand_uri_vars_in_project(&row.uri, project_dir.as_deref());
                 report(format!(
                     "The symbol library '{lib_name}' was not found at '{uri}'"
                 ));

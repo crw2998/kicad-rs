@@ -36,7 +36,7 @@ use crate::sch_io_kicad_sexpr_common::{
     format_arc, format_bezier, format_circle, format_ellipse, format_ellipse_arc, format_fill,
     format_iu, format_rgba,
 };
-use crate::sch_io_kicad_sexpr_common::{format_poly, format_rect};
+use crate::sch_io_kicad_sexpr_common::{format_poly, format_rect, format_segment_as_poly};
 use crate::sch_io_kicad_sexpr_lib_cache::{
     embedded_files_for_save, ordered_fields, save_symbol as save_lib_symbol_impl,
     GENERATOR_VERSION,
@@ -786,8 +786,20 @@ fn save_shape(shape: &SchShape, out: &mut dyn OutputFormatter, write_locked: boo
         ShapeT::EllipseArc => format_ellipse_arc(
             out, s, false, &s.stroke, s.fill, &s.fill_color, false, uuid, locked,
         ),
-        // C++: UNIMPLEMENTED_FOR (assertion); unreachable from the parser.
-        ShapeT::Segment | ShapeT::Undefined => {}
+        // NOTE(kicad parity / deviation): see `format_segment_as_poly` —
+        // the C++ asserts and writes nothing, which silently drops geometry
+        // a programmatic author can legitimately build.
+        ShapeT::Segment => format_segment_as_poly(
+            out, s, false, &s.stroke, s.fill, &s.fill_color, false, uuid, locked,
+        ),
+        // Nothing representable; assert in debug, no-op in release (C++).
+        ShapeT::Undefined => {
+            debug_assert!(
+                false,
+                "SCH_SHAPE with SHAPE_T::UNDEFINED cannot be serialized \
+                 (set a concrete ShapeT before saving)"
+            );
+        }
     }
 }
 

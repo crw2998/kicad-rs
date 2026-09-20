@@ -26,8 +26,8 @@ pub fn build(b: &mut Builder) {
         "Conn_01x02",
         "J",
         &[
-            Pin::new("1", "+12V", -2.54, 2.54, Dir::L, Et::PowerOut),
-            Pin::new("2", "GND", -2.54, 0.0, Dir::L, Et::PowerOut),
+            Pin::new("1", "+12V", -2.54, 2.54, Side::Left, Et::PowerOut),
+            Pin::new("2", "GND", -2.54, 0.0, Side::Left, Et::PowerOut),
         ],
         vec![rect(0.0, -1.27, 2.54, 3.81)],
     );
@@ -46,12 +46,12 @@ pub fn build(b: &mut Builder) {
         "TPS563201",
         "U",
         &[
-            Pin::new("1", "GND", -8.89, -5.08, Dir::L, Et::PowerIn),
-            Pin::new("2", "SW", 8.89, 5.08, Dir::R, Et::Output),
-            Pin::new("3", "VIN", -8.89, 2.54, Dir::L, Et::PowerIn),
-            Pin::new("4", "VFB", 8.89, 0.0, Dir::R, Et::Input),
-            Pin::new("5", "EN", -8.89, 0.0, Dir::L, Et::Input),
-            Pin::new("6", "VBST", -8.89, 5.08, Dir::L, Et::Passive),
+            Pin::new("1", "GND", -8.89, -5.08, Side::Left, Et::PowerIn),
+            Pin::new("2", "SW", 8.89, 5.08, Side::Right, Et::Output),
+            Pin::new("3", "VIN", -8.89, 2.54, Side::Left, Et::PowerIn),
+            Pin::new("4", "VFB", 8.89, 0.0, Side::Right, Et::Input),
+            Pin::new("5", "EN", -8.89, 0.0, Side::Left, Et::Input),
+            Pin::new("6", "VBST", -8.89, 5.08, Side::Left, Et::Passive),
         ],
         vec![rect(-6.35, -7.62, 6.35, 7.62)],
     );
@@ -65,9 +65,9 @@ pub fn build(b: &mut Builder) {
         "AMS1117-3.3",
         "U",
         &[
-            Pin::new("1", "GND", 0.0, -6.35, Dir::D, Et::PowerIn),
-            Pin::new("2", "VOUT", 6.35, 0.0, Dir::R, Et::PowerOut),
-            Pin::new("3", "VIN", -6.35, 0.0, Dir::L, Et::PowerIn),
+            Pin::new("1", "GND", 0.0, -6.35, Side::Top, Et::PowerIn),
+            Pin::new("2", "VOUT", 6.35, 0.0, Side::Right, Et::PowerOut),
+            Pin::new("3", "VIN", -6.35, 0.0, Side::Left, Et::PowerIn),
         ],
         vec![rect(-3.81, -3.81, 3.81, 3.81)],
     );

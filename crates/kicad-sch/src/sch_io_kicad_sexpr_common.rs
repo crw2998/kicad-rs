@@ -226,6 +226,50 @@ pub fn format_poly(
     format_shape_tail(out, stroke, fill_mode, fill_color, uuid, locked);
 }
 
+/// Writes a `SHAPE_T::SEGMENT` as the two-point `(polyline …)` the
+/// schematic/symbol s-expression formats use for straight graphic lines.
+///
+/// NOTE(kicad parity / deviation): the C++ `saveShape()` /
+/// `saveSymbolDrawItem()` hit `UNIMPLEMENTED_FOR( "SEGMENT" )` — an
+/// assertion, then nothing written — because the eeschema parser never
+/// produces a SEGMENT: `(polyline …)` is parsed into `SHAPE_T::POLY`, so a
+/// SEGMENT cannot survive a file load. That reasoning does not hold for a
+/// *programmatic* author: `SchShape::new(ShapeT::Segment, …)` is a
+/// perfectly ordinary public-API construction and the plotter already draws
+/// it (`kicad-sch-plot/src/items.rs`, `plot_shape_geometry`), so silently
+/// writing nothing is geometry loss through a public API.
+///
+/// A segment is exactly a two-point open polyline, so emitting
+/// `(polyline (pts (xy start) (xy end)) …)` is the file the parser would
+/// have produced for the same geometry.  In a **library symbol** it reads
+/// back as a two-point `SHAPE_T::POLY` with the identical endpoints,
+/// stroke and fill.  On a **sheet** it reads back as a `SCH_LINE`, because
+/// eeschema treats a two-point schematic `(polyline …)` as a legacy line —
+/// which is already what a two-point `SHAPE_T::POLY` written by
+/// `save_shape()` does, so this introduces no new asymmetry.
+#[allow(clippy::too_many_arguments)]
+pub fn format_segment_as_poly(
+    out: &mut dyn OutputFormatter,
+    segment: &EdaShape,
+    is_private: bool,
+    stroke: &StrokeParams,
+    fill_mode: FillT,
+    fill_color: &Color4d,
+    invert_y: bool,
+    uuid: Option<&Kiid>,
+    locked: bool,
+) {
+    out.write_str(&format!("{} (pts ", shape_head("polyline", is_private)));
+
+    for pt in [segment.start, segment.end] {
+        out.write_str(&format!("(xy {})", format_iu_pt(pt, invert_y)));
+    }
+
+    out.write_str(")"); // Closes pts token.
+
+    format_shape_tail(out, stroke, fill_mode, fill_color, uuid, locked);
+}
+
 /// `formatEllipse(...)` (`sch_io_kicad_sexpr_common.cpp:361`).
 ///
 /// NOTE(kicad parity): the data model does not retain the ellipse payload

@@ -291,7 +291,20 @@ first stored instance.
 23. **Ellipses**: `(ellipse …)`/`(ellipse_arc …)` are written with zeroed
     geometry — the model does not retain the payload (parser deviation
     12); no released file contains them.
-24. **Selection/clipboard `Format( SCH_SELECTION* )`**, design-block
+24. **`SHAPE_T::SEGMENT` is written as a two-point `(polyline …)`**
+    (`format_segment_as_poly`).  The C++ `saveShape()` /
+    `saveSymbolDrawItem()` hit `UNIMPLEMENTED_FOR( "SEGMENT" )` — assert,
+    write nothing — on the reasoning that the parser never yields a
+    SEGMENT (`(polyline …)` parses into `SHAPE_T::POLY`).  That holds for
+    round-tripping files but not for programmatic authors, who can build a
+    SEGMENT through the public API; dropping it is silent geometry loss, so
+    the port emits the two-point polyline the parser would have produced
+    for the same geometry.  A schematic-level two-point polyline is read
+    back as a `SCH_LINE` (legacy-line conversion), exactly as a two-point
+    `SHAPE_T::POLY` already was.  `SHAPE_T::UNDEFINED` still writes nothing
+    (there is no geometry to write) but now carries a `debug_assert!`, so a
+    bad construction fails loudly in debug as the C++ assertion does.
+25. **Selection/clipboard `Format( SCH_SELECTION* )`**, design-block
     sheets, `SCH_TABLE` `SKIP_STRUCT` promotion and the library-management
     I/O entry points (`CreateLibrary`/`DeleteLibrary`/directory caches)
     are editor concerns and not ported.

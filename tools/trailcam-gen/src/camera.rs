@@ -19,28 +19,28 @@ pub fn build(b: &mut Builder) {
 
     let pins = vec![
         // Power
-        Pin::new("1", "VCC", 0.0, body_t - 2.54, Dir::U, Et::PowerIn),
-        Pin::new("2", "GND", 0.0, body_b + 2.54, Dir::D, Et::PowerIn),
+        Pin::new("1", "VCC", 0.0, body_t - 2.54, Side::Top, Et::PowerIn),
+        Pin::new("2", "GND", 0.0, body_b + 2.54, Side::Bottom, Et::PowerIn),
         // SCCB / I2C (left)
-        Pin::new("3", "SIOC/SCL", body_l - 2.54, -15.24, Dir::L, Et::Input),
-        Pin::new("4", "SIOD/SDA", body_l - 2.54, -12.70, Dir::L, Et::Bidi),
+        Pin::new("3", "SIOC/SCL", body_l - 2.54, -15.24, Side::Left, Et::Input),
+        Pin::new("4", "SIOD/SDA", body_l - 2.54, -12.70, Side::Left, Et::Bidi),
         // Sync / clocks (left)
-        Pin::new("5", "VSYNC", body_l - 2.54, -10.16, Dir::L, Et::Output),
-        Pin::new("6", "HREF", body_l - 2.54, -7.62, Dir::L, Et::Output),
-        Pin::new("7", "PCLK", body_l - 2.54, -5.08, Dir::L, Et::Output),
-        Pin::new("8", "XCLK", body_l - 2.54, -2.54, Dir::L, Et::Input),
+        Pin::new("5", "VSYNC", body_l - 2.54, -10.16, Side::Left, Et::Output),
+        Pin::new("6", "HREF", body_l - 2.54, -7.62, Side::Left, Et::Output),
+        Pin::new("7", "PCLK", body_l - 2.54, -5.08, Side::Left, Et::Output),
+        Pin::new("8", "XCLK", body_l - 2.54, -2.54, Side::Left, Et::Input),
         // Control (left)
-        Pin::new("9", "RESET", body_l - 2.54, 2.54, Dir::L, Et::Input),
-        Pin::new("10", "PWDN", body_l - 2.54, 5.08, Dir::L, Et::Input),
+        Pin::new("9", "RESET", body_l - 2.54, 2.54, Side::Left, Et::Input),
+        Pin::new("10", "PWDN", body_l - 2.54, 5.08, Side::Left, Et::Input),
         // DVP data bus (right)
-        Pin::new("11", "D0", body_r + 2.54, -17.78, Dir::R, Et::Output),
-        Pin::new("12", "D1", body_r + 2.54, -15.24, Dir::R, Et::Output),
-        Pin::new("13", "D2", body_r + 2.54, -12.70, Dir::R, Et::Output),
-        Pin::new("14", "D3", body_r + 2.54, -10.16, Dir::R, Et::Output),
-        Pin::new("15", "D4", body_r + 2.54, -7.62, Dir::R, Et::Output),
-        Pin::new("16", "D5", body_r + 2.54, -5.08, Dir::R, Et::Output),
-        Pin::new("17", "D6", body_r + 2.54, -2.54, Dir::R, Et::Output),
-        Pin::new("18", "D7", body_r + 2.54, 0.0, Dir::R, Et::Output),
+        Pin::new("11", "D0", body_r + 2.54, -17.78, Side::Right, Et::Output),
+        Pin::new("12", "D1", body_r + 2.54, -15.24, Side::Right, Et::Output),
+        Pin::new("13", "D2", body_r + 2.54, -12.70, Side::Right, Et::Output),
+        Pin::new("14", "D3", body_r + 2.54, -10.16, Side::Right, Et::Output),
+        Pin::new("15", "D4", body_r + 2.54, -7.62, Side::Right, Et::Output),
+        Pin::new("16", "D5", body_r + 2.54, -5.08, Side::Right, Et::Output),
+        Pin::new("17", "D6", body_r + 2.54, -2.54, Side::Right, Et::Output),
+        Pin::new("18", "D7", body_r + 2.54, 0.0, Side::Right, Et::Output),
     ];
 
     b.define(
@@ -152,33 +152,33 @@ pub fn build_ffc(b: &mut Builder) {
     // shield tabs 25/26. Left column = pads 1..12, right = 13..24; the symbol
     // x/y are cosmetic — only the pad NUMBERS matter for the netlist/footprint.
     let pins = vec![
-        Pin::new("1", "STROBE", lx, row(0.0), Dir::L, Et::Nc), // LED flash, unused
-        Pin::new("2", "AGND", lx, row(1.0), Dir::L, Et::PowerIn),
-        Pin::new("3", "SIOD/SDA", lx, row(2.0), Dir::L, Et::Bidi),
-        Pin::new("4", "AVDD", lx, row(3.0), Dir::L, Et::PowerIn),
-        Pin::new("5", "SIOC/SCL", lx, row(4.0), Dir::L, Et::Input),
-        Pin::new("6", "RESETB", lx, row(5.0), Dir::L, Et::Input),
-        Pin::new("7", "VSYNC", lx, row(6.0), Dir::L, Et::Output),
-        Pin::new("8", "PWDN", lx, row(7.0), Dir::L, Et::Input),
-        Pin::new("9", "HREF", lx, row(8.0), Dir::L, Et::Output),
-        Pin::new("10", "DVDD", lx, row(9.0), Dir::L, Et::PowerIn),
-        Pin::new("11", "DOVDD", lx, row(10.0), Dir::L, Et::PowerIn),
-        Pin::new("12", "D7", lx, row(11.0), Dir::L, Et::Output), // Y9 (MSB)
-        Pin::new("13", "XCLK", rx, row(0.0), Dir::R, Et::Input),
-        Pin::new("14", "D6", rx, row(1.0), Dir::R, Et::Output), // Y8
-        Pin::new("15", "DGND", rx, row(2.0), Dir::R, Et::PowerIn),
-        Pin::new("16", "D5", rx, row(3.0), Dir::R, Et::Output), // Y7
-        Pin::new("17", "PCLK", rx, row(4.0), Dir::R, Et::Output),
-        Pin::new("18", "D4", rx, row(5.0), Dir::R, Et::Output), // Y6
-        Pin::new("19", "D0", rx, row(6.0), Dir::R, Et::Output), // Y2 (LSB)
-        Pin::new("20", "D3", rx, row(7.0), Dir::R, Et::Output), // Y5
-        Pin::new("21", "D1", rx, row(8.0), Dir::R, Et::Output), // Y3
-        Pin::new("22", "D2", rx, row(9.0), Dir::R, Et::Output), // Y4
-        Pin::new("23", "DATA1", rx, row(10.0), Dir::R, Et::Nc), // Y1, unused (8-bit)
-        Pin::new("24", "DATA0", rx, row(11.0), Dir::R, Et::Nc), // Y0, unused (8-bit)
+        Pin::new("1", "STROBE", lx, row(0.0), Side::Left, Et::Nc), // LED flash, unused
+        Pin::new("2", "AGND", lx, row(1.0), Side::Left, Et::PowerIn),
+        Pin::new("3", "SIOD/SDA", lx, row(2.0), Side::Left, Et::Bidi),
+        Pin::new("4", "AVDD", lx, row(3.0), Side::Left, Et::PowerIn),
+        Pin::new("5", "SIOC/SCL", lx, row(4.0), Side::Left, Et::Input),
+        Pin::new("6", "RESETB", lx, row(5.0), Side::Left, Et::Input),
+        Pin::new("7", "VSYNC", lx, row(6.0), Side::Left, Et::Output),
+        Pin::new("8", "PWDN", lx, row(7.0), Side::Left, Et::Input),
+        Pin::new("9", "HREF", lx, row(8.0), Side::Left, Et::Output),
+        Pin::new("10", "DVDD", lx, row(9.0), Side::Left, Et::PowerIn),
+        Pin::new("11", "DOVDD", lx, row(10.0), Side::Left, Et::PowerIn),
+        Pin::new("12", "D7", lx, row(11.0), Side::Left, Et::Output), // Y9 (MSB)
+        Pin::new("13", "XCLK", rx, row(0.0), Side::Right, Et::Input),
+        Pin::new("14", "D6", rx, row(1.0), Side::Right, Et::Output), // Y8
+        Pin::new("15", "DGND", rx, row(2.0), Side::Right, Et::PowerIn),
+        Pin::new("16", "D5", rx, row(3.0), Side::Right, Et::Output), // Y7
+        Pin::new("17", "PCLK", rx, row(4.0), Side::Right, Et::Output),
+        Pin::new("18", "D4", rx, row(5.0), Side::Right, Et::Output), // Y6
+        Pin::new("19", "D0", rx, row(6.0), Side::Right, Et::Output), // Y2 (LSB)
+        Pin::new("20", "D3", rx, row(7.0), Side::Right, Et::Output), // Y5
+        Pin::new("21", "D1", rx, row(8.0), Side::Right, Et::Output), // Y3
+        Pin::new("22", "D2", rx, row(9.0), Side::Right, Et::Output), // Y4
+        Pin::new("23", "DATA1", rx, row(10.0), Side::Right, Et::Nc), // Y1, unused (8-bit)
+        Pin::new("24", "DATA0", rx, row(11.0), Side::Right, Et::Nc), // Y0, unused (8-bit)
         // Mechanical shield tabs (bottom) — tied to GND.
-        Pin::new("25", "SHIELD", -2.54, body_b + 2.54, Dir::D, Et::PowerIn),
-        Pin::new("26", "SHIELD", 2.54, body_b + 2.54, Dir::D, Et::PowerIn),
+        Pin::new("25", "SHIELD", -2.54, body_b + 2.54, Side::Bottom, Et::PowerIn),
+        Pin::new("26", "SHIELD", 2.54, body_b + 2.54, Side::Bottom, Et::PowerIn),
     ];
 
     b.define(

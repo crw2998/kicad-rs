@@ -44,7 +44,8 @@ Entry point: `kicad_erc::run_erc(&graph, &settings, show_all_errors)` →
 | `erc.cpp` `TestMissingNetclasses` | **Deferred** — needs project `NET_SETTINGS` / netclass directives | — |
 | `erc.cpp` `TestTextVars` / `TestFieldNameWhitespace` | **Deferred** — text-variable expansion (`${VAR}`) is not modeled in `kicad-sch-conn` (NOTE(kicad parity) there), and the drawing-sheet items need the worksheet layer | — |
 | `erc.cpp` `TestSimModelIssues` | **Deferred** — needs the SPICE sim library manager | — |
-| `erc.cpp` `TestLibSymbolIssues` / `TestFootprintLinkIssues` / `TestFootprintFilters` | **Deferred** — need symbol/footprint library tables (`LIBRARY_MANAGER`, CvPcb) | — |
+| `erc.cpp` `TestLibSymbolIssues` (library-presence subset) | **Ported** — global + project-local `sym-lib-table`, `${VAR}` / `${KIPRJMOD}` expansion, missing-nickname / unloadable-library / missing-symbol messages. The `ERCE_LIB_SYMBOL_MISMATCH` deep `Compare` is deferred. | `lib_symbol_issues.rs` |
+| `erc.cpp` `TestFootprintLinkIssues` / `TestFootprintFilters` | **Deferred** — need the footprint library table (CvPcb) | — |
 | `erc.cpp` `RunRuleAreaERC` / rule areas | **Deferred** — rule areas are not consulted by `kicad-sch-conn` | — |
 | `connection_graph.cpp` `RunERC` driver loop, `seenDriverInstances` dedup | **Ported** | `run_connection_graph_erc` |
 | `connection_graph.cpp` `ercCheckMultipleDrivers` | **Ported** | `erc_check_multiple_drivers` |
@@ -75,6 +76,73 @@ connected-items-empty, `screen_of_sheet_pub`, `pin_on_sheet_pub`. One
 previously-unused new accessor, `pins_are_stacked`, mirrors `SCH_PIN::IsStacked`
 (no pin-number comparison; type-compat via passive/NIC). No existing
 `kicad-sch-conn` behaviour changed; its tests stay green.
+
+## Global label used exactly once (not a deviation — read before "fixing" it)
+
+A recurring report from schematic generators that wire everything with global
+labels is "a mistyped global label creates a one-member orphan net and ERC says
+nothing". Three separate checks live in this neighbourhood; only the middle one
+fires with default settings, and that matches KiCad:
+
+| Situation | Code / settings key | Default severity | Emitted by |
+| --- | --- | --- | --- |
+| Label (any kind) attached to nothing at all | `ErceT::LabelNotConnected` / `label_dangling` | Error | `erc_check_labels` (`all_pins == 0`), `erc_check_directive_labels` |
+| Label whose net reaches exactly one pin — **the typo case** | `ErceT::LabelSinglePin` / `isolated_pin_label` | **Warning** | `erc_check_labels` (`all_pins == 1 && !has_nc`) |
+| Global label text that occurs exactly once in the whole schematic, connected or not | `ErceT::SingleGlobalLabel` / `single_global_label` | **Ignore** | `erc_check_single_global_label` |
+
+`single_global_label` is fully ported, but `ERC_SETTINGS::ERC_SETTINGS`
+(`erc_settings.cpp:98`) defaults it to `RPT_SEVERITY_IGNORE`, so
+`RunERC`/`run_erc` skips the check unless the project turns it on. Because
+`--severity-all` only widens the *report* mask, `kicad-cli sch erc
+--severity-all` does not resurrect an ignored check either — the text report
+lists it under `** Ignored checks:`. Enable it the way KiCad does, through the
+sibling `.kicad_pro`:
+
+```json
+{ "erc": { "rule_severities": { "single_global_label": "warning" } } }
+```
+
+`load_settings_for_schematic` reads that block, so the CLI honours it.
+
+Evidence for the ignore default, since the C++ is not on this box: of the 104
+corpus `.kicad_pro` files at settings `meta.version` 3 whose
+`erc.rule_severities` block records `single_global_label`, 88 record `ignore`
+and 16 record `warning`/`error`; the latter are legacy demos and fixtures whose
+blocks also carry other stale values (`demos/video` has
+`multiple_net_names: ignore`,
+`unconnected_wire_endpoint: ignore`, `wire_dangling: warning`). The one
+freshly-authored modern project,
+`demos/jetson-agx-thor-baseboard/jetson-agx-thor-baseboard.kicad_pro`, agrees
+with **every** default in `ErcSettings::new()` that it records, including
+`single_global_label: ignore`, `four_way_junction: ignore`,
+`isolated_pin_label` absent/`warning`, `label_dangling: error`. The ported qa
+test `erc_single_global_labels` mirrors `test_erc_global_labels.cpp`, which has
+to raise the severity to `ERROR` itself before it can count anything — which it
+would not need if the default were reportable.
+
+So the orphan-net typo *is* caught out of the box, as `isolated_pin_label`,
+not as `single_global_label`. Behaviour pins:
+`tests/global_label_once.rs` (fixtures `tests/data/global_label_{once,twice}.kicad_sch`).
+
+## `lib_symbol_issues` noise, and how to silence it
+
+`lib_symbol_issues` is emitted once per *symbol instance*, so a generated
+schematic with no symbol library table reports one warning per part (a 217-part
+design reported 502). Two mechanisms, both already honoured, remove it:
+
+1. **A project-local `sym-lib-table` beside the schematic.** It is read after
+   the global table and overrides it by nickname. The URIs KiCad writes use
+   `${KIPRJMOD}`, which `expand_uri_vars_in_project` now resolves to the root
+   schematic's directory (before that it stayed literal and every row failed to
+   load — see `tests/lib_symbol_issues_kiprjmod.rs`).
+2. **`erc.rule_severities` in the sibling `.kicad_pro`.**
+   `{ "erc": { "rule_severities": { "lib_symbol_issues": "ignore" } } }`
+   disables the check outright; `load_settings_for_schematic` applies it, so
+   `kicad-cli-rs sch erc` honours it with no CLI flag.
+
+`ErcReport::counts()` returns the `(total, errors, warnings)` split the text
+report's footer prints, so a host can show the error/warning split on stdout
+instead of a bare total.
 
 ## Semantic deviations / known gaps
 

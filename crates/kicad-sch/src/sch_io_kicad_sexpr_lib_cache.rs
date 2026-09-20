@@ -23,7 +23,7 @@ use crate::lib_symbol::LibSymbolDrawing;
 use crate::sch_field::{FieldParentKind, SchField};
 use crate::sch_io_kicad_sexpr_common::{
     format_arc, format_bezier, format_circle, format_ellipse, format_ellipse_arc, format_fill,
-    format_iu, format_iu_pt, format_poly, format_rect,
+    format_iu, format_iu_pt, format_poly, format_rect, format_segment_as_poly,
 };
 use crate::sch_io_kicad_sexpr_parser::SchIoKicadSexprParser;
 use crate::sch_pin::{SchPin, DEFAULT_PIN_NAME_OFFSET};
@@ -509,9 +509,28 @@ fn save_symbol_draw_item(item: &LibSymbolDrawing, out: &mut dyn OutputFormatter)
                 ShapeT::EllipseArc => format_ellipse_arc(
                     out, s, is_private, &s.stroke, s.fill, &s.fill_color, true, None, false,
                 ),
-                // C++: UNIMPLEMENTED_FOR (assertion); unreachable from the
-                // parser.
-                ShapeT::Segment | ShapeT::Undefined => {}
+                // NOTE(kicad parity / deviation): the C++ hits
+                // UNIMPLEMENTED_FOR here and writes nothing.  That is only
+                // safe for symbols that came from a file (the parser turns
+                // `(polyline …)` into POLY and never yields SEGMENT); a
+                // programmatic author can build one, so we write the
+                // equivalent two-point polyline instead of silently dropping
+                // the geometry.  See `format_segment_as_poly`.
+                ShapeT::Segment => format_segment_as_poly(
+                    out, s, is_private, &s.stroke, s.fill, &s.fill_color, true, None, false,
+                ),
+                // An UNDEFINED shape carries no geometry at all — there is
+                // nothing representable to write.  Mirror the C++
+                // UNIMPLEMENTED_FOR assertion in debug builds so a bad
+                // programmatic construction fails loudly rather than
+                // vanishing, and keep the release behaviour (write nothing).
+                ShapeT::Undefined => {
+                    debug_assert!(
+                        false,
+                        "SCH_SHAPE with SHAPE_T::UNDEFINED cannot be serialized \
+                         (set a concrete ShapeT before saving)"
+                    );
+                }
             }
         }
         LibSymbolDrawing::Pin(pin) => save_pin(pin, out),

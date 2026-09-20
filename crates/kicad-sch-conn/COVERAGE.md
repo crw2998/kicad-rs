@@ -99,6 +99,38 @@ exceptions. Net-name whitelist (9.0.2 vs master):
 | --- | --- | --- | --- |
 | `issue18606` | `/A3` | `/A0` | Master sorts bus neighbors by name before propagation (determinism fix for issue 18606); master's own QA test asserts `/A0`. 9.0.2 picks an unordered-map-dependent member. |
 
+### Version-gap behaviours (master vs. 9.0.2) — NOT oracle-checkable
+
+**Junction at a wire midpoint connects the wire.** When a junction sits
+strictly *interior* to a wire/bus segment (the trunk was never split at the
+tee) and another wire ends at that same point, master connects them; **KiCad
+9.0.2 does not, and leaves the branch open.**
+
+- Master rule: `updateItemConnectivity` calls
+  `screen->GetBusesAndWires( point, /*aIgnoreEndpoints=*/true )` for every
+  `SCH_JUNCTION_T` and pushes the returned lines onto `connection_map[point]`.
+  Ported at `connection_graph.rs` (`NOTE(kicad parity / version gap)`).
+- Introduced upstream in `6b8479c967c8709ff34a5e7a8e7154e56e7dc275`
+  ("Fix pin connectivity when junction is at wire midpoint", fixes
+  [kicad#23143](https://gitlab.com/kicad/code/kicad/-/issues/23143)). Present
+  at the pinned corpus revision `87de73b`; **absent from the 9.0 branch**, so
+  `kicad-cli` 9.0.2 cannot be used as an oracle for it.
+- **No corpus schematic exercises it.** A scan of all 350 `.kicad_sch` files
+  under `qa/data/eeschema` + `demos` found zero junctions strictly interior to
+  a wire or bus segment — the interactive `SCH_LINE_WIRE_BUS_TOOL` always
+  splits the trunk, so GUI-authored files never contain the geometry. The 48
+  oracle schematics therefore say nothing either way about this rule.
+- Covered by behaviour-pin tests
+  `tests/connectivity.rs::junction_at_wire_midpoint_*` (they assert current
+  behaviour so it cannot drift silently; they are not derived from an oracle
+  run).
+- **Authoring hazard.** Programmatic authors *can* emit this geometry, and
+  nothing warns: master reports one net, 9.0.x reports two, and neither raises
+  an ERC violation (the junction also suppresses `unconnected_wire_endpoint`).
+  A file that relies on this rule nets differently depending on which KiCad
+  opens it. The mitigation belongs in the authoring/lint layer, not here —
+  changing the graph would break master parity.
+
 Several corpus files (`pic_programmer`, `tiny_tapeout`, `jumpers`,
 `legacy_power4`, …) use file-format versions newer than 9.0.2 understands
 and cannot be oracled; they are excluded rather than whitelisted.

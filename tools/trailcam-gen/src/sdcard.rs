@@ -14,7 +14,7 @@ use kicad_sch::ElectricalPinType as Et;
 pub fn build(b: &mut Builder) {
     // ---- microSD push-push socket symbol -----------------------------------
     // Standard microSD / TF pinout (pin number -> name). Signal pins exit on
-    // the right (Dir::R), power on the left (Dir::L), shield tabs on the bottom.
+    // the right (Side::Right), power on the left (Side::Left), shield tabs on the bottom.
     // Body spans local x [-10, 10], y [-12, 12]; pins sit on the edges.
     b.define(
         "uSD_Socket",
@@ -22,18 +22,18 @@ pub fn build(b: &mut Builder) {
         "J",
         &[
             // Signal/data pins on the right edge.
-            Pin::new("1", "DAT2", 12.7, -10.16, Dir::R, Et::Bidi),
-            Pin::new("2", "CD/DAT3", 12.7, -7.62, Dir::R, Et::Bidi),
-            Pin::new("3", "CMD", 12.7, -5.08, Dir::R, Et::Bidi),
-            Pin::new("5", "CLK", 12.7, -2.54, Dir::R, Et::Input),
-            Pin::new("7", "DAT0", 12.7, 2.54, Dir::R, Et::Bidi),
-            Pin::new("8", "DAT1", 12.7, 5.08, Dir::R, Et::Bidi),
+            Pin::new("1", "DAT2", 12.7, -10.16, Side::Right, Et::Bidi),
+            Pin::new("2", "CD/DAT3", 12.7, -7.62, Side::Right, Et::Bidi),
+            Pin::new("3", "CMD", 12.7, -5.08, Side::Right, Et::Bidi),
+            Pin::new("5", "CLK", 12.7, -2.54, Side::Right, Et::Input),
+            Pin::new("7", "DAT0", 12.7, 2.54, Side::Right, Et::Bidi),
+            Pin::new("8", "DAT1", 12.7, 5.08, Side::Right, Et::Bidi),
             // Power pins on the left edge.
-            Pin::new("4", "VDD", -12.7, -10.16, Dir::L, Et::PowerIn),
-            Pin::new("6", "VSS", -12.7, 10.16, Dir::L, Et::PowerIn),
+            Pin::new("4", "VDD", -12.7, -10.16, Side::Left, Et::PowerIn),
+            Pin::new("6", "VSS", -12.7, 10.16, Side::Left, Et::PowerIn),
             // Shell / shield tabs (mechanical, tied to GND).
-            Pin::new("9", "SHIELD", -5.08, 14.0, Dir::D, Et::PowerIn),
-            Pin::new("10", "SHIELD", 5.08, 14.0, Dir::D, Et::PowerIn),
+            Pin::new("9", "SHIELD", -5.08, 14.0, Side::Bottom, Et::PowerIn),
+            Pin::new("10", "SHIELD", 5.08, 14.0, Side::Bottom, Et::PowerIn),
         ],
         vec![rect(-10.16, -12.7, 10.16, 12.7)],
     );

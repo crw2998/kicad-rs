@@ -208,16 +208,13 @@ pub fn body_bounding_box(
                 if unit != 0 && pin.common.unit != 0 && pin.common.unit != unit {
                     continue;
                 }
-                // Pin root + endpoint.
+                // The pin's connection point + the far end of the drawn pin
+                // line — `SCH_PIN::GetPinRoot` (`sch_pin.cpp:791`), which is
+                // what `LIB_SYMBOL::GetBodyAndPinsBoundingBox` merges in.
                 let root = pin.position;
                 let len = pin.resolved_length(None);
-                let end = match pin.resolved_orientation(None) {
-                    PinOrientation::Right => Vector2I::new(root.x + len, root.y),
-                    PinOrientation::Left => Vector2I::new(root.x - len, root.y),
-                    PinOrientation::Up => Vector2I::new(root.x, root.y + len),
-                    PinOrientation::Down => Vector2I::new(root.x, root.y - len),
-                    PinOrientation::Inherit => root,
-                };
+                let dir = pin_unit_direction(pin.resolved_orientation(None));
+                let end = Vector2I::new(root.x + dir.x * len, root.y + dir.y * len);
                 seen = true;
                 acc(xf(root));
                 acc(xf(end));
@@ -426,17 +423,32 @@ fn plot_pin_text(
     );
 }
 
-/// `SCH_PIN::PinDrawOrient( const TRANSFORM& )` (`eeschema/sch_pin.cpp`).
-fn pin_draw_orient(orient: PinOrientation, transform: &Transform) -> PinOrientation {
-    let end = match orient {
+/// The unit vector a pin is drawn along, in the (Y-down, post-`parseXY( true )`)
+/// library frame both KiCad and this port hold library geometry in.
+///
+/// NOTE(kicad parity): `SCH_PIN::PinDrawOrient` (`eeschema/sch_pin.cpp:1282`)
+/// builds exactly this vector — `PIN_UP => end.y = -1`,
+/// `PIN_DOWN => end.y = 1` — and `SCH_PIN::GetPinRoot` (`sch_pin.cpp:791`)
+/// scales the same signs by `GetLength()` to get the far end of the pin line:
+/// `PIN_UP => m_position + (0, -len)`.  Both at pinned commit `87de73b`.
+///
+/// This helper is the single source of those signs: `pin_draw_orient` (which
+/// classifies the drawn orientation) and `body_bounding_box` (which must bound
+/// the drawn pin) both go through it, so the bounding box cannot disagree with
+/// the geometry it bounds.
+fn pin_unit_direction(orient: PinOrientation) -> Vector2I {
+    match orient {
         PinOrientation::Right => Vector2I::new(1, 0),
         PinOrientation::Up => Vector2I::new(0, -1),
         PinOrientation::Down => Vector2I::new(0, 1),
         PinOrientation::Left => Vector2I::new(-1, 0),
         PinOrientation::Inherit => Vector2I::new(1, 0),
-    };
+    }
+}
 
-    let end = transform.transform_coordinate(end);
+/// `SCH_PIN::PinDrawOrient( const TRANSFORM& )` (`eeschema/sch_pin.cpp`).
+fn pin_draw_orient(orient: PinOrientation, transform: &Transform) -> PinOrientation {
+    let end = transform.transform_coordinate(pin_unit_direction(orient));
 
     if end.x == 0 {
         if end.y > 0 {
@@ -676,6 +688,169 @@ mod tests {
         assert!(
             on.contains("#DC090D"),
             "DNP marker (#DC090D) should be plotted when plot_dnp_master is true"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Vertical-pin bounding box vs the pin geometry actually drawn
+    // -----------------------------------------------------------------------
+
+    /// A symbol with a square body and one `Up` + one `Down` pin whose roots
+    /// sit outside the body, so the vertical pin extent is load-bearing.
+    ///
+    /// Geometry (schematic IU, library frame — Y **down**, post-`parseXY`):
+    /// body `y ∈ [-50800, 50800]`; pin roots at `y = ±127000`, length 76200, so
+    /// the drawn pin lines are `[50800, 127000]` and `[-127000, -50800]` — they
+    /// run *inwards*, back to the body edge.
+    fn vertical_pin_part() -> LibSymbol {
+        use kicad_core::base_units::SCH_IU_SCALE;
+        use kicad_sch::sch_pin::SchPin;
+
+        let mut part = LibSymbol::new("VPIN_TEST");
+        part.symbol.show_pin_names = false;
+        part.symbol.show_pin_numbers = false;
+
+        let mut shape = SchShape::new(ShapeT::Rectangle, SchLayerId::Device, 0, FillT::NoFill);
+        shape.shape.start =
+            Vector2I::new(-SCH_IU_SCALE.mils_to_iu(200), -SCH_IU_SCALE.mils_to_iu(200));
+        shape.shape.end = Vector2I::new(SCH_IU_SCALE.mils_to_iu(200), SCH_IU_SCALE.mils_to_iu(200));
+        part.drawings.push(LibSymbolDrawing::Shape(shape));
+
+        for (orient, sign) in [(PinOrientation::Up, 1), (PinOrientation::Down, -1)] {
+            let mut pin = SchPin::new_lib_pin();
+            pin.position = Vector2I::new(0, sign * SCH_IU_SCALE.mils_to_iu(500));
+            pin.length = Some(SCH_IU_SCALE.mils_to_iu(300));
+            pin.orientation = orient;
+            part.drawings.push(LibSymbolDrawing::Pin(pin));
+        }
+
+        part
+    }
+
+    /// Min/max y of every coordinate the SVG draws in `color`, in schematic IU.
+    ///
+    /// The plotter puts the stroke colour on a wrapping `<g>` and emits both
+    /// `<rect>` and `<path>` children, with coordinates in millimetres; 1 IU is
+    /// 1e-4 mm, so the conversion is lossless at the 4 decimals emitted.
+    fn svg_y_extent(svg: &str, color: &str) -> (i32, i32) {
+        let mut lo = i32::MAX;
+        let mut hi = i32::MIN;
+
+        let mut push = |mm: f64| {
+            let iu = (mm * 10_000.0).round() as i32;
+            lo = lo.min(iu);
+            hi = hi.max(iu);
+        };
+
+        let attr = |tag: &str, name: &str| -> Option<f64> {
+            tag.split(&format!("{name}=\""))
+                .nth(1)?
+                .split('"')
+                .next()?
+                .parse::<f64>()
+                .ok()
+        };
+
+        for group in svg.split("<g ").skip(1) {
+            let body = group.split("</g>").next().unwrap_or("");
+            let header = body.split('>').next().unwrap_or("");
+            if !header.contains(color) {
+                continue;
+            }
+
+            for tag in body.split("<rect").skip(1) {
+                let tag = tag.split('>').next().unwrap_or("");
+                if let (Some(y), Some(h)) = (attr(tag, "y"), attr(tag, "height")) {
+                    push(y);
+                    push(y + h);
+                }
+            }
+
+            for chunk in body.split("d=\"").skip(1) {
+                let Some(d) = chunk.split('"').next() else { continue };
+                // Commands and separators → whitespace; the remainder is a flat
+                // x, y, x, y, … list.
+                let flat: String =
+                    d.chars().map(|c| if c.is_ascii_digit() || c == '.' || c == '-' { c } else { ' ' }).collect();
+                for (i, tok) in flat.split_whitespace().enumerate() {
+                    if i % 2 == 1 {
+                        if let Ok(v) = tok.parse::<f64>() {
+                            push(v);
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(lo <= hi, "no {color} geometry found in:\n{svg}");
+        (lo, hi)
+    }
+
+    fn render_vertical_pin_symbol() -> (String, SchSymbol) {
+        use kicad_core::base_units::SCH_IU_SCALE;
+
+        let mut p = SvgPlotter::new();
+        p.state_mut().color_mode = true;
+        p.state_mut().page_info = PageInfo::new(PageSizeType::A4, false);
+        p.state_mut().render_settings.default_pen_width = SCH_IU_SCALE.mils_to_iu(6);
+        p.set_viewport(Vector2I::new(0, 0), SCH_IU_SCALE.iu_per_mils / 10.0, 1.0, false);
+        p.start_plot("1");
+
+        let mut sym = SchSymbol::new();
+        sym.pos = Vector2I::new(SCH_IU_SCALE.mils_to_iu(2000), SCH_IU_SCALE.mils_to_iu(2000));
+        sym.symbol.dnp = true;
+        sym.lib_symbol = Some(Box::new(vertical_pin_part()));
+
+        plot_symbol(&mut p, false, &sym, true, true);
+        p.end_plot();
+
+        (String::from_utf8(p.into_output()).unwrap(), sym)
+    }
+
+    /// `body_bounding_box( with_pins = true )` must bound the pin geometry that
+    /// `plot_pin_type` actually draws.
+    ///
+    /// Regression test for a sign inversion in the `Up`/`Down` arms: the box
+    /// took the pin far end as `root.y + len` for `Up` and `root.y - len` for
+    /// `Down`, the opposite of `SCH_PIN::GetPinRoot` (`sch_pin.cpp:791`:
+    /// `PIN_UP => m_position + (0, -len)`) and of the line `plot_pin_type`
+    /// draws.  It therefore projected each vertical pin to the wrong side of
+    /// its connection point, overstating the vertical pin overhang by
+    /// `2 × length`.  `Left`/`Right` were unaffected, and a symmetric two-pin
+    /// part (a resistor, a capacitor) hid it because both errors cancelled in
+    /// the min/max — only the *size* was wrong.
+    #[test]
+    fn pins_bounding_box_matches_drawn_pin_geometry() {
+        let (svg, sym) = render_vertical_pin_symbol();
+        let part = sym.lib_symbol.as_deref().unwrap();
+
+        let pins = body_bounding_box(part, 1, 1, &sym.symbol.transform, sym.pos, true)
+            .expect("pins bbox");
+
+        // Everything on LAYER_DEVICE / LAYER_PIN (both #840000): the body
+        // rectangle plus the two drawn pin lines.
+        let (drawn_lo, drawn_hi) = svg_y_extent(&svg, "#840000");
+
+        assert_eq!(
+            (pins.1, pins.3),
+            (drawn_lo, drawn_hi),
+            "pins bounding box must equal the drawn body+pin extent"
+        );
+    }
+
+    /// The DNP cross-out is sized from that bounding box, so the inversion made
+    /// the red X spill past the part it is marking.  Pin the invariant.
+    #[test]
+    fn dnp_crossout_stays_within_the_drawn_symbol() {
+        let (svg, _sym) = render_vertical_pin_symbol();
+
+        let (drawn_lo, drawn_hi) = svg_y_extent(&svg, "#840000");
+        let (cross_lo, cross_hi) = svg_y_extent(&svg, "#DC090D");
+
+        assert!(
+            cross_lo >= drawn_lo && cross_hi <= drawn_hi,
+            "DNP cross y-extent [{cross_lo}, {cross_hi}] must stay within the drawn \
+             symbol [{drawn_lo}, {drawn_hi}]"
         );
     }
 }

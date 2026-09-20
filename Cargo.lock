@@ -1152,6 +1152,7 @@ dependencies = [
  "kicad-settings",
  "kicad-wks",
  "roxmltree",
+ "tempfile",
  "thiserror",
 ]
 
@@ -2142,6 +2143,7 @@ dependencies = [
  "kicad-eda",
  "kicad-math",
  "kicad-sch",
+ "kicad-sch-conn",
 ]
 
 [[package]]

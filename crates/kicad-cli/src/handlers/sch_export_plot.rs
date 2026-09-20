@@ -5,6 +5,9 @@
 //! `--pages`, `--exclude-drawing-sheet`, `--no-background-color`,
 //! `-b/--black-and-white`, `-t/--theme`, `--dpi`/`--no-antialias` (PNG) are
 //! translated 1:1. HPGL is not routed here (rejected by the CLI).
+//!
+//! `--plot-dnp` is a kicad-rs-only extension (no upstream equivalent) wired to
+//! the `plot_dnp_master` deviation switch.
 
 use std::path::Path;
 
@@ -75,6 +78,13 @@ pub fn run(args: &ParsedArgs, kind: Kind) -> Output {
     opts.black_and_white = args.flag("-b") || args.flag("--black-and-white");
     opts.use_background_color = !args.flag("--no-background-color");
     opts.theme = args.get_or_default("--theme", "").to_owned();
+
+    // NOTE(kicad parity / deviation switch): `--plot-dnp` is a kicad-rs
+    // extension (no upstream `kicad-cli` equivalent) that selects KiCad
+    // *master*'s DNP handling — symbol body + pins + the `PlotDNP` cross-out.
+    // Unset (the default) reproduces `kicad-cli` 9.0.2, which omits DNP
+    // symbols entirely; that is what the SVG/PDF oracles are pinned to.
+    opts.plot_dnp_master = args.flag("--plot-dnp");
 
     // --pages A,B,C → explicit page selection (empty = all).
     let pages = args.get_or_default("--pages", "");

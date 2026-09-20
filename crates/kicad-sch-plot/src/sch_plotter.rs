@@ -388,10 +388,13 @@ impl SchPlotter {
                 SchItem::Label(l) => items::plot_label_text(
                     plotter, &l.label, color_mode, is_bus(&l.label.text.common.uuid),
                 ),
-                SchItem::GlobalLabel(g) => items::plot_label_text_kind(
-                    plotter, &g.label, color_mode, items::LabelKind::Global,
-                    is_bus(&g.label.text.common.uuid),
-                ),
+                SchItem::GlobalLabel(g) => {
+                    let bus = is_bus(&g.label.text.common.uuid);
+                    items::plot_global_label_shape(plotter, false, g, color_mode);
+                    items::plot_label_text_kind(
+                        plotter, &g.label, color_mode, items::LabelKind::Global, bus,
+                    );
+                }
                 SchItem::Text(t) => items::plot_text_item(plotter, t, color_mode),
                 SchItem::TextBox(tb) => items::plot_textbox(plotter, false, tb, color_mode),
                 SchItem::Sheet(sh) => {

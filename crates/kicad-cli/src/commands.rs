@@ -726,6 +726,19 @@ fn build_sch_erc() -> Parser {
         vec!["--exit-code-violations"],
         "Return a nonzero exit code if ERC violations exist",
     ));
+    // NOTE(kicad parity / deviation): not an upstream `kicad-cli` arg — the
+    // command-line spelling of a `.kicad_pro` `erc.rule_severities` entry.
+    p.add_optional(Arg {
+        names: vec!["--erc-severity".into()],
+        metavar: Some("RULE=LEVEL".into()),
+        help: "Override the severity of one ERC rule, can be used multiple times.\n\
+Use in the format of '--erc-severity rule_id=error|warning|ignore', where rule_id is the \
+bracketed id shown in the report (e.g. lib_symbol_issues)"
+            .into(),
+        nargs: NArgs::ZeroOrOne,
+        default: DefaultRepr::EmptyMap,
+        repeatable: true,
+    });
     p
 }
 
@@ -802,6 +815,16 @@ fn add_sch_plot_args(c: &mut Parser, name: &str) {
     c.add_optional(opt_str(vec!["--default-font"], None, "Default font name", ""));
     c.add_optional(flag(vec!["--draw-hop-over"], "Draw hop over arcs at wire crossings"));
     c.add_optional(opt_str(vec!["--pages"], Some("PAGE_LIST"), "List of page numbers separated by comma to print, blank or unspecified is equivalent to all pages", ""));
+    // NOTE(kicad parity / deviation switch): not an upstream `kicad-cli` arg.
+    // It exposes `SCH_PLOT_OPTS`-adjacent `SchPlotOpts::plot_dnp_master`, i.e.
+    // KiCad *master*'s `SCH_SYMBOL::Plot` behaviour (body + pins + the
+    // `PlotDNP` cross-out).  Default off = `kicad-cli` 9.0.2 oracle behaviour,
+    // which omits DNP symbols entirely.  See kicad-sch-plot/COVERAGE.md.
+    c.add_optional(flag(
+        vec!["--plot-dnp"],
+        "Plot Do-Not-Populate symbols with a cross-out marker instead of omitting them \
+         (kicad-rs extension; KiCad master behaviour)",
+    ));
     if name == "pdf" {
         c.add_optional(flag(vec!["--exclude-pdf-property-popups"], "Do not generate property popups in PDF"));
         c.add_optional(flag(vec!["--exclude-pdf-hierarchical-links"], "Do not generate hierarchical links in PDF"));

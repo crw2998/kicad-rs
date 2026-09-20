@@ -29,15 +29,20 @@ block-specific library symbol a UNIQUE name (e.g. "ESP32-WROOM-32", "OV2640",
 // ---- units ----
 mm(v: f64) -> i32            // mm -> internal units
 at(x: f64, y: f64) -> Vector2I   // mm point -> IU point  (kicad_math::vector2d::Vector2I)
+//   NOTE: at() SNAPS to the 1.27 mm grid — including for text.
 
 // ---- defining a library symbol ----
-// pins are in LOCAL symbol coords (mm), origin at the symbol's placement point.
-Pin::new(num: &str, name: &str, x: f64, y: f64, dir: Dir, typ: Et) -> Pin
-//   dir: Dir::L | Dir::R | Dir::U | Dir::D   (direction the pin stub points, away from body)
+// pins are in LOCAL symbol coords (mm), origin at the symbol's placement point,
+// +X right and +Y DOWN (screen coords — see "Coordinates" below).
+Pin::new(num: &str, name: &str, x: f64, y: f64, side: Side, typ: Et) -> Pin
+//   side: Side::Left | Side::Right | Side::Top | Side::Bottom
+//         = which FACE OF THE BODY the pin sits on (see "Pin sides" below)
 //   typ: Et::Input | Output | Bidi | Passive | PowerIn | PowerOut | Tristate
 //        | OpenCollector | Unspecified | Nc  ...
+Pin::new_oriented(num, name, x, y, o: PinOrientation, typ)  // raw KiCad escape hatch
 rect(x1,y1,x2,y2) -> LibSymbolDrawing   // body outline (local mm)
 seg(x1,y1,x2,y2)  -> LibSymbolDrawing   // a line (local mm)
+poly(&[(x,y), …])  -> LibSymbolDrawing  // an open polyline (local mm)
 
 b.define(name: &str, default_value: &str, prefix: &str, pins: &[Pin], body: Vec<LibSymbolDrawing>)
 //   prefix is the reference letter(s): "U", "J", "C", "R", "L", "D", "SW", ...
@@ -46,28 +51,179 @@ b.define(name: &str, default_value: &str, prefix: &str, pins: &[Pin], body: Vec<
 let u = b.place(name: &str, refdes: &str, value: &str, footprint: &str, x: f64, y: f64) -> Sym;
 let p: Vector2I = u.pin("13");   // absolute connection point of pin "13"
 
+// ---- placing a ROTATED / MIRRORED part ----
+let r = b.place_rot("R", "R1", "10k", "R_0402", x, y, Rot::R90, Mirror::None);
+let d = b.place_real_rot("Device:D", "D1", "1N4148", "", x, y, Rot::R90, Mirror::None);
+// …or the full form, which also positions the Reference/Value text:
+let c = b.place_with(
+    Place::real("Device:C", "C1", "100nF", "C_0402", x, y)
+        .rot(Rot::R270)
+        .mirror(Mirror::Y)
+        .ref_at(-7.0, 0.0)      // sheet-frame mm offsets from the origin
+        .value_at(7.0, 0.0),
+);
+// `Sym` answers everything about the placed part:
+u.pin("13"); u.pin_by_name("VCC"); u.pins_by_name("GND"); u.pin_list();
+u.pos(); u.transform(); u.local_pins(); u.map(local_point);
+u.reference();   // the FINAL refdes — `place*` renumbers on collision
+
 // ---- connecting ----
 b.power(kind: &str, at_point: Vector2I)   // place a power symbol on a pin: "+12V" "+5V" "+3V3" "GND"
 b.net(name: &str, pts: &[Vector2I])       // join all pts onto ONE global net (global labels)
 b.glabel(p: Vector2I, name: &str)         // single global label at p
-b.wire(a: Vector2I, b: Vector2I)          // optional: cosmetic wire (NOT needed for connectivity)
-b.junction(p: Vector2I)                   // optional cosmetic
+b.wire(a: Vector2I, b: Vector2I)          // a real wire — CONNECTS a to b
+b.wires(pts: &[Vector2I])                 // a multi-segment run (L- or Z-route)
+b.tee(p: Vector2I)                        // branch point: splits the wires through p + adds the dot
+b.junction(p: Vector2I)                   // just the dot (prefer `tee` at a branch)
 b.no_connect(p: Vector2I)                 // mark an intentionally unconnected pin
 b.text(p: Vector2I, s: &str)              // notes text
 ```
 
+### Coordinates (read once, save an hour)
+
+* **Sheet and local symbol coordinates are screen coordinates: +X right, +Y
+  DOWN.** A pin above the body has a NEGATIVE local `y`.
+* `.kicad_sym` *files* are Y-UP. The reader flips Y when it loads a library, so
+  a real symbol's pins and field offsets arrive in this Y-down frame and you
+  never deal with the file convention. (If you compare a `Pin::new` y against a
+  number you read out of a `.kicad_sym`, negate it.)
+* `Rot` turns the symbol **counter-clockwise as you look at the sheet**
+  (= the `SYM_ORIENT_*` matrices; with Y down that is CCW on screen):
+
+  | rot  | local (1,0) becomes | local (0,1) becomes |
+  |------|---------------------|---------------------|
+  | R0   | (1,0) right         | (0,1) down          |
+  | R90  | (0,-1) **up**       | (1,0) right         |
+  | R180 | (-1,0) left         | (0,-1) up           |
+  | R270 | (0,1) down          | (-1,0) left         |
+
+  Worked example: `Device:D` is drawn horizontally with the cathode (pin 2) at
+  local +X, so **R90 puts the cathode on top** and R270 puts it at the bottom.
+  `Mirror` is applied *after* the rotation; `Mirror::Y` flips left↔right.
+* Everything a `Sym` returns is already transformed, and the label/power
+  helpers (`glabel`, `power`, `pwr_flag`) stub outward from the *transformed*
+  pin — so they work on rotated parts.
+
+### Pin sides (this one bit two independent authors)
+
+`Side` names the face of the **body** the pin sits on, i.e. the stub points
+away from the body in that direction. KiCad's own `PinOrientation` names the
+opposite thing — the direction the pin line is *drawn from its connection
+point* — so the two are inverses:
+
+| pin sits on … | `Side`         | KiCad `PinOrientation` |
+|---------------|----------------|------------------------|
+| left face     | `Side::Left`   | `Right`                |
+| right face    | `Side::Right`  | `Left`                 |
+| top face      | `Side::Top`    | `Down`                 |
+| bottom face   | `Side::Bottom` | `Up`                   |
+
+Getting it backwards only affects the RENDER — connectivity is resolved at the
+pin's connection point, which the side does not move — so it is easy to ship:
+the pin line and its name get drawn on the far side of the connection point,
+i.e. across the body. Earlier
+versions of this guide documented the enum (then called `Dir`) as "the
+direction the pin stub points", which did **not** match `Dir`'s actual mapping;
+`Dir` is deprecated and its mapping is unchanged, `Side` is the one to use.
+
+### Reference / Value text
+
+You usually do not have to think about this:
+
+1. a real library symbol's own field offsets are used, mapped through the
+   placement transform (what eeschema does when you drop a symbol), keeping the
+   library's text angle and justification;
+2. a symbol that gives no offset for a field (every `b.define`d part, and
+   `Device:R`'s Value) gets it placed just clear of the body-and-pins bounding
+   box — Reference above, Value below, horizontal and centred — flipping to the
+   other side if that is where the other field already is;
+3. `.ref_at(dx,dy)` / `.value_at(dx,dy)` override, in **sheet** mm from the
+   symbol origin (what you see when you look at the render), centred and
+   horizontal whatever the rotation.
+
+Two rendering rules worth knowing if you poke fields by hand:
+
+* a field's stored angle is swapped horizontal↔vertical when the symbol
+  transform has `y1 != 0` (R90 / R270), so a field must be **stored with angle
+  90 to RENDER horizontally on a 90°-rotated symbol** (`horizontal_angle()`
+  computes this);
+* a symbol field is plotted centred on its bounding box, and that box is built
+  in the unrotated frame and then transformed — so a non-`Center` horizontal
+  justification flips side under `Mirror::Y`/R180 (a `Right`-aligned field
+  renders left-aligned). `Center`/`Center` is the only orientation-independent
+  choice, which is what options 2 and 3 above use.
+
 ### How connectivity works (important)
-A net is formed by *coincidence*. Two methods, both fully validated:
+
+There are **two** styles and both are fully supported by the connectivity
+engine (`kicad-sch-conn`, a port of KiCad's `CONNECTION_GRAPH`). They mix
+freely on one sheet.
+
+**(a) Wires** — the normal KiCad idiom, and what every KiCad demo sheet uses.
+`b.wire(a, b)` emits a real wire (`SchLine` on `SchLayerId::Wire`) and it
+**connects**; `b.junction(p)` emits a real junction. See "Routing with wires"
+below for the one rule you must know, and `src/bin/wire_demo.rs` for a complete
+label-free example.
+
+**(b) Coincidence** — connect by *placing* a global label or a power symbol on
+a pin's connection point, with no wire between them. This is what the four
+trail-camera blocks use, because they are authored independently and meet only
+through shared net names:
+
 1. **Power rails**: `b.power("+3V3", u.pin("2"))` ties pin 2 to the global +3V3
    rail. Use for "+12V", "+5V", "+3V3", "GND".
 2. **Named signal nets**: `b.net("CAM_PCLK", &[u.pin("22")])` puts pin 22 on net
    CAM_PCLK. Any pin in ANY block placed on the same-named net is connected.
-   You do NOT need wires — placing a `b.net(name, &[pin])` at each end is enough.
+   A label-connected net needs no wire between the two ends — the shared name is
+   the connection.
 
-So to connect your chip's pin to the rest of the design, call `b.net("<CONTRACT
-NAME>", &[u.pin("<n>")])` (for a signal) or `b.power("<rail>", u.pin("<n>"))`
-(for a power/ground pin). Decoupling caps: place a "C", then
-`b.power("+3V3", c.pin("1")); b.power("GND", c.pin("2"));`.
+So to connect your chip's pin to the rest of THIS design, call
+`b.net("<CONTRACT NAME>", &[u.pin("<n>")])` (for a signal) or
+`b.power("<rail>", u.pin("<n>"))` (for a power/ground pin). Decoupling caps:
+place a "C", then `b.power("+3V3", c.pin("1")); b.power("GND", c.pin("2"));`.
+Within one block, wiring adjacent parts together with `b.wire` reads better
+than giving every short hop a global name — prefer it for local nets.
+
+### Routing with wires
+
+**Use `b.tee(p)` at every branch point and you can skip the rest of this
+section.** It is the one call that is safe in every KiCad version:
+
+```rust
+let t = at(50.0, 40.0);            // the branch point
+b.wires(&[r1.pin("2"), t, at(60.0, 40.0)]);   // the trunk, as a run
+b.wire(t, c1.pin("1"));            // the branch arriving at t
+b.tee(t);                          // splits the trunk at t + adds the dot
+```
+
+The rules underneath, because a generator that gets them half right fails
+silently:
+
+* **A wire END landing in the MIDDLE of another wire, with no junction, does
+  NOT connect** — in any KiCad, and here. The netlist just comes out with two
+  nets where you wanted one, and nothing warns you.
+* **Three or more coincident endpoints connect, with or without a junction.**
+  The junction dot is a *visual* marker there: it is required to disambiguate a
+  four-way crossing (crossing wires that do not connect vs. that do), and a
+  reader expects to see one at a tee. Add it; it costs one call.
+* **A junction at a wire's MIDPOINT connects the wire to what meets it there —
+  but only from KiCad 2026-03 onwards.** `CONNECTION_GRAPH::updateItemConnectivity`
+  gained that rule in commit `6b8479c9`, "Fix pin connectivity when junction is
+  at wire midpoint" (upstream issue 23143). This port targets master and
+  implements it, so an unsplit trunk with a junction at the tee **connects
+  here**. Every KiCad **9.0.x predates the fix and reads the same file as two
+  nets** — upstream classifies that older behaviour as the bug, but it is what
+  a 9.0.x user will see.
+
+  So this one geometry — junction, trunk *not* split — is **version-dependent**:
+  one net here and in modern KiCad, two nets in 9.0.x, silently, in the netlist
+  and therefore on the board. **Split the trunk and the ambiguity disappears**,
+  which is exactly what `b.tee(p)` does for you. The interactive wire tool
+  always splits, which is why no GUI-authored file carries the ambiguous form
+  (0 of 350 corpus schematics) — only a programmatic author can create it.
+
+All of these are pinned by `tests/wires.rs`, which runs the real connection
+graph over Builder output.
 
 ### ERC hygiene
 - A power/ground rail needs at least one **driver**: give the SOURCE pin

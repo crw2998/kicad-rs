@@ -25,6 +25,20 @@
 //!   pure bus segments we emit must be a subset).
 //! * `#840000` device / pin / sheet — subset (strict: zero extras; DNP symbols
 //!   are not plotted, matching the 9.0.2 oracle).
+//!
+//!   **Unvalidated since the global-label outline landed.**  `LAYER_GLOBLABEL`
+//!   is also `#840000`, so `items.rs::global_label_graphic_shape` now
+//!   contributes paths to this strict "zero extras" group, and `kicad-cli` was
+//!   **not installed** when it was written, so these tests skipped.  The
+//!   outline formula itself is not the worry: it is transcribed from
+//!   `sch_label.cpp:2305` and 9.0.2 is character-identical there, and
+//!   `tests/items.rs::global_label_body_length_matches_kicad_autoplace`
+//!   reproduces KiCad's own autoplace offsets exactly.  What is untested is the
+//!   font measurement it depends on — the body length is
+//!   `GetTextBox().GetWidth()`.  Whoever installs `kicad-cli` 9.0.2 should
+//!   re-run this suite first; if global-label outlines show up as extras, look
+//!   at `text::get_text_box`, and fix the geometry rather than relaxing the
+//!   assertion.
 //! * `#FF0000` rule area — subset.
 //! * `#725600` hier-label / sheet-pin graphic shape **+ hier-label text** —
 //!   subset of `#725600 ∪ #000084` (bus-connected labels get the bus colour;

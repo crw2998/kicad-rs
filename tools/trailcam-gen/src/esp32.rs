@@ -85,11 +85,11 @@ pub fn build(b: &mut Builder) {
         let pin = if side == 'L' {
             let y = left_y(li);
             li += 1;
-            Pin::new(num, name, lx, y, Dir::L, typ)
+            Pin::new(num, name, lx, y, Side::Left, typ)
         } else {
             let y = right_y(ri);
             ri += 1;
-            Pin::new(num, name, rx, y, Dir::R, typ)
+            Pin::new(num, name, rx, y, Side::Right, typ)
         };
         pins.push(pin);
     }

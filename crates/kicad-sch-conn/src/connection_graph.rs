@@ -1579,7 +1579,24 @@ impl<'a> ConnectionGraph<'a> {
                     }
 
                     // Junctions connect wires that pass through their
-                    // position as midpoints.
+                    // position as midpoints.  This handles schematics where
+                    // a wire was not split at a junction point, which can
+                    // happen when a wire is placed over an existing junction
+                    // without the schematic topology being updated.
+                    //
+                    // NOTE(kicad parity / version gap): this rule is
+                    // **master-only**.  Upstream added it in
+                    // `6b8479c967c8709ff34a5e7a8e7154e56e7dc275`
+                    // ("Fix pin connectivity when junction is at wire
+                    // midpoint", fixes kicad issue 23143), which is in the
+                    // pinned corpus revision `87de73b` but is *not* in the
+                    // 9.0 branch.  Consequently `kicad-cli` 9.0.2 leaves
+                    // such a tee OPEN where we (correctly, for master)
+                    // report one net.  This is a deliberate, known oracle
+                    // divergence; do not "fix" it towards 9.0.2.  No corpus
+                    // schematic exercises it, so no oracle test covers it —
+                    // `tests/connectivity.rs::junction_at_wire_midpoint_*`
+                    // pins the behaviour instead.  See COVERAGE.md.
                     if matches!(self.arena[item].kind, ItemKind::Junction { .. }) {
                         let point = self.arena[item].points[0];
 

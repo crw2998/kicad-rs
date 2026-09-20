@@ -617,6 +617,164 @@ pub fn plot_hier_label_shape(
     plotter.plot_poly(&pts, FillType::NoFill, pen, None);
 }
 
+// ---------------------------------------------------------------------------
+// Global-label body outline
+// ---------------------------------------------------------------------------
+
+/// `SCH_LABEL_BASE::GetLabelBoxExpansion` (`eeschema/sch_label.cpp:1096`):
+/// `KiROUND( ratio * GetTextSize().y )`, where the headless `nullptr` path
+/// takes `DEFAULT_LABEL_SIZE_RATIO` = 0.375.  Kept in one place so the *text*
+/// offset ([`global_label_text_offset`]) and the body outline agree.
+fn label_box_expansion(size_y: i32) -> i32 {
+    (0.375 * size_y as f64).round() as i32
+}
+
+/// `SCH_GLOBALLABEL::CreateGraphicShape` (`eeschema/sch_label.cpp:2305`) — the
+/// six-point flag outline (closed, so seven points) around the label text.
+///
+/// NOTE(kicad parity): transcribed from the pinned corpus revision
+/// `87de73b20bb971b71dcf7f67d54867249acbeb98`.  **Tag `9.0.2` — our plot oracle
+/// — is character-identical here** apart from `GetTextBox()` gaining a
+/// render-settings argument (`sch_label.cpp:1947` there), which resolves the
+/// same way on the headless `nullptr` path.  No version gap.
+///
+/// Cross-checked against KiCad's own stored output as well: see
+/// `tests/items.rs::global_label_body_length_matches_kicad_autoplace`, which
+/// reproduces every autoplaced intersheet-ref field offset in the corpus
+/// **exactly**.
+///
+/// Unlike the hierarchical-label template this is **not** pure geometry: the
+/// body length is `GetTextBox().GetWidth()`, so it depends on font metrics.
+pub fn global_label_graphic_shape(
+    label: &kicad_sch::sch_label::SchLabelBase,
+    pos: Vector2I,
+) -> Vec<Vector2I> {
+    use kicad_math::eda_angle::{ANGLE_180, ANGLE_90};
+    use kicad_math::trigo::rotate_point;
+
+    let eda = &label.text.text;
+    let size_y = eda.attrs.size.y;
+
+    let margin = label_box_expansion(size_y);
+    let half_size = size_y / 2 + margin;
+    // `GetPenWidth()` = `GetEffectiveTextPenWidth()` (default pen 0).
+    let linewidth = eda.get_effective_text_pen_width(0);
+    let symb_len = global_label_text_box_width(label) + 2 * margin;
+
+    let x = symb_len + linewidth + 3;
+    let y = half_size + linewidth + 3;
+
+    // Outline shape: 6 points, drawn around the origin with the connection
+    // point at (0, 0) and the body running in -x.
+    let mut pts = vec![
+        Vector2I::new(0, 0),
+        Vector2I::new(0, -y),
+        Vector2I::new(-x, -y),
+        Vector2I::new(-x, 0),
+        Vector2I::new(-x, y),
+        Vector2I::new(0, y),
+    ];
+
+    let mut x_offset = 0;
+
+    match label.shape {
+        LabelFlagShape::Input => {
+            x_offset = -half_size;
+            pts[0].x += half_size;
+        }
+        LabelFlagShape::Output => {
+            pts[3].x -= half_size;
+        }
+        LabelFlagShape::Bidi | LabelFlagShape::Tristate => {
+            x_offset = -half_size;
+            pts[0].x += half_size;
+            pts[3].x -= half_size;
+        }
+        // L_UNSPECIFIED and the directive flag shapes: plain rectangle.
+        _ => {}
+    }
+
+    let spin = label.get_spin_style();
+
+    for p in pts.iter_mut() {
+        p.x += x_offset;
+
+        match spin {
+            SpinStyle::Left => {}
+            SpinStyle::Up => rotate_point(p, -ANGLE_90),
+            SpinStyle::Right => rotate_point(p, ANGLE_180),
+            SpinStyle::Bottom => rotate_point(p, ANGLE_90),
+        }
+
+        *p += pos;
+    }
+
+    let first = pts[0];
+    pts.push(first); // closing point
+    pts
+}
+
+/// `GetTextBox( aSettings ).GetWidth()` for a label's own text
+/// (`common/eda_text.cpp:775`: `thickness = GetEffectiveTextPenWidth()`, i.e.
+/// the default-0 overload, and `IsMultilineAllowed()` is false for labels).
+pub fn global_label_text_box_width(label: &kicad_sch::sch_label::SchLabelBase) -> i32 {
+    let eda = &label.text.text;
+    let shown = crate::text::get_shown_text(&eda.text);
+    // `GetTextBox( nullptr )` → `GetEffectiveTextPenWidth()` with default pen 0.
+    let thickness = eda.get_effective_text_pen_width(0);
+
+    let bbox = crate::text::get_text_box(
+        &shown,
+        Vector2I::new(0, 0),
+        eda.attrs.size,
+        thickness,
+        eda.attrs.bold,
+        eda.attrs.italic,
+        eda.attrs.halign,
+        eda.attrs.valign,
+        eda.attrs.mirrored,
+        false, // SCH_LABEL_BASE is not multiline
+        -1,
+    );
+
+    bbox.get_width() as i32
+}
+
+/// `SCH_LABEL_BASE::Plot` graphic-shape branch for `SCH_GLOBALLABEL`
+/// (`eeschema/sch_label.cpp:1533`): the `else` arm,
+/// `PlotPoly( s_poly, FILL_T::NO_FILL, penWidth, nullptr )`, reached by every
+/// label kind whose shape is not `F_DOT`/`F_ROUND`.  Colour is the override
+/// else the layer colour, never the net/netclass colour (`sch_label.cpp:1494`).
+/// The label *text* is plotted separately by [`plot_label_text_kind`] with
+/// [`LabelKind::Global`].
+pub fn plot_global_label_shape(
+    plotter: &mut dyn Plotter,
+    background: bool,
+    global: &kicad_sch::sch_label::SchGlobalLabel,
+    color_mode: bool,
+) {
+    if background {
+        return;
+    }
+
+    let label = &global.label;
+    let pen = label_pen_width(label);
+
+    // "For the graphic shape use the override color or the layer color, but
+    // not the net/netclass color." (`SCH_LABEL_BASE::Plot`, sch_label.cpp).
+    let col = if color_mode && !is_unspecified(label.text.text.color) {
+        to_plot_color(label.text.text.color)
+    } else {
+        default_layer_color(label.text.common.layer)
+    };
+
+    let pts = global_label_graphic_shape(label, label.text.text.pos);
+
+    plotter.set_current_line_width(pen, None);
+    plotter.set_color(col);
+    plotter.plot_poly(&pts, FillType::NoFill, pen, None);
+}
+
 /// `SCH_TEXT::Plot` (schematic branch) — free notes/text on the sheet.
 /// (`eeschema/sch_text.cpp:643`).  Uses the `(0, -2500)` KiCad-6 fudge offset
 /// plus the multiline `GetLinePositions` layout.
@@ -763,7 +921,7 @@ fn global_label_text_offset(label: &kicad_sch::sch_label::SchLabelBase) -> Vecto
     let eda = &label.text.text;
     let size_y = eda.attrs.size.y;
     // GetLabelBoxExpansion = round(0.375 * size.y).
-    let mut horiz = (0.375 * size_y as f64).round() as i32;
+    let mut horiz = label_box_expansion(size_y);
     // vert = size.y * 0.0715  (truncates: int = double).
     let vert = (size_y as f64 * 0.0715) as i32;
 

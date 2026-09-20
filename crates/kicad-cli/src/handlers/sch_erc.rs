@@ -13,14 +13,65 @@
 
 use std::path::Path;
 
+use kicad_erc::erc_item::{item_info, ITEMS_WITH_SEVERITIES};
 use kicad_erc::erc_report::build_report;
-use kicad_erc::{load_settings_for_schematic, run_erc, Severity};
+use kicad_erc::{load_settings_for_schematic, run_erc, ErcSettings, Severity};
 use kicad_sch_conn::{ConnectionGraph, Schematic};
 
 use crate::argparse::ParsedArgs;
 use crate::exit_codes;
 use crate::handlers::util::{default_output, iso8601_now};
 use crate::handlers::Output;
+
+/// NOTE(kicad parity / deviation): `--erc-severity` is a **kicad-cli-rs
+/// extension** — upstream `kicad-cli` has no equivalent.  It is the
+/// command-line spelling of the `erc.rule_severities` block of a sibling
+/// `.kicad_pro`, which already works (`ErcSettings::apply_project_json`) but
+/// is undiscoverable from the CLI.  Applied *after* the project file, so an
+/// explicit flag wins.
+///
+/// `spec` is `<rule_id>=error|warning|ignore`; `rule_id` is the bracketed key
+/// the text report prints (`ERC_ITEM::GetSettingsKey`).
+fn apply_severity_override(settings: &mut ErcSettings, spec: &str) -> Result<(), String> {
+    let Some((key, value)) = spec.split_once('=') else {
+        return Err(format!(
+            "Invalid --erc-severity '{spec}'; expected <rule_id>=error|warning|ignore\n"
+        ));
+    };
+    let key = key.trim();
+    let sev = match value.trim() {
+        "error" => Severity::Error,
+        "warning" => Severity::Warning,
+        "ignore" => Severity::Ignore,
+        other => {
+            return Err(format!(
+                "Invalid --erc-severity level '{other}'; expected error, warning or ignore\n"
+            ))
+        }
+    };
+
+    let Some(code) = ITEMS_WITH_SEVERITIES
+        .iter()
+        .copied()
+        .find(|c| item_info(*c).settings_key == key)
+    else {
+        let mut known: Vec<&str> = ITEMS_WITH_SEVERITIES
+            .iter()
+            .copied()
+            .map(|c| item_info(c).settings_key)
+            .filter(|k| !k.is_empty())
+            .collect();
+        known.sort_unstable();
+        known.dedup();
+        return Err(format!(
+            "Unknown ERC rule id '{key}'.\nKnown ids: {}\n",
+            known.join(", ")
+        ));
+    };
+
+    settings.set_severity(code, sev);
+    Ok(())
+}
 
 pub fn run(args: &ParsedArgs) -> Output {
     let input = args.get_or_default("input", "");
@@ -72,7 +123,17 @@ pub fn run(args: &ParsedArgs) -> Output {
 
     // Load default severities + the project (.kicad_pro) `erc` overrides
     // (rule_severities + pin_map), mirroring SCHEMATIC::ErcSettings().
-    let (settings, _exclusions) = load_settings_for_schematic(Path::new(input));
+    let (mut settings, _exclusions) = load_settings_for_schematic(Path::new(input));
+
+    // `--erc-severity <rule_id>=error|warning|ignore` (repeatable, kicad-cli-rs
+    // extension — see `apply_severity_override`).  Applied last so it wins over
+    // the project file.
+    for spec in args.appended("--erc-severity") {
+        if let Err(msg) = apply_severity_override(&mut settings, spec) {
+            return Output::code(exit_codes::ERR_ARGS).err(msg);
+        }
+    }
+
     let mut violations = run_erc(&graph, &settings, false);
 
     // TestLibSymbolIssues (library-presence subset) — the settings dir is
@@ -109,8 +170,10 @@ pub fn run(args: &ParsedArgs) -> Output {
         units,
     );
 
-    // Marker count = filtered violations across all sheets.
-    let count: usize = report.sheets.iter().map(|(_, _, v)| v.len()).sum();
+    // Marker count = filtered violations across all sheets.  `ErcReport::counts`
+    // is the same tally the text report's `** ERC messages:` footer prints, so
+    // stdout and the `.rpt` cannot drift.
+    let (count, errors, warnings) = report.counts();
 
     let contents = if format == "json" {
         report.to_json_string()
@@ -135,8 +198,16 @@ pub fn run(args: &ParsedArgs) -> Output {
     }
 
     let mut out = Output::code(exit_codes::OK);
-    // INFO → stdout.
+    // INFO → stdout.  This line is byte-faithful to `command_sch_erc.cpp` and
+    // must not change.
     out = out.out(format!("Found {count} violations\n"));
+    // NOTE(kicad parity / deviation): an **additional** line upstream does not
+    // print.  `Found N violations` alone cannot distinguish a clean schematic
+    // from a broken one (a real run produced 502 warnings and 0 errors), and
+    // the split was previously only available in the `.rpt`.  Any stdout oracle
+    // comparison must therefore compare the upstream line, not the whole
+    // stream.
+    out = out.out(format!("Errors {errors}  Warnings {warnings}\n"));
 
     if std::fs::write(&out_path, contents).is_err() {
         return out

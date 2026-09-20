@@ -11,7 +11,7 @@
 //! "LED"     "1" anode, "2" cathode   (Passive)   triangle + bar, horizontal
 //! "SW_PUSH" "1" left,  "2" right     (Passive)   push button, horizontal
 
-use crate::builder::{rect, seg, Builder, Dir, Pin};
+use crate::builder::{rect, seg, Builder, Pin, Side};
 use kicad_sch::ElectricalPinType as Et;
 
 pub fn define_common(b: &mut Builder) {
@@ -21,8 +21,8 @@ pub fn define_common(b: &mut Builder) {
         "R",
         "R",
         &[
-            Pin::new("1", "1", -3.81, 0.0, Dir::L, Et::Passive),
-            Pin::new("2", "2", 3.81, 0.0, Dir::R, Et::Passive),
+            Pin::new("1", "1", -3.81, 0.0, Side::Left, Et::Passive),
+            Pin::new("2", "2", 3.81, 0.0, Side::Right, Et::Passive),
         ],
         vec![rect(-2.54, -1.016, 2.54, 1.016)],
     );
@@ -33,8 +33,8 @@ pub fn define_common(b: &mut Builder) {
         "C",
         "C",
         &[
-            Pin::new("1", "1", 0.0, -3.81, Dir::U, Et::Passive),
-            Pin::new("2", "2", 0.0, 3.81, Dir::D, Et::Passive),
+            Pin::new("1", "1", 0.0, -3.81, Side::Top, Et::Passive),
+            Pin::new("2", "2", 0.0, 3.81, Side::Bottom, Et::Passive),
         ],
         vec![
             seg(-1.778, -0.508, 1.778, -0.508),
@@ -50,8 +50,8 @@ pub fn define_common(b: &mut Builder) {
         "L",
         "L",
         &[
-            Pin::new("1", "1", -3.81, 0.0, Dir::L, Et::Passive),
-            Pin::new("2", "2", 3.81, 0.0, Dir::R, Et::Passive),
+            Pin::new("1", "1", -3.81, 0.0, Side::Left, Et::Passive),
+            Pin::new("2", "2", 3.81, 0.0, Side::Right, Et::Passive),
         ],
         vec![rect(-2.54, -1.016, 2.54, 1.016)],
     );
@@ -74,8 +74,8 @@ pub fn define_common(b: &mut Builder) {
         "SW_PUSH",
         "SW",
         &[
-            Pin::new("1", "1", -3.81, 0.0, Dir::L, Et::Passive),
-            Pin::new("2", "2", 3.81, 0.0, Dir::R, Et::Passive),
+            Pin::new("1", "1", -3.81, 0.0, Side::Left, Et::Passive),
+            Pin::new("2", "2", 3.81, 0.0, Side::Right, Et::Passive),
         ],
         vec![
             seg(-2.54, 0.0, -1.27, 0.0),
@@ -89,8 +89,8 @@ pub fn define_common(b: &mut Builder) {
 
 fn diode_pins() -> Vec<Pin> {
     vec![
-        Pin::new("1", "A", -3.81, 0.0, Dir::L, Et::Passive),
-        Pin::new("2", "K", 3.81, 0.0, Dir::R, Et::Passive),
+        Pin::new("1", "A", -3.81, 0.0, Side::Left, Et::Passive),
+        Pin::new("2", "K", 3.81, 0.0, Side::Right, Et::Passive),
     ]
 }
 

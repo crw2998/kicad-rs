@@ -3,6 +3,9 @@ name = "trailcam-gen"
 version = "0.1.0"
 edition = "2021"
 publish = false
+# Several binaries live here; `cargo run -p trailcam-gen` means the trail-camera
+# generator (src/main.rs).
+default-run = "trailcam-gen"
 
 # Experiment: drive the kicad-sch model + writer DIRECTLY to author a schematic
 # from scratch (no GUI). See tools/trailcam-gen/README.md.
@@ -12,3 +15,7 @@ kicad-core = { workspace = true }
 kicad-math = { workspace = true }
 kicad-eda = { workspace = true }
 kicad-sch = { workspace = true }
+
+[dev-dependencies]
+# The wire-routing tests run the real connection graph over Builder output.
+kicad-sch-conn = { workspace = true }

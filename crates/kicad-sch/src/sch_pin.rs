@@ -159,6 +159,13 @@ impl SchPin {
 
     /// `SCH_PIN::GetOrientation()` (`sch_pin.cpp:344`) — resolve INHERIT
     /// through the library pin.
+    ///
+    /// **Never returns [`PinOrientation::Inherit`]**: an unresolvable
+    /// orientation falls back to `Right`, exactly as the C++ does.  Match on
+    /// the result of this, not on `self.orientation` — see the
+    /// [`PinOrientation`] type docs.  (Rust still forces an `Inherit` arm,
+    /// because the return type is the same enum; `unreachable!()` is the
+    /// correct body for it.)
     pub fn resolved_orientation(&self, lib_pin: Option<&SchPin>) -> PinOrientation {
         if self.orientation == PinOrientation::Inherit {
             match lib_pin {
@@ -259,6 +266,41 @@ mod tests {
         assert_eq!(pin.name_text_size, Some(SCH_IU_SCALE.mils_to_iu(50)));
         assert_eq!(pin.common.layer, SchLayerId::Device);
         assert!(pin.resolved_visible(None));
+    }
+
+    /// B5 behaviour pin: the resolvers are the documented escape hatch from
+    /// the `Inherit` sentinel, so they must never hand one back — including
+    /// in the degenerate cases (no library pin at all, and a library pin
+    /// that is itself `Inherit`).
+    #[test]
+    fn resolvers_never_return_the_inherit_sentinel() {
+        let proxy = SchPin::new_symbol_pin("1", "", Kiid::new());
+        assert_eq!(proxy.orientation, PinOrientation::Inherit);
+
+        // No library pin to resolve against.
+        assert_eq!(proxy.resolved_orientation(None), PinOrientation::Right);
+        assert_eq!(proxy.resolved_shape(None), GraphicPinShape::Line);
+        assert_eq!(proxy.resolved_type(None), ElectricalPinType::Unspecified);
+
+        // A library pin that is itself unset.
+        let unset = SchPin::new_symbol_pin("1", "", Kiid::new());
+        assert_eq!(
+            proxy.resolved_orientation(Some(&unset)),
+            PinOrientation::Right
+        );
+        assert_eq!(proxy.resolved_shape(Some(&unset)), GraphicPinShape::Line);
+        assert_eq!(
+            proxy.resolved_type(Some(&unset)),
+            ElectricalPinType::Unspecified
+        );
+
+        // And a normal library pin resolves to its own orientation.
+        let mut lib_pin = SchPin::new_lib_pin();
+        lib_pin.orientation = PinOrientation::Down;
+        assert_eq!(
+            proxy.resolved_orientation(Some(&lib_pin)),
+            PinOrientation::Down
+        );
     }
 
     /// Ported from `qa/tests/eeschema/test_sch_pin.cpp` (DefaultProperties /

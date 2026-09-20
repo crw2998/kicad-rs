@@ -264,6 +264,12 @@ impl ErcSettings {
         s.insert(SimilarLabels, Warning);
         s.insert(SimilarPower, Warning);
         s.insert(SimilarLabelAndPower, Warning);
+        // NOTE(kicad parity): `single_global_label` is IGNORE by default, so
+        // `run_erc` skips `ercCheckSingleGlobalLabel` unless a project's
+        // `erc.rule_severities` raises it. A global label used exactly once is
+        // still reported by default as `isolated_pin_label` (LabelSinglePin,
+        // below) whenever its net reaches a single pin. See COVERAGE.md,
+        // "Global label used exactly once".
         s.insert(SingleGlobalLabel, Ignore);
         s.insert(SameLocalGlobalLabel, Warning);
         s.insert(SameLocalGlobalPower, Warning);

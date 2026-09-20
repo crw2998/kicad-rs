@@ -111,3 +111,104 @@ fn background_pass_skips_foreground_items() {
     let svg = finish(p);
     assert!(!svg.contains("<path"), "background pass must not draw the wire: {svg}");
 }
+
+// ---------------------------------------------------------------------------
+// `SCH_GLOBALLABEL::CreateGraphicShape` cross-check
+// ---------------------------------------------------------------------------
+
+/// Parity check for the global-label flag outline, against data KiCad wrote.
+///
+/// `SCH_LABEL_BASE::AutoplaceFields` (`eeschema/sch_label.cpp:652`, pinned
+/// commit `87de73b`) places the intersheet-references field at
+/// `GetTextPos() + (labelLen + margin)` along the spin axis, with
+///
+/// ```text
+/// margin   = GetTextOffset() * 2                       // sch_label.cpp:654
+/// labelLen = GetBodyBoundingBox( nullptr ).GetSizeMax() // sch_label.cpp:655
+/// ```
+///
+/// and `SCH_LABEL_BASE::GetBodyBoundingBox` (`sch_label.cpp:1111`) builds that
+/// box from `CreateGraphicShape` and then
+/// `box.Inflate( GetEffectiveTextPenWidth() / 2 )`.  `SCH_TEXT::GetTextOffset`
+/// (`sch_text.cpp:313`) is `KiROUND( 0.15 * GetTextSize().y )`.
+///
+/// So every stored field position is an exact, independent measurement of our
+/// `global_label_graphic_shape` output, and this asserts it **exactly** — no
+/// tolerance.
+///
+/// Restricted to files written by KiCad >= 20230121.  Older corpus files were
+/// autoplaced by KiCad 6-era releases whose label constants differ (they come
+/// out 5086 IU long for 20211123 and 1747 IU for 20220904, consistently per
+/// file version, not per label); `AutoplaceFields` itself is unchanged as far
+/// back as 7.0.11, so the difference is in the ratio constants, not in the
+/// shape.  Irrelevant to parity with our targets (master `87de73b` and 9.0.2),
+/// which are byte-identical to each other here.
+#[test]
+fn global_label_body_length_matches_kicad_autoplace() {
+    use kicad_sch::sch_label::SpinStyle;
+    use kicad_sch::{SchIoKicadSexprParser, SchItem};
+
+    const FILES: &[&str] = &[
+        "qa/data/eeschema/erc_label_test.kicad_sch",
+        "qa/data/eeschema/api_kitchen_sink.kicad_sch",
+        "qa/data/eeschema/issue16223.kicad_sch",
+    ];
+
+    let mut checked = 0usize;
+
+    for rel in FILES {
+        let path = format!("/root/workspace/kicad/{rel}");
+        let Ok(bytes) = std::fs::read(&path) else {
+            eprintln!("corpus not available; skipping ({path})");
+            continue;
+        };
+        let mut parser = SchIoKicadSexprParser::new(&bytes, &path);
+        let Ok(file) = parser.parse_schematic() else { continue };
+
+        for item in &file.items {
+            let SchItem::GlobalLabel(g) = item else { continue };
+            let label = &g.label;
+            if label.fields.is_empty() {
+                continue;
+            }
+
+            let eda = &label.text.text;
+
+            // GetBodyBoundingBox: the CreateGraphicShape outline, inflated by
+            // GetEffectiveTextPenWidth() / 2 on every side.
+            let pts = items::global_label_graphic_shape(label, eda.pos);
+            let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+            for p in &pts {
+                x0 = x0.min(p.x);
+                y0 = y0.min(p.y);
+                x1 = x1.max(p.x);
+                y1 = y1.max(p.y);
+            }
+            let inflate = eda.get_effective_text_pen_width(0) / 2;
+            let label_len = ((x1 - x0) + 2 * inflate).max((y1 - y0) + 2 * inflate);
+
+            // AutoplaceFields margin = GetTextOffset() * 2.
+            let text_offset = (0.15 * eda.attrs.size.y as f64).round() as i32;
+            let margin = text_offset * 2;
+
+            let d = label.fields[0].text.pos - eda.pos;
+            let observed = match label.get_spin_style() {
+                SpinStyle::Left | SpinStyle::Right => d.x.abs(),
+                SpinStyle::Up | SpinStyle::Bottom => d.y.abs(),
+            };
+
+            assert_eq!(
+                observed,
+                label_len + margin,
+                "{rel} '{}': our CreateGraphicShape disagrees with the intersheet-ref \
+                 field position KiCad stored",
+                eda.text,
+            );
+            checked += 1;
+        }
+    }
+
+    if checked == 0 {
+        eprintln!("no corpus global labels checked (corpus unavailable)");
+    }
+}
