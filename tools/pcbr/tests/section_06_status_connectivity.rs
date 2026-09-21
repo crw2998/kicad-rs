@@ -61,8 +61,8 @@ fn status_json_by_net_is_keyed_by_name_with_counts() {
         panic!("by_net[\"GND\"] should resolve once by_net is name-keyed; got: {by_net}")
     });
     assert!(
-        gnd.get("routed").map_or(false, |x| !x.is_null())
-            && gnd.get("total").map_or(false, |x| !x.is_null()),
+        gnd.get("routed").is_some_and(|x| !x.is_null())
+            && gnd.get("total").is_some_and(|x| !x.is_null()),
         "each by_net entry should carry per-net routed + total (not None); GND row was: {gnd}"
     );
 }
@@ -101,7 +101,7 @@ fn green_gates_reflect_incompleteness() {
         routed < connections,
         "precondition: partial fixture should be incomplete; got {routed}/{connections}"
     );
-    let unrouted = (connections - routed) as i64;
+    let unrouted = connections - routed;
 
     // Yet its copper is clean: the quick (clearance/connectivity) DRC finds nothing
     // but the missing connections, and conflicts is 0 — the gates an agent's

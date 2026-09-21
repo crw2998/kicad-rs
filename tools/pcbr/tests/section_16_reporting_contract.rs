@@ -88,13 +88,16 @@ fn drc_and_conflicts_listings_are_severity_ordered_and_flag_truncation() {
         "no error may follow a warning in the listing"
     );
 
-    // Help documents --limit for drc and conflicts.
-    let help = pcbr(&b, &["drc", "--help"]).stdout;
+    // Help documents --limit for drc and conflicts. [R3-20] `<cmd> --help` now
+    // prints ONLY that command's section, so each block is fetched from its own
+    // command instead of sliced out of one global dump.
     let block = |cmd: &str| -> String {
-        let start = help.find(&format!("\n  pcbr {cmd} ")).unwrap_or_else(|| panic!("no {cmd} help block"));
-        let rest = &help[start + 1..];
-        let end = rest[1..].find("\n  pcbr ").map(|i| i + 1).unwrap_or(rest.len());
-        rest[..end].to_string()
+        let help = pcbr(&b, &[cmd, "--help"]).stdout;
+        assert!(
+            help.contains(&format!("\n  pcbr {cmd} ")),
+            "`{cmd} --help` must print {cmd}'s own synopsis:\n{help}"
+        );
+        help
     };
     assert!(block("drc").contains("--limit"), "drc --help must document --limit:\n{}", block("drc"));
     assert!(block("conflicts").contains("--limit"), "conflicts --help must document --limit");

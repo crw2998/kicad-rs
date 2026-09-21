@@ -180,6 +180,13 @@ impl FromToCache {
         new_paths
     }
 
+    /// The cached `m_ftPaths`. Read-only; exposed so a caller (and the parity
+    /// tests) can inspect `FT_PATH::isUnique` and the cached `pathItems`
+    /// together, which `QueryFromToPath` (an exact item-set lookup) cannot do.
+    pub fn paths(&self) -> &[FtPath] {
+        &self.paths
+    }
+
     /// `FROM_TO_CACHE::QueryFromToPath`.
     pub fn query_from_to_path(&self, items: &BTreeSet<BoardItemRef>) -> Option<&FtPath> {
         self.paths.iter().find(|p| &p.path_items == items)

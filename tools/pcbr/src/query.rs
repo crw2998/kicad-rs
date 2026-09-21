@@ -297,14 +297,29 @@ pub(crate) fn all_zones(board: &kicad_pcb::board::Board) -> Vec<(Option<String>,
 /// layer set, fill state and per-layer filled-polygon islands (outline + point
 /// counts). The read-only counterpart of the `zone` command (which adds a pour).
 /// Rule areas (keepouts) are listed too, including ones owned by a footprint.
-pub fn zones(board_path: &str, as_json: bool) {
+///
+/// [R5] `net_filter` (`zones --net NAME|CODE`) keeps only that net's pours. The
+/// flag was ACCEPTED and ignored before, so `zones --net GND` answered with
+/// every zone on the board — a silent wrong answer, the one failure mode an
+/// LLM-driven CLI cannot afford. An unknown net name is a hard error
+/// (`NetIndex::resolve` dies), and a rule area has no net, so a filtered
+/// listing never contains one. `index` stays the BOARD-WIDE index the
+/// unfiltered listing prints, because it is the handle `zone --index N` takes —
+/// renumbering it per filter would hand the caller a wrong edit target.
+pub fn zones(board_path: &str, net_filter: Option<&str>, as_json: bool) {
     let board = load(board_path);
     let idx = NetIndex::build(&board);
+    let want_net = net_filter.map(|spec| idx.resolve(spec));
 
     let mut out: Vec<Value> = Vec::new();
     let mut keepouts = 0usize;
+    let mut total = 0usize;
     for (i, (owner, z)) in all_zones(&board).into_iter().enumerate() {
+        total += 1;
         let net_code = z.connected.net_code;
+        if want_net.is_some_and(|w| w != net_code) {
+            continue;
+        }
         let net = if net_code > 0 { idx.code_name(net_code) } else { String::new() };
         let layers: Vec<String> = z.layer_set.cu_stack().into_iter().filter(|&l| z.layer_set.test(l)).map(Lset::name).collect();
         // Per-layer filled polygons: each layer maps to a ShapePolySet whose
@@ -373,13 +388,28 @@ pub fn zones(board_path: &str, as_json: bool) {
         out.push(row);
     }
 
+    // `count` is what the listing SHOWS; `total_zones` is the board's whole
+    // population, so a filtered call still says how much it filtered out.
     if as_json {
-        let doc = json!({ "count": out.len(), "keepouts": keepouts, "zones": out });
+        let mut doc = json!({ "count": out.len(), "keepouts": keepouts, "zones": out });
+        if let Some(spec) = net_filter {
+            doc["net_filter"] = json!(spec);
+            doc["total_zones"] = json!(total);
+        }
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else if out.is_empty() {
-        println!("zones: board has no zones");
+        match net_filter {
+            Some(spec) => println!(
+                "zones: no zone on net {spec} ({total} zone(s) on the board; \
+                 drop --net to list them)"
+            ),
+            None => println!("zones: board has no zones"),
+        }
     } else {
-        println!("{} zone(s), {keepouts} of them keepouts / rule areas:", out.len());
+        let scope = net_filter
+            .map(|spec| format!(" on net {spec} (of {total} on the board)"))
+            .unwrap_or_default();
+        println!("{} zone(s){scope}, {keepouts} of them keepouts / rule areas:", out.len());
         for z in &out {
             let layers = z["layers"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default();
             let owner = z["owner"].as_str().map(|o| format!(" owner={o}")).unwrap_or_default();

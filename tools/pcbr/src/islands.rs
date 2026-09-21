@@ -51,8 +51,13 @@ struct Region {
     is_main: bool,
     /// `main` | `orphaned` | `single-connection` (see module doc).
     kind: &'static str,
-    /// Copper layers this region's fill occupies.
+    /// Copper layers this region's fill occupies (under `--layer`, only the
+    /// filtered one).
     layers: Vec<PcbLayerId>,
+    /// Every copper layer this region's fill occupies, IGNORING `--layer`. The
+    /// via-fixability verdict must not change because the agent narrowed the
+    /// VIEW: an island is bridgeable or not as a property of the board. [R4-T4.6]
+    all_layers: Vec<PcbLayerId>,
     /// Σ outline area of the region's sub-polygons (mm²), mirroring KiCad's
     /// island area at `zone_filler.cpp:988` (`outline.Area( true )`).
     area_mm2: f64,
@@ -64,6 +69,20 @@ struct Region {
     pads: usize,
     /// Filled-zone sub-polygons in this region.
     subpolys: usize,
+    /// R4-T4.6 — can a STITCH VIA bond this island to the main pour at all?
+    ///
+    /// A via is a vertical barrel: dropped inside this island it joins the
+    /// island to whatever copper sits at that (x,y) on the OTHER layers. If the
+    /// island already carries copper on every layer the main pour is on, every
+    /// layer the barrel touches is *this same island* — the via bridges the
+    /// island to itself and the pour stays severed. atmega328p spent three
+    /// routing attempts on exactly that: a 482 mm² `single-connection` region
+    /// carrying BOTH F.Cu and B.Cu copper, which needed a TRACK out, not a via.
+    ///
+    /// `true` (the main pour reaches a layer this island does not) means a via
+    /// is worth trying; it is still a geometry question whether the main pour's
+    /// copper is under that particular pad. `false` is definite: no via can help.
+    via_fixable: bool,
 }
 
 struct StrandedPad {
@@ -81,6 +100,11 @@ struct StrandedPad {
     cluster: Option<usize>,
     /// Index into `NetReport::groups`.
     group: usize,
+    /// R4-T4.6 — can a stitch VIA on THIS pad reach the main pour? Only a layer
+    /// that the main pour is on and that neither the pad nor its island already
+    /// occupies can carry new copper down the barrel: anywhere else the via
+    /// lands on copper that is already part of this same severed cluster.
+    via_fixable: bool,
 }
 
 /// A set of stranded pads that are already electrically joined to each other
@@ -92,6 +116,9 @@ struct StitchGroup {
     region: Option<usize>,
     /// Indices into `NetReport::stranded`, in the stranded list's order.
     pads: Vec<usize>,
+    /// R4-T4.6 — `true` when a stitch via can reach the main pour from here
+    /// (see [`Region::via_fixable`]); `false` when only a track can.
+    via_fixable: bool,
 }
 
 struct NetReport {
@@ -103,6 +130,11 @@ struct NetReport {
     stranded: Vec<StrandedPad>,
     /// `stranded` grouped per connectivity cluster; ordered by first pad.
     groups: Vec<StitchGroup>,
+    /// Copper layers the MAIN pour occupies (empty when there is no main pour).
+    main_layers: Vec<PcbLayerId>,
+    /// A net pad that IS in the main pour — the `route --to` target when a
+    /// group has to be joined with a track instead of a via. [R4-T4.6]
+    main_pad: Option<String>,
 }
 
 impl NetReport {
@@ -219,6 +251,7 @@ fn build_reports(
             let (mut wcx, mut wcy) = (0.0, 0.0);
             let mut bbox: Option<Rect> = None;
             let mut layers: BTreeSet<PcbLayerId> = BTreeSet::new();
+            let mut all_layers: BTreeSet<PcbLayerId> = BTreeSet::new();
             let mut subpolys = 0usize;
             let mut pads = 0usize;
             for &id in &c.items {
@@ -227,6 +260,7 @@ fn build_reports(
                     pads += 1;
                 }
                 let Some(z) = &it.zone else { continue };
+                all_layers.insert(z.layer);
                 if layer_filter.is_some_and(|lf| z.layer != lf) {
                     continue;
                 }
@@ -272,11 +306,14 @@ fn build_reports(
                 is_main: false,
                 kind,
                 layers: layers.into_iter().collect(),
+                all_layers: all_layers.into_iter().collect(),
                 area_mm2: area,
                 centroid,
                 bbox,
                 pads,
                 subpolys,
+                // Filled in below, once the main pour is known.
+                via_fixable: true,
             });
         }
 
@@ -297,6 +334,17 @@ fn build_reports(
             regions[i].cluster_idx
         });
 
+        // R4-T4.6 — with the main pour identified, decide per island whether a
+        // stitch via can bond it: only a layer the MAIN pour is on and this
+        // island is NOT can carry new copper down the barrel.
+        let main_layers: Vec<PcbLayerId> = main_idx
+            .map(|i| regions[i].all_layers.clone())
+            .unwrap_or_default();
+        for r in regions.iter_mut() {
+            r.via_fixable =
+                r.is_main || main_layers.iter().any(|l| !r.all_layers.contains(l));
+        }
+
         // Sort MAIN-first, then by area desc; remember each cluster's region id.
         regions.sort_by(|a, b| {
             b.is_main
@@ -309,6 +357,7 @@ fn build_reports(
 
         // --- stranded pads: net pads NOT in the main pour's cluster ----------
         let mut stranded: Vec<StrandedPad> = Vec::new();
+        let mut main_pad: Option<String> = None;
         if let Some(main_cluster) = main_cluster {
             if let Some(pads) = net_index.pads_by_net().get(&net) {
                 for &(f, p) in pads {
@@ -320,6 +369,11 @@ fn build_reports(
                         .copied();
                     let in_main = cn.map(|id| cluster_of[id]) == Some(main_cluster);
                     if in_main {
+                        // R4-T4.6 — remember one, as the `route --to` target for
+                        // a group no via can reach.
+                        if main_pad.is_none() {
+                            main_pad = Some(crate::load::pad_ref_string(board, f, p));
+                        }
                         continue;
                     }
                     let pos = pad_pos(board, f, p);
@@ -331,6 +385,14 @@ fn build_reports(
                     };
                     let cluster = cn.map(|id| cluster_of[id]).filter(|&c| c != usize::MAX);
                     let region = cluster.and_then(region_id_of);
+                    let cu_layers: Vec<PcbLayerId> = cu.to_vec();
+                    let island_layers: &[PcbLayerId] = region
+                        .and_then(|rid| regions.get(rid))
+                        .map(|r| r.all_layers.as_slice())
+                        .unwrap_or(&[]);
+                    let via_fixable = main_layers
+                        .iter()
+                        .any(|l| !island_layers.contains(l) && !cu_layers.contains(l));
                     stranded.push(StrandedPad {
                         refdes: board.footprints[f].reference().to_string(),
                         pad: pad.number.clone(),
@@ -340,6 +402,7 @@ fn build_reports(
                         region,
                         cluster,
                         group: usize::MAX,
+                        via_fixable,
                     });
                 }
             }
@@ -351,17 +414,21 @@ fn build_reports(
         let mut group_of_cluster: std::collections::HashMap<usize, usize> =
             std::collections::HashMap::new();
         for (si, s) in stranded.iter_mut().enumerate() {
+            let via_fixable = s.via_fixable;
             let gi = match s.cluster {
                 Some(c) => *group_of_cluster.entry(c).or_insert_with(|| {
-                    groups.push(StitchGroup { region: s.region, pads: Vec::new() });
+                    groups.push(StitchGroup { region: s.region, pads: Vec::new(), via_fixable: false });
                     groups.len() - 1
                 }),
                 None => {
-                    groups.push(StitchGroup { region: s.region, pads: Vec::new() });
+                    groups.push(StitchGroup { region: s.region, pads: Vec::new(), via_fixable: false });
                     groups.len() - 1
                 }
             };
             groups[gi].pads.push(si);
+            // A group is via-fixable if ANY of its (already mutually joined)
+            // pads is: one stitch anywhere reconnects all of them. [R4-T4.6]
+            groups[gi].via_fixable |= via_fixable;
             s.group = gi;
         }
 
@@ -371,6 +438,8 @@ fn build_reports(
             regions,
             stranded,
             groups,
+            main_layers,
+            main_pad,
         });
     }
     reports
@@ -441,7 +510,26 @@ pub fn fill_summary_json(board: &Board) -> Value {
     )
 }
 
-fn report_json(r: &NetReport) -> Value {
+/// R4-T4.6 — why no stitch via can bond this group, phrased for what it is: an
+/// island that already spans the main pour's layers, or a bare pad with nothing
+/// on the other layers to reach.
+fn no_via_reason(r: &NetReport, in_island: bool) -> String {
+    let layers = r.main_layers.iter().map(|l| Lset::name(*l)).collect::<Vec<_>>().join(",");
+    if in_island {
+        format!(
+            "this island already carries copper on every layer the main pour is on ({layers}), \
+             so a stitch via would only bridge the island to ITSELF \u{2014} it needs a track out"
+        )
+    } else {
+        format!(
+            "the main pour is only on {layers} and this pad already reaches those layer(s), so a \
+             via would put copper on layers the pour does not occupy, reaching nothing \u{2014} \
+             it needs a track out"
+        )
+    }
+}
+
+fn report_json(r: &NetReport, board_path: &str) -> Value {
     let regions: Vec<Value> = r
         .regions
         .iter()
@@ -467,6 +555,10 @@ fn report_json(r: &NetReport) -> Value {
                 "bbox_mm": [um(reg.bbox.x0), um(reg.bbox.y0), um(reg.bbox.x1), um(reg.bbox.y1)],
                 "pads": reg.pads,
                 "zone_subpolys": reg.subpolys,
+                // R4-T4.6 — whether a stitch VIA can bond this island to the
+                // main pour, and what to do when it cannot.
+                "via_fixable": reg.via_fixable,
+                "fix": if reg.is_main { "none" } else if reg.via_fixable { "via" } else { "track" },
             })
         })
         .collect();
@@ -482,9 +574,17 @@ fn report_json(r: &NetReport) -> Value {
                 "layer": s.layer,
                 "region": s.region,
                 "group": s.group,
+                // R4-T4.6 — can a via ON THIS PAD reach the main pour?
+                "via_fixable": s.via_fixable,
             })
         })
         .collect();
+    let via_cmd = |x: f64, y: f64| {
+        format!(
+            "pcbr via --board {board_path} --at {:.3},{:.3} --net {}",
+            x, y, r.net_name
+        )
+    };
     let groups: Vec<Value> = r
         .groups
         .iter()
@@ -492,7 +592,68 @@ fn report_json(r: &NetReport) -> Value {
         .map(|(gi, g)| {
             let names: Vec<String> =
                 g.pads.iter().map(|&i| format!("{}.{}", r.stranded[i].refdes, r.stranded[i].pad)).collect();
-            let rep = &r.stranded[g.pads[0]];
+            // R4-T4.6 — the representative is a pad a via can actually reach the
+            // main pour from, when the group has one.
+            let rep_i = g
+                .pads
+                .iter()
+                .copied()
+                .find(|&i| r.stranded[i].via_fixable)
+                .unwrap_or(g.pads[0]);
+            let rep = &r.stranded[rep_i];
+            // R4-T4.6 (second half) — SAY that the other pads of the group are
+            // interchangeable. On a 0.4 mm-pitch QFN the representative's via is
+            // often un-placeable (the smallest fab-legal via lands 0.075 mm from
+            // the neighbouring pad) and the group mechanism already has the
+            // answer — "stitch a different pad of this group" — but only the
+            // text form said so, in prose. Here it is as data.
+            let alternatives: Vec<Value> = g
+                .pads
+                .iter()
+                .copied()
+                .filter(|&i| i != rep_i)
+                .map(|i| {
+                    let s = &r.stranded[i];
+                    json!({
+                        "pad": format!("{}.{}", s.refdes, s.pad),
+                        "at": [um(s.x), um(s.y)],
+                        "layer": s.layer,
+                        "via_fixable": s.via_fixable,
+                        "command": via_cmd(s.x, s.y),
+                    })
+                })
+                .collect();
+            let track_target = r.main_pad.clone();
+            let (fix, why, command) = if g.via_fixable {
+                (
+                    "via",
+                    format!(
+                        "the main pour reaches {} — a via here can bond to it",
+                        r.main_layers
+                            .iter()
+                            .map(|l| Lset::name(*l))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ),
+                    via_cmd(rep.x, rep.y),
+                )
+                } else {
+                    (
+                        "track",
+                        no_via_reason(r, g.region.is_some()),
+                        match &track_target {
+                            Some(t) => format!(
+                                "pcbr route --board {board_path} --from {}.{} --to {t}",
+                                rep.refdes, rep.pad
+                            ),
+                            None => format!(
+                                "pcbr route --board {board_path} --from {}.{} --to \
+                                 <a {} pad in the main pour>",
+                                rep.refdes, rep.pad, r.net_name
+                            ),
+                        },
+                    )
+                };
             json!({
                 "group": gi,
                 "region": g.region,
@@ -501,6 +662,22 @@ fn report_json(r: &NetReport) -> Value {
                 "representative": format!("{}.{}", rep.refdes, rep.pad),
                 "at": [um(rep.x), um(rep.y)],
                 "layer": rep.layer,
+                "via_fixable": g.via_fixable,
+                "fix": fix,
+                "why": why,
+                "command": command,
+                // Every other pad of the group, each with a runnable via command:
+                // one stitch anywhere in the group reconnects all of it, so a
+                // refused via at `representative` is not a dead end.
+                "alternatives": alternatives,
+                "if_refused": if g.pads.len() > 1 {
+                    "every pad in this group is already joined to the others — if the via at \
+                     `representative` is refused (too close to a neighbouring pad on a fine-pitch \
+                     part), run one of `alternatives` instead; any ONE of them reconnects the group"
+                } else {
+                    "this group has a single pad, so there is no alternative stitch point — if \
+                     the via is refused, route a track out (`fix`/`command` say where)"
+                },
             })
         })
         .collect();
@@ -508,6 +685,10 @@ fn report_json(r: &NetReport) -> Value {
         "net": r.net_name,
         "net_code": r.net_code,
         "fill_state": "current",
+        // R4-T4.6 — the layers the MAIN pour occupies; an island already on all
+        // of them cannot be reached by a via (see `stitch_groups[].via_fixable`).
+        "main_pour_layers": r.main_layers.iter().map(|l| Lset::name(*l)).collect::<Vec<_>>(),
+        "main_pour_pad": r.main_pad,
         "summary": {
             "net": r.net_name,
             "regions": r.regions.len(),
@@ -551,8 +732,20 @@ fn print_text(reports: &[NetReport], board_path: &str) {
         for (id, reg) in r.regions.iter().enumerate() {
             let layers: Vec<String> = reg.layers.iter().map(|l| Lset::name(*l)).collect();
             let tag = if reg.is_main { "MAIN  " } else { "island" };
+            // R4-T4.6 — say which islands a stitch via cannot reach at all.
+            let fix = if reg.is_main {
+                String::new()
+            } else if reg.via_fixable {
+                " via-fixable".to_string()
+            } else {
+                format!(
+                    " NOT via-fixable (already on {} — a via would bridge it to itself; \
+                     needs a track out)",
+                    layers.join(",")
+                )
+            };
             println!(
-                "  region {id:<2} {tag} {:<11} area {:>9.3} mm²  pads {:>3}  centroid ({:.3},{:.3})  [{}]",
+                "  region {id:<2} {tag} {:<11} area {:>9.3} mm²  pads {:>3}  centroid ({:.3},{:.3})  [{}]{fix}",
                 layers.join(","),
                 reg.area_mm2,
                 reg.pads,
@@ -578,16 +771,50 @@ fn print_text(reports: &[NetReport], board_path: &str) {
                     Some(rid) => format!("island region {rid}"),
                     None => "unbonded".to_string(),
                 };
-                let rep = &r.stranded[g.pads[0]];
-                println!(
-                    "    group {gi:<2} [{where_}] {} pad(s); e.g. `pcbr via --board {board_path} --at {:.3},{:.3} --net {}` ({}.{})",
-                    g.pads.len(),
-                    rep.x,
-                    rep.y,
-                    r.net_name,
-                    rep.refdes,
-                    rep.pad
-                );
+                let rep_i = g
+                    .pads
+                    .iter()
+                    .copied()
+                    .find(|&i| r.stranded[i].via_fixable)
+                    .unwrap_or(g.pads[0]);
+                let rep = &r.stranded[rep_i];
+                if g.via_fixable {
+                    println!(
+                        "    group {gi:<2} [{where_}] {} pad(s); e.g. `pcbr via --board {board_path} --at {:.3},{:.3} --net {}` ({}.{})",
+                        g.pads.len(),
+                        rep.x,
+                        rep.y,
+                        r.net_name,
+                        rep.refdes,
+                        rep.pad
+                    );
+                } else {
+                    // R4-T4.6 — a via cannot help here; do not suggest one.
+                    let target = r
+                        .main_pad
+                        .clone()
+                        .unwrap_or_else(|| format!("<a {} pad in the main pour>", r.net_name));
+                    println!(
+                        "    group {gi:<2} [{where_}] {} pad(s); NO STITCH VIA CAN FIX THIS: \
+                         {}. Fix: \
+                         `pcbr route --board {board_path} --from {}.{} --to {target}`",
+                        g.pads.len(),
+                        no_via_reason(r, g.region.is_some()),
+                        rep.refdes,
+                        rep.pad,
+                    );
+                }
+                if g.pads.len() > 1 && g.via_fixable {
+                    // R4-T4.6 — atmega328p's 0.4 mm-pitch QFN: the suggested via
+                    // was un-placeable (the smallest fab-legal via came 0.075 mm
+                    // from the neighbouring pad) and the way out — another pad of
+                    // the SAME group — was already computed but never spelled out.
+                    println!(
+                        "      (any ONE pad of this group does the job — if the via above is \
+                         REFUSED for clearance on a fine-pitch part, stitch one of the other \
+                         pad(s) listed below instead; they are already joined to it)"
+                    );
+                }
                 for &i in &g.pads {
                     let s = &r.stranded[i];
                     let id = format!("{}.{}", s.refdes, s.pad);
@@ -616,7 +843,9 @@ pub fn islands(board_path: &str, net: Option<&str>, layer: Option<&str>, as_json
     let reports = build_reports(&board, &net_index, net_filter, layer_filter);
 
     if as_json {
-        let doc = json!({ "nets": reports.iter().map(report_json).collect::<Vec<_>>() });
+        let doc = json!({
+            "nets": reports.iter().map(|r| report_json(r, board_path)).collect::<Vec<_>>()
+        });
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
         print_text(&reports, board_path);

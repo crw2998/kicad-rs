@@ -28,6 +28,27 @@ fn via_count(board: &Board) -> usize {
         .count()
 }
 
+/// R4-T4.1 — DRC warning types that CANNOT leave wrong copper on the finished
+/// board: the silkscreen family (ink, not etch) plus the fab-documentation text
+/// checks. Everything else — `via_dangling`, `track_dangling`, `courtyards_overlap`,
+/// anything a future provider adds — is treated as a blocker for the `clean` gate.
+///
+/// The allowlist is deliberately the SMALL side of the split: an unrecognised
+/// warning keeps `clean` false, so a new check can never silently widen what
+/// "clean" means. (`drc_warnings` still counts every warning, silk included —
+/// only the boolean gate applies this filter.)
+const COSMETIC_WARNING_TYPES: &[&str] = &[
+    "silk_overlap",
+    "silk_over_copper",
+    "silk_edge_clearance",
+    "text_height",
+    "text_thickness",
+];
+
+fn is_cosmetic_warning(key: &str) -> bool {
+    COSMETIC_WARNING_TYPES.contains(&key)
+}
+
 /// `status` — completion + per-net breakdown. With `region` (x0,y0,x1,y1 mm)
 /// set, the metric is scoped to the cluster agent's tile: only ratsnest edges
 /// with BOTH endpoints in-rect count as unconnected, and only in-rect pads
@@ -77,11 +98,38 @@ pub fn status(
     // [R3-44] One DRC run feeds both the error count and the declared-offboard
     // annotation (which of those errors sit on a part the agent DECLARED an
     // edge part with `outline --allow-offboard`; they stay in `drc_errors`).
-    let drc_violations = run_drc_with_project(board, fab, project, false);
+    //
+    // R4-T4.1 — `drc_errors` MEANS what `drc` means by an error. It used to
+    // count only the `violations` section (the geometry providers), so a board
+    // `drc` called "7 error(s)" read `status.drc_errors: 0` because every one of
+    // them was an `unconnected_items` error, which lives in the separate
+    // `unconnected` section of the run result. Two surfaces disagreeing about
+    // the same word — and about the same `drc_errors` key they BOTH write into
+    // the tag sidecar — is exactly the number an agent cannot trust. The two
+    // sections are now folded, the same way `drc` folds them for its own count,
+    // so `status.drc_errors == drc.errors` on the same board.
+    let drc_run = run_drc_result_with_project(board, fab, project, false);
+    let drc_violations: Vec<kicad_drc::ResolvedViolation> = drc_run
+        .violations
+        .iter()
+        .chain(drc_run.unconnected.iter())
+        .cloned()
+        .collect();
     let drc_errors = drc_violations
         .iter()
         .filter(|v| v.severity == kicad_drc::drc_rule::Severity::Error)
         .count();
+    // R4-T4.1 — the sibling the name always implied. A `via_dangling` is a
+    // WARNING and it is real copper a fab will etch, so a gate that only ever
+    // saw `drc_errors` was told "fine" about a board with a floating via.
+    let drc_warnings = drc_violations
+        .iter()
+        .filter(|v| v.severity == kicad_drc::drc_rule::Severity::Warning)
+        .count();
+    let mut drc_by_type: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for v in &drc_violations {
+        *drc_by_type.entry(v.item.settings_key()).or_default() += 1;
+    }
     let (offboard_rows, offboard_errors) =
         crate::outline::offboard_decisions_json(board, &drc_violations);
 
@@ -128,6 +176,61 @@ pub fn status(
         .collect();
     split.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
 
+    // R4-T4.1 — THE gate field. `drc_errors == 0` was being read as "is this
+    // board clean?" and it is not that question: it says nothing about the
+    // still-open connections, and nothing about a `via_dangling` WARNING, which
+    // is a piece of copper the fab will etch. `clean` answers the question the
+    // name asks, and `clean_blockers` says exactly what is in the way, so a
+    // failing gate is actionable rather than just false.
+    use kicad_drc::drc_rule::Severity;
+    let mut warn_by_type: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    let mut err_types: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for v in &drc_violations {
+        match v.severity {
+            Severity::Warning => *warn_by_type.entry(v.item.settings_key()).or_default() += 1,
+            Severity::Error => {
+                err_types.insert(v.item.settings_key());
+            }
+            _ => {}
+        }
+    }
+    let copper_warnings: Vec<(&str, usize)> = warn_by_type
+        .iter()
+        .filter(|(k, _)| !is_cosmetic_warning(k))
+        .map(|(k, n)| (*k, *n))
+        .collect();
+    let copper_warning_count: usize = copper_warnings.iter().map(|(_, n)| *n).sum();
+    let mut clean_blockers: Vec<Value> = Vec::new();
+    if unconnected > 0 {
+        clean_blockers.push(json!({
+            "what": "unconnected",
+            "count": unconnected,
+            "detail": format!("{unconnected} connection(s) still open — see `ratsnest`"),
+        }));
+    }
+    if drc_errors > 0 {
+        let detail: Vec<String> = err_types.iter().map(|k| k.to_string()).collect();
+        clean_blockers.push(json!({
+            "what": "drc_errors",
+            "count": drc_errors,
+            "detail": format!("{} — see `drc`", detail.join(", ")),
+        }));
+    }
+    if copper_warning_count > 0 {
+        let detail: Vec<String> =
+            copper_warnings.iter().map(|(k, n)| format!("{k} x{n}")).collect();
+        clean_blockers.push(json!({
+            "what": "copper_warnings",
+            "count": copper_warning_count,
+            "detail": format!(
+                "{} — a WARNING that is still real copper on the finished board",
+                detail.join(", ")
+            ),
+        }));
+    }
+    let clean = clean_blockers.is_empty();
+
     // §3.3 — a read-only check mints NO tag; it annotates the CURRENT (HEAD)
     // tag's sidecar with the metrics it measured, and reports that tag.
     // R3-51 (J4) — a `--region`-scoped count is not the board's: record nothing
@@ -143,6 +246,7 @@ pub fn status(
                 "connections": connections,
                 "unconnected": unconnected,
                 "drc_errors": drc_errors,
+                "drc_warnings": drc_warnings,
             })
         },
     );
@@ -155,6 +259,17 @@ pub fn status(
             "track_len_mm": len,
             "vias": vias,
             "drc_errors": drc_errors,
+            // R4-T4.1 — the sibling `drc_errors` always implied, and the gate
+            // field itself. `clean` is the ONLY field that answers "is this
+            // board ready?": zero DRC errors (connectivity included), zero
+            // still-open connections, and no warning that leaves real copper
+            // behind (a `via_dangling` does). `clean_blockers` names what is in
+            // the way. Under `--region` the connection part is tile-scoped while
+            // the DRC part stays board-wide, exactly as `drc_errors` already was.
+            "drc_warnings": drc_warnings,
+            "drc_by_type": drc_by_type,
+            "clean": clean,
+            "clean_blockers": clean_blockers,
             "by_net": by_net,
         });
         // Surface the tile when scoped so the agent sees its self-check is local
@@ -180,9 +295,27 @@ pub fn status(
         let scope = if region.is_some() { " (region)" } else { "" };
         println!(
             "status{scope}: {routed}/{connections} routed, {unconnected} unconnected, \
-             {len:.2} mm track, {vias} vias, {drc_errors} DRC errors",
+             {len:.2} mm track, {vias} vias, {drc_errors} DRC errors, \
+             {drc_warnings} DRC warnings",
             len = len
         );
+        // R4-T4.1 — one unambiguous verdict line, so the text form cannot be
+        // read as "green" off a 0 that only ever counted part of the board.
+        if clean {
+            println!("clean: YES (0 DRC errors, 0 open connections, no copper warnings)");
+        } else {
+            let why: Vec<String> = clean_blockers
+                .iter()
+                .map(|b| {
+                    format!(
+                        "{} ({})",
+                        b["what"].as_str().unwrap_or("?"),
+                        b["detail"].as_str().unwrap_or("")
+                    )
+                })
+                .collect();
+            println!("clean: NO — {}", why.join("; "));
+        }
         // [R3-48] One line naming the nets that are in several electrically
         // separate pieces, with each piece's pad count (largest first). The
         // pads of each piece are in `--json` `by_net[NET].cluster_pads`.
@@ -770,7 +903,7 @@ impl OwnerIndex {
 
     /// The affected item's description, with its owning footprint appended when
     /// the engine's description does not already name one.
-    fn label(&self, a: &kicad_drc::report::AffectedItem) -> String {
+    pub(crate) fn label(&self, a: &kicad_drc::report::AffectedItem) -> String {
         format!("{}{}", a.description, self.owner_suffix(a))
     }
 }

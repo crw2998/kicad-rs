@@ -317,6 +317,17 @@ const CAP: usize = 60;
 /// Keep the last K *verified-clean* (conflicts == 0) tags from eviction, so the
 /// state worth returning to is never silently dropped by the cap (§3.6).
 const VERIFIED_KEEP: usize = 5;
+/// R4-T4.7 — keep the OLDEST N tags too: the history ROOT.
+///
+/// The cap evicts the oldest unpinned tag, and the oldest tag is by construction
+/// the bare-placement state — the one a placement-driven loop keeps coming back
+/// to ("put the copper back the way it was before I started routing"). trailcam
+/// lost exactly that one to the cap and `restore <tag>` answered "unknown tag or
+/// checkpoint"; recovering it cost a side-quest (copy the board, delete the
+/// zones, rip 41 nets) purely to reproduce an accurate `place.png`. Two is the
+/// `seed_baseline` tag (the board as pcbr first found it) plus the first write
+/// after it, which is the bare placement whenever placement came first.
+const ROOT_KEEP: usize = 2;
 
 /// Curated adjective wordlist (memorable, collision space = adj × noun × 100).
 const ADJECTIVES: &[&str] = &[
@@ -371,11 +382,20 @@ struct Index {
     head: Option<String>,
     order: Vec<String>,
     checkpoints: Map<String, Value>,
+    /// R4-T4.7 — the names of tags this history HAS held and no longer does
+    /// (evicted by the cap, or pruned), oldest-first and bounded. Keeping the
+    /// names costs a few bytes each and turns `restore`'s "unknown tag or
+    /// checkpoint" — which reads as "you typed it wrong" — into the truth:
+    /// the tag was real and the cap took it.
+    evicted: Vec<String>,
 }
+
+/// How many evicted tag NAMES to remember (names only, no snapshots).
+const EVICTED_MEMORY: usize = 500;
 
 impl Index {
     fn empty() -> Index {
-        Index { head: None, order: Vec::new(), checkpoints: Map::new() }
+        Index { head: None, order: Vec::new(), checkpoints: Map::new(), evicted: Vec::new() }
     }
     /// Is `tag` pinned (never evicted)? = a checkpoint target OR among the last
     /// `VERIFIED_KEEP` verified-clean (conflicts == 0) tags. [§3.6]
@@ -383,7 +403,28 @@ impl Index {
         if self.checkpoints.values().any(|v| v.as_str() == Some(tag)) {
             return true;
         }
+        // R4-T4.7 — the history ROOT is pinned the same way a verified-clean tag
+        // is: it is the state a placement loop returns to, and the cap was
+        // guaranteed to eat it first.
+        if self.order.iter().take(ROOT_KEEP).any(|t| t == tag) {
+            return true;
+        }
         self.verified_clean(dir).contains(&tag.to_string())
+    }
+
+    /// R4-T4.7 — why a tag is pinned, for `tags`/`history` and for the
+    /// `restore` error. `None` when it is not.
+    fn pin_reason(&self, dir: &Path, tag: &str) -> Option<&'static str> {
+        if self.checkpoints.values().any(|v| v.as_str() == Some(tag)) {
+            return Some("checkpoint");
+        }
+        if self.order.iter().take(ROOT_KEEP).any(|t| t == tag) {
+            return Some("root");
+        }
+        if self.verified_clean(dir).contains(&tag.to_string()) {
+            return Some("verified-clean");
+        }
+        None
     }
     /// The last `VERIFIED_KEEP` tags (newest-first scan) whose sidecar recorded
     /// `metrics.conflicts == 0`.
@@ -426,6 +467,10 @@ fn load_index(dir: &Path) -> Index {
             .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
             .unwrap_or_default(),
         checkpoints: v["checkpoints"].as_object().cloned().unwrap_or_default(),
+        evicted: v["evicted"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default(),
     }
 }
 
@@ -434,6 +479,7 @@ fn save_index(dir: &Path, idx: &Index) {
         "head": idx.head,
         "order": idx.order,
         "checkpoints": Value::Object(idx.checkpoints.clone()),
+        "evicted": idx.evicted,
     });
     write_atomic(&index_path(dir), serde_json::to_string_pretty(&doc).unwrap().as_bytes())
         .unwrap_or_else(|e| die(&format!("write {}: {e}", index_path(dir).display())));
@@ -701,6 +747,19 @@ fn evict(dir: &Path, idx: &mut Index) {
         let Some(victim) = victim else { break };
         remove_tag_files(dir, &victim);
         idx.order.retain(|t| t != &victim);
+        remember_evicted(idx, victim);
+    }
+}
+
+/// R4-T4.7 — record that `tag` existed and is gone (name only).
+fn remember_evicted(idx: &mut Index, tag: String) {
+    if idx.evicted.contains(&tag) {
+        return;
+    }
+    idx.evicted.push(tag);
+    let overflow = idx.evicted.len().saturating_sub(EVICTED_MEMORY);
+    if overflow > 0 {
+        idx.evicted.drain(..overflow);
     }
 }
 
@@ -807,8 +866,21 @@ pub fn restore(board_path: &str, spec: &str) -> Minted {
     let dir = history_dir(board_path);
     let mut idx = load_index(&dir);
     let Some(tag) = resolve(&idx, spec) else {
+        // R4-T4.7 — say WHICH kind of "unknown" this is. A tag the cap evicted
+        // is not a typo, and the remedy (`checkpoint` the states you mean to
+        // come back to) is different from the remedy for a misspelling.
+        if idx.evicted.iter().any(|t| t == spec) {
+            die(&format!(
+                "restore: tag '{spec}' existed but was EVICTED — the history keeps at most {CAP} \
+                 auto tags (plus checkpoints, the last {VERIFIED_KEEP} verified-clean tags and \
+                 the {ROOT_KEEP} oldest). Nothing was changed. Pin a state you mean to return to \
+                 with `pcbr checkpoint --board <B> --name <alias>`; `pcbr tags` lists what is \
+                 still here."
+            ));
+        }
         die(&format!(
-            "restore: unknown tag or checkpoint '{spec}' (see `pcbr tags`)"
+            "restore: unknown tag or checkpoint '{spec}' — it is not in this board's history and \
+             was never evicted from it (see `pcbr tags`). Nothing was changed."
         ));
     };
     let snap = snap_path(&dir, &tag);
@@ -891,6 +963,9 @@ fn row(dir: &Path, idx: &Index, tag: &str) -> Value {
         "ts": sc["ts"].as_i64(),
         "head": idx.head.as_deref() == Some(tag),
         "pinned": idx.pinned(dir, tag),
+        // R4-T4.7 — `checkpoint` | `root` | `verified-clean`, so a listing says
+        // WHY a tag survives the cap (and, by its absence, which tags will not).
+        "pin_reason": idx.pin_reason(dir, tag),
         "checkpoint": idx.alias_of(tag),
         "routed": metrics["routed"].as_i64(),
         "connections": metrics["connections"].as_i64(),
@@ -1013,6 +1088,9 @@ fn prune_unreachable(dir: &Path) {
         remove_tag_files(dir, t);
     }
     idx.order.retain(|t| keep.contains(t));
+    for t in removed {
+        remember_evicted(&mut idx, t);
+    }
     save_index(dir, &idx);
 }
 

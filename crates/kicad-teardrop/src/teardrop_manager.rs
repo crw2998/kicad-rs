@@ -1351,7 +1351,7 @@ impl<'a> TeardropManager<'a> {
                 .push((idx, t.clone()));
         }
 
-        for (_key, sublist) in groups.iter_mut() {
+        for sublist in groups.values_mut() {
             if sublist.len() <= 1 {
                 continue;
             }

@@ -673,6 +673,24 @@ fn debug_edge(
     }
 }
 
+// R6-05 — the `layer_orientation` WORKAROUND lived here.
+//
+// R4-02 added it because `route.rs`'s `run_route_cross_layer` placed its single
+// via "beside `to`" unconditionally: on the common SMD → through-hole shape
+// (`U3` F.Cu-only, `U4` on `*.Cu`, `--layer In1.Cu`) the whole 55 mm run stayed
+// on F.Cu and the layer the caller ASKED for got a 0.88 mm stub. `autoroute`
+// worked around it by asking for the pad that IS on `layer_name` FIRST, which
+// inverted the legs.
+//
+// Round 5 fixed the cause: `run_route_cross_layer` now places the via beside
+// whichever pad is NOT already on the requested layer, so the long leg lands on
+// `--layer` in EITHER pad order and the pre-swap is redundant. Removed, with
+// its NOTE asking for exactly that fix. VERIFIED on a 4-layer fixture:
+// `route --from A1.1 --to J5.1 --layer In1.Cu` lands 69.00 mm of a 70.00 mm run
+// on In1.Cu with the workaround AND without it, and `autoroute --nets XLAYER
+// --layer In1.Cu` (which goes through `attempt_edge`) lands the same 69.00 mm
+// (see `tests/section_37_router_observability.rs`).
+
 /// Run ONE routing attempt for `e` on `layer_name`, starting from `base` copper,
 /// and classify it honestly. The board is left holding the attempt's copper; the
 /// caller installs `Attempt::tracks` (or another candidate's) afterwards.
@@ -688,51 +706,6 @@ fn debug_edge(
 /// validated equivalent (`conflicts::tests::fast_guard_matches_refilled_delta_on_
 /// small_fixtures`) and is what makes retrying on a second layer — and ripping up
 /// and re-routing — affordable at all.
-/// R4-02 — which way round to ASK for this connection, so that a request for
-/// copper on `layer_name` actually puts copper there.
-///
-/// VERIFIED in `route.rs` (`route_shape` + `run_route_cross_layer`): when one
-/// pad exposes the requested layer and the other does not — an SMD part talking
-/// to a through-hole connector, which is most of a 4-layer board's long
-/// connections — the shape is `CrossLayer`, and a `CrossLayer` puts its single
-/// via "beside `to`, toward `from`". So the WHOLE run happens on the `from`
-/// pad's layer and only a stub lands on the `to` pad's layer.
-///
-/// Measured on the stripped trailcam board, `route --from U3.32 --to U4.14
-/// --layer In1.Cu` (U3 = ESP32 module, SMD F.Cu only; U4 = 1x18 through-hole
-/// header, `*.Cu`) reported `layer: F.Cu->In1.Cu, vias: 1` and laid
-/// **55.46 mm on F.Cu and 0.88 mm on In1.Cu**. That is why `autoroute`'s dip
-/// onto In1.Cu/In2.Cu left the inner layers empty even once it fired: the dip
-/// "succeeded" and the copper still went on F.Cu.
-///
-/// Asking for the pad that IS on `layer_name` FIRST inverts the legs: the long
-/// leg runs on the requested layer and the stub is the one that crosses. The
-/// `route` CLI cannot do this — it canonicalises `--from`/`--to` into
-/// `(refdes, pin)` order for determinism whenever no direction-specific hint is
-/// given (`route.rs`, the `plain` swap) — but `autoroute` calls `route_one`
-/// directly, so it can.
-///
-/// NOTE: this is a WORKAROUND in the caller. The real fix belongs in
-/// `run_route_cross_layer` (place the via beside whichever pad is NOT on the
-/// requested layer, instead of always beside `to`); `route.rs` is another
-/// agent's file this round, so the request is in the hand-back instead.
-fn layer_orientation<'a>(
-    board: &Board,
-    e: &'a RatEdge,
-    layer_name: &str,
-) -> (RefPin<'a>, RefPin<'a>) {
-    let a = RefPin::new(&e.a.refdes, &e.a.pin);
-    let b = RefPin::new(&e.b.refdes, &e.b.pin);
-    if let Ok(crate::route::RouteShape::CrossLayer { from, to }) =
-        crate::route::route_shape(board, a, b, layer_name)
-    {
-        if to == layer_name && from != layer_name {
-            return (b, a);
-        }
-    }
-    (a, b)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn attempt_edge(
     board: &mut Board,
@@ -746,10 +719,11 @@ fn attempt_edge(
 ) -> Attempt {
     board.tracks = base.to_vec();
     let before_uuids: HashSet<String> = base.iter().map(track_uuid).collect();
-    let (ask_from, ask_to) = layer_orientation(board, e, layer_name);
+    // R6-05 — the pad pair goes to the router in its OWN order; `route.rs`
+    // decides which END has to cross (see the note above `attempt_edge`).
     let req = RouteRequest {
-        from: ask_from,
-        to: ask_to,
+        from: RefPin::new(&e.a.refdes, &e.a.pin),
+        to: RefPin::new(&e.b.refdes, &e.b.pin),
         layer: layer_name,
         width_iu,
         waypoints: &[],
@@ -1097,13 +1071,14 @@ impl Stage {
     }
 }
 
-/// R3-39 — one flushed stderr progress line (stdout stays clean for `--json`).
+/// R3-39 — one flushed progress line (stdout stays clean for `--json`).
+///
+/// R6-03 — the sink is stderr by default and `--progress-file FILE` when the
+/// caller asked for one; either way every line is written and flushed on its
+/// own (see `route::progress_write`), so nothing is held back on our side.
 fn progress_line(policy: Policy, line: &str) {
     if policy.progress {
-        use std::io::Write;
-        let mut err = std::io::stderr().lock();
-        let _ = writeln!(err, "progress {line}");
-        let _ = err.flush();
+        crate::route::progress_write(&format!("progress {line}"));
     }
 }
 
@@ -2084,6 +2059,12 @@ pub fn route_net(
     as_json: bool,
     summary: bool,
     progress: bool,
+    // R6-04 — `--no-lock`. `route-net` shares `Policy::default()`, so it locks
+    // every piece of copper it commits exactly as `autoroute` does; R4-08 gave
+    // `autoroute` a way to turn that off and `route-net` got only a
+    // cross-reference to it in the help. The flag itself was missing, so the
+    // only way out of the locks was `pcbr freeze --thaw` afterwards.
+    lock: bool,
 ) {
     if order != "mst" {
         die(&format!("--order {order} not supported (only 'mst', the default)"));
@@ -2107,7 +2088,7 @@ pub fn route_net(
         .collect();
     sort_edges(&mut edges, Order::Short);
 
-    let policy = Policy { progress, ..Policy::default() };
+    let policy = Policy { progress, lock, ..Policy::default() };
     let (records, rip, locked) =
         run_pass(&mut board, &edges, &[], "F.Cu", width_iu, project.as_ref(), policy);
 
@@ -2717,6 +2698,27 @@ mod tests {
         assert_eq!(detour(0.0, 13.66).ratio, None);
         assert_eq!(detour(3.0, 0.0).ratio, None);
         assert!(!detour(0.0, 13.66).excessive);
+
+        // R6-01 — the ABSOLUTE rule, which the ratio rule cannot see.
+        // trailcam's worst camera wrap: +51.4 mm of copper at 1.996x. Flagged
+        // now, invisible before.
+        let long_wrap = detour(103.0, 51.6);
+        assert!(long_wrap.ratio.unwrap() < crate::route::DETOUR_FLAG_RATIO, "the LOW-ratio case");
+        assert!(long_wrap.excessive, "103.0 mm for 51.6 mm (+51.4 mm) must be flagged");
+        // The fixture shape: 93.767 mm for 50.0 mm, 1.875x, +43.8 mm.
+        assert!(detour(93.767, 50.0).excessive);
+        // Just under the absolute threshold at the same ratio -> not flagged.
+        assert!(!detour(69.9, 50.0).excessive);
+        assert!(detour(70.0, 50.0).excessive);
+        // …and the ratio FLOOR: a merely LONG connection routed efficiently is
+        // not flagged for being long (120 mm for 100 mm is 1.2x and is the best
+        // anyone will do), even though it wastes 20 mm.
+        assert!(
+            !detour(120.0, 100.0).excessive,
+            "1.20x is under the {}x floor",
+            crate::route::DETOUR_FLAG_ABS_RATIO
+        );
+        assert!(detour(135.0, 100.0).excessive, "1.35x with +35 mm is a wrap");
     }
 
     /// The report rollup's per-record aggregates: the status breakdown

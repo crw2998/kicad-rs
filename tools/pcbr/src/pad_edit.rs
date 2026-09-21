@@ -28,7 +28,7 @@ use kicad_pcb::zones::ZoneConnection;
 
 use serde_json::json;
 
-use crate::load::{die, load, split_ref_pin};
+use crate::load::{die, iu_mm, load, pad_pos, split_pad_selector, split_ref_pin, PadSelect};
 use crate::route::write_board;
 use crate::state_tag;
 
@@ -82,24 +82,67 @@ pub(crate) fn glob_match(pat: &str, text: &str) -> bool {
     go(pat.as_bytes(), text.as_bytes())
 }
 
-/// Resolve `--ref` (`FP.pad` single, `FP.*` / bare `FP` glob) → `(f, p)` pad
-/// indices, optionally net-filtered. The `FP` and `pad` halves each `*`-glob, so
-/// `U4.2`, `U4.*`, `U4`, and `*.1` all work — the "Push Pad Properties" batch
-/// form. Reuses `split_ref_pin`'s last-`.` split (consistent with `locate`).
-fn resolve_pads(board: &Board, ref_spec: &str, net_filter: Option<i32>) -> Vec<(usize, usize)> {
+/// Split one `--ref` term into `(footprint glob, pad-number glob, selector)`.
+///
+/// R4-T4.4 — ONE pad-reference grammar. `route --from/--to`, `locate`,
+/// `ratsnest` and `islands` all PRINT `J1.S1#1` (the `#N` disambiguator for a
+/// footprint with several pads sharing a number) and all ACCEPT it, because they
+/// go through `load::find_pad` → `split_pad_selector`. `set-zone-connect` did
+/// its own `split_ref_pin` + glob and never stripped the selector, so the very
+/// token the other commands had just printed came back "no pad 'S1#1'". The
+/// selector is now split off here and applied below, so a pad reference means
+/// the same thing in every command.
+fn split_term(term: &str) -> (&str, &str, PadSelect) {
     // No `.` → a whole-footprint selector (every pad), matching `locate --ref U4`.
-    let (fp_pat, pad_pat) = split_ref_pin(ref_spec).unwrap_or((ref_spec, "*"));
+    let (fp_pat, pin_tok) = split_ref_pin(term).unwrap_or((term, "*"));
+    let (pad_pat, select) = split_pad_selector(pin_tok);
+    (fp_pat, pad_pat, select)
+}
+
+/// Resolve `--ref` (`FP.pad` single, `FP.*` / bare `FP` glob, `FP.pad#N` /
+/// `FP.pad@x,y`) → `(f, p)` pad indices, optionally net-filtered. The `FP` and
+/// `pad` halves each `*`-glob, so `U4.2`, `U4.*`, `U4`, and `*.1` all work — the
+/// "Push Pad Properties" batch form.
+///
+/// A `#N` / `@x,y` selector narrows the glob's hits WITHIN each matched
+/// footprint, exactly as `load::find_pad` does: `#N` is the N-th such pad in
+/// board order (1-based, the number `locate` prints), `@x,y` the one nearest
+/// that mm coordinate. With no selector every hit is kept — the batch form is
+/// unchanged. The selector is applied BEFORE the net filter, because `#N`
+/// numbers pads, not nets (the same order every other command prints).
+fn resolve_pads(board: &Board, ref_spec: &str, net_filter: Option<i32>) -> Vec<(usize, usize)> {
+    let (fp_pat, pad_pat, select) = split_term(ref_spec);
     let mut out = Vec::new();
     for (f, fp) in board.footprints.iter().enumerate() {
         if !glob_match(fp_pat, fp.reference()) {
             continue;
         }
-        for (p, pad) in fp.pads.iter().enumerate() {
-            if !glob_match(pad_pat, &pad.number) {
-                continue;
-            }
+        let cands: Vec<usize> = fp
+            .pads
+            .iter()
+            .enumerate()
+            .filter(|(_, pad)| glob_match(pad_pat, &pad.number))
+            .map(|(p, _)| p)
+            .collect();
+        let picked: Vec<usize> = match select {
+            PadSelect::First => cands,
+            PadSelect::Index(n) => cands.get(n - 1).copied().into_iter().collect(),
+            PadSelect::Near(x, y) => cands
+                .iter()
+                .min_by(|&&a, &&b| {
+                    let d = |p: usize| {
+                        let q = pad_pos(board, f, p);
+                        (iu_mm(q.x) - x).hypot(iu_mm(q.y) - y)
+                    };
+                    d(a).total_cmp(&d(b))
+                })
+                .copied()
+                .into_iter()
+                .collect(),
+        };
+        for p in picked {
             if let Some(nc) = net_filter {
-                if pad.connected.net_code != nc {
+                if fp.pads[p].connected.net_code != nc {
                     continue;
                 }
             }
@@ -112,7 +155,7 @@ fn resolve_pads(board: &Board, ref_spec: &str, net_filter: Option<i32>) -> Vec<(
 /// Why one `--ref` term matched nothing, phrased for the user: which footprint
 /// pattern and pad pattern were tried, and what the board actually has there.
 fn explain_no_match(board: &Board, term: &str, net_spec: Option<&str>) -> String {
-    let (fp_pat, pad_pat) = split_ref_pin(term).unwrap_or((term, "*"));
+    let (fp_pat, pad_pat, select) = split_term(term);
     let fps: Vec<&kicad_pcb::footprint::Footprint> = board
         .footprints
         .iter()
@@ -125,6 +168,24 @@ fn explain_no_match(board: &Board, term: &str, net_spec: Option<&str>) -> String
     let pad_hit = fps
         .iter()
         .any(|fp| fp.pads.iter().any(|pd| glob_match(pad_pat, &pd.number)));
+    // R4-T4.4 — the number matched but the `#N` index is past the end: say how
+    // many there actually are, so the fix is the next line rather than a guess.
+    if pad_hit {
+        if let PadSelect::Index(n) = select {
+            let most = fps
+                .iter()
+                .map(|fp| fp.pads.iter().filter(|pd| glob_match(pad_pat, &pd.number)).count())
+                .max()
+                .unwrap_or(0);
+            if n > most {
+                return format!(
+                    "'{term}': footprint {} has only {most} pad(s) numbered '{pad_pat}', so \
+                     '#{n}' names none (valid: #1..#{most})",
+                    names.join(",")
+                );
+            }
+        }
+    }
     if !pad_hit {
         let mut nums: Vec<String> = Vec::new();
         for pd in &fps[0].pads {
@@ -145,6 +206,38 @@ fn explain_no_match(board: &Board, term: &str, net_spec: Option<&str>) -> String
     )
 }
 
+/// Split a `--ref` COMMA LIST into terms without cutting an `@x,y` selector in
+/// half. `C13.2,C12.2` → two terms; `J1.S1@3.150,21.820,C1.1` → `J1.S1@3.150,21.820`
+/// and `C1.1`. A comma is a term separator unless it is the ONE comma inside a
+/// trailing `@x,y` (the grammar `route`/`locate` print).
+fn split_ref_terms(spec: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    let raw: Vec<&str> = spec.split(',').map(str::trim).collect();
+    let mut i = 0usize;
+    while i < raw.len() {
+        let t = raw[i];
+        // `…@x` with the `,y` in the next piece: glue the two back together.
+        let joinable = t
+            .rsplit_once('@')
+            .is_some_and(|(_, at)| !at.is_empty() && at.parse::<f64>().is_ok());
+        if joinable && i + 1 < raw.len() && raw[i + 1].parse::<f64>().is_ok() {
+            // Rebuild the slice spanning both pieces (they are contiguous in
+            // `spec`, separated by the comma we split on).
+            let start = t.as_ptr() as usize - spec.as_ptr() as usize;
+            let next = raw[i + 1];
+            let end = next.as_ptr() as usize - spec.as_ptr() as usize + next.len();
+            out.push(&spec[start..end]);
+            i += 2;
+            continue;
+        }
+        if !t.is_empty() {
+            out.push(t);
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Resolve a `--ref` value that may be a COMMA LIST of selectors (`C13.2,C12.2`,
 /// `U4.*,J1.A1`), the same list form `text --ref` accepts [R3-18]. Each term is
 /// resolved by [`resolve_pads`]; the union is returned in first-seen order with
@@ -156,9 +249,10 @@ fn resolve_ref_list(
     net_filter: Option<i32>,
     net_spec: Option<&str>,
 ) -> Vec<(usize, usize)> {
-    let terms: Vec<&str> = ref_spec.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
+    let terms: Vec<&str> = split_ref_terms(ref_spec);
     if terms.is_empty() {
-        die("set-zone-connect: --ref is empty (use FP.pad, FP.*, FP, *.N or a comma list A.1,B.2)");
+        die("set-zone-connect: --ref is empty (use FP.pad, FP.pad#N, FP.pad@x,y, FP.*, FP, *.N \
+             or a comma list A.1,B.2)");
     }
     let mut out: Vec<(usize, usize)> = Vec::new();
     let mut misses: Vec<String> = Vec::new();
@@ -177,8 +271,9 @@ fn resolve_ref_list(
         let scope = net_spec.map(|n| format!(" on net {n}")).unwrap_or_default();
         die(&format!(
             "set-zone-connect: --ref {ref_spec} matched no pads{scope} for {} of {} term(s): {}. \
-             --ref takes FP.pad (C13.2), FP.* / FP (every pad), *.N, or a comma list of those; \
-             nothing was changed",
+             --ref takes FP.pad (C13.2), FP.pad#N / FP.pad@x,y (the disambiguators `locate`, \
+             `route`, `ratsnest` and `islands` print for a repeated pad number), FP.* / FP \
+             (every pad), *.N, or a comma list of those; nothing was changed",
             misses.len(),
             terms.len(),
             misses.join("; ")

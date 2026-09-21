@@ -19,12 +19,18 @@
 //! - rotate: rotate every child point about the footprint origin by the
 //!   orientation delta, bump each pad's padstack orientation, set
 //!   `fp.orientation`.
+//! - flip (`--side`): mirror every child about the origin AND move every child
+//!   to its opposite layer — pad layer sets, silk/fab/courtyard/mask/paste
+//!   graphics, text mirror flags, the footprint's own layer and orientation.
+//!   This is a port of `FOOTPRINT::Flip`; see the FLIP section below for why
+//!   half of it (the layer half) is the electrically load-bearing half.
 //!
 //! `translate_footprint` is the rock-solid core (it must leave the footprint
 //! internally intact — pads still coincident with their silk/courtyard). The
 //! rotation path reuses the same point-visitor + `rotate_point_about`.
 
-use kicad_math::eda_angle::{EdaAngle, EdaAngleUnit};
+use kicad_math::eda_angle::{EdaAngle, EdaAngleUnit, ANGLE_0, ANGLE_180};
+use kicad_math::shape_arc::FlipDirection;
 use kicad_math::shape_poly_set::ShapePolySet;
 use kicad_math::trigo::rotate_point_about;
 use kicad_math::vector2d::Vector2I;
@@ -174,6 +180,415 @@ pub(crate) fn rotate_footprint(fp: &mut Footprint, center: Vector2I, angle: EdaA
 }
 
 // ---------------------------------------------------------------------------
+// FLIP — the real `--side` transform [review place --side bottom]
+//
+// Until round 6, `place --side bottom` set the footprint's LAYER FLAG and
+// nothing else: `locate` reported `side: "back"` while every pad's layer set
+// still read F.Cu. That is an electrically WRONG board with no diagnostic —
+// `netcheck` agrees with the netlist because connectivity is computed from pads
+// that are on the wrong copper. What follows is a port of `FOOTPRINT::Flip`
+// (`pcbnew/footprint.cpp:2981`) and the child `Flip()`s it calls, so the side
+// change is a genuine mirror.
+//
+// WHICH AXIS: `place --side` is exactly KiCad's "set this footprint's layer
+// property", i.e. `FOOTPRINT::SetLayerAndFlip` (`footprint.cpp:2972`):
+//
+//     if( aLayer != GetLayer() )
+//         Flip( GetPosition(), FLIP_DIRECTION::LEFT_RIGHT );
+//
+// so the mirror centre is the footprint's OWN position and the direction is
+// LEFT_RIGHT. That is the only choice that leaves the origin where `place --at`
+// just put it (`Flip` mirrors `m_pos.y` about `aCentre.y`, which is a no-op when
+// the two coincide), which is what every other part of `place`'s contract
+// assumes. The `if` matters too: flipping an already-bottom part is a no-op, so
+// `place --side bottom` stays idempotent.
+//
+// WHAT WE REFUSE: `flip_blockers` lists the children this model cannot mirror
+// faithfully (exotic graphic kinds, ellipse shapes). `place` refuses the whole
+// command when any is present rather than writing a half-mirrored part.
+// ---------------------------------------------------------------------------
+
+/// `MIRROR( VECTOR2I& aPoint, const VECTOR2I& aMirrorRef, FLIP_DIRECTION )`
+/// (`include/mirror.h`) — the primitive every `Flip()` below is built on.
+fn mirror_point(p: &mut Vector2I, centre: Vector2I, dir: FlipDirection) {
+    match dir {
+        FlipDirection::LeftRight => p.x = 2 * centre.x - p.x,
+        FlipDirection::TopBottom => p.y = 2 * centre.y - p.y,
+    }
+}
+
+/// `for( PCB_LAYER_ID layer : GetLayerSet() ) flipped.set( FlipLayer( layer ) )`
+/// — the idiom `PAD::Flip` (`pad.cpp:1529`) and `ZONE::Flip` (`zone.cpp:1204`)
+/// both use. `PcbLayerId::flipped` is `FlipLayer()` from `common/layer_id.cpp`;
+/// `BOARD::FlipLayer` (`board.cpp:930`) consults the board's own opposite-layer
+/// map, which for a standard stackup is the same mapping.
+fn flipped_lset(ls: &Lset, cu_layers: i32) -> Lset {
+    let mut out = Lset::new();
+    for l in ls.iter() {
+        out.set(l.flipped(cu_layers));
+    }
+    out
+}
+
+/// `EDA_SHAPE::flip` (`common/eda_shape.cpp:1112`).
+///
+/// NOTE(kicad parity): for an ARC the C++ mirrors start/end/centre and then
+/// `std::swap`s the ends, because mirroring reverses the winding.
+/// `set_arc_geometry` performs that same normalisation itself AND rebuilds both
+/// the centre and the cached mid triplet, which keeps the serializer's
+/// `get_arc_mid()` fast path valid — mirroring the raw points in place would
+/// leave a stale cache behind.
+fn mirror_shape(s: &mut kicad_eda::eda_shape::EdaShape, centre: Vector2I, dir: FlipDirection) {
+    use kicad_eda::eda_shape::ShapeT;
+
+    match s.shape {
+        ShapeT::Segment | ShapeT::Rectangle | ShapeT::Circle => {
+            mirror_point(&mut s.start, centre, dir);
+            mirror_point(&mut s.end, centre, dir);
+        }
+        ShapeT::Arc => {
+            let mut start = s.start;
+            let mut mid = s.get_arc_mid();
+            let mut end = s.end;
+            mirror_point(&mut start, centre, dir);
+            mirror_point(&mut mid, centre, dir);
+            mirror_point(&mut end, centre, dir);
+            s.set_arc_geometry(start, mid, end);
+        }
+        ShapeT::Poly => s.poly.mirror(centre, dir),
+        ShapeT::Bezier => {
+            mirror_point(&mut s.start, centre, dir);
+            mirror_point(&mut s.end, centre, dir);
+            mirror_point(&mut s.bezier_c1, centre, dir);
+            mirror_point(&mut s.bezier_c2, centre, dir);
+            for p in s.bezier_points.iter_mut() {
+                mirror_point(p, centre, dir);
+            }
+        }
+        // Ellipse / EllipseArc / Undefined: `flip_blockers` refuses the whole
+        // command before we get here, so this arm is unreachable in practice.
+        _ => {}
+    }
+}
+
+/// `PCB_TEXT::Flip` (`pcbnew/pcb_text.cpp:478`) — mirror the text origin, take
+/// the angle to its mirror image, flip the layer, and toggle the MIRRORED
+/// rendering flag when the layer is side-specific (that is what makes bottom
+/// silkscreen read correctly through the board).
+fn flip_pcb_text(t: &mut kicad_pcb::pcb_text::PcbText, centre: Vector2I, dir: FlipDirection, cu_layers: i32) {
+    match dir {
+        FlipDirection::LeftRight => {
+            t.text.pos.x = 2 * centre.x - t.text.pos.x;
+            t.text.attrs.angle = -t.text.attrs.angle;
+        }
+        FlipDirection::TopBottom => {
+            t.text.pos.y = 2 * centre.y - t.text.pos.y;
+            t.text.attrs.angle = ANGLE_180 - t.text.attrs.angle;
+        }
+    }
+
+    t.item.layer = t.item.layer.flipped(cu_layers);
+
+    // `BOARD_ITEM::IsSideSpecific` (`board_item.cpp:212`): the item's layer set
+    // intersected with `LSET::SideSpecificMask()` (`lset.cpp:736`).
+    if Lset::side_specific_mask().test(t.item.layer) {
+        t.text.attrs.mirrored = !t.text.attrs.mirrored;
+    }
+}
+
+/// `mirrorBitFlags` (the lambda inside `PAD::Flip`, `pcbnew/pad.cpp:1493`):
+/// swap bits `a` and `b` of `bitfield`.
+fn mirror_bit_flags(bitfield: &mut i32, a: i32, b: i32) {
+    let temp = *bitfield & a != 0;
+
+    if *bitfield & b != 0 {
+        *bitfield |= a;
+    } else {
+        *bitfield &= !a;
+    }
+
+    if temp {
+        *bitfield |= b;
+    } else {
+        *bitfield &= !b;
+    }
+}
+
+/// `PADSTACK::FlipLayers( BOARD* )` (`pcbnew/padstack.cpp:1497`).
+///
+/// NOTE(kicad parity): MODE::NORMAL is deliberately untouched — its single
+/// `ALL_LAYERS` entry (which IS `F_Cu` as a key) describes every layer at once,
+/// so re-keying it would be wrong. Only FRONT_INNER_BACK and CUSTOM re-key.
+fn flip_padstack_layers(ps: &mut kicad_pcb::padstack::Padstack, cu_layers: i32) {
+    use kicad_pcb::padstack::{PadstackMode, INNER_LAYERS};
+    use std::collections::BTreeMap;
+
+    match ps.mode {
+        PadstackMode::Normal => {}
+        PadstackMode::FrontInnerBack => {
+            let old = std::mem::take(&mut ps.copper_props);
+            let mut next = BTreeMap::new();
+            for (key, flipped) in [
+                (PcbLayerId::FCu, PcbLayerId::FCu.flipped(cu_layers)),
+                (INNER_LAYERS, INNER_LAYERS),
+                (PcbLayerId::BCu, PcbLayerId::BCu.flipped(cu_layers)),
+            ] {
+                if let Some(props) = old.get(&key) {
+                    next.insert(flipped, props.clone());
+                }
+            }
+            ps.copper_props = next;
+        }
+        PadstackMode::Custom => {
+            let old = std::mem::take(&mut ps.copper_props);
+            ps.copper_props = old
+                .into_iter()
+                .map(|(l, props)| (l.flipped(cu_layers), props))
+                .collect();
+        }
+    }
+
+    std::mem::swap(&mut ps.front_mask_props, &mut ps.back_mask_props);
+
+    for drill in [
+        &mut ps.drill,
+        &mut ps.secondary_drill,
+        &mut ps.tertiary_drill,
+    ] {
+        drill.start = drill.start.map(|l| l.flipped(cu_layers));
+        drill.end = drill.end.map(|l| l.flipped(cu_layers));
+    }
+
+    std::mem::swap(&mut ps.front_post_machining, &mut ps.back_post_machining);
+}
+
+/// `PAD::Flip` (`pcbnew/pad.cpp:1480`). `parent_orient` is the parent
+/// footprint's orientation at the moment of the call — `FOOTPRINT::Flip`
+/// deliberately zeroes it first (`footprint.cpp:3006`) so that
+/// `SetFPRelativeOrientation( -GetFPRelativeOrientation() )` reduces to simply
+/// negating each pad's absolute angle.
+fn flip_pad(
+    pad: &mut kicad_pcb::pad::Pad,
+    centre: Vector2I,
+    dir: FlipDirection,
+    cu_layers: i32,
+    parent_orient: EdaAngle,
+) {
+    use kicad_pcb::pad::{
+        RECT_CHAMFER_BOTTOM_LEFT, RECT_CHAMFER_BOTTOM_RIGHT, RECT_CHAMFER_TOP_LEFT,
+        RECT_CHAMFER_TOP_RIGHT,
+    };
+
+    mirror_point(&mut pad.pos, centre, dir);
+
+    let origin = Vector2I::new(0, 0);
+    for props in pad.padstack.copper_props.values_mut() {
+        mirror_point(&mut props.shape.offset, origin, dir);
+        mirror_point(&mut props.shape.trapezoid_delta_size, origin, dir);
+    }
+
+    // SetFPRelativeOrientation( -GetFPRelativeOrientation() ), expanded:
+    // new_absolute = parent - (absolute - parent).
+    let relative = pad.padstack.orientation - parent_orient;
+    pad.padstack.orientation = (parent_orient - relative).normalize();
+
+    for props in pad.padstack.copper_props.values_mut() {
+        let bits = &mut props.shape.chamfered_rect_positions;
+        match dir {
+            FlipDirection::LeftRight => {
+                mirror_bit_flags(bits, RECT_CHAMFER_TOP_LEFT, RECT_CHAMFER_TOP_RIGHT);
+                mirror_bit_flags(bits, RECT_CHAMFER_BOTTOM_LEFT, RECT_CHAMFER_BOTTOM_RIGHT);
+            }
+            FlipDirection::TopBottom => {
+                mirror_bit_flags(bits, RECT_CHAMFER_TOP_LEFT, RECT_CHAMFER_BOTTOM_LEFT);
+                mirror_bit_flags(bits, RECT_CHAMFER_TOP_RIGHT, RECT_CHAMFER_BOTTOM_RIGHT);
+            }
+        }
+    }
+
+    flip_padstack_layers(&mut pad.padstack, cu_layers);
+
+    // THE ELECTRICAL BIT: the pad's layer set is what `locate`, `netcheck` and
+    // the router all read. Without this line the part reports "back" with its
+    // copper still on F.Cu.
+    let flipped = flipped_lset(&pad.padstack.layer_set, cu_layers);
+    pad.padstack.layer_set = flipped;
+    pad.item.layer = pad.item.layer.flipped(cu_layers);
+
+    // `PAD::FlipPrimitives` (`pad.cpp:1544`): custom-pad primitives live in
+    // PAD-LOCAL coordinates, so they mirror about (0,0), not about `centre`.
+    for props in pad.padstack.copper_props.values_mut() {
+        for prim in props.custom_shapes.iter_mut() {
+            mirror_shape(&mut prim.shape, origin, dir);
+            prim.item.layer = prim.item.layer.flipped(cu_layers);
+        }
+    }
+}
+
+/// `ZONE::Flip` (`pcbnew/zone.cpp:1191`) — mirror the outline and every fill,
+/// then re-key the layer set, the per-layer properties and the fill map.
+fn flip_zone(z: &mut kicad_pcb::zone::Zone, centre: Vector2I, dir: FlipDirection, cu_layers: i32) {
+    z.poly.mirror(centre, dir);
+    for fill in z.filled_polys_list.values_mut() {
+        fill.mirror(centre, dir);
+    }
+
+    let flipped = flipped_lset(&z.layer_set, cu_layers);
+    z.layer_set = flipped;
+    z.item.layer = z.item.layer.flipped(cu_layers);
+
+    z.layer_properties = std::mem::take(&mut z.layer_properties)
+        .into_iter()
+        .map(|(l, p)| (l.flipped(cu_layers), p))
+        .collect();
+    z.filled_polys_list = std::mem::take(&mut z.filled_polys_list)
+        .into_iter()
+        .map(|(l, p)| (l.flipped(cu_layers), p))
+        .collect();
+}
+
+/// One footprint graphic child: `PCB_SHAPE::Flip` (`pcb_shape.cpp:629`),
+/// `PCB_TEXT::Flip` (`pcb_text.cpp:478`) or `PCB_TEXTBOX::Flip`
+/// (`pcb_textbox.cpp:574`). This is what moves silk, fab, courtyard, mask and
+/// paste graphics to the other side.
+fn flip_graphic(g: &mut FootprintGraphicItem, centre: Vector2I, dir: FlipDirection, cu_layers: i32) {
+    match g {
+        FootprintGraphicItem::Shape(s) => {
+            mirror_shape(&mut s.shape, centre, dir);
+            s.item.layer = s.item.layer.flipped(cu_layers);
+        }
+        FootprintGraphicItem::Text(t) => flip_pcb_text(t, centre, dir, cu_layers),
+        FootprintGraphicItem::Textbox(tb) => {
+            mirror_shape(&mut tb.shape.shape, centre, dir);
+            tb.shape.item.layer = tb.shape.item.layer.flipped(cu_layers);
+            // DEVIATION (noted): the C++ recomputes a textbox's text origin from
+            // its border rectangle and so does not mirror it here. This model
+            // stores the origin, and `translate`/`rotate` above both move it, so
+            // the flip moves it too rather than leaving it behind the box.
+            mirror_point(&mut tb.text.pos, centre, dir);
+            match dir {
+                FlipDirection::LeftRight => tb.text.attrs.angle = -tb.text.attrs.angle,
+                FlipDirection::TopBottom => {
+                    tb.text.attrs.angle = ANGLE_180 - tb.text.attrs.angle
+                }
+            }
+            if Lset::side_specific_mask().test(tb.shape.item.layer) {
+                tb.text.attrs.mirrored = !tb.text.attrs.mirrored;
+            }
+        }
+        // Refused by `flip_blockers` before we get here.
+        _ => {}
+    }
+}
+
+/// What this port cannot mirror faithfully. A non-empty list means `place`
+/// REFUSES the side change instead of writing a half-mirrored footprint —
+/// "silently wrong copper" is the one outcome this whole change exists to
+/// remove, so a partial mirror is not an acceptable fallback.
+pub(crate) fn flip_blockers(fp: &Footprint) -> Vec<String> {
+    use kicad_eda::eda_shape::ShapeT;
+
+    let mut out: Vec<String> = Vec::new();
+
+    // `FOOTPRINT::SetLayerAndFlip` asserts the layer is F_Cu or B_Cu.
+    if fp.item.layer != PcbLayerId::FCu && fp.item.layer != PcbLayerId::BCu {
+        out.push(format!(
+            "its footprint layer is {} (KiCad only flips parts on F.Cu or B.Cu)",
+            Lset::name(fp.item.layer)
+        ));
+    }
+
+    fn bad_shape(s: &kicad_eda::eda_shape::EdaShape, what: &str) -> Option<String> {
+        matches!(s.shape, ShapeT::Ellipse | ShapeT::EllipseArc | ShapeT::Undefined).then(|| {
+            format!("{what} is an ellipse/undefined shape, which this port does not mirror")
+        })
+    }
+
+    for g in &fp.drawings {
+        match g {
+            FootprintGraphicItem::Shape(s) => out.extend(bad_shape(&s.shape, "a graphic")),
+            FootprintGraphicItem::Textbox(tb) => {
+                out.extend(bad_shape(&tb.shape.shape, "a textbox border"))
+            }
+            FootprintGraphicItem::Text(_) => {}
+            other => out.push(format!(
+                "it carries a {} graphic, which pcbr does not transform",
+                match other {
+                    FootprintGraphicItem::Table(_) => "table",
+                    FootprintGraphicItem::ReferenceImage(_) => "reference-image",
+                    FootprintGraphicItem::Barcode(_) => "barcode",
+                    FootprintGraphicItem::Point(_) => "point",
+                    _ => "dimension",
+                }
+            )),
+        }
+    }
+
+    for pad in &fp.pads {
+        for props in pad.padstack.copper_props.values() {
+            for prim in &props.custom_shapes {
+                out.extend(bad_shape(
+                    &prim.shape,
+                    &format!("pad {}'s custom primitive", pad.number),
+                ));
+            }
+        }
+    }
+
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// `FOOTPRINT::Flip( aCentre, aFlipDirection )` (`pcbnew/footprint.cpp:2981`).
+///
+/// Caller must have checked `flip_blockers` first.
+pub(crate) fn flip_footprint(
+    fp: &mut Footprint,
+    centre: Vector2I,
+    dir: FlipDirection,
+    cu_layers: i32,
+) {
+    // `MIRROR( finalPos.y, aCentre.y ); SetPosition( finalPos );` — note the C++
+    // mirrors the footprint ORIGIN about the X axis whatever `aFlipDirection`
+    // says ("it is specific to a footprint, we flip around the X axis, and after
+    // rotate 180 deg"). `SetPosition` carries every child with it, which is
+    // exactly `translate_footprint`.
+    let mut final_pos = fp.pos;
+    final_pos.y = 2 * centre.y - final_pos.y;
+    translate_footprint(fp, final_pos - fp.pos);
+
+    fp.item.layer = fp.item.layer.flipped(cu_layers);
+
+    // "Calculate the new orientation, and then clear it for pad flipping."
+    let new_orientation = (-fp.orientation).normalize180();
+    fp.orientation = ANGLE_0;
+
+    let pivot = fp.pos;
+
+    for field in fp.fields.iter_mut() {
+        flip_pcb_text(&mut field.text, pivot, FlipDirection::TopBottom, cu_layers);
+    }
+    for pad in fp.pads.iter_mut() {
+        flip_pad(pad, pivot, FlipDirection::TopBottom, cu_layers, ANGLE_0);
+    }
+
+    fp.orientation = new_orientation;
+
+    for zone in fp.zones.iter_mut() {
+        flip_zone(zone, pivot, FlipDirection::TopBottom, cu_layers);
+    }
+    for g in fp.drawings.iter_mut() {
+        flip_graphic(g, pivot, FlipDirection::TopBottom, cu_layers);
+    }
+
+    // "Now rotate 180 deg if required".
+    if dir == FlipDirection::LeftRight {
+        rotate_footprint(fp, centre, ANGLE_180);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Footprint lookup + bbox
 // ---------------------------------------------------------------------------
 
@@ -262,15 +677,41 @@ fn apply_place(board: &mut Board, spec: &PlaceSpec, lock: bool, side_bottom: Opt
     let fi = find_footprint(board, &spec.refdes)
         .unwrap_or_else(|| die(&format!("no footprint '{}'", spec.refdes)));
 
+    let cu_layers = board.copper_layer_count();
     let old_pos = board.footprints[fi].pos;
     let old_orient_deg = board.footprints[fi].orientation.as_degrees();
+    let old_side = side_name(&board.footprints[fi]);
     let new_pos = Vector2I::new(mm_to_iu(spec.x), mm_to_iu(spec.y));
 
     // --- translation (the core) ---
     let delta = new_pos - old_pos;
     translate_footprint(&mut board.footprints[fi], delta);
 
-    // --- rotation (secondary; about the new origin) ---
+    // --- side change: a REAL flip, `FOOTPRINT::SetLayerAndFlip`
+    // (`pcbnew/footprint.cpp:2972`) — mirror about the footprint's OWN new
+    // position, LEFT_RIGHT, and only when the side actually changes.
+    // [review place --side bottom]
+    let mut flipped = false;
+    if let Some(bottom) = side_bottom {
+        let want = if bottom { PcbLayerId::BCu } else { PcbLayerId::FCu };
+        if board.footprints[fi].item.layer != want {
+            flip_footprint(
+                &mut board.footprints[fi],
+                new_pos,
+                FlipDirection::LeftRight,
+                cu_layers,
+            );
+            flipped = true;
+        }
+    }
+
+    // --- rotation (about the new origin) ---
+    //
+    // AFTER the flip, deliberately: `--rot` is documented as ABSOLUTE, and a
+    // flip rewrites the orientation (180° - old). Rotating last means the
+    // orientation the caller asked for is the orientation they get, on either
+    // side. With no `--rot`, the flip's own 180° - old stands, exactly as
+    // KiCad's "change side" does.
     if let Some(rot_deg) = spec.rot {
         let target = EdaAngle::new(rot_deg, EdaAngleUnit::Degrees);
         let cur = board.footprints[fi].orientation;
@@ -281,26 +722,29 @@ fn apply_place(board: &mut Board, spec: &PlaceSpec, lock: bool, side_bottom: Opt
     if lock {
         board.footprints[fi].fp_status |= FP_IS_LOCKED;
     }
-    // `--side bottom`: best-effort flag flip (sets the footprint board layer).
-    // CAVEAT: we do NOT geometrically mirror the footprint's children (a true
-    // flip would mirror pad layers F.Cu<->B.Cu + silk), so the part's pads stay
-    // on F.Cu while its layer flag reads bottom — an electrically inconsistent
-    // "bottom" footprint. Use only when the layer flag alone is what you need.
-    // [review place --side bottom]
-    if let Some(bottom) = side_bottom {
-        board.footprints[fi].item.layer = if bottom {
-            PcbLayerId::BCu
-        } else {
-            PcbLayerId::FCu
-        };
-    }
 
     json!({
         "ref": spec.refdes,
-        "from": { "x": iu_mm(old_pos.x), "y": iu_mm(old_pos.y), "rot": old_orient_deg },
+        "from": { "x": iu_mm(old_pos.x), "y": iu_mm(old_pos.y), "rot": old_orient_deg,
+                  "side": old_side },
         "to": { "x": spec.x, "y": spec.y,
-                "rot": board.footprints[fi].orientation.as_degrees() },
+                "rot": board.footprints[fi].orientation.as_degrees(),
+                "side": side_name(&board.footprints[fi]) },
+        // Did the part actually get mirrored by this call? `false` with
+        // `--side bottom` means it was already on the bottom.
+        "flipped": flipped,
     })
+}
+
+/// `top`/`bottom` for reporting, from the footprint's board layer. (`locate`
+/// says `front`/`back` for the same thing; `place --side` takes top|bottom, so
+/// the report echoes the word the flag uses.)
+fn side_name(fp: &Footprint) -> &'static str {
+    if fp.is_flipped() {
+        "bottom"
+    } else {
+        "top"
+    }
 }
 
 /// Parse a `--from FILE.json` batch: `[{"ref":"U1","x":..,"y":..,"rot":..}]`.
@@ -507,6 +951,68 @@ pub fn place(
         Some(other) => die(&format!("--side must be top|bottom (got {other})")),
         None => None,
     };
+
+    // --- the side contract [review place --side bottom] ---
+    //
+    // `place --side` now really mirrors the part (`flip_footprint`). A handful
+    // of footprint children this model carries cannot be mirrored faithfully;
+    // for those we REFUSE the whole command rather than write a part whose
+    // copper and layer flag disagree. Checked here, before any footprint is
+    // touched and long before `write_board`, so a refusal writes nothing.
+    if let Some(bottom) = side_bottom {
+        let want = if bottom { PcbLayerId::BCu } else { PcbLayerId::FCu };
+        let mut refused: Vec<(String, Vec<String>)> = Vec::new();
+        for s in &specs {
+            let fi = find_footprint(&board, &s.refdes)
+                .unwrap_or_else(|| die(&format!("no footprint '{}'", s.refdes)));
+            let fp = &board.footprints[fi];
+            if fp.item.layer == want {
+                continue; // already on that side: the flip is a no-op
+            }
+            let blockers = flip_blockers(fp);
+            if !blockers.is_empty() {
+                refused.push((s.refdes.clone(), blockers));
+            }
+        }
+        if !refused.is_empty() {
+            let detail = refused
+                .iter()
+                .map(|(r, b)| format!("{r} ({})", b.join("; ")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "status": "refused_cannot_flip",
+                        "moved": [],
+                        "count": 0,
+                        "atomic": true,
+                        "side": if bottom { "bottom" } else { "top" },
+                        "refused_refs": refused.iter().map(|(r, _)| r).collect::<Vec<_>>(),
+                        "unflippable": refused.iter()
+                            .map(|(r, b)| json!({ "ref": r, "reasons": b }))
+                            .collect::<Vec<_>>(),
+                        "hint": "Place the part WITHOUT --side (it stays on the top side, \
+                                 electrically consistent), or flip it in the KiCad GUI. \
+                                 pcbr refuses rather than set the layer flag without mirroring \
+                                 the copper, which used to produce a board whose pads were on \
+                                 the wrong layer while `locate` reported the other side.",
+                    }))
+                    .unwrap()
+                );
+                std::process::exit(2);
+            }
+            die(&format!(
+                "place --side: refusing to flip {detail}. pcbr mirrors a part properly when it \
+                 changes side (pads, pad layer sets, silk/fab/courtyard/mask/paste graphics, \
+                 text mirror flags), and it will NOT fall back to setting the layer flag alone \
+                 — that produces a board whose copper is on the wrong layer while `locate` \
+                 reports the other side. Place the part without --side, or flip it in the \
+                 KiCad GUI. Nothing was written."
+            ));
+        }
+    }
 
     // --- the copper contract [H1.2] ---
     if rip_copper && keep_copper {

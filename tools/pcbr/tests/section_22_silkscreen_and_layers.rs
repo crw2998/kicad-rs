@@ -287,10 +287,24 @@ fn footprint_silk_graphics_can_be_listed_and_relayered() {
     assert_eq!(m.json()["graphics"][0]["to"]["layer"], "F.Fab");
 
     // And it is really gone from the silkscreen.
+    //
+    // TEST MAINTENANCE (R4-T4.2): this read `after["items"]` as an INTEGER —
+    // the very shape bug section 36 fixes. `silk --json` published `items`
+    // twice with two different types (a COUNT at the top level, a LIST inside
+    // each `footprints` entry), which broke a reporting agent's reader with
+    // `KeyError: 'ref'`. `items` is now always the row list and `count` is the
+    // count, so the assertion is re-pointed at `count` — the property under
+    // test (one graphic left on the silkscreen) is unchanged, and is now also
+    // checked against the list itself.
     let after = pcbr_board(&b, "silk", &["--ref", "P1", "--json"]).json();
     assert_eq!(
-        after["items"], 1,
+        after["count"], 1,
         "the re-layered graphic must leave the silkscreen: {after}"
+    );
+    assert_eq!(
+        after["items"].as_array().map(|a| a.len()),
+        Some(1),
+        "`items` is the row list: {after}"
     );
 }
 
@@ -317,8 +331,11 @@ fn footprint_silk_graphics_can_be_deleted() {
     assert!(d.ok(), "silk --delete: {}", d.out());
     assert_eq!(d.json()["changed"], 1);
 
+    // TEST MAINTENANCE (R4-T4.2): `items` is the ROW LIST now, `count` the
+    // count — see the note in `footprint_silk_graphics_can_be_listed_and_relayered`.
     let after = pcbr_board(&b, "silk", &["--ref", "P2", "--json"]).json();
-    assert_eq!(after["items"], 0, "P2's silk graphic must be gone: {after}");
+    assert_eq!(after["count"], 0, "P2's silk graphic must be gone: {after}");
+    assert_eq!(after["items"].as_array().map(|a| a.len()), Some(0), "{after}");
 }
 
 /// R3-17 follow-up (found while verifying on the real rp2040 board): every

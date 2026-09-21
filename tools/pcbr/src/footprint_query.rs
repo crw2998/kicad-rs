@@ -51,6 +51,7 @@
 use std::path::PathBuf;
 
 use kicad_math::eda_angle::{EdaAngle, EdaAngleUnit};
+use kicad_math::shape_arc::FlipDirection;
 use kicad_math::shape_poly_set::ShapePolySet;
 use kicad_math::vector2d::Vector2I;
 use kicad_pcb::footprint::{Footprint, FootprintGraphicItem};
@@ -62,8 +63,8 @@ use serde_json::{json, Value};
 use crate::geom::Rect;
 use crate::load::{die, iu_mm};
 use crate::place::{
-    footprint_bbox, footprint_courtyard_rect, pad_box, parse_xy, rotate_footprint,
-    translate_footprint,
+    flip_blockers, flip_footprint, footprint_bbox, footprint_courtyard_rect, pad_box, parse_xy,
+    rotate_footprint, translate_footprint,
 };
 use crate::route::mm_to_iu;
 
@@ -452,12 +453,6 @@ pub fn footprint_info(q: &FootprintQuery) {
     // `rotate_footprint` — so what this prints is what `place --ref R --at X,Y
     // --rot DEG` will produce, not an independent model of rotation.
     let origin = fp.pos;
-    let rot_deg = rot.unwrap_or_else(|| fp.orientation.as_degrees());
-    if let Some(r) = rot {
-        let target = EdaAngle::new(r, EdaAngleUnit::Degrees);
-        let delta = target - fp.orientation;
-        rotate_footprint(&mut fp, origin, delta);
-    }
 
     // --- [R4-03] `--at X,Y`: answer in BOARD coordinates ---
     //
@@ -467,13 +462,12 @@ pub fn footprint_info(q: &FootprintQuery) {
     // "~20 min of hand arithmetic" for 40 pads, "the largest single block of my
     // time" for 30 parts. The tool already knew the answer.
     //
-    // The transform is not a second model of placement: `place` translates by
-    // `mm_to_iu(at) - fp.pos` and then rotates about the new origin, and
-    // rotating about the OLD origin and then translating by the same integer
-    // vector is the identical integer result (the rotation sees the same
-    // relative vector either way). So this calls the same `translate_footprint`
-    // with the same delta, and what comes out is what `locate --ref` will
-    // report once the part is really placed — which the tests assert directly.
+    // The transform is not a second model of placement: this replays `place`'s
+    // own pipeline, in `place`'s own ORDER, with `place`'s own functions —
+    // translate to the target origin, then (for `--side bottom`) flip about it,
+    // then rotate to the absolute `--rot`. Anything else and the prediction
+    // would drift from the mover, which is the one thing this command must
+    // never do.
     let at_mm: Option<(f64, f64)> = q.at.map(parse_xy);
     if let Some((ax, ay)) = at_mm {
         let delta = Vector2I::new(mm_to_iu(ax), mm_to_iu(ay)) - fp.pos;
@@ -481,16 +475,62 @@ pub fn footprint_info(q: &FootprintQuery) {
     }
 
     // `--side top|bottom`, accepted and validated exactly as `place --side` is.
-    // NOTE: `place --side bottom` sets the footprint's LAYER FLAG and does not
-    // geometrically mirror the part (its own help says so), so a bottom-side
-    // prediction has the same coordinates as a top-side one. We say that out
-    // loud rather than silently printing mirrored numbers `place` would not
-    // produce.
+    //
+    // [round 6] This used to be a no-op with a `side_note` explaining that
+    // `place --side bottom` set the LAYER FLAG only and mirrored nothing.
+    // `place` now performs a real `FOOTPRINT::Flip`, so the prediction performs
+    // the same one — through the very same `flip_footprint` — and the mirrored
+    // coordinates, pad LAYER SETS and courtyard side below are what `place`
+    // will actually produce. A part `place` would refuse to flip
+    // (`flip_blockers`) is refused here too, with the same reasons, so the
+    // prediction never promises a placement the mover will reject.
     let side = match q.side {
         Some("bottom") => "bottom",
         Some("top") | None => "top",
         Some(other) => die(&format!("--side must be top|bottom (got {other})")),
     };
+    if side == "bottom" && !fp.is_flipped() {
+        let blockers = flip_blockers(&fp);
+        if !blockers.is_empty() {
+            die(&format!(
+                "footprint --side bottom: {lib_id} cannot be mirrored faithfully ({}). \
+                 `place --side bottom` refuses it for the same reason, so there is no \
+                 placement to predict.",
+                blockers.join("; ")
+            ));
+        }
+        // The board this part would land on is unknown here, so the copper
+        // count is the 2 of a plain two-layer board: the front/back tech and
+        // copper mapping `flipped()` applies is identical for any stackup, and
+        // only INNER-layer pads (which a library footprint essentially never
+        // has) would re-key differently on a 4+-layer board.
+        let pivot = fp.pos;
+        flip_footprint(&mut fp, pivot, FlipDirection::LeftRight, 2);
+    }
+
+    // `--rot` is ABSOLUTE and applied LAST, exactly as `place` applies it
+    // (after any flip), with the very same `rotate_footprint`.
+    let rot_deg = rot.unwrap_or_else(|| fp.orientation.as_degrees());
+    if let Some(r) = rot {
+        let target = EdaAngle::new(r, EdaAngleUnit::Degrees);
+        let delta = target - fp.orientation;
+        let pivot = fp.pos;
+        rotate_footprint(&mut fp, pivot, delta);
+    }
+
+    // `locate --ref` reads the board FILE, and the writer saves a footprint's
+    // pads in `FOOTPRINT::cmp_pads` order (`pcbnew/footprint.cpp:4534`): pad
+    // NUMBER first, then the pad's FOOTPRINT-RELATIVE position. A rotation
+    // leaves those relative positions alone, so until round 6 the library's own
+    // order and the saved order always coincided and this array could be
+    // compared to `locate`'s index for index. A FLIP mirrors them, which
+    // genuinely reorders same-numbered pads (the 30 unnumbered paste pads of an
+    // ESP32 module, say). Sorting here keeps the promise the command is built
+    // on — `pads[i]` is the pad `locate --ref` will report as `pads[i]`.
+    fp.pads = kicad_pcb::pcb_io_kicad_sexpr::cmp::sorted_pads(&fp)
+        .into_iter()
+        .cloned()
+        .collect();
 
     // Frame: relative to the footprint origin by default (`x + at_x` is the
     // board coordinate), ABSOLUTE board mm once `--at` names the placement.
@@ -660,9 +700,12 @@ pub fn footprint_info(q: &FootprintQuery) {
             "at_mm": at_mm.map(|(x, y)| json!([round3(x), round3(y)])),
             "side": side,
             "side_note": (side == "bottom").then_some(
-                "pcbr's `place --side bottom` sets the footprint's LAYER FLAG only and does \
-                 NOT geometrically mirror the part, so these coordinates and pad layers are \
-                 the same as --side top. That is what `place` will produce.",
+                "MIRRORED: `place --side bottom` performs a real flip (KiCad's \
+                 FOOTPRINT::Flip about the part origin), so these coordinates are the \
+                 LEFT-RIGHT MIRROR of the --side top ones about x = at_mm[0], the pad \
+                 `layers` read B.Cu/B.Paste/B.Mask, and `rot` is the post-flip orientation \
+                 (180 - the top-side one) unless --rot named one. That is what `place` \
+                 will produce.",
             ),
             "note": match frame {
                 "board" => "coordinates are ABSOLUTE BOARD mm for a part placed at `at_mm` \
@@ -673,7 +716,8 @@ pub fn footprint_info(q: &FootprintQuery) {
                      or pass --at X,Y to have that done here.",
             },
             "place_command": at_mm.map(|(x, y)| format!(
-                "pcbr place --board <B> --ref <R> --at {x:.3},{y:.3} --rot {rot_deg:.1}"
+                "pcbr place --board <B> --ref <R> --at {x:.3},{y:.3} --rot {rot_deg:.1}{}",
+                if side == "bottom" { " --side bottom" } else { "" }
             )),
         });
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
@@ -792,8 +836,10 @@ pub fn footprint_info(q: &FootprintQuery) {
         }
         if side == "bottom" {
             println!(
-                "  NOTE: `place --side bottom` sets the LAYER FLAG only and does not mirror the \
-                 part, so a bottom placement has these same coordinates and pad layers."
+                "  NOTE: --side bottom MIRRORS the part (KiCad's FOOTPRINT::Flip about the \
+                 origin): every x above is the left-right mirror of the top-side one, the pad \
+                 layers are the B.* set, and rot is the post-flip orientation. \
+                 `place --side bottom` does exactly this."
             );
         }
     }

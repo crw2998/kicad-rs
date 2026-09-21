@@ -539,8 +539,24 @@ pub(crate) fn resolve_via_size(
 pub(crate) fn write_board(board: &Board, path: &str) {
     crate::vias::refuse_degenerate_vias(board, path);
     let text = save_board_to_string(board);
+    // R6-02 — `std::fs::write` truncates first, so a `--timeout` watchdog that
+    // fired in the middle of it would leave a HALF-WRITTEN board. Take the
+    // commit guard before the write and never give it back: the watchdog takes
+    // the same lock, so it either fires cleanly before any bytes are committed
+    // or finds the latch set and stands down. (No-op for every command that
+    // never arms a watchdog.)
+    let mut committing = COMMIT_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    *committing = true;
     std::fs::write(path, text).unwrap_or_else(|e| die(&format!("write {path}: {e}")));
+    // Deliberately dropped only here: the latch stays set, so a watchdog that
+    // wakes during the state-tag mint that follows a write does not kill the
+    // process between the board and its tag.
+    drop(committing);
 }
+
+/// R6-02 — `true` once a board write has STARTED. Held for the duration of the
+/// write so `--timeout` cannot truncate a board (see `write_board`).
+static COMMIT_GUARD: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
 
 // ---------------------------------------------------------------------------
 // route
@@ -3383,6 +3399,54 @@ pub(crate) const DETOUR_FLAG_RATIO: f64 = 2.0;
 /// than a pad escape on both ends at typical 0.5–1.27 mm pitches.
 pub(crate) const DETOUR_FLAG_EXCESS_MM: f64 = 3.0;
 
+/// R6-01 — the SECOND way in: the absolute copper (routed − straight, mm) at
+/// which a connection is flagged whatever its ratio.
+///
+/// A ratio-only flag is blind on exactly the connections where wrapping costs
+/// the most. The ratio is scale-free, so a LONG connection can waste an
+/// enormous amount of copper and stay under 2.0x: the round-5 autoroute agent
+/// measured the round-4 trailcam camera bus at 103.0 mm laid for pads 51.6 mm
+/// apart — **+51.4 mm of copper, 1.996x** — and the pass reported
+/// `excessive_detours: 0`. An agent gating on that counter would have passed a
+/// board full of wraps.
+///
+/// Why 20 mm, and why with a ratio floor — MEASURED over 98 real routed
+/// connections (the round-5 agent's two full trailcam `autoroute` passes, its
+/// good inner-layer re-route of the 20-connection camera bus, and the finished
+/// round-4 smoke555 board measured connection-by-connection with
+/// `rip --connection --dry-run`). Sweeping the threshold over those 98, counting
+/// rows the 2.0x rule does NOT already flag:
+///
+/// ```text
+///                 +5mm  +10mm  +15mm  +20mm  +25mm  +30mm
+///   no floor       11      6      2      2      2      0
+///   >= 1.35x        2      2      2      2      2      0
+/// ```
+///
+///  * **30 mm is too high**: it flags nothing at all on the only boards that
+///    have wraps — the two real ones are +25.9 mm (1.98x) and +25.4 mm (1.80x),
+///    both on trailcam's SD bus, and both are genuine wraps worth a look;
+///  * **15–25 mm all behave identically**, so 20 is the middle of a plateau
+///    rather than a number balanced on a data point (25 would flag/unflag those
+///    two rows on a 0.5 mm wobble);
+///  * the verified motivating case — 103.0 mm for 51.6 mm, +51.4 mm at 1.996x —
+///    is caught with room to spare;
+///  * **without the ratio floor, 10 mm would flag 6 of 98**, including
+///    CAM_PCLK (71.2 mm for 57.6 mm, 1.24x), CAM_HREF (1.18x) and CAM_D4
+///    (1.32x) — all from the agent's own GOOD hand-route of that bus. That is
+///    the "fires on every board" failure mode, and it is why
+///    [`DETOUR_FLAG_ABS_RATIO`] exists.
+pub(crate) const DETOUR_FLAG_ABS_EXCESS_MM: f64 = 20.0;
+/// R6-01 — … AND a modest ratio floor for that absolute rule, so a connection
+/// that is merely LONG is not flagged for being routed efficiently: a 100 mm
+/// straight run laid as 120 mm is 1.2x and is the best anyone will do.
+///
+/// Same number as [`crate::autoroute::DIP_TRY_RATIO`] and for the same measured
+/// reason: a good route of the trailcam camera bus on an empty layer measured
+/// 1.02x–1.33x, so at 1.35x the path is demonstrably going around something.
+/// Below this floor the excess is the price of the distance, not of a wrap.
+pub(crate) const DETOUR_FLAG_ABS_RATIO: f64 = crate::autoroute::DIP_TRY_RATIO;
+
 /// The detour of one routed connection: `ratio = length_mm / straight_mm` (the
 /// routed length as reported in `length_mm`, over the straight-line pad-centre
 /// distance), `None` when nothing was laid or the pads coincide.
@@ -3393,11 +3457,32 @@ pub(crate) struct Detour {
     pub(crate) excessive: bool,
 }
 
+/// Which of the two flag rules fired (for the text warning).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetourRule {
+    /// >= [`DETOUR_FLAG_RATIO`] AND >= [`DETOUR_FLAG_EXCESS_MM`] of excess.
+    Ratio,
+    /// >= [`DETOUR_FLAG_ABS_EXCESS_MM`] of excess at >= [`DETOUR_FLAG_ABS_RATIO`].
+    Absolute,
+}
+
+/// R6-01 — the flag is now a disjunction: the historic RATIO rule, OR the
+/// absolute-excess rule that sees a long, low-ratio wrap. `None` = not flagged.
+fn detour_rule(length_mm: f64, straight_mm: f64, ratio: Option<f64>) -> Option<DetourRule> {
+    let r = ratio?;
+    let excess = length_mm - straight_mm;
+    if r >= DETOUR_FLAG_RATIO && excess >= DETOUR_FLAG_EXCESS_MM {
+        Some(DetourRule::Ratio)
+    } else if excess >= DETOUR_FLAG_ABS_EXCESS_MM && r >= DETOUR_FLAG_ABS_RATIO {
+        Some(DetourRule::Absolute)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn detour(length_mm: f64, straight_mm: f64) -> Detour {
     let ratio = (length_mm > 0.0 && straight_mm > 1e-6).then(|| length_mm / straight_mm);
-    let excessive = ratio
-        .map(|r| r >= DETOUR_FLAG_RATIO && length_mm - straight_mm >= DETOUR_FLAG_EXCESS_MM)
-        .unwrap_or(false);
+    let excessive = detour_rule(length_mm, straight_mm, ratio).is_some();
     Detour { straight_mm, ratio, excessive }
 }
 
@@ -3410,19 +3495,31 @@ impl Detour {
         doc["detour_excessive"] = json!(self.excessive);
     }
 
-    /// The text flag for an egregious detour (None when not excessive).
+    /// The text flag for an egregious detour (None when not excessive). R6-01 —
+    /// it names WHICH rule fired, because the two mean different things: the
+    /// ratio rule is a short link that went round the houses, the absolute rule
+    /// is a long link quietly wasting tens of mm of copper at a modest ratio.
     pub(crate) fn warning(&self, length_mm: f64) -> Option<String> {
         let r = self.ratio?;
-        self.excessive.then(|| {
-            format!(
-                "EGREGIOUS DETOUR: {length_mm:.3} mm laid for pads {:.3} mm apart ({r:.2}x, +{:.3} mm; \
-                 flagged at >= {DETOUR_FLAG_RATIO}x and >= +{DETOUR_FLAG_EXCESS_MM} mm) — the path wraps far \
-                 around the direct line (copper laid earlier walling off the corridor, or a waypoint); \
-                 check it before building on it",
-                self.straight_mm,
-                length_mm - self.straight_mm
-            )
-        })
+        let rule = detour_rule(length_mm, self.straight_mm, self.ratio)?;
+        let flagged_at = match rule {
+            DetourRule::Ratio => format!(
+                "flagged at >= {DETOUR_FLAG_RATIO}x and >= +{DETOUR_FLAG_EXCESS_MM} mm"
+            ),
+            DetourRule::Absolute => format!(
+                "flagged at >= +{DETOUR_FLAG_ABS_EXCESS_MM} mm of copper (>= {DETOUR_FLAG_ABS_RATIO}x) \
+                 REGARDLESS of ratio — a long connection wastes a lot of copper well under \
+                 {DETOUR_FLAG_RATIO}x"
+            ),
+        };
+        Some(format!(
+            "EGREGIOUS DETOUR: {length_mm:.3} mm laid for pads {:.3} mm apart ({r:.2}x, +{:.3} mm; \
+             {flagged_at}) — the path wraps far \
+             around the direct line (copper laid earlier walling off the corridor, or a waypoint); \
+             check it before building on it",
+            self.straight_mm,
+            length_mm - self.straight_mm
+        ))
     }
 }
 
@@ -3607,6 +3704,126 @@ pub struct RouteCmd<'a> {
     /// R3-14 — `--no-retry`: do not try alternative pad escapes when the route
     /// misses (the bounded retry is on by default).
     pub no_retry: bool,
+    /// R6-02 — `--progress`: one flushed line per routing ATTEMPT (the forward
+    /// pass, the reverse retry, each bounded escape candidate) so a slow single
+    /// route can be told from a hung one. `autoroute` has had this since R3-39;
+    /// `route` had nothing, and a single `route` can now be slow for a good
+    /// reason (the R3-14 escape retry costs up to 6 extra PNS attempts on a
+    /// miss). Goes to the progress sink (stderr, or `--progress-file`).
+    pub progress: bool,
+    /// R6-02 — `--timeout SECONDS`: give up on a route that has not finished in
+    /// that long, rather than making the caller wrap the command in an external
+    /// `timeout`. Nothing is written (the board is written only at the very end
+    /// of a successful route), the message names what was still running, and the
+    /// exit code is 124 — the same code `timeout(1)` uses. `None` = no limit.
+    pub timeout_s: Option<f64>,
+}
+
+// ---------------------------------------------------------------------------
+// R6-02 / R6-03 — the progress sink.
+//
+// `--progress` lines are written UNBUFFERED, one `write` + `flush` per line:
+// Rust's `std::io::Stderr` does no buffering of its own, so nothing is held
+// back on OUR side. What a round-4 agent hit was the CONSUMER: piping
+// `2>&1 | python3 -c 'json.load(sys.stdin)…'` hands the progress lines to a
+// process that reads stdin to EOF before printing anything, so a 13-minute
+// pass shows nothing until it ends. `--progress-file FILE` is the way out:
+// progress goes to its own file, which `tail -f` shows live and which cannot
+// collide with `--json` on stdout or with a merged `2>&1`.
+// ---------------------------------------------------------------------------
+
+/// Where `--progress` lines go. Unset = stderr.
+static PROGRESS_SINK: std::sync::OnceLock<std::sync::Mutex<std::fs::File>> =
+    std::sync::OnceLock::new();
+
+/// `--progress-file FILE`: send progress lines there instead of stderr. The file
+/// is TRUNCATED and opened up front, so an unwritable path fails before any
+/// routing happens rather than after it.
+pub fn set_progress_file(path: &str) {
+    match std::fs::File::create(path) {
+        Ok(f) => {
+            let _ = PROGRESS_SINK.set(std::sync::Mutex::new(f));
+        }
+        Err(e) => die(&format!("--progress-file {path}: cannot open for writing ({e})")),
+    }
+}
+
+/// Write one progress line to the sink and FLUSH it. Never panics: progress is
+/// observability, it may not take a command down.
+pub(crate) fn progress_write(line: &str) {
+    use std::io::Write;
+    if let Some(sink) = PROGRESS_SINK.get() {
+        if let Ok(mut f) = sink.lock() {
+            let _ = writeln!(f, "{line}");
+            let _ = f.flush();
+            return;
+        }
+    }
+    let mut err = std::io::stderr().lock();
+    let _ = writeln!(err, "{line}");
+    let _ = err.flush();
+}
+
+/// R6-03 — a one-off banner line on the progress sink (no `progress ` prefix):
+/// "the pass has started", printed before the batch so a backgrounded run is
+/// observable before its first connection finishes.
+pub fn progress_banner(line: &str) {
+    progress_write(line);
+}
+
+/// R6-02 — arm the `--timeout` watchdog.
+///
+/// A PNS pass cannot be interrupted mid-flight, so the watchdog is a thread that
+/// exits the PROCESS when the clock runs out. That is safe here because `route`
+/// writes the board exactly once, at the very end of a successful route: a
+/// process killed before that point has changed nothing on disk. The message
+/// goes to stderr (and the progress sink) in both text and `--json` modes, so a
+/// JSON consumer sees a parseable object on stdout too.
+fn arm_timeout(seconds: f64, as_json: bool, what: String) {
+    if !(seconds.is_finite() && seconds > 0.0) {
+        die("--timeout wants a positive number of SECONDS (e.g. --timeout 90)");
+    }
+    let dur = std::time::Duration::from_secs_f64(seconds);
+    std::thread::spawn(move || {
+        std::thread::sleep(dur);
+        // If the board is being (or has been) written, the route is past the
+        // point where killing it is safe OR useful — stand down.
+        let committing = COMMIT_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        if *committing {
+            return;
+        }
+        let msg = format!(
+            "route: TIMED OUT after {seconds}s ({what}). Nothing was written — `route` \
+             commits the board only when the route completes, so the board on disk is \
+             unchanged. A single route can legitimately take this long: the bounded escape \
+             retry (R3-14) costs up to {MAX_ESCAPE_ATTEMPTS} extra router passes on a miss. \
+             Re-run with --progress (and --progress-file FILE) to see which attempt it is on, \
+             --no-retry to skip the escape retries, or a larger --timeout."
+        );
+        // Only duplicate onto a progress FILE (someone is tailing it); on
+        // stderr the message below is already the line they will see.
+        if PROGRESS_SINK.get().is_some() {
+            progress_write(&format!("progress timeout after {seconds}s ({what})"));
+        }
+        eprintln!("{msg}");
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "status": "timeout",
+                    "completed": false,
+                    "connected": false,
+                    "copper_added": false,
+                    "timeout_s": seconds,
+                    "reason": msg,
+                }))
+                .unwrap_or_default()
+            );
+        }
+        // 124 — the exit code `timeout(1)` uses, which is what agents were
+        // wrapping this command in before the flag existed.
+        std::process::exit(124);
+    });
 }
 
 pub fn route(cmd: RouteCmd) {
@@ -3630,7 +3847,24 @@ pub fn route(cmd: RouteCmd) {
         max_detour,
         parallel,
         no_retry,
+        progress,
+        timeout_s,
     } = cmd;
+    // R6-02 — the watchdog is armed FIRST, so a route that hangs in load/parse
+    // (or anywhere else) is still bounded. Nothing has been written at this
+    // point, and nothing will be until the route completes.
+    if let Some(s) = timeout_s {
+        arm_timeout(s, as_json, format!("{from_spec} -> {to_spec} on {}", layer.unwrap_or("F.Cu")));
+    }
+    let say = |line: &str| {
+        if progress {
+            progress_write(&format!("progress {line}"));
+        }
+    };
+    say(&format!(
+        "route {from_spec} -> {to_spec} on {} starting",
+        layer.unwrap_or("F.Cu")
+    ));
     let (from_ref, from_pin) = split_ref_pin(from_spec)
         .unwrap_or_else(|| die(&format!("bad --from ref.pin: {from_spec}")));
     let (to_ref, to_pin) =
@@ -3855,7 +4089,14 @@ pub fn route(cmd: RouteCmd) {
     // not-connected result), so keep a pristine copy to fall back to before the
     // reverse retry / before reporting a non-persisted miss.
     let pristine = board.clone();
+    say(&format!("attempt forward ({}) …", shape_name(&shape)));
     let (fwd_result, fwd_layer) = route_one(&mut board, &req);
+    say(&format!(
+        "attempt forward {} ({:.3} mm, {} via(s))",
+        fwd_result.status.as_str(),
+        fwd_result.length_mm,
+        fwd_result.vias
+    ));
 
     // §1.4 — a route between two pads is UNDIRECTED, so its outcome must not depend
     // on pad order. PNS's source/target handling is asymmetric (one pad may be the
@@ -3890,7 +4131,14 @@ pub fn route(cmd: RouteCmd) {
             project: project.as_ref(),
             verify_connectivity: true,
         };
+        say("attempt reverse (pad order swapped) …");
         let (rev_result, rev_layer) = route_one(&mut board, &rev_req);
+        say(&format!(
+            "attempt reverse {} ({:.3} mm, {} via(s))",
+            rev_result.status.as_str(),
+            rev_result.length_mm,
+            rev_result.vias
+        ));
         // Pick the higher-precedence outcome; on a tie keep the forward direction.
         if route_status_rank(rev_result.status) > route_status_rank(result.status) {
             result = rev_result;
@@ -3954,7 +4202,22 @@ pub fn route(cmd: RouteCmd) {
         // What the normal path selected, to fall back to if no retry is better.
         let selected = board.clone();
         let cands = escape_candidates(&pristine, &req, &shape, project.as_ref());
+        say(&format!(
+            "escape retry: {} candidate(s) to try (R3-14; --no-retry skips this)",
+            cands.len()
+        ));
         for (n, c) in cands.iter().enumerate() {
+            say(&format!(
+                "escape {}/{} kind={} pad={} side={} at={:.3},{:.3} layer={} …",
+                n + 1,
+                cands.len(),
+                c.kind,
+                c.pad,
+                c.side,
+                c.at.0,
+                c.at.1,
+                c.layer
+            ));
             let mut probe = pristine.clone();
             let wps2: Vec<Waypoint> = if c.kind == "waypoint" {
                 let leg = if c.on_from { RouteLeg::From } else { RouteLeg::To };
@@ -4017,6 +4280,14 @@ pub fn route(cmd: RouteCmd) {
                 "vias": if ok { r2.vias } else { 0 },
             });
             escape_attempts.push(row.clone());
+            say(&format!(
+                "escape {}/{} {} ({:.3} mm, {} via(s))",
+                n + 1,
+                cands.len(),
+                verdict,
+                if ok { r2.length_mm } else { 0.0 },
+                if ok { r2.vias } else { 0 }
+            ));
             if ok {
                 board = probe;
                 result = r2;
@@ -4032,6 +4303,7 @@ pub fn route(cmd: RouteCmd) {
         }
     }
 
+    say(&format!("done: {}", result.status.as_str()));
     if !result.completed {
         // Do not write anything; report and exit non-zero (no tag — no write).
         let path = PathReport { detour: straight_mm.map(|s| detour(0.0, s)), waypoints: Vec::new() };

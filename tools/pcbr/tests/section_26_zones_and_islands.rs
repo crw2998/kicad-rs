@@ -280,10 +280,13 @@ fn fill_explains_starved_thermal_with_neighbours_and_colocated_pads() {
 #[test]
 fn help_states_filled_pours_satisfy_the_ratsnest() {
     let b = Board::fixture("routed");
-    let h = pcbr(&b, &["--help"]).out();
-    assert!(h.contains("A FILLED POUR SATISFIES ITS NET'S RATSNEST"), "fill help");
-    assert!(h.contains("FILLED POURS COUNT AS CONNECTIONS"), "status help");
-    assert!(h.contains("claim about the board AS CURRENTLY FILLED"), "status help");
+    // [R3-20] each claim is asserted against the command whose help must carry
+    // it, now that `<cmd> --help` prints only that command's section.
+    let fill = pcbr(&b, &["fill", "--help"]).out();
+    assert!(fill.contains("A FILLED POUR SATISFIES ITS NET'S RATSNEST"), "fill help:\n{fill}");
+    let status = pcbr(&b, &["status", "--help"]).out();
+    assert!(status.contains("FILLED POURS COUNT AS CONNECTIONS"), "status help:\n{status}");
+    assert!(status.contains("claim about the board AS CURRENTLY FILLED"), "status help:\n{status}");
 }
 
 /// The documented behaviour, verified: GND pads count as routed only once the

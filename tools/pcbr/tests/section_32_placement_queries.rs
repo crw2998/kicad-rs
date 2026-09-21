@@ -99,10 +99,9 @@ fn footprint_at_predicts_exactly_what_place_then_locate_reports() {
         // matrix has to be evaluated per pad, and +Y is DOWN).
         (Some("90"), "40,30", None),
         (Some("270"), "25,45", None),
-        // "Mirrored": the bottom side. See the note in
-        // `bottom_side_prediction_matches_places_flag_only_behaviour` — pcbr's
-        // `place --side bottom` is a layer-flag flip, not a geometric mirror,
-        // and the prediction has to match the mover, not an ideal.
+        // Mirrored: the bottom side. Round 6 made `place --side bottom` a real
+        // `FOOTPRINT::Flip`, so this case now exercises flip + rotation
+        // together; the prediction still has to be what the mover produces.
         (Some("180"), "35,40", Some("bottom")),
     ] {
         let b = scratch(&["keepout_probe.net"]);
@@ -215,15 +214,16 @@ fn absolute_equals_relative_plus_the_placement_origin() {
     );
 }
 
-/// pcbr's `place --side bottom` sets the footprint's LAYER FLAG and does NOT
-/// mirror the geometry (its own help says so). A prediction that printed
-/// mirrored coordinates would therefore be a silent wrong answer, so `--side
-/// bottom` reports the coordinates `place` really produces AND says why they
-/// are not mirrored. The round trip above already proves they match; this pins
-/// the explanation, because an agent reading `side: "bottom"` with unmirrored
-/// pads deserves to be told.
+/// **CHANGED IN ROUND 6** (was `bottom_side_prediction_matches_places_flag_only_behaviour`).
+///
+/// Until round 6 `place --side bottom` was a LAYER-FLAG flip with no geometric
+/// mirror: `locate` reported `side: "back"` for a part whose pads were still on
+/// F.Cu. This test used to PIN that, asserting `top["pads"] == bot["pads"]` and
+/// a `side_note` saying the part is not mirrored. `place` now performs a real
+/// `FOOTPRINT::Flip`, so the assertions are inverted on purpose: the prediction
+/// must MIRROR, and must mirror exactly the way the mover does.
 #[test]
-fn bottom_side_prediction_matches_places_flag_only_behaviour() {
+fn bottom_side_prediction_matches_places_real_mirror() {
     let b = scratch(&["keepout_probe.net"]);
     assert!(init(&b, "keepout_probe.net", "80x80").ok());
 
@@ -234,16 +234,60 @@ fn bottom_side_prediction_matches_places_flag_only_behaviour() {
     assert!(top["side_note"].is_null());
     let note = bot["side_note"].as_str().unwrap_or_default();
     assert!(
-        note.contains("LAYER FLAG") && note.contains("NOT geometrically mirror"),
-        "the bottom-side caveat must be stated, got: {note:?}"
+        note.contains("MIRRORED") && note.contains("B.Cu"),
+        "the bottom-side prediction must say it is mirrored, got: {note:?}"
     );
-    assert_eq!(top["pads"], bot["pads"], "pcbr does not mirror, so the pads are identical");
+    assert_ne!(top["pads"], bot["pads"], "a bottom placement IS mirrored now");
 
-    // …and `place --side bottom` really does report the back side, so the two
-    // agree about the thing that DID change.
+    // The mirror is LEFT-RIGHT about the placement origin (`FOOTPRINT::Flip`
+    // with `aCentre = GetPosition()`, `FLIP_DIRECTION::LEFT_RIGHT`): y is
+    // untouched, x reflects about 30, and every pad moves to the B.* layers.
+    let tp = top["pads"].as_array().expect("top pads");
+    let bp = bot["pads"].as_array().expect("bottom pads");
+    assert_eq!(tp.len(), bp.len());
+    // `pads` comes out in the order the board writer SAVES in (pad number, then
+    // FP-relative position - `FOOTPRINT::cmp_pads`), and the mirror genuinely
+    // reorders same-numbered pads, so pair the two lists by position.
+    let mut expect: Vec<(f64, f64)> = tp
+        .iter()
+        .map(|p| (60.0 - p["at"][0].as_f64().unwrap(), p["at"][1].as_f64().unwrap()))
+        .collect();
+    let mut actual: Vec<(f64, f64)> = bp
+        .iter()
+        .map(|p| (p["at"][0].as_f64().unwrap(), p["at"][1].as_f64().unwrap()))
+        .collect();
+    expect.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    actual.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    for (m, a) in expect.iter().zip(&actual) {
+        assert!(near(m.0, a.0) && near(m.1, a.1), "mirror about x=30: expected {m:?}, got {a:?}");
+    }
+    for p in bp {
+        let layers: Vec<&str> =
+            p["layers"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        // A through-hole pad's copper mask is every copper layer (`*.Cu`), which
+        // flips to itself; what must never survive is an F.* layer.
+        assert!(
+            !layers.is_empty() && layers.iter().all(|l| !l.starts_with("F.")),
+            "a bottom-side pad keeps no F.* layer: {layers:?}"
+        );
+    }
+
+    // ...and `place --side bottom` produces exactly that, pad for pad.
     assert!(pcbr_board(&b, "place", &["--ref", "U1", "--at", "30,35", "--side", "bottom"]).ok());
     let got = pcbr_board(&b, "locate", &["--ref", "U1", "--json"]).json();
     assert_eq!(got["side"], "back");
+    let gp = got["pads"].as_array().expect("located pads");
+    assert_eq!(bp.len(), gp.len());
+    for (i, (a, c)) in bp.iter().zip(gp).enumerate() {
+        assert!(
+            near(a["at"][0].as_f64().unwrap(), c["x"].as_f64().unwrap())
+                && near(a["at"][1].as_f64().unwrap(), c["y"].as_f64().unwrap()),
+            "pad #{i}: predicted {:?}, locate says ({}, {})",
+            a["at"],
+            c["x"],
+            c["y"]
+        );
+    }
 }
 
 /// A bad `--side` is refused, exactly as `place --side` refuses it.

@@ -158,9 +158,11 @@ fn route_suggest_png_without_rasteriser_refuses_before_routing() {
 #[test]
 fn render_gerber_help_and_output_state_the_per_layer_contract() {
     let b = Board::fixture("power_route");
-    let help = pcbr(&b, &["--help"]);
+    // [R3-20] `render-gerber --help` is now its own section, not a slice of
+    // the global manual.
+    let help = pcbr(&b, &["render-gerber", "--help"]);
     let usage = help.out();
-    let start = usage.find("pcbr render-gerber").expect("render-gerber in --help");
+    let start = usage.find("  pcbr render-gerber").expect("render-gerber synopsis");
     let end = usage[start + 1..].find("\n  pcbr ").map(|i| start + 1 + i).unwrap_or(usage.len());
     let section = &usage[start..end];
     assert!(!section.contains("stack them into one PNG"), "stale 'one PNG' claim in help:\n{section}");

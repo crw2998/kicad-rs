@@ -141,7 +141,7 @@ Shared helpers (`providers/mod.rs`): `message_text_from_value` /
 | `drc_test_provider_text_dims.cpp` | `providers/text_dims.rs` | Ported (stroke) | `DRCE_TEXT_HEIGHT` (full) + `DRCE_TEXT_THICKNESS` stroke-font path (full). Outline (TrueType) glyph-collapse branch needs the font-render cache / glyph polygon deflate-inflate; host supplies the pre-computed collapse result (`outline_font_collapsed`). |
 | `drc_test_provider_text_mirroring.cpp` | `providers/text_mirroring.rs` | Ported | `DRCE_MIRRORED_TEXT_ON_FRONT_LAYER`, `DRCE_NONMIRRORED_TEXT_ON_BACK_LAYER`; pure layer/mirror-flag + visibility/enabled/visible gating. |
 | `drc_test_provider_silk_clearance.cpp` | `providers/silk_clearance.rs` | Ported (decision) | `DRCE_SILK_CLEARANCE`, `DRCE_SILK_MASK_CLEARANCE`; per-candidate decision logic ported in full (EvalRules, minClearance derivation incl. mask `max(.,0)` clamp + missing-rule skip, same-layer UUID ordering, `collide_shapes`, message suppressed at clearance 0). The two-rtree broad phase + effective-shape decomposition (18 layer pairs) is host-built (`board_adapter::build_tier_c_inputs`). The `QueryCollidingPairs` `collidingCompounds` per-item-pair de-dup (one violation per item pair across all sub-shapes / all layer pairs) is ported in the provider's `run` loop. **Wired in run-all driver Tier C.** |
-| `drc_test_provider_courtyard_clearance.cpp` | `providers/courtyard_clearance.rs` | Ported (decision) | `DRCE_MISSING_COURTYARD`, `DRCE_MALFORMED_COURTYARD`, `DRCE_OVERLAPPING_FOOTPRINTS`, `DRCE_PTH_IN_COURTYARD`, `DRCE_NPTH_IN_COURTYARD`; missing/malformed branching, UUID-sorted pairwise overlap, EvalRules `clearance>=0`/severity gate, message suppression at clearance 0, PTH/NPTH item assembly. `BuildCourtyardCaches` polygonisation + poly-vs-poly/hole-vs-poly `Collide` results are host-supplied (poly-vs-poly primitive not yet exposed by `kicad-math`). |
+| `drc_test_provider_courtyard_clearance.cpp` | `providers/courtyard_clearance.rs` | Ported (decision) | `DRCE_MISSING_COURTYARD`, `DRCE_MALFORMED_COURTYARD`, `DRCE_OVERLAPPING_FOOTPRINTS`, `DRCE_PTH_IN_COURTYARD`, `DRCE_NPTH_IN_COURTYARD`; missing/malformed branching, UUID-sorted pairwise overlap, EvalRules `clearance>=0`/severity gate, message suppression at clearance 0, PTH/NPTH item assembly. `BuildCourtyardCaches` polygonisation + poly-vs-poly/hole-vs-poly `Collide` results are host-supplied (poly-vs-poly primitive not yet exposed by `kicad-math`). The `MALFORMED_COURTYARDS` flag is raised by `chain_courtyard_shapes_checked` (unclosed contour → `(not a closed shape)`); the item COUNT per broken courtyard differs from 9.0.2 — see the Tier B notes below. |
 | `drc_test_provider_footprint_checks.cpp` | `providers/footprint_checks.rs` | Ported (orchestration) | `DRCE_FOOTPRINT_TYPE_MISMATCH`, `DRCE_PAD_TH_WITH_NO_HOLE`, `DRCE_PADSTACK`(+invalid), `DRCE_SHORTING_ITEMS`, `DRCE_FOOTPRINT`. The `FOOTPRINT::CheckFootprintAttributes/CheckPads/CheckNetTies/CheckNetTiePadGroups` helpers live in the pcb model; the provider ports the `Run()` orchestration (error-limit gating, codes, 1/2/3-item lists, message handling) and consumes the helper callback findings the host collects. |
 | `drc_test_provider_misc.cpp` | `providers/misc.rs` | Ported (partial) | `DRCE_DISABLED_LAYER_ITEM` (full pure-logic port: SMD/CONN principal-layer test, via layer-pair, general `~enabled & AllCuMask` set) + text-var findings (`DRCE_UNRESOLVED_VARIABLE`/`GENERIC_WARNING`/`GENERIC_ERROR`). `testOutline` (`DRCE_INVALID_OUTLINE`, needs `BuildBoardPolygonOutlines`), `testAssertions` (`DRCE_ASSERTION_FAILURE`, needs `engine->ProcessAssertions`) and `testMissingTuningProfiles` (needs project `NET_SETTINGS`) are host-supplied findings. |
 | `drc_test_provider_connection_width.cpp` | `providers/connection_width.rs` | Ported (algorithm) | `DRCE_CONNECTION_WIDTH`; the **`POLYGON_TEST`/`VERTEX_SET` neck detector** (`FindPairs`→`getKink`→`isSubstantial`, with `createList` winding-normalisation, `zOrder` Morton code, `locallyInside`, outline-walk bridge skip, `m_hits`/`all_hits` de-dup, the `delta_i>1`/`dist2<limit2`/substantial-both-sides gates) ported in full. Copper gather+`Fracture()` per (net,layer) and the midpoint hit-test confirmation (contributing items + `EvalRules`, exact-`Min()==W` gate) are host-supplied (`confirm` callback + pre-fractured outlines, built by `board_adapter::build_tier_c_inputs` + the `run_tier_c` `confirm_neck` hit-test). **Wired in run-all driver Tier C.** |
@@ -611,10 +611,24 @@ and run by `run_all::run_tier_b` (gated on `!quick`, into the same bare sink):
   per-footprint missing/has-courtyard branch and the UUID-sorted pairwise
   front-front / back-back overlap loop are ported; the poly-vs-poly overlap is
   computed by `polysets_collide` (vertex-inside-other + edge-crossing — the
-  `kicad-math` poly-vs-poly primitive is still unexposed). **Deferred:** the
-  `MALFORMED_COURTYARDS` flag / `OUTLINE_ERROR_HANDLER` rebuild (the Rust
-  courtyard builder doesn't surface it) and the hole-in-courtyard sweep — no
-  corpus coverage on the wired board.
+  `kicad-math` poly-vs-poly primitive is still unexposed). The
+  `MALFORMED_COURTYARDS` flag IS now raised: `chain_courtyard_shapes_checked`
+  reports `ConvertOutlineToPolygon`'s **false** return (an unclosed contour)
+  and the `(not a closed shape)` handler message, so a footprint with a broken
+  courtyard is reported `malformed_courtyard` instead of falling through to
+  `missing_courtyard` (which defaults to `Ignore`, i.e. it used to vanish).
+  **Deferred:** (a) the *number* of `DRCE_MALFORMED_COURTYARD` items — 9.0.2
+  calls the handler once per discontinuity walk and restarts chaining over the
+  unused `PCB_SHAPE`s, so one gap in a ring can be reported several times
+  (`issue2568`: oracle 3, this port 1 — same footprint, same diagnosis);
+  matching it needs per-`PCB_SHAPE` chaining with the C++'s `SKIP_STRUCT`
+  restart order rather than this port's flattened-segment chaining; (b) the
+  other `ConvertOutlineToPolygon` failure modes (`(self-intersecting)`,
+  null/very-small shapes); (c) master's `report_gap`, which reports BOTH open
+  ends at the midpoint between the two nearest shapes from a kd-tree and
+  deduplicates by shape pair — the snapshot keeps no per-shape identity, so we
+  follow 9.0.2 (one call, at the dead end); and (d) the hole-in-courtyard
+  sweep — no corpus coverage on the wired board.
 * `matched_length` / `diff_pair_coupling` — **rule-driven**: `build_tier_b_inputs`
   extracts each engine `DRC_RULE`'s `LENGTH`/`SKEW`/`VIA_COUNT` (resp.
   `DIFF_PAIR_GAP`/`MAX_UNCOUPLED`) constraints into `MatchedLengthRule` /

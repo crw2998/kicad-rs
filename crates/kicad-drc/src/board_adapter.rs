@@ -105,6 +105,17 @@ pub struct ViolationRecord {
     pub layer: PcbLayerId,
     /// Resolved severity (rule severity, else board-settings severity).
     pub severity: Severity,
+    /// Whether [`ViolationRecord::position`] is a real `aMarkerPos` supplied by
+    /// the reporting provider, or a placeholder.
+    ///
+    /// The C++ `reportViolation( item, markerPos, layer )` always carries the
+    /// violation locus, but several of this port's providers (connectivity,
+    /// schematic parity, the Tier A dimensional/text family, the Tier B
+    /// footprint/courtyard family) report a bare `DRC_ITEM` with no marker —
+    /// the host resolves their position from the affected item's own geometry.
+    /// `false` marks those records so downstream anchoring does not treat the
+    /// placeholder `(0, 0)` as the violation locus.
+    pub has_marker: bool,
 }
 
 /// Mutable per-run state shared by the providers: error limits
@@ -175,7 +186,34 @@ impl RunState {
         let code = item.code;
         *self.error_limits.entry(code).or_insert(ERROR_LIMIT) -= 1;
         let severity = self.resolve_severity(code, rule_severity);
-        self.violations.push(ViolationRecord { item, position, layer, severity });
+        self.violations.push(ViolationRecord {
+            item,
+            position,
+            layer,
+            severity,
+            has_marker: true,
+        });
+    }
+
+    /// `reportViolation` for a provider that carries **no** marker position —
+    /// the bare-`DRC_ITEM` providers (connectivity, parity, Tier A/B). The
+    /// record's `position` is a placeholder; the host resolves the affected
+    /// item's own `GetPosition()` when it builds the report.
+    pub fn report_violation_markerless(
+        &mut self,
+        item: DrcViolation,
+        rule_severity: Severity,
+    ) {
+        let code = item.code;
+        *self.error_limits.entry(code).or_insert(ERROR_LIMIT) -= 1;
+        let severity = self.resolve_severity(code, rule_severity);
+        self.violations.push(ViolationRecord {
+            item,
+            position: Vector2I::default(),
+            layer: PcbLayerId::UndefinedLayer,
+            severity,
+            has_marker: false,
+        });
     }
 }
 
@@ -667,6 +705,13 @@ pub struct FootprintMeta {
     /// Chained courtyard polygons (`FOOTPRINT::GetCourtyard`).
     pub courtyard_front: ShapePolySet,
     pub courtyard_back: ShapePolySet,
+    /// `GetFlags() & MALFORMED_COURTYARDS` — set when `ConvertOutlineToPolygon`
+    /// FAILED for either courtyard layer (the footprint draws courtyard
+    /// graphics, but they do not form a closed outline).
+    pub courtyard_malformed: bool,
+    /// The `OUTLINE_ERROR_HANDLER` messages the failed rebuild produced, front
+    /// layer then back layer — one `DRCE_MALFORMED_COURTYARD` item each.
+    pub courtyard_malformed_errors: Vec<String>,
     /// `FOOTPRINT::IsNetTie()`.
     pub is_net_tie: bool,
     pub allow_solder_mask_bridges: bool,
@@ -1347,6 +1392,8 @@ impl BoardSnapshot {
                 drc: footprint_drc_item(fp),
                 courtyard_front: ShapePolySet::new(),
                 courtyard_back: ShapePolySet::new(),
+                courtyard_malformed: false,
+                courtyard_malformed_errors: Vec::new(),
                 is_net_tie: !fp.net_tie_pad_groups.is_empty(),
                 allow_solder_mask_bridges: fp.allow_solder_mask_bridges,
                 net_tie_groups,
@@ -1442,21 +1489,45 @@ impl BoardSnapshot {
     /// — see [`footprint_courtyard`].
     fn build_courtyard_caches(&mut self) {
         for fp_idx in 0..self.footprints.len() {
+            self.footprints[fp_idx].courtyard_malformed = false;
+            self.footprints[fp_idx].courtyard_malformed_errors.clear();
+
             for (layer, front) in
                 [(PcbLayerId::FCrtYd, true), (PcbLayerId::BCrtYd, false)]
             {
-                let shapes = self.items.iter().filter_map(|item| {
-                    (item.parent_fp == Some(fp_idx)
-                        && item.kind == KicadT::Shape
-                        && item.layer_set.test(layer))
-                    .then(|| item.default_shapes.iter())
-                });
-                let poly = chain_courtyard_shapes(shapes.flatten());
+                let shapes = self
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        item.parent_fp == Some(fp_idx)
+                            && item.kind == KicadT::Shape
+                            && item.layer_set.test(layer)
+                    })
+                    .flat_map(|item| item.default_shapes.iter());
+                let built = chain_courtyard_shapes_checked(shapes);
+
+                // NOTE(kicad parity): `FOOTPRINT::BuildCourtyardCaches`
+                // (`pcbnew/footprint.cpp:3757`/`:3787`) keeps the polygon only
+                // when `ConvertOutlineToPolygon` returns TRUE; on false it
+                // leaves the cache as built and raises `MALFORMED_F_COURTYARD`
+                // / `MALFORMED_B_COURTYARD`, then the courtyard provider
+                // re-runs the build with an `OUTLINE_ERROR_HANDLER` to turn
+                // each outline error into a `DRCE_MALFORMED_COURTYARD` item.
+                // We collect the handler's messages in the same front-then-back
+                // order instead of rebuilding.
+                if built.malformed {
+                    self.footprints[fp_idx].courtyard_malformed = true;
+                    for e in &built.errors {
+                        self.footprints[fp_idx]
+                            .courtyard_malformed_errors
+                            .push(e.message.clone());
+                    }
+                }
 
                 if front {
-                    self.footprints[fp_idx].courtyard_front = poly;
+                    self.footprints[fp_idx].courtyard_front = built.poly;
                 } else {
-                    self.footprints[fp_idx].courtyard_back = poly;
+                    self.footprints[fp_idx].courtyard_back = built.poly;
                 }
             }
         }
@@ -3715,15 +3786,15 @@ fn build_courtyard_inputs(board: &Board, snapshot: &BoardSnapshot, out: &mut Tie
                     uuid: fm.uuid.clone(),
                     front_outline_count: fm.courtyard_front.outline_count(),
                     back_outline_count: fm.courtyard_back.outline_count(),
-                    // The Rust courtyard builder does not surface the malformed
-                    // flag / per-error details; treat as well-formed (no
-                    // corpus malformed-courtyard coverage in this path).
-                    malformed: false,
+                    // `GetFlags() & MALFORMED_COURTYARDS` + the
+                    // `OUTLINE_ERROR_HANDLER` messages, from
+                    // `build_courtyard_caches`.
+                    malformed: fm.courtyard_malformed,
                     allow_missing: allow_missing
                         .get(&fm.uuid)
                         .copied()
                         .unwrap_or(false),
-                    malformed_errors: Vec::new(),
+                    malformed_errors: fm.courtyard_malformed_errors.clone(),
                 },
             )
         })
@@ -3784,6 +3855,62 @@ fn build_courtyard_inputs(board: &Board, snapshot: &BoardSnapshot, out: &mut Tie
 pub fn chain_courtyard_shapes<'a>(
     shapes: impl Iterator<Item = &'a OwnedShape>,
 ) -> ShapePolySet {
+    chain_courtyard_shapes_checked(shapes).poly
+}
+
+/// One `OUTLINE_ERROR_HANDLER` call: `( msg, shapeA, shapeB, pt )` minus the
+/// two `PCB_SHAPE*` (the snapshot does not keep per-shape identity).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CourtyardOutlineError {
+    /// The C++ handler's `msg`, verbatim (`DRC_ITEM::SetErrorDetail`).
+    pub message: String,
+    /// The handler's `pt` — where the outline fails to close.
+    pub at: Vector2I,
+}
+
+/// The result of building one courtyard layer's outline: the polygon plus
+/// whether `ConvertOutlineToPolygon` would have returned **false**, and the
+/// outline errors it would have reported through its `OUTLINE_ERROR_HANDLER`.
+#[derive(Debug, Clone, Default)]
+pub struct CourtyardOutline {
+    pub poly: ShapePolySet,
+    /// `!ConvertOutlineToPolygon(...)` → `MALFORMED_{F,B}_COURTYARD`.
+    pub malformed: bool,
+    pub errors: Vec<CourtyardOutlineError>,
+}
+
+/// [`chain_courtyard_shapes`] that also reports FAILURE.
+///
+/// NOTE(kicad parity): `ConvertOutlineToPolygon`
+/// (`pcbnew/convert_shape_list_to_polygon.cpp`, corpus commit
+/// `87de73b20bb971b71dcf7f67d54867249acbeb98`) distinguishes two outcomes that
+/// this port used to collapse into one:
+///
+/// * an empty shape list → `doConvertOutlineToPolygon` returns **true** with an
+///   empty polygon (`if( aShapeList.size() == 0 ) return true;`, :810), so
+///   `BuildCourtyardCaches` leaves `OutlineCount() == 0` and the provider
+///   reports `DRCE_MISSING_COURTYARD`;
+/// * a shape list that does not chain into a closed contour → the
+///   "Ensure all contours are closed" loop returns **false** (:1035-1040)
+///   after calling the error handler with `_( "(not a closed shape)" )` at the
+///   two open ends of the contour (:1027-1031), so `BuildCourtyardCaches` sets
+///   `MALFORMED_{F,B}_COURTYARD` (`pcbnew/footprint.cpp:3784`) and the provider
+///   reports one `DRCE_MALFORMED_COURTYARD` per handler call.
+///
+/// Before this, the chaining loop below silently dropped an unclosed chain and
+/// returned an empty polyset, so a footprint with a BROKEN courtyard was
+/// reported as one with NO courtyard — two problems with completely different
+/// fixes (repair the library symbol vs. draw a courtyard at all).
+///
+/// Coverage note: the C++ also fails on self-intersecting outlines
+/// (`checkSelfIntersections`, :1070) and on null/very small shapes; those
+/// remain unported (see `COVERAGE.md`), so `malformed` here means specifically
+/// "the courtyard graphics do not close".
+pub fn chain_courtyard_shapes_checked<'a>(
+    shapes: impl Iterator<Item = &'a OwnedShape>,
+) -> CourtyardOutline {
+    let mut malformed = false;
+    let mut errors: Vec<CourtyardOutlineError> = Vec::new();
     let mut poly = ShapePolySet::new();
     let mut segs: Vec<(Vector2I, Vector2I)> = Vec::new();
 
@@ -3834,9 +3961,12 @@ pub fn chain_courtyard_shapes<'a>(
     };
 
     while !segs.is_empty() {
-        let (start, mut end) = segs.swap_remove(0);
-        let mut pts = vec![start, end];
+        let (first, second) = segs.swap_remove(0);
+        let mut start = first;
+        let mut end = second;
+        let mut pts = std::collections::VecDeque::from(vec![start, end]);
 
+        // Forward: `extendChain( true )`.
         loop {
             if close(end, start) && pts.len() > 2 {
                 break;
@@ -3845,8 +3975,38 @@ pub fn chain_courtyard_shapes<'a>(
             let Some(idx) = next else { break };
             let (a, b) = segs.swap_remove(idx);
             end = if close(a, end) { b } else { a };
-            pts.push(end);
+            pts.push_back(end);
         }
+
+        // NOTE(kicad parity): `doConvertOutlineToPolygon`
+        // (`pcbnew/convert_shape_list_to_polygon.cpp:922-925`) walks the chain
+        // in BOTH directions —
+        //
+        // ```cpp
+        // extendChain( true );
+        //
+        // if( !closed )
+        //     extendChain( false );
+        // ```
+        //
+        // — because the first shape it happens to pick may sit in the MIDDLE
+        // of the run. Without the backward pass a single open courtyard run
+        // picked up mid-way splits into two contours, each reported as its own
+        // outline error.
+        if !close(end, start) {
+            loop {
+                let next = segs.iter().position(|&(a, b)| close(a, start) || close(b, start));
+                let Some(idx) = next else { break };
+                let (a, b) = segs.swap_remove(idx);
+                start = if close(a, start) { b } else { a };
+                pts.push_front(start);
+                if close(end, start) {
+                    break;
+                }
+            }
+        }
+
+        let mut pts: Vec<Vector2I> = pts.into_iter().collect();
 
         if pts.len() >= 3 && close(*pts.last().unwrap(), pts[0]) {
             pts.pop();
@@ -3854,6 +4014,44 @@ pub fn chain_courtyard_shapes<'a>(
             let mut p = ShapePolySet::new();
             p.add_outline(&chain);
             poly.boolean_add(&p);
+        } else {
+            // The contour never closed. C++:
+            //
+            // ```cpp
+            // report_gap( currContour.CPoint( 0 ) );
+            // report_gap( currContour.CLastPoint() );
+            // ...
+            // for( const SHAPE_LINE_CHAIN& contour : contours )
+            //     if( !contour.IsClosed() )
+            //         return false;
+            // ```
+            //
+            // 9.0.2 — the oracle binary — is simpler and is what the
+            // per-board expectations in `COVERAGE.md` were taken against:
+            //
+            // ```cpp
+            // else                    // encountered discontinuity
+            // {
+            //     if( aErrorHandler )
+            //         (*aErrorHandler)( _( "(not a closed shape)" ), graphic,
+            //                           nullptr, prevPt );
+            //     break;
+            // }
+            // ```
+            //
+            // i.e. ONE call per open run, at the dead end it walked into. We
+            // follow 9.0.2 here: one error per unclosed contour, at its last
+            // point. master's `report_gap` pair (both open ends, deduplicated
+            // by the two nearest PCB_SHAPEs from a kd-tree) needs per-shape
+            // identity the snapshot does not keep — see COVERAGE.md.
+            malformed = true;
+            let err = CourtyardOutlineError {
+                message: "(not a closed shape)".to_string(),
+                at: *pts.last().unwrap(),
+            };
+            if !errors.contains(&err) {
+                errors.push(err);
+            }
         }
     }
 
@@ -3882,7 +4080,7 @@ pub fn chain_courtyard_shapes<'a>(
         false,
     );
 
-    poly
+    CourtyardOutline { poly, malformed, errors }
 }
 
 /// One footprint's courtyard polygon (`front` = F.CrtYd, else B.CrtYd), in

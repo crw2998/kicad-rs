@@ -164,6 +164,267 @@ fn set_default_class_via_in_doc(doc: &mut Value, via_size_mm: f64, via_drill_mm:
     false
 }
 
+
+// ---------------------------------------------------------------------------
+// R4-T4.5 — clearance vs the board's own pad geometry
+//
+// pdtrigger set `Power` clearance to 0.25 mm on a board whose USB-C connector
+// has VBUS and GND pads 0.20 mm apart. That produced **8 permanent, unfixable
+// conflicts on a board with zero copper** — every one of them between two pads
+// of the connector, which no amount of routing can move. Relaxing the class to
+// 0.20 mm took it to 0 with nothing else changed.
+//
+// The moment to catch that is the moment the number is SET, because that is the
+// only moment the agent is thinking about the number. So `netclass` measures the
+// pad-to-pad gaps the value would govern and WARNS, naming the offending pads
+// and the largest clearance the geometry can actually carry. It is a warning,
+// not a refusal: a tighter-than-geometry clearance is legitimate (a part may be
+// about to move, or the rows may be deliberately excluded), and refusing would
+// make a legal board unreachable.
+// ---------------------------------------------------------------------------
+
+/// One pad's copper, per layer, for the geometry check.
+struct PadCopper {
+    label: String,
+    net: i32,
+    net_name: String,
+    at: (f64, f64),
+    /// One entry per copper layer the pad is on.
+    shapes: Vec<(kicad_pcb::PcbLayerId, kicad_connectivity::effective_shape::EffectiveShape)>,
+    bbox: kicad_math::box2::Box2I,
+}
+
+/// mm → internal units (nm).
+fn mm_iu(mm: f64) -> i32 {
+    (mm * 1_000_000.0).round() as i32
+}
+
+/// The physical gap (mm) between two pads' copper on their shared layers, found
+/// by bisection over the same `collide(clearance)` predicate the DRC clearance
+/// providers use — so the number reported is the number DRC will measure, not a
+/// centre-to-centre approximation of it. `hi` bounds the search (we only ever
+/// need to know how far short of the requested clearance the pair falls).
+fn pad_gap_mm(a: &PadCopper, b: &PadCopper, hi_iu: i32) -> f64 {
+    let hits = |c: i32| pads_closer_than(a, b, c);
+    if hits(0) {
+        return 0.0;
+    }
+    let (mut lo, mut hi) = (0i32, hi_iu.max(1));
+    // Invariant: !hits(lo), hits(hi) is unknown-but-bounded; 24 halvings of a
+    // sub-millimetre span land well inside a nanometre.
+    for _ in 0..24 {
+        let mid = lo + (hi - lo) / 2;
+        if mid == lo {
+            break;
+        }
+        if hits(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    lo as f64 / 1_000_000.0
+}
+
+/// THE predicate: do these two pads' copper collide at `clearance` on a shared
+/// layer? This is the same `collide` the DRC clearance providers call, so a pair
+/// this says yes to is a pair DRC will report — boundary convention included.
+/// (The bisected `pad_gap_mm` is for the *message*; it must never be what
+/// decides, or a pair sitting exactly AT the clearance would be flagged by the
+/// bisection's strictly-below lower bound.)
+fn pads_closer_than(a: &PadCopper, b: &PadCopper, clearance_iu: i32) -> bool {
+    a.shapes.iter().any(|(la, sa)| {
+        b.shapes
+            .iter()
+            .any(|(lb, sb)| la == lb && sa.collide(sb, clearance_iu))
+    })
+}
+
+/// Build the per-pad copper for every pad on the board.
+fn pad_coppers(board: &kicad_pcb::board::Board) -> Vec<PadCopper> {
+    use kicad_connectivity::effective_shape::pad_effective_shape;
+    let index = crate::netindex::NetIndex::build(board);
+    let mut out = Vec::new();
+    for (f, fp) in board.footprints.iter().enumerate() {
+        for (p, pad) in fp.pads.iter().enumerate() {
+            let layers: Vec<kicad_pcb::PcbLayerId> =
+                pad.padstack.layer_set.cu_stack().to_vec();
+            if layers.is_empty() {
+                continue;
+            }
+            let shapes: Vec<_> = layers
+                .iter()
+                .map(|&l| (l, pad_effective_shape(pad, l)))
+                .collect();
+            let mut bbox: Option<kicad_math::box2::Box2I> = None;
+            for (_, sh) in &shapes {
+                let b = sh.to_compound().bbox(0);
+                bbox = Some(match bbox {
+                    None => b,
+                    Some(acc) => {
+                        let mut acc = acc;
+                        acc.merge(&b);
+                        acc
+                    }
+                });
+            }
+            let Some(bbox) = bbox else { continue };
+            let pos = crate::load::pad_pos(board, f, p);
+            out.push(PadCopper {
+                label: crate::load::pad_ref_string(board, f, p),
+                net: pad.connected.net_code,
+                net_name: {
+                    let n = index.code_name(pad.connected.net_code);
+                    if n.is_empty() { "(no net)".to_string() } else { n }
+                },
+                at: (crate::load::iu_mm(pos.x), crate::load::iu_mm(pos.y)),
+                shapes,
+                bbox,
+            });
+        }
+    }
+    out
+}
+
+/// The pad pairs a `clearance_mm` on `governed` nets would put permanently in
+/// violation, worst (tightest) first. `governed` is the set of net codes the
+/// class rules; a pair counts when the two pads are on DIFFERENT nets and at
+/// least one of them is governed (the effective clearance for such a pair is at
+/// least this class's, so the pair violates whatever the other net's class says).
+fn impossible_pairs(
+    board: &kicad_pcb::board::Board,
+    governed: &std::collections::HashSet<i32>,
+    clearance_mm: f64,
+) -> Vec<Value> {
+    let pads = pad_coppers(board);
+    let want = mm_iu(clearance_mm);
+    let mut rows: Vec<(f64, Value)> = Vec::new();
+    for i in 0..pads.len() {
+        for j in (i + 1)..pads.len() {
+            let (a, b) = (&pads[i], &pads[j]);
+            if a.net == b.net {
+                continue; // same net: no clearance rule between them
+            }
+            if !governed.contains(&a.net) && !governed.contains(&b.net) {
+                continue;
+            }
+            // Cheap reject: bounding boxes further apart than the clearance can
+            // never collide at it.
+            let mut ab = a.bbox;
+            ab.inflate(want);
+            if !ab.intersects(&b.bbox) {
+                continue;
+            }
+            if !pads_closer_than(a, b, want) {
+                continue;
+            }
+            let gap = pad_gap_mm(a, b, want);
+            rows.push((
+                gap,
+                json!({
+                    "pads": [a.label, b.label],
+                    "nets": [a.net_name, b.net_name],
+                    "gap_mm": (gap * 1000.0).round() / 1000.0,
+                    "at": [
+                        [(a.at.0 * 1000.0).round() / 1000.0, (a.at.1 * 1000.0).round() / 1000.0],
+                        [(b.at.0 * 1000.0).round() / 1000.0, (b.at.1 * 1000.0).round() / 1000.0],
+                    ],
+                    "same_footprint": a.label.split('.').next() == b.label.split('.').next(),
+                }),
+            ));
+        }
+    }
+    rows.sort_by(|x, y| x.0.total_cmp(&y.0));
+    rows.into_iter().map(|(_, v)| v).collect()
+}
+
+/// The full geometry verdict for a clearance about to be written, or `None`
+/// when there is nothing to say (no board, no governed nets, or the geometry
+/// carries the value).
+fn clearance_geometry_check(
+    board_path: &str,
+    class_name: &str,
+    clearance_mm: f64,
+    ns: &NetSettings,
+) -> Option<Value> {
+    let bytes = std::fs::read(board_path).ok()?;
+    let board = kicad_pcb::parse_board_bytes(&bytes, board_path).ok()?;
+    if board.footprints.is_empty() {
+        return None;
+    }
+    let index = crate::netindex::NetIndex::build(&board);
+    let assignments = ns.netclass_label_assignments.get();
+    // Which net codes this class rules. `Default` is the fallback: every net
+    // that no other class claims. A named class rules exactly its assignments.
+    let mut governed: std::collections::HashSet<i32> = std::collections::HashSet::new();
+    for (&code, name) in index.code_to_name_map() {
+        let claimed = assignments.get(name);
+        let ruled = if class_name == "Default" {
+            claimed.is_none_or(|set| set.is_empty())
+        } else {
+            claimed.is_some_and(|set| set.contains(class_name))
+        };
+        if ruled {
+            governed.insert(code);
+        }
+    }
+    if governed.is_empty() {
+        return None;
+    }
+    let pairs = impossible_pairs(&board, &governed, clearance_mm);
+    if pairs.is_empty() {
+        return None;
+    }
+    let tightest = pairs
+        .iter()
+        .filter_map(|p| p["gap_mm"].as_f64())
+        .fold(f64::MAX, f64::min);
+    Some(json!({
+        "class": class_name,
+        "clearance_mm": clearance_mm,
+        "impossible_pairs": pairs.len(),
+        "tightest_gap_mm": (tightest * 1000.0).round() / 1000.0,
+        "max_satisfiable_clearance_mm": (tightest * 1000.0).round() / 1000.0,
+        "pairs": pairs,
+    }))
+}
+
+/// Print the geometry warning to stderr (the report itself carries the same
+/// data under `clearance_geometry`).
+fn warn_clearance_geometry(v: &Value) {
+    let pairs = v["pairs"].as_array().cloned().unwrap_or_default();
+    let show: Vec<String> = pairs
+        .iter()
+        .take(6)
+        .map(|p| {
+            format!(
+                "{}..{} ({} / {}) {:.3} mm",
+                p["pads"][0].as_str().unwrap_or("?"),
+                p["pads"][1].as_str().unwrap_or("?"),
+                p["nets"][0].as_str().unwrap_or("?"),
+                p["nets"][1].as_str().unwrap_or("?"),
+                p["gap_mm"].as_f64().unwrap_or(0.0),
+            )
+        })
+        .collect();
+    eprintln!(
+        "pcbr: WARNING netclass {} clearance {} mm is wider than this board's PAD GEOMETRY \
+         allows: {} pad pair(s) on different nets sit closer than that and no routing can move \
+         them, so each is a permanent DRC conflict. Tightest: {} mm. Closest pairs: {}{}. \
+         The largest clearance this geometry carries is {} mm. Written anyway — relax the class \
+         (`netclass --class {} --clearance {}`), move the parts, or accept the conflicts.",
+        v["class"].as_str().unwrap_or("?"),
+        v["clearance_mm"].as_f64().unwrap_or(0.0),
+        v["impossible_pairs"].as_u64().unwrap_or(0),
+        v["tightest_gap_mm"].as_f64().unwrap_or(0.0),
+        show.join("; "),
+        if pairs.len() > 6 { format!(", … {} more", pairs.len() - 6) } else { String::new() },
+        v["max_satisfiable_clearance_mm"].as_f64().unwrap_or(0.0),
+        v["class"].as_str().unwrap_or("?"),
+        v["max_satisfiable_clearance_mm"].as_f64().unwrap_or(0.0),
+    );
+}
+
 /// `pcbr netclass` — upsert a net class and (optionally) assign nets to it in
 /// the board's sibling `.kicad_pro`.
 ///
@@ -245,6 +506,15 @@ pub fn netclass(
         }
     }
 
+    // R4-T4.5 — measure the clearance against the board's own pad geometry
+    // BEFORE it is written, so the warning arrives with the decision rather than
+    // as N unfixable conflicts on the next `drc`.
+    let geometry = clearance_mm
+        .and_then(|c| clearance_geometry_check(board_path, class_name, c, &ns));
+    if let Some(g) = &geometry {
+        warn_clearance_geometry(g);
+    }
+
     // Persist: merge the net_settings subtree back into the parent project doc,
     // then write the `.kicad_pro`.
     ns.save_to_parent(&mut parent, true);
@@ -254,12 +524,12 @@ pub fn netclass(
     std::fs::write(&project_path, &text)
         .unwrap_or_else(|e| die(&format!("write {}: {e}", project_path.display())));
 
-    report(&ns, &project_path, as_json);
+    report(&ns, &project_path, geometry.as_ref(), as_json);
 }
 
 /// Report the resulting classes + assignments. Re-reads from the in-memory
 /// `NetSettings` so the report reflects exactly what was written.
-fn report(ns: &NetSettings, project_path: &Path, as_json: bool) {
+fn report(ns: &NetSettings, project_path: &Path, geometry: Option<&Value>, as_json: bool) {
     // Classes: the default first, then the named classes (BTreeMap order).
     let class_json = |nc: &NetClass| -> Value {
         json!({
@@ -294,6 +564,10 @@ fn report(ns: &NetSettings, project_path: &Path, as_json: bool) {
             "project": project_path.to_string_lossy(),
             "classes": classes,
             "assignments": Value::Object(assignments),
+            // R4-T4.5 — null when the clearance just set is carried by the
+            // board's pad geometry; otherwise the pad pairs that can never
+            // satisfy it and the largest clearance that they can.
+            "clearance_geometry": geometry.cloned().unwrap_or(Value::Null),
         });
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {

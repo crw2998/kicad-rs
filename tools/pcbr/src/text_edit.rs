@@ -33,6 +33,8 @@ use kicad_pcb::pcb_field::PcbField;
 use kicad_pcb::PcbLayerId;
 use serde_json::{json, Value};
 
+use kicad_pcb::board::Board;
+
 use crate::load::{die, iu_mm, load};
 use crate::pad_edit::glob_match;
 use crate::route::{mm_to_iu, write_board};
@@ -105,8 +107,136 @@ pub struct TextCmd<'a> {
     pub rot: Option<f64>,
     pub hide: bool,
     pub show: bool,
+    /// R4-T4.3 — compute the move and REPORT what it would do to the
+    /// silkscreen, without writing the board or minting a tag.
+    pub dry_run: bool,
     pub out: Option<&'a str>,
     pub as_json: bool,
+}
+
+/// R4-T4.3 — the SILKSCREEN findings of a full DRC run, each keyed so two runs
+/// over the same board can be diffed.
+///
+/// Silk fixing was guess-and-recheck: rp2040 spent 18 `text --at` moves and 3
+/// DRC iterations taking 22 warnings to 0, and two of those guesses parked a
+/// refdes on top of one it had just moved — a fact the board only told it on the
+/// NEXT `drc`. `--dry-run` runs the same check the agent would run afterwards,
+/// on the moved board, before anything is written.
+///
+/// The key is `type | message | affected-item labels`: stable across a run that
+/// did not touch the item, and different the moment the pair or the geometry
+/// changes. Positions are NOT in the key — a row that merely moved with the text
+/// it names is the same finding, not a resolved one plus a new one.
+fn silk_findings(board: &Board, project: Option<&Value>) -> Vec<(String, Value)> {
+    let owners = crate::metrics::OwnerIndex::build(board);
+    let run = crate::metrics::run_drc_result_with_project(board, None, project, false);
+    let mut out: Vec<(String, Value)> = Vec::new();
+    for v in run.violations.iter().chain(run.unconnected.iter()) {
+        let key_type = v.item.settings_key();
+        // Only what a text/graphic move can move: the silkscreen family and the
+        // fab text checks. A copper finding is not this command's business and
+        // would only add noise to the diff.
+        if !(key_type.starts_with("silk") || key_type.starts_with("text")) {
+            continue;
+        }
+        let mut what: Vec<String> = v.affected.iter().map(|a| owners.label(a)).collect();
+        what.sort();
+        let key = format!("{key_type}|{}|{}", v.item.error_message(), what.join(" + "));
+        out.push((
+            key,
+            json!({
+                "type": key_type,
+                "severity": format!("{:?}", v.severity),
+                "message": v.item.error_message(),
+                "what": what,
+                "at": v.affected.iter().map(|a| json!({
+                    "what": owners.label(a),
+                    "x": (a.pos.0 * 1000.0).round() / 1000.0,
+                    "y": (a.pos.1 * 1000.0).round() / 1000.0,
+                })).collect::<Vec<_>>(),
+            }),
+        ));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// `{total, by_type}` for one side of the dry-run diff.
+fn findings_summary(rows: &[(String, Value)]) -> Value {
+    let mut by_type: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for (_, r) in rows {
+        *by_type.entry(r["type"].as_str().unwrap_or("?").to_string()).or_default() += 1;
+    }
+    json!({ "total": rows.len(), "by_type": by_type })
+}
+
+/// R4-T4.3 — the shared tail of a `--dry-run`: diff the silk findings, merge the
+/// result into `payload` and print it. In text mode the caller has already
+/// listed the edits it would make; this adds the verdict and the diff.
+fn print_dry_run(
+    as_json: bool,
+    mut payload: Value,
+    before: &[(String, Value)],
+    after: &[(String, Value)],
+) {
+    let before_keys: std::collections::BTreeSet<&str> =
+        before.iter().map(|(k, _)| k.as_str()).collect();
+    let after_keys: std::collections::BTreeSet<&str> =
+        after.iter().map(|(k, _)| k.as_str()).collect();
+    let introduced: Vec<Value> = after
+        .iter()
+        .filter(|(k, _)| !before_keys.contains(k.as_str()))
+        .map(|(_, r)| r.clone())
+        .collect();
+    let resolved: Vec<Value> = before
+        .iter()
+        .filter(|(k, _)| !after_keys.contains(k.as_str()))
+        .map(|(_, r)| r.clone())
+        .collect();
+    let delta = after.len() as i64 - before.len() as i64;
+
+    if as_json {
+        payload["dry_run"] = json!(true);
+        payload["written"] = json!(false);
+        payload["out"] = Value::Null;
+        payload["silk"] = json!({
+            "before": findings_summary(before),
+            "after": findings_summary(after),
+            "delta": delta,
+            "introduced": introduced,
+            "resolved": resolved,
+        });
+        payload["note"] = json!(
+            "nothing was written and no tag was minted; re-run without --dry-run to apply"
+        );
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+        return;
+    }
+
+    let what = |r: &Value| {
+        r["what"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" + "))
+            .unwrap_or_default()
+    };
+    println!(
+        "dry-run: silk/text DRC {} -> {} ({delta:+}), {} resolved, {} introduced — nothing written",
+        before.len(),
+        after.len(),
+        resolved.len(),
+        introduced.len()
+    );
+    for r in &introduced {
+        println!(
+            "  INTRODUCED {} | {} | {}",
+            r["type"].as_str().unwrap_or("?"),
+            r["message"].as_str().unwrap_or("?"),
+            what(r),
+        );
+    }
+    for r in &resolved {
+        println!("  resolved   {} | {}", r["type"].as_str().unwrap_or("?"), what(r));
+    }
 }
 
 pub fn text(cmd: TextCmd) {
@@ -148,8 +278,17 @@ pub fn text(cmd: TextCmd) {
         ));
     }
 
+    if cmd.dry_run && cmd.out.is_some() {
+        die("text: --dry-run writes nothing, so --out has no meaning; drop one of them");
+    }
+
     let at = cmd.at.map(|s| parse_xy("--at", s));
     let offset = cmd.offset.map(|s| parse_xy("--offset", s));
+
+    // R4-T4.3 — measure the silkscreen BEFORE the edit is applied in memory, so
+    // the diff below is a real before/after of this one move.
+    let project = cmd.dry_run.then(|| crate::netclass::load_sibling_project(cmd.board_path)).flatten();
+    let before_silk = cmd.dry_run.then(|| silk_findings(&board, project.as_ref()));
 
     let mut changed: Vec<Value> = Vec::new();
     for fi in targets {
@@ -196,6 +335,31 @@ pub fn text(cmd: TextCmd) {
 
     if changed.is_empty() {
         die("text: the selected footprints carry no such field");
+    }
+
+    // ---- dry run: report the move + what it does to the silkscreen ----
+    if let Some(before) = before_silk {
+        let after = silk_findings(&board, project.as_ref());
+        if !cmd.as_json {
+            for c in &changed {
+                println!(
+                    "text (dry-run): {} {} -> ({:.3}, {:.3}) rot {:.1} {}",
+                    c["ref"].as_str().unwrap_or("?"),
+                    c["field"].as_str().unwrap_or("?"),
+                    c["to"]["x"].as_f64().unwrap_or(0.0),
+                    c["to"]["y"].as_f64().unwrap_or(0.0),
+                    c["to"]["rot"].as_f64().unwrap_or(0.0),
+                    if c["to"]["visible"].as_bool().unwrap_or(true) { "visible" } else { "hidden" },
+                );
+            }
+        }
+        print_dry_run(
+            cmd.as_json,
+            json!({ "changed": changed.len(), "fields": changed }),
+            &before,
+            &after,
+        );
+        return;
     }
 
     let dest = cmd.out.unwrap_or(cmd.board_path);
@@ -433,6 +597,9 @@ pub struct SilkCmd<'a> {
     pub delete: bool,
     pub hide: bool,
     pub show: bool,
+    /// R4-T4.3 — same contract as `text --dry-run`: compute the edit and report
+    /// what it would do to the silkscreen, writing nothing.
+    pub dry_run: bool,
     pub out: Option<&'a str>,
     pub as_json: bool,
 }
@@ -533,6 +700,10 @@ pub fn silk(cmd: SilkCmd) {
         }
     }
 
+    if cmd.dry_run && cmd.out.is_some() {
+        die("silk: --dry-run writes nothing, so --out has no meaning; drop one of them");
+    }
+
     let to_layer = cmd.to_layer.map(|n| {
         crate::render::layer_from_name_any(n)
             .unwrap_or_else(|| die(&format!("silk: --to-layer: unknown layer name '{n}'")))
@@ -542,21 +713,49 @@ pub fn silk(cmd: SilkCmd) {
     // ---- listing mode (no action): report what is there ----
     if actions == 0 {
         let mut fps: Vec<Value> = Vec::new();
-        let mut total = 0usize;
+        // R4-T4.2 — the FLAT row list, every row carrying its own `ref`. The
+        // listing used to publish `items` twice with two different TYPES: a
+        // COUNT at the top level and a LIST inside each `footprints` entry. A
+        // reader written against the documented `{ref, items:[{index,uuid,…}]}`
+        // died with `KeyError: 'ref'`, and one written against the top-level
+        // `items` got an integer where it expected rows. `items` is now always
+        // the row list, `count` is the count, and `ref` is at the top level
+        // whenever exactly one footprint matched (the documented shape);
+        // `footprints` keeps the per-part grouping for existing consumers.
+        let mut all: Vec<Value> = Vec::new();
         for &fi in &targets {
             let fp = &board.footprints[fi];
+            let refdes = fp.reference().to_string();
             let items: Vec<Value> = fp
                 .drawings
                 .iter()
                 .enumerate()
                 .filter(|(i, g)| selected(*i, g) && graphic_layer(g).is_some_and(is_silk_layer))
-                .map(|(i, g)| describe_graphic(i, g))
+                .map(|(i, g)| {
+                    let mut row = describe_graphic(i, g);
+                    row["ref"] = json!(refdes);
+                    row
+                })
                 .collect();
-            total += items.len();
-            fps.push(json!({ "ref": fp.reference(), "items": items }));
+            all.extend(items.iter().cloned());
+            fps.push(json!({ "ref": refdes, "items": items }));
         }
+        let total = all.len();
         if cmd.as_json {
-            let doc = json!({ "footprints": fps, "items": total });
+            let mut doc = json!({
+                "ref": (targets.len() == 1)
+                    .then(|| board.footprints[targets[0]].reference().to_string()),
+                "refs": targets
+                    .iter()
+                    .map(|&fi| board.footprints[fi].reference().to_string())
+                    .collect::<Vec<_>>(),
+                "items": all,
+                "count": total,
+                "footprints": fps,
+            });
+            // Belt and braces for a reader that indexes `footprints[0]`: the
+            // old key stays, the old *type* of `items` does not.
+            doc["footprint_count"] = json!(targets.len());
             println!("{}", serde_json::to_string_pretty(&doc).unwrap());
         } else {
             for f in &fps {
@@ -583,6 +782,8 @@ pub fn silk(cmd: SilkCmd) {
     }
 
     // ---- edit mode ----
+    let project = cmd.dry_run.then(|| crate::netclass::load_sibling_project(cmd.board_path)).flatten();
+    let before_silk = cmd.dry_run.then(|| silk_findings(&board, project.as_ref()));
     let mut changed: Vec<Value> = Vec::new();
     for &fi in &targets {
         let refdes = board.footprints[fi].reference().to_string();
@@ -634,6 +835,17 @@ pub fn silk(cmd: SilkCmd) {
         ));
     }
     changed.reverse();
+
+    if let Some(before) = before_silk {
+        let after = silk_findings(&board, project.as_ref());
+        print_dry_run(
+            cmd.as_json,
+            json!({ "changed": changed.len(), "graphics": changed }),
+            &before,
+            &after,
+        );
+        return;
+    }
 
     let dest = cmd.out.unwrap_or(cmd.board_path);
     let in_place = cmd.out.is_none();

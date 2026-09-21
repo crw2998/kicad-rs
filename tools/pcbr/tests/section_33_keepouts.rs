@@ -433,18 +433,22 @@ fn zone_index_refuses_a_footprint_owned_zone_by_name() {
 #[test]
 fn route_and_via_help_point_at_locate_grid() {
     let b = Board::fixture("power_route");
-    let help = pcbr(&b, &["--help"]).stdout;
+
+    // [R3-20] `<cmd> --help` prints only that command's section, so each block
+    // comes from its own command rather than from one global dump.
+    let via_help = pcbr(&b, &["via", "--help"]).stdout;
+    let route_help = pcbr(&b, &["route", "--help"]).stdout;
 
     // The `via` block: "where does a via fit?" is the whole question `via --at`
     // asks the caller to have already answered.
-    let via = section(&help, "pcbr via      --board B --at X,Y --net");
+    let via = section(&via_help, "pcbr via      --board B --at X,Y --net");
     assert!(
         via.contains("locate") && via.contains("--grid"),
         "`via`'s help must cross-reference `locate --region … --grid`:\n{via}"
     );
 
     // The `route` block's BLOCKERS paragraph, which describes no_copper/no_path.
-    let route = section(&help, "pcbr route    --board B");
+    let route = section(&route_help, "pcbr route    --board B");
     assert!(
         route.contains("locate") && route.contains("--grid"),
         "`route`'s help must cross-reference `locate --region … --grid` where it \

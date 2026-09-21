@@ -570,14 +570,10 @@ pub fn run_all_drc(
                 continue;
             }
             // Position is unknown for these providers; resolve the affected
-            // item's snapshot position below (in `to_affected`).
-            let position = kicad_math::vector2d::Vector2I::default();
-            state.report_violation(
-                item,
-                position,
-                kicad_pcb::layer_ids::PcbLayerId::UndefinedLayer,
-                Severity::Undefined,
-            );
+            // item's snapshot position below (in `to_resolved`). Recorded as
+            // markerless so the anchoring there does not mistake the
+            // placeholder `(0, 0)` for the violation locus.
+            state.report_violation_markerless(item, Severity::Undefined);
         }
     }
 
@@ -642,6 +638,83 @@ fn closest_point_on_seg(
     kicad_math::vector2d::Vector2I::new((ax + t * dx).round() as i32, (ay + t * dy).round() as i32)
 }
 
+/// The point on a ZONE's own geometry nearest the violation marker.
+///
+/// NOTE(kicad parity): `ZONE::GetPosition()` (`pcbnew/zone.cpp:527`) is
+///
+/// ```cpp
+/// if( m_Poly->OutlineCount() == 0 || m_Poly->TotalVertices() == 0 )
+///     return VECTOR2I( 0, 0 );
+///
+/// return GetCornerPosition( 0 );
+/// ```
+///
+/// i.e. the FIRST CORNER OF THE OUTLINE — not the violation locus and not the
+/// centre. For a board-sized ground pour that corner is one arbitrary corner of
+/// the pour, typically tens of millimetres from the actual clearance breach;
+/// pcbr's own generated pours start at the board origin, so the corner is
+/// literally `(0, 0)` and a `clearance` / `solder_mask_bridge` violation
+/// naming the zone reported a position an agent could do nothing with.
+///
+/// This is the SAME anchor-fidelity deviation the track arm above already
+/// makes (pcbr §4.3/§5.4) and for the same reason: the violation's marker
+/// (`r.position`) sits at the true locus, so we anchor the zone at the point
+/// of **its own geometry** closest to that marker — the copper edge the agent
+/// has to move. Only applied when the record actually carries a marker
+/// (`has_marker`); the markerless providers keep `GetPosition()`.
+///
+/// Geometry preference mirrors what the clearance providers collided against:
+/// the filled area on the marker's layer, else any filled area, else the zone
+/// outline (an unfilled zone).
+fn zone_anchor(
+    snap: &BoardSnapshot,
+    id: usize,
+    r: &ViolationRecord,
+) -> kicad_math::vector2d::Vector2I {
+    let item = snap.item(id);
+    let Some(zone) = snap.zone_of(id) else {
+        return item.position;
+    };
+
+    let mut polys: Vec<&kicad_math::shape_poly_set::ShapePolySet> = Vec::new();
+    if let Some(fill) = zone.fills.get(&r.layer) {
+        polys.push(fill);
+    } else if !zone.fills.is_empty() {
+        polys.extend(zone.fills.values());
+    } else {
+        polys.push(&zone.outline);
+    }
+
+    let mut best: Option<(i64, kicad_math::vector2d::Vector2I)> = None;
+    let mut consider = |p: kicad_math::vector2d::Vector2I| {
+        let dx = (p.x as i64) - (r.position.x as i64);
+        let dy = (p.y as i64) - (r.position.y as i64);
+        let d2 = dx * dx + dy * dy;
+        if best.map(|(bd, _)| d2 < bd).unwrap_or(true) {
+            best = Some((d2, p));
+        }
+    };
+
+    for poly in polys {
+        for oi in 0..poly.outline_count() {
+            let chain = poly.outline(oi);
+            for si in 0..chain.segment_count() {
+                let seg = chain.segment(si);
+                consider(closest_point_on_seg(seg.a, seg.b, r.position));
+            }
+            for hi in 0..poly.hole_count(oi) {
+                let hole = poly.hole(oi, hi);
+                for si in 0..hole.segment_count() {
+                    let seg = hole.segment(si);
+                    consider(closest_point_on_seg(seg.a, seg.b, r.position));
+                }
+            }
+        }
+    }
+
+    best.map(|(_, p)| p).unwrap_or(item.position)
+}
+
 fn to_resolved(
     snap: &BoardSnapshot,
     r: &ViolationRecord,
@@ -670,6 +743,11 @@ fn to_resolved(
                     let item = snap.item(id);
                     let pos = match item.track_seg {
                         Some((a, b)) => closest_point_on_seg(a, b, r.position),
+                        // Same anchor-fidelity deviation for a ZONE, where it
+                        // bites harder than on a track — see `zone_anchor`.
+                        None if item.kind == KicadT::Zone && r.has_marker => {
+                            zone_anchor(snap, id, r)
+                        }
                         None => item.position,
                     };
                     (pos, board_item_description(snap, id))
