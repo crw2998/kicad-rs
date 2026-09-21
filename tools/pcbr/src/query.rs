@@ -22,6 +22,7 @@ use kicad_pcb::PcbLayerId;
 
 use crate::load::{die, iu_mm, load};
 use crate::netindex::NetIndex;
+use crate::route::track_len_mm;
 
 /// `list` (§7.8) — enumerate the board's refs (footprints) and nets so an agent
 /// can DISCOVER what to operate on. Refs report their pad count; nets report
@@ -149,6 +150,7 @@ pub fn dump(board_path: &str, net: &str, as_json: bool) {
     let name = idx.code_to_name_or(code, net);
 
     let mut items: Vec<Value> = Vec::new();
+    let mut total_len = 0.0f64;
     let mut segs = 0usize;
     let mut arcs = 0usize;
     let mut vias = 0usize;
@@ -156,6 +158,7 @@ pub fn dump(board_path: &str, net: &str, as_json: bool) {
         if track_net(t) != code {
             continue;
         }
+        total_len += track_len_mm(t);
         match t {
             TrackItem::Track(s) => {
                 segs += 1;
@@ -165,6 +168,10 @@ pub fn dump(board_path: &str, net: &str, as_json: bool) {
                     "end": [iu_mm(s.end.x), iu_mm(s.end.y)],
                     "width_mm": iu_mm(s.width),
                     "layer": Lset::name(s.item.layer),
+                    // R4 tier-4 — the per-item length only the TEXT form used to
+                    // carry, so `--json` no longer forces hand-summing the
+                    // geometry to answer "how much copper is on this net?".
+                    "length_mm": track_len_mm(t),
                 }));
             }
             TrackItem::Arc(a) => {
@@ -176,6 +183,9 @@ pub fn dump(board_path: &str, net: &str, as_json: bool) {
                     "end": [iu_mm(a.track.end.x), iu_mm(a.track.end.y)],
                     "width_mm": iu_mm(a.track.width),
                     "layer": Lset::name(a.track.item.layer),
+                    // R4 tier-4 — the arc's true (curved) length, the one
+                    // `status`/`score`/`route` all sum.
+                    "length_mm": track_len_mm(t),
                 }));
             }
             TrackItem::Via(v) => {
@@ -199,6 +209,10 @@ pub fn dump(board_path: &str, net: &str, as_json: bool) {
             "segments": segs,
             "arcs": arcs,
             "vias": vias,
+            // R4 tier-4 — the net's TOTAL copper length (mm), the same number
+            // `route` reports as `net_length_mm` and `status` counts, so an
+            // agent never has to sum the items by hand again.
+            "length_mm": total_len,
             "items": items,
         });
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
@@ -258,15 +272,38 @@ fn dump_item_line(it: &Value) -> String {
     }
 }
 
+/// Every zone the BOARD carries, in the order `zones` / `zone --index` number
+/// them: the board's own zones first (indices 0..board.zones.len()), then every
+/// FOOTPRINT-owned zone, tagged with its owner's refdes.
+///
+/// [R4-05] `zones` used to walk `board.zones` only, so a keep-out that ships
+/// inside a footprint was invisible: `RF_Module:ESP32-WROOM-32` carries a rule
+/// area on all four copper layers covering 48 x 21 mm — 21 % of a real board —
+/// and `pcbr zones` reported `count: 0`. The zone filler, the router and the
+/// DRC all honour it (they read `fp.zones` too, see
+/// `kicad-drc/src/board_adapter.rs`); only the read-only commands were blind.
+pub(crate) fn all_zones(board: &kicad_pcb::board::Board) -> Vec<(Option<String>, &kicad_pcb::zone::Zone)> {
+    let mut v: Vec<(Option<String>, &kicad_pcb::zone::Zone)> =
+        board.zones.iter().map(|z| (None, z)).collect();
+    for fp in board.footprints.iter() {
+        for z in fp.zones.iter() {
+            v.push((Some(fp.reference().to_string()), z));
+        }
+    }
+    v
+}
+
 /// `zones` (§12) — enumerate the board's zones / filled pours: each zone's net,
 /// layer set, fill state and per-layer filled-polygon islands (outline + point
 /// counts). The read-only counterpart of the `zone` command (which adds a pour).
+/// Rule areas (keepouts) are listed too, including ones owned by a footprint.
 pub fn zones(board_path: &str, as_json: bool) {
     let board = load(board_path);
     let idx = NetIndex::build(&board);
 
     let mut out: Vec<Value> = Vec::new();
-    for (i, z) in board.zones.iter().enumerate() {
+    let mut keepouts = 0usize;
+    for (i, (owner, z)) in all_zones(&board).into_iter().enumerate() {
         let net_code = z.connected.net_code;
         let net = if net_code > 0 { idx.code_name(net_code) } else { String::new() };
         let layers: Vec<String> = z.layer_set.cu_stack().into_iter().filter(|&l| z.layer_set.test(l)).map(Lset::name).collect();
@@ -299,11 +336,17 @@ pub fn zones(board_path: &str, as_json: bool) {
                 "polygons": polygons,
             }));
         }
-        out.push(json!({
+        // [R4-05] a rule area's whole content is its outline + what it forbids;
+        // it has no net and is never filled, so those fields would read as an
+        // empty pour without these two.
+        let mut row = json!({
             // `index` + `priority` are the handles `zone --index N --remove /
             // --set-priority P` takes [H1.4]; `rule_area` says whether the row
-            // is a pour or a footprint keepout.
+            // is a pour or a keepout, and `owner` names the footprint a
+            // footprint-borne keepout travels with (null = a board zone, the
+            // only kind `zone --index` can edit).
             "index": i,
+            "owner": owner,
             "net": net,
             "name": z.zone_name,
             "layers": layers,
@@ -313,22 +356,50 @@ pub fn zones(board_path: &str, as_json: bool) {
             // NOT electrical islands — see the comment above and `islands --net`.
             "filled_polygons": poly_total,
             "fills": fills,
-        }));
+        });
+        if z.is_rule_area {
+            keepouts += 1;
+            row["forbids"] = json!(crate::zone::Forbids::of(z).names());
+            if z.poly.outline_count() > 0 {
+                let bb = z.poly.bbox(0);
+                row["outline_bbox_mm"] = json!([
+                    r3(iu_mm(bb.get_left())),
+                    r3(iu_mm(bb.get_top())),
+                    r3(iu_mm(bb.get_right())),
+                    r3(iu_mm(bb.get_bottom())),
+                ]);
+            }
+        }
+        out.push(row);
     }
 
     if as_json {
-        let doc = json!({ "count": out.len(), "zones": out });
+        let doc = json!({ "count": out.len(), "keepouts": keepouts, "zones": out });
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else if out.is_empty() {
         println!("zones: board has no zones");
     } else {
-        println!("{} zone(s):", out.len());
+        println!("{} zone(s), {keepouts} of them keepouts / rule areas:", out.len());
         for z in &out {
+            let layers = z["layers"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default();
+            let owner = z["owner"].as_str().map(|o| format!(" owner={o}")).unwrap_or_default();
+            if z["rule_area"].as_bool().unwrap_or(false) {
+                let bb = z["outline_bbox_mm"].as_array().map(|a| {
+                    let f = |k: usize| a.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    format!(" bbox=({:.3},{:.3})-({:.3},{:.3})", f(0), f(1), f(2), f(3))
+                }).unwrap_or_default();
+                let nm = z["name"].as_str().filter(|s| !s.is_empty()).map(|s| format!(" name={s:?}")).unwrap_or_default();
+                println!(
+                    "  #{} KEEPOUT (rule area){nm}{owner} layers={layers} forbids={}{bb}",
+                    z["index"].as_u64().unwrap_or(0),
+                    z["forbids"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default(),
+                );
+                continue;
+            }
             println!(
-                "  #{} net={} layers={} priority={} filled={} filled_polygons={}",
+                "  #{} net={} layers={layers}{owner} priority={} filled={} filled_polygons={}",
                 z["index"].as_u64().unwrap_or(0),
                 z["net"].as_str().unwrap_or(""),
-                z["layers"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default(),
                 z["priority"].as_u64().unwrap_or(0),
                 z["filled"].as_bool().unwrap_or(false),
                 z["filled_polygons"].as_u64().unwrap_or(0),
@@ -339,6 +410,13 @@ pub fn zones(board_path: &str, as_json: bool) {
              contiguous pour is normally several. For the ELECTRICAL island count \
              run `pcbr islands --net NAME`.)"
         );
+        if keepouts > 0 {
+            println!(
+                "  (a KEEPOUT carries no net and is never filled; `owner=REF` means it ships \
+                 inside that footprint and moves with it — `zone --index` cannot edit those. \
+                 `pcbr locate --region x0,y0,x1,y1 --grid P` maps its cells as `K`.)"
+            );
+        }
     }
 }
 
@@ -497,29 +575,27 @@ pub fn locate_region(board_path: &str, region: crate::geom::Rect, limit: Option<
             }
         }
     }
-    for (i, z) in board.zones.iter().enumerate() {
+    // [R4-05] FOOTPRINT-owned zones are enumerated too (`all_zones`): the
+    // ESP32-WROOM-32's antenna keep-out lives inside the footprint, and
+    // `--region`'s own help promised to list keepouts while walking
+    // `board.zones` only — so the single largest obstacle on a real 4-layer
+    // board never appeared in the answer.
+    for (i, (owner, z)) in all_zones(&board).into_iter().enumerate() {
         if z.is_rule_area {
+            if z.poly.outline_count() == 0 {
+                continue;
+            }
             let ob = z.poly.bbox(0);
             let bb = Rect::new(iu_mm(ob.get_left()), iu_mm(ob.get_top()), iu_mm(ob.get_right()), iu_mm(ob.get_bottom()));
             if rects_touch(&bb, &reg) {
-                let mut forbids = Vec::new();
-                for (flag, name) in [
-                    (z.do_not_allow_tracks, "tracks"),
-                    (z.do_not_allow_vias, "vias"),
-                    (z.do_not_allow_pads, "pads"),
-                    (z.do_not_allow_zone_fills, "zone_fills"),
-                    (z.do_not_allow_footprints, "footprints"),
-                ] {
-                    if flag {
-                        forbids.push(name);
-                    }
-                }
+                let forbids = crate::zone::Forbids::of(z).names();
                 rows.push((
                     4,
                     dist((bb.x0 + bb.x1) / 2.0, (bb.y0 + bb.y1) / 2.0),
                     json!({
                         "kind": "keepout",
                         "zone_index": i,
+                        "owner": owner,
                         "layers": cu_names(z.layer_set),
                         "forbids": forbids,
                         "outline_bbox_mm": [r3(bb.x0), r3(bb.y0), r3(bb.x1), r3(bb.y1)],
@@ -668,8 +744,9 @@ fn region_item_line(v: &Value) -> String {
             f(&v["fill_in_region_bbox_mm"][3])
         ),
         "keepout" => format!(
-            "keepout #{} {} forbids {} bbox ({:.3},{:.3})-({:.3},{:.3})",
+            "keepout #{}{} {} forbids {} bbox ({:.3},{:.3})-({:.3},{:.3})",
             v["zone_index"],
+            v["owner"].as_str().map(|o| format!(" (owned by {o})")).unwrap_or_default(),
             list(&v["layers"]),
             list(&v["forbids"]),
             f(&v["outline_bbox_mm"][0]),
@@ -996,6 +1073,37 @@ pub fn locate_grid(board_path: &str, region: crate::geom::Rect, probe: &GridProb
     });
     let counts_json: serde_json::Map<String, Value> =
         counts.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+    // [R4-06 / Tier-4] The JSON `grid` is a bare list of strings, so turning a
+    // cell back into a coordinate meant re-deriving it from `origin_cell_centre`
+    // + `pitch_mm` by hand — the TEXT form prints each row's y. Ship the labels:
+    // `grid_rows` is one object per row ({row, y_mm, cells}) and `col_x_mm` the
+    // column centres, so `--json` is at least as rich as the text.
+    let grid_rows: Vec<Value> = grid
+        .iter()
+        .enumerate()
+        .map(|(r, cells)| {
+            json!({ "row": r, "y_mm": r3(reg.y0 + (r as f64 + 0.5) * pitch), "cells": cells })
+        })
+        .collect();
+    let col_x: Vec<Value> = (0..cols).map(|c| json!(r3(reg.x0 + (c as f64 + 0.5) * pitch))).collect();
+    // [R4-05] name the rule areas this probe was tested against, so `K` (or its
+    // absence) is checkable rather than a claim.
+    let enabled = board.enabled_layers();
+    let keepouts_json: Vec<Value> = keepouts
+        .iter()
+        .map(|z| {
+            let bb = z.bbox;
+            let ls = z.layer_set & enabled;
+            json!({
+                "layers": ls.cu_stack().into_iter().filter(|&l| ls.test(l)).map(Lset::name).collect::<Vec<_>>(),
+                "forbids_probe": true,
+                "outline_bbox_mm": [
+                    r3(iu_mm(bb.get_left())), r3(iu_mm(bb.get_top())),
+                    r3(iu_mm(bb.get_right())), r3(iu_mm(bb.get_bottom())),
+                ],
+            })
+        })
+        .collect();
     let net_note = if net_code > 0 {
         format!("net {net_name}")
     } else {
@@ -1012,6 +1120,9 @@ pub fn locate_grid(board_path: &str, region: crate::geom::Rect, probe: &GridProb
             "rows": rows,
             "origin_cell_centre": [r3(reg.x0 + pitch / 2.0), r3(reg.y0 + pitch / 2.0)],
             "grid": grid,
+            "grid_rows": grid_rows,
+            "col_x_mm": col_x,
+            "keepouts_tested": keepouts_json,
             "legend": legend,
             "counts": counts_json,
             "free_cells": free_total,
@@ -1037,6 +1148,25 @@ pub fn locate_grid(board_path: &str, region: crate::geom::Rect, probe: &GridProb
         "  legend: . free  o free (touches own net)  # other-net clearance  h hole  E edge/outside  K keepout; \
          zone pours are NOT obstacles (refill after)"
     );
+    // [R4-05] `K` was in the legend with nothing saying whether any rule area
+    // was even in range — name the ones this probe was tested against.
+    if keepouts_json.is_empty() {
+        println!("  no keepout / rule area forbids this probe anywhere on the board (so no cell can be K)");
+    } else {
+        let list: Vec<String> = keepouts_json
+            .iter()
+            .map(|k| {
+                let b = &k["outline_bbox_mm"];
+                let f = |i: usize| b[i].as_f64().unwrap_or(0.0);
+                format!(
+                    "[{}] ({:.3},{:.3})-({:.3},{:.3})",
+                    k["layers"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default(),
+                    f(0), f(1), f(2), f(3)
+                )
+            })
+            .collect();
+        println!("  {} keepout(s) forbid this probe: {}", list.len(), list.join(" "));
+    }
     let near: Vec<String> = free_pts
         .iter()
         .take(8)

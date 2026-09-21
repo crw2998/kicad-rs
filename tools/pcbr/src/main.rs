@@ -10,7 +10,8 @@
 //!   pcbr status   --board B [--region x0,y0,x1,y1] [--json]
 //!   pcbr ratsnest --board B [--net N] [--json]
 //!   pcbr locate   --board B (--ref R.1 | --at x,y)
-//!   pcbr footprint (--lib-id LIB:NAME | --board B --ref R) [--rot DEG] [--json]
+//!   pcbr footprint (--lib-id LIB:NAME | --board B --ref R) [--rot DEG] [--at X,Y]
+//!                 [--side top|bottom] [--graphics LAYER|all] [--json]
 //!   pcbr drc      --board B [--region x0,y0,x1,y1] [--json]
 //!   pcbr route    --board B --from R.1 --to C.2 [--layer F.Cu] [--width W]
 //!                 [--waypoints "x,y;x,y"] [--waypoint-leg from|middle|to]
@@ -20,6 +21,7 @@
 //!   pcbr undo     --board B [--json]
 //!   pcbr fill     --board B [--out FILE] [--json]
 //!   pcbr zone     --board B --net N --layer <copper layer> (--full-board|--area ..|--points ..) [--priority N]
+//!   pcbr zone     --board B --keepout --layer <copper layers|all> (--full-board|--area ..|--points ..) [--forbid ..]
 //!   pcbr silk     --board B --ref R [--index N] [--offset dx,dy | --to-layer L
 //!                 | --delete | --hide] [--json]
 //!   pcbr gerbers  --board B --out DIR [--drill] [--json]
@@ -191,6 +193,11 @@ usage:
                   with the fill's bbox and % coverage INSIDE the region) and
                   keepouts — each with net, layer(s), kind and geometry. Capped
                   at --limit N rows (default 100; total/by_kind always count all).
+                  A `keepout` row reports the rule area's `forbids` list, its
+                  `outline_bbox_mm` and, when it ships inside a footprint (an RF
+                  module's antenna keep-out), `owner: REF`. Footprint-owned ones
+                  were missing before — the biggest obstacle on a real 4-layer
+                  board did not appear here at all.
                   --grid P answers \"where in this region may a via / a track of
                   width W legally go?\": a P mm occupancy grid whose cell is '.'
                   when the probe CENTRED there breaks no rule. The probe is a
@@ -205,6 +212,14 @@ usage:
                   most 80x60 cells per call (a bigger request is refused with
                   the pitch that fits); also lists the free points nearest the
                   region centre.
+                  This is the fastest way out of a `route` no_copper / no_path
+                  or a refused `via`: ask where the probe fits instead of
+                  nudging a coordinate and re-running `drc`. JSON carries the
+                  grid twice — `grid` (bare row strings) and `grid_rows`
+                  [{row, y_mm, cells}] with `col_x_mm`, so a cell maps back to
+                  mm without re-deriving it from the pitch — plus
+                  `keepouts_tested` (the rule areas that forbid this probe, so
+                  `K`'s presence or absence is checkable).
                   --ref R.N locates a single pad and reports its position, NET
                   and LAYER; --ref R (no .pin) reports the footprint's PLACEMENT
                   — {footprint (lib id), at:[x,y] (its origin), rotation (deg),
@@ -321,6 +336,15 @@ usage:
                   of each pad — reason text plus JSON blockers [{pad,net,layer,
                   kind,ref,x,y,gap_mm,side}], nearest first, side = compass
                   direction from the pad (north = smaller y = up in `render`).
+                  AFTER A no_copper / no_path, ASK WHERE COPPER FITS instead of
+                  nudging: `pcbr locate --board B --region x0,y0,x1,y1 --grid
+                  0.25 --net NAME [--width W --layer L]` prints a legality map
+                  of the region around the boxed-in pad — `.` = the probe (a
+                  via of this net's class, or a track of --width W) may be
+                  centred there, `#`/`h`/`E`/`K` = the rule that stops it —
+                  judged by the same DRC engine, plus the free points nearest
+                  the centre. Feed one straight into `--via-at x,y` or
+                  `--waypoints`. It replaces the place / run-drc / nudge loop.
                   --from and --to must be two different pads (same pad = error).
                   PAD REFERENCES: real footprints carry several pads sharing one
                   number (a SOT-223 tab and pin 2 are both `2`; a USB-C's four
@@ -407,7 +431,8 @@ usage:
                   override for this route.
   pcbr autoroute --board B [--max-len MM] [--nets N1,N2] [--except N1,N2]
                 [--clean] [--layer F.Cu] [--width W_mm] [--region x0,y0,x1,y1]
-                [--dip-layers K] [--rip-up K] [--max-detour R] [--order short|long]
+                [--dip-layers K] [--rip-up K] [--max-detour R|off] [--no-lock]
+                [--order short|long]
                 [--first N1,N2] [--last N1,N2] [--no-power-last] [--alt-pairs K]
                 [--progress] [--summary] [--out FILE] [--json]
                   Greedily route the board's still-needed connections with no
@@ -424,16 +449,28 @@ usage:
                   a route only if it adds no inter-net SHORT (default: no new
                   conflict of any kind).
                   USES EVERY COPPER LAYER THE BOARD HAS. A connection its home
-                  layer will not take (and one that only routes as an egregious
-                  wrap-around) is retried as a DIP -- pad -> via -> other layer ->
-                  via -> pad -- onto the --dip-layers K EMPTIEST other copper
-                  layers (default 2; 0 disables, leaving the old single-layer
-                  pass). On a 4-layer board that is In1.Cu/In2.Cu, the inner
-                  copper the board was paid for; on a 2-layer board it is B.Cu.
-                  The shortest candidate wins. The dip vias are placed at the
+                  layer will not take -- OR takes only by going a long way round
+                  (R4-02: >= 1.35x the straight pad distance AND >= 3 mm of
+                  wasted copper) -- is retried as a DIP -- pad -> via -> other
+                  layer -> via -> pad -- onto the --dip-layers K EMPTIEST other
+                  copper layers (default 2; 0 disables, leaving the old
+                  single-layer pass). On a 4-layer board that is In1.Cu/In2.Cu,
+                  the inner copper the board was paid for; on a 2-layer board it
+                  is B.Cu. The CHEAPEST candidate wins, counting each via as
+                  2 mm of track, so a dip is taken only when it really pays for
+                  itself. The dip vias are placed at the
                   nearest point beside the pad that does not short anything, so a
                   fine-pitch part (USB-C, QFN, FFC) no longer forces the whole
                   route to be thrown away.
+                  WHY 1.35x AND NOT THE 2.0x REPORT THRESHOLD: measured on the
+                  stripped round-4 trailcam board, its 20 camera connections were
+                  laid ENTIRELY on F.Cu with vias_total 0 at 1.00x-1.996x -- every
+                  one under the 2.0x reporting threshold, so In1.Cu and In2.Cu
+                  stayed completely empty while the F.Cu corridor they ate failed
+                  the last three connections. The worst was 103.0 mm laid for pads
+                  51.6 mm apart with excessive_detours still reporting 0. The dip
+                  threshold is what makes a 4-layer board use its inner layers;
+                  --max-detour is only what it refuses to KEEP.
                   RIP-UP AND RETRY (--rip-up K, default 3; 0 disables): after
                   the greedy pass, each still-stuck connection may RIP up to K
                   already-committed connections of OTHER nets that are in its
@@ -459,12 +496,48 @@ usage:
                   connection (still_blocked / victim_lost / conflict / no_gain /
                   recovered), so you can see whether it earns its time on YOUR
                   board and pass --rip-up 0 when it does not.
+                  SCOPE LIMIT (R4-10): the victim pool is ONLY the connections
+                  THIS invocation committed. So `autoroute --nets A,B --rip-up 3`
+                  can rip nothing but A's and B's own new copper, even when the
+                  same report's failure rows name `blocked by F.Cu track [D2]`;
+                  the same is true of a second pass over a part-routed board.
+                  That is reported, not guessed at: no_victims splits into
+                  no_victims_in_scope (rippable copper IS in the way, this pass
+                  just may not touch it) with an out_of_scope row per connection
+                  naming the blocking nets and the exact `pcbr rip --net N`
+                  commands. The fix is to widen the pass (drop --nets, or name
+                  the blocking nets in it) or free that copper first.
                   --max-detour R refuses to KEEP a connection routed longer than
                   R x its straight-line pad distance (and >= 3 mm longer) on every
                   layer tried: status skipped_detour, no copper, so a gross
                   wrap-around is left for the agent instead of eating the corridor
-                  the rest of the board needs. Without it every connecting route
-                  is kept (detours are reported, not refused).
+                  the rest of the board needs.
+                  R4-01 -- IT IS ON BY DEFAULT AT 3.0, the same budget an
+                  UNSTEERED `route` applies, so the two commands no longer
+                  disagree about the same geometry. Before this, autoroute
+                  MEASURED the wrap-around, printed a WARNING, counted it in
+                  excessive_detours and committed it anyway: three round-4 field
+                  agents each lost a pass to it (pdtrigger VBUS ~40 mm for a
+                  9.9 mm straight line, then CC1 and DM the same, which together
+                  took the only free corridor; rp2040 RUN 32 mm for 11.2 mm,
+                  after which SWCLK/XOUT/+1V1 all failed in the corridor it ate).
+                  --max-detour off (also 'none') restores the old keep-everything
+                  behaviour; a number sets your own. The report's `detour` block
+                  states the budget actually in force and how many rows it
+                  refused.
+                  --no-lock (R4-08): by DEFAULT autoroute LOCKS every piece of
+                  copper it commits, so a later connection in the same pass walks
+                  around it instead of shoving it apart -- that is a large part of
+                  why a dense 2-layer pass ends at 0 inter-net conflicts. The
+                  locks PERSIST on the written board, which has two consequences
+                  worth knowing: `clean --dangling` refuses to remove locked
+                  scrap, and your own later `route` calls route AROUND the draft
+                  rather than shoving it (a field agent measured the same pad
+                  pair at 11.57 mm / 2 vias locked vs 6.33 mm / 0 vias after a
+                  thaw). The report says how many pieces it locked. Release them
+                  with `pcbr freeze --thaw --board B`, or pass --no-lock to
+                  commit unlocked copper in the first place (expect more shoving
+                  and more conflicts).
                   --order short|long picks the commit order WITHIN a stage
                   (default short, shortest-first). MEASURED on the round-3
                   trailcam board (same placement and flags): short 46/50
@@ -508,8 +581,13 @@ usage:
                   Reports {attempted, connected, unconnected, no_path, no_copper,
                   laid_not_connected, refused_conflict, refused_edge, unroutable,
                   skipped_detour, length_mm_total, vias_total,
-                  excessive_detours, alt_pairs:{k,used,tried_rows},
+                  excessive_detours,
+                  detour:{max,default,dip_try_ratio,dip_try_excess_mm,skipped,
+                  excessive_kept},
+                  locked,
+                  alt_pairs:{k,used,tried_rows},
                   rip_up:{k,enabled,stuck,not_eligible,no_victims,
+                  no_victims_in_scope,out_of_scope,
                   still_blocked,victim_lost,conflict,no_gain,recovered},
                   staging:{power_last,order,stages,power_nets},
                   results:[{connection, planned_connection, alt_pair, net,
@@ -550,7 +628,10 @@ usage:
                   to 3 alternative pad pairs of the same two clusters (see
                   autoroute), and up to 3 blocking connections may be ripped up
                   and re-routed to free it (all of these only ever raise the
-                  connected count). --progress / --summary as for autoroute.
+                  connected count). It also shares autoroute's 3.0 detour budget
+                  and its lock-as-you-go (see `autoroute --help`: the report's
+                  `detour` and `locked` blocks, `pcbr freeze --thaw` to release).
+                  --progress / --summary as for autoroute.
                   Snapshots before an in-place write.
   pcbr via      --board B --at X,Y --net NAME|CODE [--via-size D_mm]
                 [--via-drill d_mm] [--fab PROFILE] [--allow-conflicts] [--json]
@@ -572,6 +653,14 @@ usage:
                   under it — the guard checks that for you. --allow-conflicts
                   places it anyway (with a warning). JSON: placed, status,
                   conflicts_added, shorts_added, new_conflicts.
+                  WHERE DOES ONE FIT? Before guessing a coordinate, ask:
+                  `pcbr locate --board B --region x0,y0,x1,y1 --grid 0.25
+                  --net NAME` prints a legality MAP of the region — one
+                  character per cell, `.` = a via of this net's class may be
+                  centred here, `#`/`h`/`E`/`K` = why not — evaluated by the
+                  same DRC engine the guards below use, plus the free points
+                  nearest the centre to paste straight into --at. It replaces
+                  the place-via / run-drc / nudge loop.
                   RULE GUARD: a via that breaks its OWN design rules — inside a
                   keepout / rule area (a footprint's antenna keepout too), or an
                   annular ring / diameter / drill below the board+project rules
@@ -611,9 +700,29 @@ usage:
                   clue. The REACH of the rip is reported too: stranded_pads
                   (pads of the net that lost an electrical partner — a trunk
                   segment on the A-B path can be the only link a third pad had)
-                  and floating_vias (vias left with nothing attached; they are
-                  NOT removed, a stitch into a pour is legitimately alone).
-                  --dry-run reports exactly that WITHOUT writing anything.
+                  and floating_vias (vias left DANGLING; they are NOT removed,
+                  a stitch into a pour is legitimately alone).
+                  R4-11 -- `--connection A-B` takes the SHORTEST pad-to-pad path
+                  through the net's copper (the same measurement `route` reports
+                  for the copper it lays), so a rip can no longer take a branch
+                  that serves a third pad: on smoke555 `rip --connection
+                  J1.1-U1.4` used to remove 8 tracks / 24.917 mm for an
+                  18.723 mm connection, taking the separate U1.4-U1.8 dip with
+                  it. (When the two pads are joined only through something the
+                  copper graph does not model -- a pour -- it falls back to
+                  KiCad's from/to path primitive.)
+                  R4-11 -- floating_vias uses the SAME test `drc` uses
+                  (TestTrackEndpointDangling: no connection at all, OR every
+                  connection on a single layer), so rip and `drc --quick` can no
+                  longer disagree about the same via. Each row carries
+                  drc:via_dangling and pre_existing (true when the via was
+                  already dangling before this rip).
+                  --dry-run reports exactly that WITHOUT writing anything, and
+                  `removed` is the TRUE total either way (it used to be pinned to
+                  0 under --dry-run, so a gate written `if removed == 0: nothing
+                  to do` skipped a real rip); `would_remove` is the same number
+                  under its explicit name, and dry_run:true says nothing was
+                  written.
   pcbr remove-track --board B --at X,Y [--layer L] [--net NAME|CODE]
                 [--dry-run] [--force] [--json]
                   Delete the SINGLE track/arc segment under (X,Y) mm — also
@@ -790,6 +899,7 @@ usage:
                   geometry (sizes, pitch, escape gap), hand its `footprint`
                   lib-id to `pcbr footprint` below.
   pcbr footprint (--lib-id LIB:NAME | --board B --ref R) [--rot DEG]
+                [--at X,Y] [--side top|bottom] [--graphics LAYER|all]
                 [--fp-dir DIR] [--json]
                   A LIBRARY footprint's geometry BEFORE it is placed — the one
                   thing `locate` cannot tell you, because `locate` needs the part
@@ -807,6 +917,33 @@ usage:
                   part will have. All coordinates are RELATIVE to the footprint
                   ORIGIN, the point `place --ref R --at X,Y` positions: add
                   (X,Y) for board coordinates.
+                  --at X,Y answers WHERE WILL PAD N BE if I place this part
+                  at (X,Y) rot DEG — every coordinate above becomes ABSOLUTE
+                  BOARD mm for that hypothetical placement, and `frame` says
+                  which frame you are in (footprint without --at, board with
+                  it). Nothing is written and no board is needed. The translate
+                  is the SAME one `place` applies, so the numbers equal what
+                  `locate --ref` reports after you run the `place_command` the
+                  output hands you. Use it instead of adding the origin to
+                  40 pads by hand. --side top|bottom mirrors `place --side`;
+                  NOTE that `place --side bottom` sets the LAYER FLAG only and
+                  does not geometrically mirror the part, so a bottom prediction
+                  has the same coordinates (`side_note` says so).
+                  COURTYARD SHAPE, not just its box: courtyard_points_mm is the
+                  real outline (an RF module's is usually a T or an L, not the
+                  48 x 41 rectangle courtyard_mm bounds), courtyard_is_bbox is
+                  the one-bit answer, courtyard_fill_pct how much of the box the
+                  shape actually occupies, courtyard_area_mm2 / _side /
+                  _outlines the rest. It is the SAME polygon place-check and drc
+                  test — including KiCad's deliberate 5 um shrink, so it sits
+                  just inside courtyard_mm (courtyard_points_note explains).
+                  graphics_by_layer gives one {shapes, bbox_mm, size_mm} row per
+                  layer the part draws on (F.SilkS / F.Fab / F.CrtYd / ...): the
+                  F.Fab BODY drawing is what says which way a connector's
+                  opening faces, which a single merged bbox cannot.
+                  --graphics F.Fab (or a comma list, or `all`) additionally
+                  lists the individual segments with endpoints — opt-in, because
+                  a large module has hundreds of them.
                   --fp-dir defaults to /usr/share/kicad/footprints (the same
                   default `init` uses); a lib-id `init` accepts is accepted here,
                   and a miss suggests the nearest names.
@@ -820,8 +957,12 @@ usage:
                   board file states them, e.g. 0.6/0.3) — NOT the track width it
                   connects. `drill=netclass` means the via stores no explicit
                   drill and inherits the net class's. JSON: {net, code, segments,
-                  arcs, vias (COUNTS), items:[{kind, start/mid/end|at,
-                  width_mm|diameter_mm, drill_mm, layer|layers}] (the geometry)}.
+                  arcs, vias (COUNTS), length_mm (the net's TOTAL copper
+                  length, the same number `route` reports as net_length_mm),
+                  items:[{kind, start/mid/end|at, width_mm|diameter_mm,
+                  drill_mm, layer|layers, length_mm (per item, on segments and
+                  arcs — it used to be in the TEXT form only, which forced
+                  hand-summing)}] (the geometry)}.
                   Distinct from `ratsnest --net`, which lists only the
                   UNCONNECTED edges.
   pcbr zones    --board B [--json]
@@ -830,6 +971,19 @@ usage:
                   state and per-layer fill polygons. The `index` is the handle
                   `zone --index N --remove|--set-priority P` takes. Distinct from
                   `zone`, which ADDS/EDITS a pour.
+                  KEEPOUTS ARE LISTED TOO, including ones that ship INSIDE a
+                  footprint (an RF module's antenna keep-out): those rows carry
+                  `owner: REF` and come after the board's own zones. A keepout
+                  row reports `forbids` (tracks/vias/pads/copperpour/footprints)
+                  and `outline_bbox_mm` instead of a net and a fill, and the
+                  top-level `keepouts` counts them. `zone --index` can only edit
+                  the board's OWN zones (owner null); a footprint's travels with
+                  the part. This used to walk board zones only, so a module
+                  keep-out covering 21 % of the board reported `count: 0`.
+                  INDICES MOVE: the index is a position in the RE-SORTED file,
+                  so adding or removing a zone can renumber the others — re-run
+                  `zones` before using a stored --index (the mutating commands
+                  print `index_shifts` when they move one).
                   `filled_polygons` is a GEOMETRY count: KiCad stores a fill
                   FRACTURED, so one contiguous pour is normally split into
                   several simple polygons (a healthy GND plane routinely shows
@@ -873,6 +1027,35 @@ usage:
                   fix, and is listed in JSON priority_ties. Reports {index,
                   outline: rect|polygon, priority, priority_auto,
                   priority_reason, priority_ties, points_mm (polygon)}.
+                  INDICES MOVE: the reported `index` is the new pour's position
+                  in the RE-SORTED file, and this write may have renumbered the
+                  zones that were already there — any such move is a stderr NOTE
+                  and the JSON `index_shifts` [{zone, was_index, now_index}]. An
+                  --index you stored before an add/remove can name a DIFFERENT
+                  zone; re-run `pcbr zones` first.
+  pcbr zone     --board B --keepout --layer F.Cu|In1.Cu|..|B.Cu|L1,L2,..|all
+                (--full-board | --area x0,y0,x1,y1 | --points \"x,y;x,y;...\")
+                [--forbid tracks,vias,pads,copperpour,footprints|all] [--name S]
+                [--out FILE] [--json]
+                  Add a KEEPOUT / RULE AREA instead of a pour: no net, never
+                  filled, and the DRC engine keeps the forbidden classes out of
+                  it. This is the only way to protect an antenna keep-out, a
+                  connector shadow or a mounting-hole exclusion — without one,
+                  `autoroute` will happily route straight through the region.
+                  --layer takes a COMMA LIST or `all` (every copper layer the
+                  board has); a keep-out is normally wanted on the whole stack.
+                  --forbid defaults to tracks,vias,pads,copperpour — everything
+                  that would put COPPER there, leaving footprint PLACEMENT
+                  allowed. (KiCad's own dialog default leaves copperpour ALLOWED;
+                  pass --forbid tracks,vias,pads to reproduce it exactly. Every
+                  stock KiCad footprint that ships an antenna keep-out forbids
+                  all five.) Once created: `route`/`autoroute` route around it,
+                  `via` refuses inside it (status refused_rules), `fill` pours
+                  around it when copperpour is forbidden, `drc` reports
+                  items_not_allowed for copper that gets in, `zones` lists it and
+                  `pcbr locate --region x0,y0,x1,y1 --grid P` marks its cells
+                  `K`. Reports {kind: keepout, index, layers, forbids,
+                  area_mm, outline_area_mm2, index_shifts}. Snapshots.
   pcbr zone     --board B (--index N | --net NAME|CODE [--layer L])
                 (--remove | --set-priority P) [--out FILE] [--json]
                   EDIT an existing zone instead of adding one: --remove deletes
@@ -885,7 +1068,12 @@ usage:
                   an ambiguous selector is an error listing the candidates.
                   Either edit CLEARS the stored fill, so run `pcbr fill`
                   afterwards. Reports {action, index, zone, priority,
-                  zones_total, refill_needed}. Snapshots.
+                  zones_total, refill_needed, index_shifts}. Snapshots.
+                  A --remove RENUMBERS the zones after it (the index is a
+                  position in the file); `index_shifts` names every move.
+                  --index addresses the BOARD's own zones only — a keep-out
+                  owned by a footprint (`zones` shows `owner: REF`) is part of
+                  that part and is refused with that explanation.
   pcbr text     --board B --ref R|R*|A,B [--field reference|value|both]
                 (--at X,Y | --offset dx,dy) [--rot DEG] [--hide|--show]
                 [--out FILE] [--json]
@@ -1060,9 +1248,19 @@ usage:
                   (still counted — a decision annotates, it never hides).
                   --clear-offboard J1 (or all) removes the decision.
   pcbr place-check --board B [--allow-overhang MM] [--allow-offboard R1,J1]
-                [--except GND,+3V3] [--json]
+                [--except GND,+3V3] [--from CAND.json | --ref R --at X,Y
+                [--rot DEG]] [--json]
                   Placement quality — the cheap, PRE-ROUTE routability check; run
-                  it in the placement loop (see PLACEMENT WORKFLOW below). Reports
+                  it in the placement loop (see PLACEMENT WORKFLOW below).
+                  SCORE A CANDIDATE WITHOUT COMMITTING IT: --from CAND.json (the
+                  same file `place --from` takes) or --ref R --at X,Y [--rot DEG]
+                  applies those moves to an IN-MEMORY copy and scores that. The
+                  board file is NOT written and no snapshot is minted, so a
+                  floorplan can be evaluated before it is committed and a routed
+                  board can be probed at all (a real `place` there is refused by
+                  the copper contract). The result carries `candidate`
+                  {from, moves, written:false} and is identical to what the same
+                  moves score after `place` commits them. Reports
                   {overlaps (real footprint collisions, each with kind = pads |
                   courtyard | bbox — what collides, most severe first: pad boxes,
                   else the courtyard POLYGONS (the same poly-vs-poly test drc's
@@ -1110,7 +1308,17 @@ usage:
                   --allow-overhang / --allow-offboard), ratsnest_len_mm (total
                   unrouted length, a routability proxy), crossings (ratsnest
                   crossings over ALL edges), crossings_signal +
-                  crossings_excluded_nets, worst_edges, stranded_keepouts (footprint
+                  crossings_excluded_nets, worst_edges,
+                  keepouts (rule areas ALREADY on the board, biggest first —
+                  {ref (null for a board-owned one), layers (intersected with
+                  the board's ENABLED layers, not the library's 32), forbids,
+                  bbox_mm, size_mm, area_mm2, board_area_pct}. A module that
+                  ships an antenna keep-out drops a no-copper region the router
+                  and the filler both honour; nothing used to mention it while
+                  the part could still be MOVED. A candidate placement carries
+                  its keep-out with it, so --ref R --at X,Y answers where the
+                  region would land),
+                  stranded_keepouts (footprint
                   keepout/rule areas still at library-local coordinates, outside
                   their own footprint — left behind by an older pcbr that did not
                   move them with the part; they cause phantom items_not_allowed
@@ -1897,8 +2105,8 @@ fn cmd_autoroute(rest: &[String]) {
             // R3-13 / R3-02
             "alt-pairs", "first", "last",
         ],
-        // R3-02 / R3-52
-        &["json", "clean", "progress", "no-power-last", "summary"],
+        // R3-02 / R3-52 / R4-08 (--no-lock)
+        &["json", "clean", "progress", "no-power-last", "summary", "no-lock"],
     );
     let max_len = args
         .get("max-len")
@@ -1919,13 +2127,24 @@ fn cmd_autoroute(rest: &[String]) {
         clean: args.has("clean"),
         dip_layers: usize_arg("dip-layers", autoroute::DEFAULT_DIP_LAYERS),
         rip_up: usize_arg("rip-up", autoroute::DEFAULT_RIP_UP),
-        max_detour: args.get("max-detour").map(|v| {
-            let r = v.parse::<f64>().unwrap_or_else(|_| die("bad --max-detour number"));
-            if r < 1.0 {
-                die("--max-detour must be >= 1.0 (a ratio of routed length to straight-line distance)");
+        // R4-01 — the budget DEFAULTS now (to the same number an unsteered
+        // `route` uses); `--max-detour off` (also `none`/`0`) lifts it, exactly
+        // as `route --max-detour off` does.
+        max_detour: match args.get("max-detour") {
+            Some("off") | Some("none") | Some("0") => None,
+            Some(v) => {
+                let r = v.parse::<f64>().unwrap_or_else(|_| {
+                    die("bad --max-detour (want a RATIO >= 1.0, or 'off')")
+                });
+                if r < 1.0 {
+                    die("--max-detour must be >= 1.0 (a ratio of routed length to straight-line distance)");
+                }
+                Some(r)
             }
-            r
-        }),
+            None => Some(autoroute::DEFAULT_MAX_DETOUR),
+        },
+        // R4-08 — the lock-as-you-go is the default; --no-lock turns it off.
+        lock: !args.has("no-lock"),
         alt_pairs: usize_arg("alt-pairs", autoroute::DEFAULT_ALT_PAIRS),
         progress: args.has("progress"),
     };
@@ -2297,8 +2516,9 @@ fn cmd_islands(rest: &[String]) {
 fn cmd_zone(rest: &[String]) {
     let args = Args::parse(
         rest,
-        &["board", "net", "layer", "area", "points", "priority", "set-priority", "index", "out"],
-        &["full-board", "remove", "json"],
+        &["board", "net", "layer", "area", "points", "priority", "set-priority", "index", "out",
+          "forbid", "name"],
+        &["full-board", "remove", "json", "keepout"],
     );
     let area = args.get("area").map(parse_area);
     let priority = args.get("priority").map(|p| {
@@ -2333,6 +2553,46 @@ fn cmd_zone(rest: &[String]) {
             as_json: args.has("json"),
         });
         return;
+    }
+    // [R4-05] --keepout creates a RULE AREA instead of a pour: no net, no fill,
+    // and the DRC/router/filler keep the forbidden classes out of it. There was
+    // no way to make one from the CLI at all, so a module's antenna keep-out
+    // went unenforced and a later `autoroute` routed straight through it.
+    if args.has("keepout") {
+        if args.get("net").is_some() {
+            load::die(
+                "zone --keepout: a rule area carries NO net (KiCad writes net 0 for one) — \
+                 drop --net. What it forbids is --forbid tracks,vias,pads,copperpour,footprints.",
+            );
+        }
+        if args.get("priority").is_some() {
+            load::die("zone --keepout: a rule area is never filled, so --priority means nothing");
+        }
+        zone::zone_keepout(zone::ZoneKeepout {
+            board_path: args.req("board"),
+            layer_spec: args.req("layer"),
+            full_board: args.has("full-board"),
+            area,
+            points: args.get("points"),
+            forbid: args.get("forbid"),
+            name: args.get("name"),
+            out: args.get("out"),
+            as_json: args.has("json"),
+        });
+        return;
+    }
+    for k in ["forbid", "name"] {
+        if args.get(k).is_some() {
+            load::die(&format!("zone --{k} goes with --keepout (it describes a RULE AREA, not a pour)"));
+        }
+    }
+    if args.get("net").is_none() {
+        load::die(
+            "zone: --net NAME is required — a zone with a net is a COPPER POUR. For a KEEPOUT / \
+             rule area (no net, never filled, copper of the forbidden classes kept out) use \
+             `zone --keepout --layer L[,L..]|all (--full-board|--area x0,y0,x1,y1|--points ...) \
+             [--forbid tracks,vias,pads,copperpour,footprints]`.",
+        );
     }
     zone::zone(zone::ZoneAdd {
         board_path: args.req("board"),
@@ -2505,7 +2765,17 @@ fn cmd_outline(rest: &[String]) {
 fn cmd_place_check(rest: &[String]) {
     let args = Args::parse(
         rest,
-        &["board", "allow-overhang", "allow-offboard", "except"],
+        &[
+            "board",
+            "allow-overhang",
+            "allow-offboard",
+            "except",
+            // [R4-03] Score a CANDIDATE placement without writing the board.
+            "from",
+            "ref",
+            "at",
+            "rot",
+        ],
         &["json"],
     );
     // [H2.5] A deliberate board-edge overhang can be accepted, by amount or by
@@ -2537,6 +2807,14 @@ fn cmd_place_check(rest: &[String]) {
                     .collect()
             })
             .unwrap_or_default(),
+        // [R4-03] `--from CAND.json` / `--ref R --at X,Y [--rot DEG]`: apply
+        // these moves to an IN-MEMORY copy and score that, writing nothing.
+        from: args.get("from").map(str::to_string),
+        cand_ref: args.get("ref").map(str::to_string),
+        cand_at: args.get("at").map(str::to_string),
+        cand_rot: args
+            .get("rot")
+            .map(|s| s.parse::<f64>().unwrap_or_else(|_| die(&format!("bad --rot: {s}")))),
     };
     // [R3-44] Parts DECLARED deliberate edge parts (`outline --allow-offboard`,
     // stored in the board) are accepted exactly like the --allow-offboard flag.
@@ -2640,7 +2918,11 @@ fn cmd_list(rest: &[String]) {
 /// geometry, before it is on any board. The one question `locate` could not
 /// answer, which every agent answered by grepping `.kicad_mod` files.
 fn cmd_footprint(rest: &[String]) {
-    let args = Args::parse(rest, &["lib-id", "fp-dir", "rot", "board", "ref"], &["json"]);
+    let args = Args::parse(
+        rest,
+        &["lib-id", "fp-dir", "rot", "board", "ref", "at", "side", "graphics"],
+        &["json"],
+    );
     // `--board B --ref R` is a convenience: look the lib-id up on a board you
     // already have, so an agent that knows the refdes need not go and find the
     // library name first.
@@ -2664,7 +2946,18 @@ fn cmd_footprint(rest: &[String]) {
         s.parse::<f64>()
             .unwrap_or_else(|_| die(&format!("bad --rot: {s} (want degrees)")))
     });
-    footprint_query::footprint_info(&lib_id, args.get("fp-dir"), rot, args.has("json"));
+    // [R4-03] `--at X,Y` turns every coordinate into ABSOLUTE board mm for that
+    // hypothetical placement — the hand arithmetic four of six round-4 agents
+    // did for dozens of pads each.
+    footprint_query::footprint_info(&footprint_query::FootprintQuery {
+        lib_id: &lib_id,
+        fp_dir: args.get("fp-dir"),
+        rot,
+        at: args.get("at"),
+        side: args.get("side"),
+        graphics: args.get("graphics"),
+        as_json: args.has("json"),
+    });
 }
 
 /// §12 — `dump --net N` enumerates a net's laid segment/arc/via geometry.

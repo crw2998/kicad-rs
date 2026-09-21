@@ -393,12 +393,22 @@ pub fn via_placement_guard(cmd: &ViaGuardCmd) {
         "a via on net '{}' at ({x:.3}, {y:.3}) (size {:.3} / drill {:.3} mm) breaks {} of its own \
          design rules under {rules_src}: {}; NOT placed. Move it out of the keepout / rule area, \
          or give a legal --via-size/--via-drill (annular ring = (size - drill) / 2), or pass \
-         --allow-conflicts to place it anyway.",
+         --allow-conflicts to place it anyway. To find a coordinate that WILL take a via instead \
+         of guessing the next one, ask: `pcbr locate --board {} --region {:.3},{:.3},{:.3},{:.3} \
+         --grid 0.25 --net {}` maps the region cell by cell ('.' = a via of this net's class fits \
+         here, K = keepout, # = other-net clearance, h = hole, E = board edge) using this same DRC \
+         engine, and lists the free points nearest the centre. [R4-06]",
         cmd.net,
         iu_mm(diameter),
         iu_mm(drill),
         violations.len(),
-        lines.join("; ")
+        lines.join("; "),
+        cmd.board_path,
+        x - 2.0,
+        y - 2.0,
+        x + 2.0,
+        y + 2.0,
+        cmd.net,
     );
     if cmd.as_json {
         let arr: Vec<Value> = violations

@@ -95,12 +95,56 @@ pub fn run(args: &ParsedArgs, kind: Kind) -> Output {
         opts.plot_all = true;
     }
 
-    // Output: a single explicit file (`output_file`) or a directory.
+    // Output: a directory or a single file, decided by FORMAT ALONE.
+    //
+    // NOTE(kicad parity): `kicad-cli` fixes this per subcommand at
+    // registration time and never looks at the path
+    // (`kicad/kicad_cli.cpp:188-199` @ `87de73b`; 9.0.2 spells the same thing
+    // with the older `bool aOutputIsDir`):
+    //
+    // ```cpp
+    // exportSchDxfCmd { "dxf", …, SCH_PLOT_FORMAT::DXF,  IO_TYPE::DIRECTORY };
+    // exportSchHpglCmd{ "hpgl",…, SCH_PLOT_FORMAT::HPGL, IO_TYPE::DIRECTORY };
+    // exportSchPdfCmd { "pdf", …, SCH_PLOT_FORMAT::PDF,  IO_TYPE::FILE      };
+    // exportSchPostscriptCmd{ "ps", …, SCH_PLOT_FORMAT::POST, IO_TYPE::DIRECTORY };
+    // exportSchSvgCmd { "svg", …, SCH_PLOT_FORMAT::SVG,  IO_TYPE::DIRECTORY };
+    // exportSchPngCmd { "png", …, SCH_PLOT_FORMAT::PNG,  IO_TYPE::DIRECTORY };
+    // ```
+    //
+    // and `EESCHEMA_JOBS_HANDLER::JobExportPlot`
+    // (`eeschema/eeschema_jobs_handler.cpp:345-368`) then switches on
+    // `GetOutputPathIsDirectory()` alone to fill `m_outputDirectory` or
+    // `m_outputFile`.
+    //
+    // This USED to be a `configured.ends_with('/') || p.is_dir()` guess, which
+    // has no counterpart in the real tool and lost pages silently: SVG/PS/DXF
+    // write one file per sheet, so `-o out.svg` on a 3-page hierarchy wrote all
+    // three sheets to the same path — exit 0, three "Plotted to 'out.svg'."
+    // lines, and only the last page on disk. Measured against real
+    // `kicad-cli 9.0.2`: `-o out_b.svg` (nonexistent, `.svg` extension) creates
+    // a DIRECTORY named `out_b.svg/` and writes 3 files into it; neither
+    // existence nor a trailing slash nor the extension changes that. In the
+    // other direction, `sch export pdf -o pdir/` FAILS in the real tool
+    // ("Failed to create file 'pdir/'."), because for PDF the argument is
+    // unconditionally a file.
+    let output_is_dir = !matches!(kind, Kind::Pdf);
+
     let configured = args.get_or_default("--output", "");
     if !configured.is_empty() {
-        let p = Path::new(configured);
-        // A path ending in a separator (or an existing dir) is a directory.
-        if configured.ends_with('/') || p.is_dir() {
+        // `PATHS::EnsurePathExists( outPath, !GetOutputPathIsDirectory() )`
+        // (`common/paths.cpp:467`), reported as ERR_INVALID_OUTPUT_CONFLICT by
+        // `JobExportPlot`.
+        let to_create =
+            if output_is_dir { Some(Path::new(configured)) } else { Path::new(configured).parent() };
+
+        if let Some(dir) = to_create {
+            if !dir.as_os_str().is_empty() && std::fs::create_dir_all(dir).is_err() {
+                return Output::code(exit_codes::ERR_INVALID_OUTPUT_CONFLICT)
+                    .err("Failed to create output directory\n");
+            }
+        }
+
+        if output_is_dir {
             opts.output_directory = configured.to_owned();
         } else {
             opts.output_file = configured.to_owned();

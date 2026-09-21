@@ -96,9 +96,18 @@ fn rotated_passives_do_not_report_a_phantom_pad_overlap() {
             o[0]["pads_overlap_mm"].is_null(),
             "{name}: pads_overlap_mm must be null when no copper overlaps. Got {o}"
         );
+        // 0.45, not 0.46: `place-check` measures penetration between the
+        // CACHED COURTYARD POLYGONS, and `FOOTPRINT::BuildCourtyardCaches`
+        // (`pcbnew/footprint.cpp:3765`) ends with
+        // `Inflate( -maxError, CHAMFER_ACUTE_CORNERS, maxError )`, maxError =
+        // 5 µm — the shrink that makes TOUCHING courtyards legal. Both
+        // polygons lose 5 µm on the facing edge, so every courtyard
+        // penetration is 0.01 mm shallower than the drawn centrelines suggest.
+        // `a_courtyard_mm` / `clear_by_mm` / `fix.dist_mm` still read 0.46
+        // because they come from the drawn-graphics bbox, not the cache.
         assert!(
-            near(o[0]["overlap_mm"].as_f64().unwrap(), 0.46),
-            "{name}: courtyard penetration is 0.46 mm. Got {o}"
+            near(o[0]["overlap_mm"].as_f64().unwrap(), 0.45),
+            "{name}: courtyard penetration is 0.45 mm. Got {o}"
         );
     }
 }

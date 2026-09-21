@@ -455,7 +455,21 @@ fn rip_names_what_it_removes_and_can_dry_run() {
     );
     let v = r.json();
     assert!(r.ok(), "rip --dry-run failed: {}", r.out());
-    assert_eq!(v["removed"].as_i64(), Some(0), "a dry run removes nothing: {v}");
+    // R4 tier-4 (deliberate change to this assertion): `removed` used to be
+    // pinned to 0 under --dry-run while `tracks_removed`/`vias_removed` carried
+    // the real counts, so a gate written `if removed == 0: nothing to do`
+    // skipped a real rip. `removed` is now the TRUE total either way; what says
+    // nothing was written is `dry_run: true` — and the board itself, which the
+    // next assertion checks byte for byte (that is the property this test was
+    // really protecting).
+    assert_eq!(
+        v["removed"].as_i64(),
+        Some(
+            v["tracks_removed"].as_i64().unwrap_or(0) + v["vias_removed"].as_i64().unwrap_or(0)
+        ),
+        "a dry run's `removed` is the true total it WOULD remove: {v}"
+    );
+    assert_eq!(v["dry_run"], serde_json::json!(true), "and dry_run says so: {v}");
     assert_eq!(before, b.text(), "a dry run must not touch the board");
     let items = v["items"].as_array().cloned().unwrap_or_default();
     assert!(!items.is_empty(), "setup: this connection must carry copper: {v}");

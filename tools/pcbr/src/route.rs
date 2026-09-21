@@ -668,6 +668,15 @@ pub(crate) struct RouteResult {
     /// abandoned waypoint, the far side of a copper ring) that was trimmed away
     /// before anything was committed.
     pub(crate) trimmed: crate::route_path::Trimmed,
+    /// R4-12 — for a `laid_not_connected` miss: where the two halves stopped
+    /// and how far apart they are (`{gap_mm, from_at:[x,y], to_at:[x,y],
+    /// side}`). `None` for every other status.
+    pub(crate) unjoined: Option<Value>,
+    /// R4-12 — pads sitting ON the straight line between the two pads (nearest
+    /// first). A pad of one endpoint's OWN part in that corridor is the
+    /// signature of a placement error (the part faces the wrong way), so each
+    /// row carries `same_part_as`. Empty for every other status.
+    pub(crate) corridor_pads: Vec<Value>,
 }
 
 impl RouteResult {
@@ -697,6 +706,8 @@ impl RouteResult {
             blockers: Vec::new(),
             path: None,
             trimmed: Default::default(),
+            unjoined: None,
+            corridor_pads: Vec::new(),
         }
     }
 
@@ -725,6 +736,8 @@ impl RouteResult {
             blockers: Vec::new(),
             path: None,
             trimmed: Default::default(),
+            unjoined: None,
+            corridor_pads: Vec::new(),
         }
     }
 }
@@ -958,6 +971,13 @@ const BLOCKER_PROBE_MM: f64 = 2.0;
 /// How many blockers to name per pad. Enough to describe a corridor (two walls)
 /// or a corner, few enough to stay one readable line.
 const BLOCKER_MAX: usize = 4;
+
+/// R4-12 — at or below this many pads, a part whose OWN pad sits on the
+/// straight line between the two pads being routed is a PLACEMENT signal (a
+/// two-terminal part turned the wrong way round). Above it, the same geometry
+/// is ordinary fine-pitch pin spacing and gets no diagnosis. Four covers the
+/// two-terminal parts plus SOT-23 / SOT-323 three-and-four-pin packages.
+const SMALL_PART_PADS: u64 = 4;
 
 /// One piece of foreign copper (or the board edge) standing in a pad's way.
 #[derive(Clone, Debug)]
@@ -1214,13 +1234,236 @@ fn blockers_around(board: &Board, pad_ix: PadIdx, pad_label: &str) -> Vec<Blocke
     out
 }
 
+/// R4-12 — every representative point of a board item, for the gap measurement
+/// (track/arc ends, a via centre, a pad centre).
+fn item_points(board: &Board, item: kicad_connectivity::BoardItemRef) -> Vec<(f64, f64)> {
+    use kicad_connectivity::BoardItemRef as R;
+    match item {
+        R::Track(i) | R::Arc(i) | R::Via(i) => board
+            .tracks
+            .get(i)
+            .map(track_ends_mm)
+            .unwrap_or_default(),
+        R::Pad(f, p) => board
+            .footprints
+            .get(f)
+            .and_then(|fp| fp.pads.get(p))
+            .map(|pad| vec![(iu_mm(pad.pos.x), iu_mm(pad.pos.y))])
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// R4-12 — a `laid_not_connected` route left TWO electrically separate halves.
+/// Measure the gap between them: the closest pair of representative points
+/// (track ends / via centres / pad centres) between the cluster that holds
+/// `from` and the cluster that holds `to`. That is the "how much further did it
+/// need to go, and in which direction" an agent had to find with `dump` by hand.
+fn unjoined_gap(board: &Board, from: PadIdx, to: PadIdx) -> Option<Value> {
+    use kicad_connectivity::{BoardItemRef, ConnectivityData};
+    let mut data = ConnectivityData::build(board);
+    let a: Vec<(f64, f64)> = data
+        .connected_items(BoardItemRef::Pad(from.fp, from.pad), 0)
+        .into_iter()
+        .flat_map(|i| item_points(board, i))
+        .collect();
+    let b: Vec<(f64, f64)> = data
+        .connected_items(BoardItemRef::Pad(to.fp, to.pad), 0)
+        .into_iter()
+        .flat_map(|i| item_points(board, i))
+        .collect();
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    // Nearest pair of representative points, tracked as three plain values (a
+    // single `Option<(f64, (f64, f64), (f64, f64))>` trips clippy's
+    // `type_complexity`).
+    let mut d = f64::INFINITY;
+    let (mut p, mut q) = ((0.0, 0.0), (0.0, 0.0));
+    for &pa in &a {
+        for &qb in &b {
+            let dist = (pa.0 - qb.0).hypot(pa.1 - qb.1);
+            if dist < d {
+                d = dist;
+                p = pa;
+                q = qb;
+            }
+        }
+    }
+    if !d.is_finite() {
+        return None;
+    }
+    Some(json!({
+        "gap_mm": d,
+        "from_at": [p.0, p.1],
+        "to_at": [q.0, q.1],
+        "side": compass(Vector2I::new(mm_to_iu(p.0), mm_to_iu(p.1)),
+                        Vector2I::new(mm_to_iu(q.0), mm_to_iu(q.1))),
+    }))
+}
+
+/// R4-12 — pads that sit ON the straight line between the two pads being
+/// routed, nearest the line first.
+///
+/// One of the atmega328p misses was a PLACEMENT error, not a routing one: an
+/// SS34 whose cathode faced away from the jack, so the direct line ran straight
+/// through the diode's other pad. No report said so — the agent found it with
+/// `locate --ref` + `dump`. A pad of an endpoint's OWN part in the corridor is
+/// exactly that signature, so each row says which end it belongs to.
+fn corridor_pads(board: &Board, from: PadIdx, to: PadIdx) -> Vec<Value> {
+    let a = crate::load::pad_pos(board, from.fp, from.pad);
+    let b = crate::load::pad_pos(board, to.fp, to.pad);
+    let (ax, ay, bx, by) = (iu_mm(a.x), iu_mm(a.y), iu_mm(b.x), iu_mm(b.y));
+    let net = board.footprints[from.fp].pads[from.pad].connected.net_code;
+    let names = crate::netindex::NetIndex::build(board);
+    let mut out: Vec<Value> = Vec::new();
+    for (fi, fp) in board.footprints.iter().enumerate() {
+        for (pi, pad) in fp.pads.iter().enumerate() {
+            if (fi == from.fp && pi == from.pad) || (fi == to.fp && pi == to.pad) {
+                continue;
+            }
+            if pad.connected.net_code == net {
+                continue;
+            }
+            let (px, py) = (iu_mm(pad.pos.x), iu_mm(pad.pos.y));
+            let d = point_seg_dist_mm(px, py, ax, ay, bx, by);
+            // "On the line" = the straight line actually clips this pad's own
+            // copper, so the nearest point of the line to the pad is INSIDE it
+            // (`pad_contains_mm`, the same containment `locate --at` uses).
+            let (qx, qy) = {
+                let (vx, vy) = (bx - ax, by - ay);
+                let l2 = vx * vx + vy * vy;
+                let t = if l2 <= f64::EPSILON {
+                    0.0
+                } else {
+                    (((px - ax) * vx + (py - ay) * vy) / l2).clamp(0.0, 1.0)
+                };
+                (ax + t * vx, ay + t * vy)
+            };
+            if !crate::place::pad_contains_mm(pad, qx, qy) {
+                continue;
+            }
+            let same = if fi == from.fp {
+                "from"
+            } else if fi == to.fp {
+                "to"
+            } else {
+                ""
+            };
+            out.push(json!({
+                "pad": format!("{}.{}", fp.reference(), pad.number),
+                "net": names.code_name(pad.connected.net_code),
+                "at": [px, py],
+                "distance_mm": d,
+                "same_part_as": same,
+                // How many pads that part has. A 2-3 pad part (a diode, a
+                // resistor, a SOT-23) whose OWN other pad sits on the line is
+                // the placement signature; on a 32-pad QFN the same geometry is
+                // just pin pitch, so the two get different advice.
+                "part_pads": fp.pads.len(),
+            }));
+        }
+    }
+    out.sort_by(|x, y| {
+        let d = |v: &Value| v["distance_mm"].as_f64().unwrap_or(0.0);
+        d(x).partial_cmp(&d(y)).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out.truncate(BLOCKER_MAX);
+    out
+}
+
 /// R3-15 — turn a bare miss into an actionable one by naming the copper that is
 /// in the way, for BOTH pads. Applied to the statuses where an agent's next move
-/// is "clear something out of the way": `no_copper` (boxed in) and `no_path`.
+/// is "clear something out of the way": `no_copper` (boxed in), `no_path`, and
+/// (R4-12) `laid_not_connected` — which laid metal, stopped short, and used to
+/// name no obstacle at all while `no_copper` named net, side, gap and the next
+/// three commands.
 fn annotate_blockers(board: &Board, req: &RouteRequest, r: &mut RouteResult) {
-    if !matches!(r.status, RouteStatus::NoCopper | RouteStatus::NoPath) {
+    if !matches!(
+        r.status,
+        RouteStatus::NoCopper | RouteStatus::NoPath | RouteStatus::CommittedNotConnected
+    ) {
         return;
     }
+    // R4-12 — a `laid_not_connected` route left two halves on the board: say
+    // where they stopped, how far apart they are, and whether a pad sits on the
+    // straight line between them (the placement-error signature).
+    if r.status == RouteStatus::CommittedNotConnected {
+        if let (Some((ff, fp)), Some((tf, tp))) = (
+            find_pad(board, req.from.refdes, req.from.pin),
+            find_pad(board, req.to.refdes, req.to.pin),
+        ) {
+            let (a, b) = (PadIdx::new(ff, fp), PadIdx::new(tf, tp));
+            r.unjoined = unjoined_gap(board, a, b);
+            r.corridor_pads = corridor_pads(board, a, b);
+        }
+    }
+    // R4-12 — the prose for a `laid_not_connected` miss: the gap, then the pads
+    // on the straight line (a placement error reads as "a pad of the part you
+    // are routing to sits between the two pads").
+    let mut gap_prose = String::new();
+    if let Some(u) = &r.unjoined {
+        gap_prose = format!(
+            " The two halves stop {:.3} mm apart: the FROM half ends at ({:.3}, {:.3}) and the \
+             TO half at ({:.3}, {:.3}), which lies {} of it (north = smaller y). \
+             `pcbr dump --net` lists both halves; `pcbr route --waypoints \"{:.3},{:.3}\"` \
+             steers the next attempt through the gap.",
+            u["gap_mm"].as_f64().unwrap_or(0.0),
+            u["from_at"][0].as_f64().unwrap_or(0.0),
+            u["from_at"][1].as_f64().unwrap_or(0.0),
+            u["to_at"][0].as_f64().unwrap_or(0.0),
+            u["to_at"][1].as_f64().unwrap_or(0.0),
+            u["side"].as_str().unwrap_or(""),
+            (u["from_at"][0].as_f64().unwrap_or(0.0) + u["to_at"][0].as_f64().unwrap_or(0.0)) / 2.0,
+            (u["from_at"][1].as_f64().unwrap_or(0.0) + u["to_at"][1].as_f64().unwrap_or(0.0)) / 2.0,
+        );
+    }
+    // A pad of an ENDPOINT'S OWN part sitting on the straight line means the
+    // route has to go the long way round that part's body. On a small part
+    // (<= SMALL_PART_PADS pads: a diode, a resistor, a SOT-23) that is the
+    // signature of a placement/rotation error — the atmega328p SS34 that faced
+    // away from the jack. On a fine-pitch part it is just pin pitch, so say the
+    // fact without the diagnosis.
+    if let Some(own) = r
+        .corridor_pads
+        .iter()
+        .find(|c| !c["same_part_as"].as_str().unwrap_or("").is_empty())
+    {
+        let end = own["same_part_as"].as_str().unwrap_or("");
+        let refdes = own["pad"].as_str().unwrap_or("").split('.').next().unwrap_or("");
+        let pads = own["part_pads"].as_u64().unwrap_or(0);
+        gap_prose = if pads <= SMALL_PART_PADS {
+            format!(
+                "{gap_prose} PLACEMENT: the straight line between the two pads runs through {} \
+                 [{}], another pad of {refdes} — the {pads}-pad part you are routing {end} — so \
+                 the route has to go the long way round its own body. On a part this small that \
+                 is usually a placement/rotation error, not a routing one: check \
+                 `pcbr locate --ref {refdes}` (it prints the rotation and every pad position) \
+                 and re-place it (`pcbr place --ref {refdes} --at X,Y --rot DEG`) before \
+                 routing again.",
+                own["pad"].as_str().unwrap_or(""),
+                own["net"].as_str().unwrap_or(""),
+            )
+        } else {
+            format!(
+                "{gap_prose} The straight line between the two pads clips {} [{}], another pad \
+                 of the {pads}-pad part you are routing {end}, so the approach has to thread \
+                 past its own pins — come in from an open side (`pcbr locate --ref {refdes}`) \
+                 or steer it with --waypoints.",
+                own["pad"].as_str().unwrap_or(""),
+                own["net"].as_str().unwrap_or(""),
+            )
+        };
+    } else if let Some(other) = r.corridor_pads.first() {
+        gap_prose = format!(
+            "{gap_prose} On the straight line between the pads: {} [{}] at ({:.3}, {:.3}).",
+            other["pad"].as_str().unwrap_or(""),
+            other["net"].as_str().unwrap_or(""),
+            other["at"][0].as_f64().unwrap_or(0.0),
+            other["at"][1].as_f64().unwrap_or(0.0),
+        );
+    }
+
     let mut all = Vec::new();
     for (spec, refpin) in [(req.from.to_string(), req.from), (req.to.to_string(), req.to)] {
         let Some((f, p)) = find_pad(board, refpin.refdes, refpin.pin) else { continue };
@@ -1228,8 +1471,8 @@ fn annotate_blockers(board: &Board, req: &RouteRequest, r: &mut RouteResult) {
     }
     if all.is_empty() {
         r.reason = format!(
-            "{} Nothing within {BLOCKER_PROBE_MM:.1} mm of either pad blocks it, so the \
-             obstruction is further out along the corridor — try --suggest, or route a \
+            "{}{gap_prose} Nothing within {BLOCKER_PROBE_MM:.1} mm of either pad blocks it, so \
+             the obstruction is further out along the corridor — try --suggest, or route a \
              different pad pair on the same net.",
             r.reason
         );
@@ -1249,6 +1492,48 @@ fn annotate_blockers(board: &Board, req: &RouteRequest, r: &mut RouteResult) {
         nets.truncate(3);
         nets
     };
+    // R4-06 — WHERE DOES COPPER ACTUALLY FIT? `locate --grid` answers exactly
+    // that (a cell-by-cell legality map judged by this same DRC engine), and it
+    // was the most-praised command in the round-4 field reports — but nothing
+    // pointed at it from the moment an agent most needs it, which is this
+    // message. Aim it at a ~4 mm box around the pad whose blocker is tightest.
+    let grid_hint = {
+        let tight = all[0].pad.clone();
+        let anchor = [req.from, req.to]
+            .into_iter()
+            .find(|p| p.to_string() == tight)
+            .unwrap_or(req.from);
+        find_pad(board, anchor.refdes, anchor.pin)
+            .map(|(f, p)| {
+                let c = crate::load::pad_pos(board, f, p);
+                let (x, y) = (iu_mm(c.x), iu_mm(c.y));
+                let probe = match req.width_iu {
+                    Some(w) => format!(
+                        " --width {:.3} --layer {}",
+                        iu_mm(w),
+                        req.layer
+                    ),
+                    None => String::new(),
+                };
+                let net = crate::netindex::NetIndex::build(board)
+                    .code_name(from_pad_net(board, req.from));
+                format!(
+                    " Before nudging a coordinate, ask where copper actually fits: \
+                     `pcbr locate --region {:.3},{:.3},{:.3},{:.3} --grid 0.25 --net {net}{probe}` \
+                     prints a cell-by-cell legality map of that box — `.` = the probe (a via of \
+                     this net's class, or a track of --width W) may be centred here, `#` \
+                     other-net clearance, `h` hole, `E` board edge, `K` keepout — judged by this \
+                     same DRC engine, and lists the free points nearest the centre. Feed one \
+                     straight into --via-at x,y or --waypoints.",
+                    x - 2.0,
+                    y - 2.0,
+                    x + 2.0,
+                    y + 2.0,
+                )
+            })
+            .unwrap_or_default()
+    };
+
     // The next move depends on WHAT is in the way: copper can be ripped, the
     // board outline cannot.
     let advice = if rippable.is_empty() {
@@ -1263,8 +1548,16 @@ fn annotate_blockers(board: &Board, req: &RouteRequest, r: &mut RouteResult) {
             rippable.join("` / `pcbr rip --net ")
         )
     };
+    // R4-06 — the `locate --grid` pointer goes on the two statuses whose next
+    // move is "find a spot": a boxed-in pad (`no_copper`) and an unreachable
+    // target (`no_path`). A `laid_not_connected` miss already gets a concrete
+    // `--waypoints` point through the gap it left, so it is not repeated there.
+    let grid_hint = match r.status {
+        RouteStatus::NoCopper | RouteStatus::NoPath => grid_hint,
+        _ => String::new(),
+    };
     r.reason = format!(
-        "{} Blocked by: {}{} (north = smaller y, i.e. up in `render`). {advice}",
+        "{}{gap_prose} Blocked by: {}{} (north = smaller y, i.e. up in `render`). {advice}{grid_hint}",
         r.reason,
         named.join("; "),
         if more > 0 { format!("; … {more} more in --json `blockers`") } else { String::new() }
@@ -1752,6 +2045,86 @@ fn finalize_added_vias(
     }
 }
 
+/// R4-09 — every net's copper on `board`, keyed by net code:
+/// `(length_mm, segments, vias)`. Summed with [`track_len_mm`], the per-item
+/// length `dump --net` prints, so a report built from this and a `dump` sum can
+/// never disagree.
+pub(crate) fn copper_by_net(board: &Board) -> std::collections::HashMap<i32, (f64, usize, usize)> {
+    let mut out: std::collections::HashMap<i32, (f64, usize, usize)> =
+        std::collections::HashMap::new();
+    for t in &board.tracks {
+        let e = out.entry(track_net(t)).or_insert((0.0, 0, 0));
+        match t {
+            TrackItem::Via(_) => e.2 += 1,
+            _ => {
+                e.1 += 1;
+                e.0 += track_len_mm(t);
+            }
+        }
+    }
+    out
+}
+
+/// R4-09 — the routed net's TOTAL copper on `board` (not just what this
+/// connection added): `(length_mm, segments, vias)`.
+pub(crate) fn net_total(board: &Board, net: i32) -> (f64, usize, usize) {
+    copper_by_net(board).remove(&net).unwrap_or((0.0, 0, 0))
+}
+
+/// R4-09 — the nets OTHER than `routed` whose copper this edit MOVED, measured
+/// on the board (before vs after), not in the router's world.
+///
+/// `shoved` counts world items the router replaced, which names no net, no
+/// amount and no direction — an agent watching a committed net grow 3.7x across
+/// six later routes could not tell from any report that it was happening. This
+/// is the board-side truth: for every other net whose length or item count
+/// changed, what it was and what it now is. A route that disturbs nothing
+/// returns an empty list, so the ordinary case stays silent.
+fn shoved_nets(before: &Board, after: &Board, routed: i32) -> Vec<Value> {
+    // A length difference below this (1 nm-ish) is float residue, not a shove.
+    const EPS_MM: f64 = 1e-6;
+    let (a, b) = (copper_by_net(before), copper_by_net(after));
+    let names = crate::netindex::NetIndex::build(after);
+    let mut codes: Vec<i32> = a.keys().chain(b.keys()).copied().collect();
+    codes.sort_unstable();
+    codes.dedup();
+    let mut out = Vec::new();
+    for code in codes {
+        if code == routed || code <= 0 {
+            continue;
+        }
+        let (l0, s0, v0) = a.get(&code).copied().unwrap_or((0.0, 0, 0));
+        let (l1, s1, v1) = b.get(&code).copied().unwrap_or((0.0, 0, 0));
+        if (l1 - l0).abs() <= EPS_MM && s1 == s0 && v1 == v0 {
+            continue;
+        }
+        out.push(json!({
+            "net": names.code_name(code),
+            "code": code,
+            "length_before_mm": l0,
+            "length_after_mm": l1,
+            "delta_mm": l1 - l0,
+            "segments_before": s0,
+            "segments_after": s1,
+            "vias_before": v0,
+            "vias_after": v1,
+        }));
+    }
+    // Biggest disturbance first.
+    out.sort_by(|x, y| {
+        let d = |v: &Value| v["delta_mm"].as_f64().unwrap_or(0.0).abs();
+        d(y).partial_cmp(&d(x)).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out
+}
+
+/// R4-09 — `(net name, total length_mm, segments, vias)` for `net` on `board`.
+fn net_facts(board: &Board, net: i32) -> (String, f64, usize, usize) {
+    let name = crate::netindex::NetIndex::build(board).code_name(net);
+    let (l, s, v) = net_total(board, net);
+    (name, l, s, v)
+}
+
 /// Tally the new copper (segments + length + vias) the route added to the
 /// board, by diffing against the track uuids present `before`.
 fn account_additions(
@@ -1806,17 +2179,39 @@ fn run_route_cross_layer(
     let from_pns = pns_layer_for(from_layer, ctx.ccount);
     let to_pns = pns_layer_for(to_layer, ctx.ccount);
 
-    // Via location: explicit `--via-at`, else a short hop off the target pad
-    // toward the source (keeps the hole out of the SMD pad copper).
+    // Which END has to cross? Leg 1 runs on `from_layer` (pad -> via) and leg 2
+    // on `to_layer` (via -> pad), so the via's position decides which layer
+    // carries the BULK of the connection: put it beside `to` and leg 1 is the
+    // long one, beside `from` and leg 2 is.
+    //
+    // K1a/R4 — this used to be "beside `to`" unconditionally, which is right
+    // only when the FROM pad is the one already on `--layer`. For the common
+    // SMD -> through-hole shape on a 4-layer board (`U3` F.Cu-only, `U4` on
+    // `*.Cu`, `--layer In1.Cu`) `route_shape` resolves CrossLayer{from: F.Cu,
+    // to: In1.Cu} — so the via landed at the far end, the whole 56 mm run
+    // stayed on F.Cu and the layer the agent ASKED for got a 0.88 mm stub.
+    // Place it beside whichever pad is NOT already on the requested layer: the
+    // end that actually has to cross. (`--via-at` still pins it explicitly, and
+    // when neither pad exposes `--layer` the historic "beside `to`" stands.)
+    let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+    let cross_at_from = same(to_layer, req.layer) && !same(from_layer, req.layer);
+    let (via_beside, via_toward) = if cross_at_from {
+        (ctx.from_anchor, ctx.to_anchor)
+    } else {
+        (ctx.to_anchor, ctx.from_anchor)
+    };
+
+    // Via location: explicit `--via-at`, else a short hop off that pad toward
+    // the other one (keeps the hole out of the SMD pad copper).
     let via_pt = match req.via_at {
         Some((x, y)) => Vector2I::new(mm_to_iu(x), mm_to_iu(y)),
-        // beside `to`, toward `from` — at the nearest point that does not short.
+        // beside the crossing pad — at the nearest point that does not short.
         None => clear_via_point(
             board,
             req.project,
             from_pad_net(board, req.from),
-            ctx.to_anchor,
-            ctx.from_anchor,
+            via_beside,
+            via_toward,
             ctx.via_diameter,
             ctx.via_drill,
         ),
@@ -3648,6 +4043,9 @@ pub fn route(cmd: RouteCmd) {
             escape_used: escape_used.as_ref(),
             parallel: parallel && pre_connected,
             parallel_overlap_mm: 0.0,
+            // R4-09 — nothing was written, so the net's total is what it was.
+            net_total: net_facts(&original, net_code),
+            shoved_nets: Vec::new(),
         };
         report_route(&result, &report_layer, dry_run, as_json, suggest, &suggested, None, None, &path, &extras);
         std::process::exit(1);
@@ -3742,6 +4140,9 @@ pub fn route(cmd: RouteCmd) {
                 escape_used: escape_used.as_ref(),
                 parallel: parallel_used,
                 parallel_overlap_mm: parallel_overlap,
+                // R4-09 — refused, so nothing was written: the net is as it was.
+                net_total: net_facts(&original, net_code),
+                shoved_nets: Vec::new(),
             };
             report_route(&result, &report_layer, dry_run, as_json, suggest, &suggested, None, None, &path, &extras);
             std::process::exit(1);
@@ -3770,6 +4171,9 @@ pub fn route(cmd: RouteCmd) {
             escape_used: escape_used.as_ref(),
             parallel: parallel_used,
             parallel_overlap_mm: parallel_overlap,
+            // R4-09 — refused, so nothing was written: the net is as it was.
+            net_total: net_facts(&original, net_code),
+            shoved_nets: Vec::new(),
         };
         report_route(&result, &report_layer, dry_run, as_json, suggest, &suggested, None, Some(&delta), &path, &extras);
         std::process::exit(1);
@@ -3815,6 +4219,11 @@ pub fn route(cmd: RouteCmd) {
         render_suggestion(&board, &suggested, out.unwrap());
     }
 
+    // R4-09 — what the board now carries on this net IN TOTAL, and every other
+    // net this route moved. `length_mm` above is only what THIS connection
+    // added; an agent watching for its neighbours being serpentined by later
+    // routes had no number to watch. Measured on the board that persists (under
+    // --dry-run: the board that WOULD persist), so it agrees with `dump --net`.
     let extras = RouteExtras {
         suggestion: suggestion.as_ref(),
         attempt_length_mm: result.length_mm,
@@ -3823,6 +4232,8 @@ pub fn route(cmd: RouteCmd) {
         escape_used: escape_used.as_ref(),
         parallel: parallel_used,
         parallel_overlap_mm: parallel_overlap,
+        net_total: net_facts(&board, net_code),
+        shoved_nets: shoved_nets(&original, &board, net_code),
     };
     report_route(
         &result,
@@ -3943,6 +4354,13 @@ struct RouteExtras<'a> {
     /// R3-16 — mm of that conductor that runs on top of the copper it doubles
     /// (0.0 when it took an independent corridor).
     parallel_overlap_mm: f64,
+    /// R4-09 — the routed net's TOTAL copper on the board this command leaves
+    /// behind (`length_mm` is only what THIS connection added), as
+    /// `(net_name, length_mm, segments, vias)`.
+    net_total: (String, f64, usize, usize),
+    /// R4-09 — every OTHER net whose copper this command moved, before vs after.
+    /// Empty for the ordinary route that disturbs nothing.
+    shoved_nets: Vec<Value>,
 }
 
 /// A human name for a route shape, for the refusal messages.
@@ -4348,6 +4766,14 @@ fn report_route(
             "vias": vias,
             "shoved": r.shoved,
             "layer": layer,
+            // R4-09 — the routed net's TOTAL copper on the board after this
+            // command (`length_mm` is only what this connection added). For the
+            // first connection of a net the two agree; when they differ, the
+            // difference is the net's other legs plus anything a later route
+            // has already moved.
+            "net_length_mm": extras.net_total.1,
+            "net_segments": extras.net_total.2,
+            "net_vias": extras.net_total.3,
             "dry_run": dry_run,
             // H3.4 — vias this route would have stacked on an existing same-net
             // via at the same point and reused instead of drilling twice.
@@ -4437,6 +4863,26 @@ fn report_route(
         if !r.blockers.is_empty() {
             doc["blockers"] = Value::Array(r.blockers.iter().map(Blocker::to_json).collect());
         }
+        // R4-12 — a `laid_not_connected` miss: where the two halves stopped and
+        // what sits on the straight line between the pads.
+        if let Some(u) = &r.unjoined {
+            doc["unjoined"] = u.clone();
+        }
+        if !r.corridor_pads.is_empty() {
+            doc["corridor_pads"] = Value::Array(r.corridor_pads.clone());
+        }
+        // R4-09 — the nets this route MOVED, before vs after, measured on the
+        // board. `shoved` counts world items and names nobody; this names them.
+        // Absent (not an empty array) when nothing else moved, so the ordinary
+        // route's report is unchanged in shape.
+        if !extras.shoved_nets.is_empty() {
+            doc["shoved_nets"] = Value::Array(extras.shoved_nets.clone());
+            doc["shoved_length_mm"] = json!(extras
+                .shoved_nets
+                .iter()
+                .map(|n| n["delta_mm"].as_f64().unwrap_or(0.0))
+                .sum::<f64>());
+        }
         if let Some(m) = minted {
             state_tag::put(&mut doc, m);
         }
@@ -4491,6 +4937,25 @@ fn report_route(
                 r.vias,
                 r.shoved,
             );
+            // R4-09 — the net's copper IN TOTAL after this write, not just this
+            // connection's share, so an agent can watch a net it already
+            // committed without re-`dump`ing and hand-summing it.
+            println!(
+                "  net [{}] {} {:.3} mm, {} seg, {} via in total ({})",
+                extras.net_total.0,
+                // A dry run wrote nothing, so the total is what it WOULD be.
+                if dry_run { "would hold" } else { "now holds" },
+                extras.net_total.1,
+                extras.net_total.2,
+                extras.net_total.3,
+                if (extras.net_total.1 - r.length_mm).abs() <= 1e-6
+                    && extras.net_total.2 == r.segments
+                {
+                    "all of it laid by this route".to_string()
+                } else {
+                    format!("{:.3} mm of it laid by this route", r.length_mm)
+                },
+            );
             if r.vias_reused > 0 {
                 println!(
                     "  reused {} existing same-net via(s) at the requested point(s) instead of \
@@ -4521,6 +4986,40 @@ fn report_route(
             // R3-24 — name every offending spot, not just the worst one in the
             // reason line: an agent fixing an edge refusal needs to know whether
             // it is one corner or the whole escape.
+            // R4-12 — the gap and the corridor pads, in the same one-line
+            // shape as the blockers below them.
+            if let Some(u) = &r.unjoined {
+                println!(
+                    "  unjoined: {:.3} mm gap — ({:.3}, {:.3}) to ({:.3}, {:.3}), {} side",
+                    u["gap_mm"].as_f64().unwrap_or(0.0),
+                    u["from_at"][0].as_f64().unwrap_or(0.0),
+                    u["from_at"][1].as_f64().unwrap_or(0.0),
+                    u["to_at"][0].as_f64().unwrap_or(0.0),
+                    u["to_at"][1].as_f64().unwrap_or(0.0),
+                    u["side"].as_str().unwrap_or(""),
+                );
+            }
+            for c in r.corridor_pads.iter().take(4) {
+                println!(
+                    "  on the straight line: {} [{}] at ({:.3}, {:.3}), {:.3} mm off it{}",
+                    c["pad"].as_str().unwrap_or(""),
+                    c["net"].as_str().unwrap_or(""),
+                    c["at"][0].as_f64().unwrap_or(0.0),
+                    c["at"][1].as_f64().unwrap_or(0.0),
+                    c["distance_mm"].as_f64().unwrap_or(0.0),
+                    match (
+                        c["same_part_as"].as_str().unwrap_or(""),
+                        c["part_pads"].as_u64().unwrap_or(0),
+                    ) {
+                        ("", _) => String::new(),
+                        (end, n) if n <= SMALL_PART_PADS => format!(
+                            " — a pad of the {n}-pad part you are routing {end} (PLACEMENT: \
+                             check its rotation)"
+                        ),
+                        (end, n) => format!(" — a pad of the same {n}-pad part as the {end} pad"),
+                    },
+                );
+            }
             for b in &r.blockers {
                 println!("  blocked: {} by {}", b.pad, b.one_line());
             }
@@ -4529,6 +5028,33 @@ fn report_route(
             }
             if r.edge_hits.len() > 8 {
                 println!("  board edge: … {} more", r.edge_hits.len() - 8);
+            }
+        }
+        // R4-09 — say WHICH neighbours this route moved and by how much. The
+        // committing route's own report is never revised, so the only place an
+        // agent can learn that an earlier net just grew is the report of the
+        // route that grew it.
+        if !extras.shoved_nets.is_empty() {
+            println!(
+                "route: NOTE this route moved {} other net(s)' copper (PNS shove); their \
+                 committed reports are now out of date:",
+                extras.shoved_nets.len()
+            );
+            for n in extras.shoved_nets.iter().take(8) {
+                println!(
+                    "  shoved [{}] {:.3} -> {:.3} mm ({:+.3}), {} -> {} seg, {} -> {} via",
+                    n["net"].as_str().unwrap_or(""),
+                    n["length_before_mm"].as_f64().unwrap_or(0.0),
+                    n["length_after_mm"].as_f64().unwrap_or(0.0),
+                    n["delta_mm"].as_f64().unwrap_or(0.0),
+                    n["segments_before"].as_u64().unwrap_or(0),
+                    n["segments_after"].as_u64().unwrap_or(0),
+                    n["vias_before"].as_u64().unwrap_or(0),
+                    n["vias_after"].as_u64().unwrap_or(0),
+                );
+            }
+            if extras.shoved_nets.len() > 8 {
+                println!("  … {} more in --json `shoved_nets`", extras.shoved_nets.len() - 8);
             }
         }
         for (i, w) in path.waypoints.iter().enumerate() {
@@ -4661,7 +5187,12 @@ pub fn rip(
                 "dry_run": true,
                 "net": net_code,
                 "net_label": net_label,
-                "removed": 0,
+                // R4 tier-4 — `removed` is documented as the TOTAL, and a gate
+                // written `if removed == 0: nothing to do` skipped a real rip
+                // because a dry run pinned it to 0. It is now the true total
+                // either way; `dry_run: true` (and the text form) says nothing
+                // was written. `would_remove` stays as the explicit alias.
+                "removed": removed,
                 "would_remove": removed,
                 "tracks_removed": counts.tracks_removed,
                 "vias_removed": counts.vias_removed,
@@ -4915,37 +5446,59 @@ fn stranded_pads(before: &Board, after: &Board, net: i32, skip: &[String]) -> Ve
     out
 }
 
-/// R3-37 — vias on the net that this edit left with nothing attached: no track
-/// end within the via's own radius and not sitting in a pad. They are not
-/// removed (a stitch via into a pour is legitimately alone), but an agent that
-/// floated one wants to be told.
-fn floating_vias(board: &Board, net: i32) -> Vec<Value> {
+/// R3-37 / R4-11 — vias on the net that this edit left DANGLING, by the same
+/// test `drc` uses.
+///
+/// The old test here was "no track end inside the via's own radius, and not in
+/// a pad". A via whose only remaining copper is a stub on ONE layer passes that
+/// test and fails DRC's: smoke555 saw `rip --connection` report
+/// `floating_vias: []` and `drc --quick` report `via_dangling: 1` one command
+/// later, for the same via. Round 3 already made `clean --dangling` use
+/// `ConnectivityData::test_track_endpoint_dangling` (the port of
+/// `CONNECTIVITY_DATA::TestTrackEndpointDangling`, which calls a via dangling
+/// when it has no connections at all OR every connection is on a single layer —
+/// i.e. the hole bridges nothing). Use the same one here, so rip and DRC can
+/// never disagree.
+///
+/// `before` is the pre-edit board: a via that was ALREADY dangling is still
+/// listed (DRC will report it) but flagged `pre_existing`, so the reach of THIS
+/// edit stays readable.
+fn floating_vias(board: &Board, before: &Board, net: i32) -> Vec<Value> {
+    use kicad_connectivity::{BoardItemRef, ConnectivityData};
+    let dangling_at = |b: &Board| -> Vec<(f64, f64)> {
+        let mut conn = ConnectivityData::build(b);
+        b.tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| matches!(t, TrackItem::Via(_)) && track_net(t) == net)
+            .filter(|(i, _)| conn.test_track_endpoint_dangling(BoardItemRef::Via(*i), true).is_some())
+            .map(|(_, t)| track_ends_mm(t)[0])
+            .collect()
+    };
+    let was = dangling_at(before);
+    let names = crate::netindex::NetIndex::build(board);
+    let now: Vec<(f64, f64)> = dangling_at(board);
     let mut out = Vec::new();
-    for (i, t) in board.tracks.iter().enumerate() {
+    for t in board.tracks.iter() {
         let TrackItem::Via(v) = t else { continue };
         if v.track.connected.net_code != net {
             continue;
         }
         let c = (iu_mm(v.track.start.x), iu_mm(v.track.start.y));
-        let r = (iu_mm(v.track.width) / 2.0).max(0.05);
-        let touched = board.tracks.iter().enumerate().any(|(j, o)| {
-            j != i
-                && !matches!(o, TrackItem::Via(_))
-                && track_net(o) == net
-                && track_ends_mm(o).iter().any(|e| (e.0 - c.0).hypot(e.1 - c.1) <= r)
-        });
-        let in_pad = board.footprints.iter().any(|fp| {
-            fp.pads
-                .iter()
-                .any(|p| p.connected.net_code == net && crate::place::pad_contains_mm(p, c.0, c.1))
-        });
-        if !touched && !in_pad {
-            out.push(json!({
-                "at": [c.0, c.1],
-                "diameter_mm": iu_mm(v.track.width),
-                "net": crate::netindex::NetIndex::build(board).code_name(net),
-            }));
+        if !now.iter().any(|&p| (p.0 - c.0).hypot(p.1 - c.1) <= 1e-6) {
+            continue;
         }
+        let pre = was.iter().any(|&p| (p.0 - c.0).hypot(p.1 - c.1) <= 1e-6);
+        out.push(json!({
+            "at": [c.0, c.1],
+            // The PADSTACK copper diameter `dump`/`locate` report, not the
+            // via's track width (which is not what an agent sees anywhere else).
+            "diameter_mm": crate::query::ViaGeometry::of(v).diameter_mm,
+            "net": names.code_name(net),
+            // The same finding `drc` reports for this via.
+            "drc": "via_dangling",
+            "pre_existing": pre,
+        }));
     }
     out
 }
@@ -4963,38 +5516,65 @@ pub fn rip_connection(
 ) {
     use kicad_connectivity::{BoardItemRef, ConnectivityData, FromToCache};
 
-    // Resolve the two pads (they must exist) — used only to confirm the connection
-    // and for the report; the path query keys on the `<ref>-<pin>` endpoint names.
-    let _ = pad_idx(&board, from);
-    let _ = pad_idx(&board, to);
+    // Resolve the two pads (they must exist) — the path query keys on them, and
+    // on the `<ref>-<pin>` endpoint names for the from/to fallback.
+    let from_ix = pad_idx(&board, from);
+    let to_ix = pad_idx(&board, to);
     let from_name = format!("{}-{}", from.refdes, from.pin);
     let to_name = format!("{}-{}", to.refdes, to.pin);
+    let pad_net = board.footprints[from_ix.fp].pads[from_ix.pad].connected.net_code;
 
-    // Identify the track indices on the A↔B path. `is_on_from_to_path` answers, per
-    // item, "does this lie on the unique path between the From and To pads?" — so we
-    // ask it of every track/arc/via and collect the ones it claims.
+    // R4-11 — WHICH copper is the A↔B leg?
+    //
+    // This used to be KiCad's from/to primitive alone (`is_on_from_to_path`,
+    // the length-matching path finder). Its `uniquePathBetweenNodes` is a
+    // path-ENUMERATING BFS that does not stop at the target: when more than one
+    // path reaches it — which happens for something as ordinary as two
+    // collinear segments meeting inside a pad — it records the LAST one found
+    // and reports MULTIPLE_PATHS, and `cacheFromToPaths` caches that path's
+    // items anyway. On smoke555, `rip --connection J1.1-U1.4` then claimed
+    // U1.4's stub out to the U1.4↔U1.8 dip via (and the via), the orphan sweep
+    // unwound the rest of that dip, and a separate connection lost its copper:
+    // `tracks_removed: 8, length_mm: 24.917` for an 18.723 mm connection. On
+    // the `routed` fixture the same over-reach stranded R11.1 when ripping
+    // U3.35-U4.5.
+    //
+    // So take the leg the way `route` measures the copper it lays (R3-27): the
+    // SHORTEST pad-to-pad path through the net's own copper
+    // ([`route_path::connection_path`], with an empty `before` set so ALL of the
+    // net's copper is in the graph). The result is a genuine electrical path
+    // between exactly these two pads, so the rip can no longer take a branch
+    // that serves a third one. The from/to primitive stays as the fallback for
+    // the cases the contact graph cannot answer (the pads joined only through a
+    // pour, or through copper this graph does not model).
     let remove: Vec<usize> = {
-        let mut conn = ConnectivityData::build(&board);
-        let mut cache = FromToCache::new();
-        cache.rebuild(&board);
-        (0..board.tracks.len())
-            .filter(|&i| {
-                let item = match &board.tracks[i] {
-                    TrackItem::Track(_) => BoardItemRef::Track(i),
-                    TrackItem::Arc(_) => BoardItemRef::Arc(i),
-                    TrackItem::Via(_) => BoardItemRef::Via(i),
-                };
-                cache.is_on_from_to_path(item, &from_name, &to_name, &mut conn)
-            })
-            .collect()
+        let all = std::collections::HashSet::new();
+        match crate::route_path::connection_path(&board, &all, pad_net, from_ix, to_ix) {
+            Some(path) => {
+                let mut v: Vec<usize> = path.pieces.iter().map(|p| p.item).collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            }
+            None => {
+                let mut conn = ConnectivityData::build(&board);
+                let mut cache = FromToCache::new();
+                cache.rebuild(&board);
+                (0..board.tracks.len())
+                    .filter(|&i| {
+                        let item = match &board.tracks[i] {
+                            TrackItem::Track(_) => BoardItemRef::Track(i),
+                            TrackItem::Arc(_) => BoardItemRef::Arc(i),
+                            TrackItem::Via(_) => BoardItemRef::Via(i),
+                        };
+                        cache.is_on_from_to_path(item, &from_name, &to_name, &mut conn)
+                    })
+                    .collect()
+            }
+        }
     };
 
-    let net_label = {
-        let (f, p) = find_pad(&board, from.refdes, from.pin)
-            .unwrap_or_else(|| die(&format!("no pad {from}")));
-        let code = board.footprints[f].pads[p].connected.net_code;
-        crate::netindex::NetIndex::build(&board).code_name(code)
-    };
+    let net_label = crate::netindex::NetIndex::build(&board).code_name(pad_net);
 
     let removed = remove.len();
     let vias_removed = remove
@@ -5010,10 +5590,10 @@ pub fn rip_connection(
         .iter()
         .flat_map(|&i| track_ends_mm(&board.tracks[i]))
         .collect();
-    let net_code = remove
-        .first()
-        .map(|&i| track_net(&board.tracks[i]))
-        .unwrap_or(0);
+    // The net the sweep and the reach report are scoped to: the PADS' net (it
+    // is the same net the removed items carry, and it is still right when the
+    // path is empty because the pads were already unconnected).
+    let net_code = pad_net;
     // Remove by descending index so earlier indices stay valid as we delete.
     let mut remove_sorted = remove;
     remove_sorted.sort_unstable_by(|a, b| b.cmp(a));
@@ -5032,7 +5612,7 @@ pub fn rip_connection(
     // R3-37 — the REACH of the rip: pads it stranded, vias it left floating.
     let skip = vec![format!("{from}"), format!("{to}")];
     let stranded = stranded_pads(&before_board, &board, net_code, &skip);
-    let floating = floating_vias(&board, net_code);
+    let floating = floating_vias(&board, &before_board, net_code);
     let removed_length: f64 = removed_items
         .iter()
         .chain(orphans.iter())
@@ -5045,7 +5625,9 @@ pub fn rip_connection(
                 "dry_run": true,
                 "connection": format!("{from_name}-{to_name}"),
                 "net_label": net_label,
-                "removed": 0,
+                // R4 tier-4 — the true total (see the note in `rip`); nothing
+                // is written, which `dry_run: true` says.
+                "removed": removed,
                 "would_remove": removed,
                 "tracks_removed": tracks_removed,
                 "vias_removed": vias_removed,

@@ -182,7 +182,22 @@ fn in_same_net_pour(board: &Board, code: i32, p: Vector2I, radius: i32, layer: O
 /// Why a DRC-dangling item must be KEPT, if it must.
 fn keep_reason(board: &Board, t: &TrackItem, dangling_at: Vector2I) -> Option<String> {
     if is_locked(t) {
-        return Some("locked (frozen) — `pcbr freeze --thaw` it first if it really is scrap".into());
+        // R4-08 — a locked track has TWO possible owners and the KiCad file
+        // format records neither: `(locked yes)` is a bare bool on BOARD_ITEM
+        // (`m_isLocked`), with no owner field, so this message cannot say which
+        // one it was. It can at least name both, because a field agent was told
+        // to thaw copper it had never frozen: `autoroute` LOCKS every piece of
+        // copper it commits (lock-as-you-go, so a later connection in the same
+        // pass walks around it instead of shoving it apart), and that is by far
+        // the likelier source on a board that has been autorouted.
+        return Some(
+            "locked — either you froze it (`pcbr freeze`) or `autoroute` locked it when it \
+             committed it (it locks ALL the copper it lays; its report's `locked` count says how \
+             much, and `autoroute --no-lock` skips it). The board file records no owner. \
+             `pcbr freeze --thaw` releases every lock, or `--net N` just this net's, if it really \
+             is scrap"
+                .into(),
+        );
     }
     let code = track_net(t);
     let hit = match t {

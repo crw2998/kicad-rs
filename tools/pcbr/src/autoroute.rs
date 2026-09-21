@@ -47,7 +47,7 @@ use crate::geom::Rect;
 use crate::load::{die, iu_mm, load};
 use crate::state_tag;
 use crate::route::{
-    mm_to_iu, route_one, track_uuid, write_board, Connection, Detour, PadIdx, RefPin,
+    mm_to_iu, route_one, track_uuid, write_board, Connection, PadIdx, RefPin,
     RouteRequest, RouteStatus,
 };
 
@@ -253,8 +253,14 @@ pub(crate) struct Policy {
     pub(crate) rip_up: usize,
     /// `--max-detour R`: refuse to KEEP a connection whose routed length is more
     /// than R× the straight-line pad distance (and at least
-    /// `DETOUR_FLAG_EXCESS_MM` longer). `None` keeps every route that connects.
+    /// `DETOUR_FLAG_EXCESS_MM` longer). `None` (`--max-detour off`) keeps every
+    /// route that connects. R4-01 — the DEFAULT is now
+    /// [`DEFAULT_MAX_DETOUR`], not `None`.
     pub(crate) max_detour: Option<f64>,
+    /// R4-08 — `--no-lock` off. `autoroute` LOCKS every piece of copper it
+    /// commits (see [`lock_from`]); `false` leaves it unlocked so a later
+    /// `route` can shove it.
+    pub(crate) lock: bool,
     /// R3-13 — `--alt-pairs K`: when a connection's planned (MST) pad pair will
     /// not route on any layer, retry up to K OTHER pad pairs joining the same two
     /// clusters of the net, nearest first. 0 disables.
@@ -270,11 +276,109 @@ impl Default for Policy {
             clean: false,
             dip_layers: DEFAULT_DIP_LAYERS,
             rip_up: DEFAULT_RIP_UP,
-            max_detour: None,
+            max_detour: Some(DEFAULT_MAX_DETOUR),
+            lock: true,
             alt_pairs: DEFAULT_ALT_PAIRS,
             progress: false,
         }
     }
+}
+
+/// R4-01 — the detour budget every KEPT connection of a greedy pass is held to
+/// by default.
+///
+/// Deliberately the SAME number an unsteered `route` is held to
+/// (`route::ROUTE_DEFAULT_MAX_DETOUR`), referenced rather than repeated so the
+/// two can never drift apart. Pre-R4 the default here was `None`: `autoroute`
+/// MEASURED the detour, printed a WARNING and counted it in
+/// `excessive_detours`, and then committed the wrap-around anyway — while
+/// `route` refused the identical geometry. Three round-4 field agents
+/// independently lost a whole pass to that asymmetry (pdtrigger: VBUS at ~40 mm
+/// for a 9.9 mm straight line, wrapping three quarters of the board, after
+/// which CC1 and DM did the same and the three together occupied the only free
+/// corridor; rp2040: `RUN` at 32 mm for 11.2 mm, after which SWCLK, XOUT and
+/// +1V1 all failed in the corridor it ate).
+///
+/// Why the SAME number as `route` and not a tighter one:
+///  * the flag name, the units, the status token (`skipped_detour`) and the
+///    `off` escape are already shared; one number an agent learns once is worth
+///    more than a second number it has to look up — the asymmetry itself was
+///    the finding, so closing it in the other direction would be no better;
+///  * `autoroute` has escape hatches `route` does not (a dip onto other copper
+///    layers, alternative pad pairs, rip-up-and-retry). It tries all of them
+///    BEFORE the budget refuses anything, so it does not need a harder refusal
+///    to behave better — it needs to stop keeping what it already flagged;
+///  * what a refusal leaves behind is a gap the agent then closes with `route`,
+///    which applies this same 3.0 — so a budget tighter here would refuse work
+///    that the very next command accepts.
+///
+/// Why a ratio budget is NOT the whole fix: it cannot see a LONG connection
+/// that is wasting a lot of copper at a modest ratio. Measured on the stripped
+/// round-4 trailcam board, the camera bus came out at 1.38x, 1.56x, 1.74x and
+/// 1.996x — 103.0 mm laid for pads 51.6 mm apart, +51 mm of copper, and
+/// `excessive_detours: 0` because no ratio crossed 2.0. That is what
+/// [`DIP_TRY_RATIO`] is for: the budget says what may be KEPT, the dip
+/// threshold says when to LOOK somewhere else first.
+pub(crate) const DEFAULT_MAX_DETOUR: f64 = crate::route::ROUTE_DEFAULT_MAX_DETOUR;
+
+/// R4-02 — the detour ratio at which a connection that DID route on its home
+/// layer is retried as a dip onto other copper layers before being accepted.
+///
+/// Pre-R4 the dip retry fired only when the home layer would not take the
+/// connection at all, or when the kept route was already `detour_excessive`
+/// (>= [`crate::route::DETOUR_FLAG_RATIO`] = 2.0x AND >= 3 mm longer) — the
+/// REPORTING threshold. On a 4-layer board that meant In1.Cu and In2.Cu stayed
+/// completely empty: trailcam's 20 camera connections were all laid on F.Cu
+/// with `vias_total: 0` at 1.0x–1.996x, every one of them under the reporting
+/// threshold, and the F.Cu corridor they ate is what then failed the last
+/// three. The same agent hand-routed the same bus on In2.Cu at 1.02x–1.33x in
+/// 3 s per net.
+///
+/// Why 1.35 and not 2.0: 1.33x is what a GOOD route of that bus measured at on
+/// an empty inner layer, so above ~1.35x the home layer is demonstrably going
+/// around something and another layer is worth one router pass. Why not lower:
+/// a dip costs two vias ([`VIA_COST_MM`]) plus the escape geometry at each end,
+/// so below that the dip cannot win and the pass would pay for nothing.
+///
+/// [`DIP_TRY_EXCESS_MM`] is the absolute floor that keeps a 1 mm link laid as
+/// 1.4 mm from triggering two extra router passes.
+pub(crate) const DIP_TRY_RATIO: f64 = 1.35;
+
+/// R4-02 — the absolute copper (mm over the straight pad-to-pad line) a
+/// home-layer route must waste before [`DIP_TRY_RATIO`] can fire. Same number
+/// as [`crate::route::DETOUR_FLAG_EXCESS_MM`]: under 3 mm of excess there is
+/// nothing a two-via dip could win back.
+pub(crate) const DIP_TRY_EXCESS_MM: f64 = crate::route::DETOUR_FLAG_EXCESS_MM;
+
+/// R4-02 — what ONE via is worth, in mm of track, when a dip candidate is
+/// compared against the home-layer route. A dip always costs 2 vias, so it has
+/// to save more than ~4 mm of copper to be the better answer; without this the
+/// pass would take a dip that is 0.1 mm shorter and two vias worse. (Not a
+/// fabrication cost model — a tie-break that stops the comparison being
+/// length-blind.)
+const VIA_COST_MM: f64 = 2.0;
+
+/// The dip-retry thresholds actually in force. Measurement knobs (not CLI
+/// flags), in the same spirit as `PCBR_RIPUP_NO_ESCALATE`:
+/// `PCBR_DIP_TRY_RATIO` / `PCBR_DIP_TRY_EXCESS_MM` let the two be swept on one
+/// build. `PCBR_DIP_TRY_RATIO=2.0` restores the pre-R4 behaviour exactly.
+fn dip_thresholds() -> (f64, f64) {
+    let f = |k: &str, d: f64| {
+        std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| *v >= 1.0).unwrap_or(d)
+    };
+    (f("PCBR_DIP_TRY_RATIO", DIP_TRY_RATIO), f("PCBR_DIP_TRY_EXCESS_MM", DIP_TRY_EXCESS_MM))
+}
+
+/// R4-02 — is this home-layer result detoured enough to be worth trying on
+/// another copper layer before it is accepted? BOTH the ratio
+/// ([`DIP_TRY_RATIO`]) and the absolute excess ([`DIP_TRY_EXCESS_MM`]) must be
+/// reached, so a short escape jog never pays for extra router passes.
+pub(crate) fn wants_dip(length_mm: f64, straight_mm: f64) -> bool {
+    let (ratio, excess) = dip_thresholds();
+    length_mm > 0.0
+        && straight_mm > 1e-6
+        && length_mm / straight_mm >= ratio
+        && length_mm - straight_mm >= excess
 }
 
 /// R3-13 — how many alternative pad pairs a failed connection is retried on by
@@ -347,7 +451,6 @@ struct Attempt {
     tracks: Vec<TrackItem>,
     /// uuids of the copper this attempt ADDED (empty unless it was kept).
     added: Vec<String>,
-    detour: Detour,
     /// R3-36 — WHAT a miss hit, in the same shapes `route --json` uses, so a
     /// failed batch row is actionable without re-running the pair as a
     /// standalone `route --dry-run`: `new_conflicts` (a `refused_conflict`),
@@ -440,6 +543,12 @@ impl Attempt {
     fn connected(&self) -> bool {
         self.status == RouteStatus::Connected
     }
+}
+
+/// R4-02 — what a connecting candidate COSTS, for the home-layer-vs-dip choice:
+/// its copper plus [`VIA_COST_MM`] per via. See [`VIA_COST_MM`].
+fn candidate_cost(a: &Attempt) -> f64 {
+    a.length_mm + VIA_COST_MM * a.vias as f64
 }
 
 /// The copper layers a same-layer connection may be DIPPED onto when its home
@@ -579,6 +688,51 @@ fn debug_edge(
 /// validated equivalent (`conflicts::tests::fast_guard_matches_refilled_delta_on_
 /// small_fixtures`) and is what makes retrying on a second layer — and ripping up
 /// and re-routing — affordable at all.
+/// R4-02 — which way round to ASK for this connection, so that a request for
+/// copper on `layer_name` actually puts copper there.
+///
+/// VERIFIED in `route.rs` (`route_shape` + `run_route_cross_layer`): when one
+/// pad exposes the requested layer and the other does not — an SMD part talking
+/// to a through-hole connector, which is most of a 4-layer board's long
+/// connections — the shape is `CrossLayer`, and a `CrossLayer` puts its single
+/// via "beside `to`, toward `from`". So the WHOLE run happens on the `from`
+/// pad's layer and only a stub lands on the `to` pad's layer.
+///
+/// Measured on the stripped trailcam board, `route --from U3.32 --to U4.14
+/// --layer In1.Cu` (U3 = ESP32 module, SMD F.Cu only; U4 = 1x18 through-hole
+/// header, `*.Cu`) reported `layer: F.Cu->In1.Cu, vias: 1` and laid
+/// **55.46 mm on F.Cu and 0.88 mm on In1.Cu**. That is why `autoroute`'s dip
+/// onto In1.Cu/In2.Cu left the inner layers empty even once it fired: the dip
+/// "succeeded" and the copper still went on F.Cu.
+///
+/// Asking for the pad that IS on `layer_name` FIRST inverts the legs: the long
+/// leg runs on the requested layer and the stub is the one that crosses. The
+/// `route` CLI cannot do this — it canonicalises `--from`/`--to` into
+/// `(refdes, pin)` order for determinism whenever no direction-specific hint is
+/// given (`route.rs`, the `plain` swap) — but `autoroute` calls `route_one`
+/// directly, so it can.
+///
+/// NOTE: this is a WORKAROUND in the caller. The real fix belongs in
+/// `run_route_cross_layer` (place the via beside whichever pad is NOT on the
+/// requested layer, instead of always beside `to`); `route.rs` is another
+/// agent's file this round, so the request is in the hand-back instead.
+fn layer_orientation<'a>(
+    board: &Board,
+    e: &'a RatEdge,
+    layer_name: &str,
+) -> (RefPin<'a>, RefPin<'a>) {
+    let a = RefPin::new(&e.a.refdes, &e.a.pin);
+    let b = RefPin::new(&e.b.refdes, &e.b.pin);
+    if let Ok(crate::route::RouteShape::CrossLayer { from, to }) =
+        crate::route::route_shape(board, a, b, layer_name)
+    {
+        if to == layer_name && from != layer_name {
+            return (b, a);
+        }
+    }
+    (a, b)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn attempt_edge(
     board: &mut Board,
@@ -592,9 +746,10 @@ fn attempt_edge(
 ) -> Attempt {
     board.tracks = base.to_vec();
     let before_uuids: HashSet<String> = base.iter().map(track_uuid).collect();
+    let (ask_from, ask_to) = layer_orientation(board, e, layer_name);
     let req = RouteRequest {
-        from: RefPin::new(&e.a.refdes, &e.a.pin),
-        to: RefPin::new(&e.b.refdes, &e.b.pin),
+        from: ask_from,
+        to: ask_to,
         layer: layer_name,
         width_iu,
         waypoints: &[],
@@ -622,7 +777,6 @@ fn attempt_edge(
             layer: report_layer.clone(),
             tracks: base.to_vec(),
             added: Vec::new(),
-            detour: crate::route::detour(0.0, e.len_mm),
             detail,
         }
     };
@@ -668,13 +822,29 @@ fn attempt_edge(
 
     let d = crate::route::detour(result.length_mm, e.len_mm);
     if policy.over_detour(result.length_mm, e.len_mm) {
+        // R4-01 — an agent has to be able to act on this without re-running the
+        // pair by hand, so it carries the measurement, the budget, WHY the
+        // budget exists and the named ways out (the shape smoke555 called "the
+        // best error text in the tool" when `route` gained it in round 3).
         let reason = format!(
-            "skipped: the only route found is {:.1} mm for pads {:.1} mm apart ({:.2}x), over the \
-             --max-detour {:.2}x budget; nothing was committed",
+            "skipped_detour on {layer_name}: the only route found is {:.1} mm for pads {:.1} mm \
+             apart ({:.2}x, +{:.1} mm), over the --max-detour {:.2}x budget; nothing was \
+             committed. A wrap-around this long eats the corridor later connections need, so the \
+             pass leaves it as a gap instead. Ways out: route it deliberately (`pcbr route \
+             --from {}.{} --to {}.{}`, which applies the same {:.2}x budget unless you steer it \
+             with --waypoints/--via-at or lift it with --max-detour off); place a via and route \
+             it in two legs; move the parts closer; or re-run the pass with --max-detour off to \
+             accept wrap-arounds everywhere",
             result.length_mm,
             e.len_mm,
             d.ratio.unwrap_or(0.0),
-            policy.max_detour.unwrap_or(0.0)
+            result.length_mm - e.len_mm,
+            policy.max_detour.unwrap_or(0.0),
+            e.a.refdes,
+            e.a.pin,
+            e.b.refdes,
+            e.b.pin,
+            crate::route::ROUTE_DEFAULT_MAX_DETOUR,
         );
         return miss(board, RouteStatus::SkippedDetour, reason, MissDetail::default());
     }
@@ -695,7 +865,6 @@ fn attempt_edge(
         layer,
         tracks: board.tracks.clone(),
         added,
-        detour: d,
         detail: MissDetail::default(),
     }
 }
@@ -727,7 +896,12 @@ fn route_edge(
 ) -> Attempt {
     let home = attempt_edge(board, before_board, base, e, layer_name, width_iu, project, policy);
     // Good enough on the home layer: take it and pay for nothing more.
-    if home.connected() && !home.detour.excessive {
+    // R4-02 — "good enough" is now [`wants_dip`] (1.35x and >= 3 mm of wasted
+    // copper), not the 2.0x REPORTING threshold. A connection the home layer
+    // takes only by going a long way round is retried on another layer BEFORE
+    // it is accepted, and the better of the two is kept — which is what makes a
+    // 4-layer board use its inner copper at all.
+    if home.connected() && !wants_dip(home.length_mm, e.len_mm) {
         return home;
     }
     // A connection whose pads sit on DIFFERENT copper layers already routes
@@ -747,9 +921,12 @@ fn route_edge(
     for lay in dip_candidates(before_board, layer_name, policy.dip_layers) {
         let a = attempt_edge(board, before_board, base, e, &lay, width_iu, project, policy);
         if a.connected() {
-            // Shortest wins; equal lengths keep the earlier (emptier-layer)
-            // candidate, so the choice is deterministic.
-            let better = best.as_ref().map(|b| a.length_mm < b.length_mm).unwrap_or(true);
+            // R4-02 — CHEAPEST wins, where a dip's two vias are charged at
+            // [`VIA_COST_MM`] each: comparing raw length alone would take a dip
+            // that is 0.1 mm shorter and two vias worse. Equal costs keep the
+            // earlier candidate (the home layer, else the emptier layer), so
+            // the choice is deterministic.
+            let better = best.as_ref().map(|b| candidate_cost(&a) < candidate_cost(b)).unwrap_or(true);
             if better {
                 best = Some(a);
             }
@@ -759,9 +936,9 @@ fn route_edge(
             // answer, and it would be hidden behind the home layer's "boxed in".
             miss = Some(a);
         }
-        // A candidate that connects without an egregious detour is as good as
+        // A candidate that connects without a detour worth chasing is as good as
         // this connection is going to get; stop spending router passes on it.
-        if best.as_ref().map(|b| !b.detour.excessive).unwrap_or(false) {
+        if best.as_ref().map(|b| !wants_dip(b.length_mm, e.len_mm)).unwrap_or(false) {
             break;
         }
     }
@@ -932,7 +1109,7 @@ fn progress_line(policy: Policy, line: &str) {
 
 /// R3-03 — what the rip-up pass did with each still-stuck connection, so its
 /// cost can be judged against what it recovered (it is reported as `rip_up`).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct RipStats {
     /// Stuck connections the pass looked at.
     stuck: usize,
@@ -941,6 +1118,14 @@ struct RipStats {
     not_eligible: usize,
     /// …no committed copper of another net found in the way.
     no_victims: usize,
+    /// R4-10 — of those `no_victims`, how many had rippable copper of another
+    /// net in the way that THIS PASS cannot touch: copper it did not commit
+    /// itself, because the net was outside `--nets`/`--except`/`--max-len`/
+    /// `--region` or was already on the board when the pass started.
+    no_victims_in_scope: usize,
+    /// R4-10 — one row per such connection, naming the out-of-scope nets and
+    /// the command that frees them.
+    out_of_scope: Vec<Value>,
     /// …still would not route with the victims ripped.
     still_blocked: usize,
     /// …routed, but a ripped victim could not be put back.
@@ -954,11 +1139,13 @@ struct RipStats {
 }
 
 impl RipStats {
-    fn to_json(self) -> Value {
+    fn to_json(&self) -> Value {
         json!({
             "stuck": self.stuck,
             "not_eligible": self.not_eligible,
             "no_victims": self.no_victims,
+            "no_victims_in_scope": self.no_victims_in_scope,
+            "out_of_scope": self.out_of_scope,
             "still_blocked": self.still_blocked,
             "victim_lost": self.victim_lost,
             "conflict": self.conflict,
@@ -997,8 +1184,12 @@ fn run_pass(
     width_iu: Option<i32>,
     project: Option<&Value>,
     policy: Policy,
-) -> (Vec<Record>, RipStats) {
+) -> (Vec<Record>, RipStats, usize) {
     let total = edges.len();
+    // R4-08 — the copper the board already carried, so the report can say
+    // exactly how much of the pass's OWN copper it locked (the file format has
+    // no per-item owner, so nothing else can).
+    let pre_uuids: HashSet<String> = board.tracks.iter().map(track_uuid).collect();
     let stage_of = |i: usize| stages.get(i).copied().unwrap_or(Stage::Signal);
     let mut records: Vec<Record> = Vec::with_capacity(total);
     let mut current: Option<Stage> = None;
@@ -1018,7 +1209,7 @@ fn run_pass(
         let base_len = base.len();
         let o = route_conn(board, &before_board, &base, e, layer_name, width_iu, project, policy);
         if o.attempt.connected() {
-            lock_from(board, base_len);
+            lock_from(board, base_len, policy);
         }
         if std::env::var("PCBR_DEBUG_EDGES").is_ok() {
             let a = &o.attempt;
@@ -1075,7 +1266,12 @@ fn run_pass(
         rip = rip_up_retry(board, edges, &mut records, layer_name, width_iu, project, policy);
     }
     sweep_dead_copper(board, edges, &mut records, layer_name, width_iu, project, policy);
-    (records, rip)
+    let locked = board
+        .tracks
+        .iter()
+        .filter(|t| is_locked(t) && !pre_uuids.contains(&track_uuid(t)))
+        .count();
+    (records, rip, locked)
 }
 
 /// [`run_pass`] without stages or rip-up statistics (the unit tests' entry).
@@ -1097,10 +1293,36 @@ fn run_edges(
 /// walk-around keeps the laid copper intact, which drives the conflict count
 /// toward 0. The locks persist on the written board; `freeze --thaw` releases
 /// them. [2-layer: lock-as-you-go]
-fn lock_from(board: &mut Board, from: usize) {
+///
+/// R4-08 — the locks OUTLIVE the pass, and that was undocumented. A field agent
+/// spent 8 minutes finding out from history snapshots that its board had 30
+/// `(locked yes)` tracks it had never frozen: `clean --dangling` then refused to
+/// remove scrap and told it to thaw something it never froze, and its own later
+/// `route` calls routed AROUND the draft instead of shoving it (the same pad
+/// pair went 11.57 mm / 2 vias locked vs 6.33 mm / 0 vias after a thaw). The
+/// behaviour is deliberate and stays the default — round 4 finished all six
+/// boards with ZERO inter-net conflicts and this is a large part of why — but it
+/// is now in `autoroute --help`, counted in the report (`locked`, with the thaw
+/// command beside it), and `--no-lock` turns it off.
+fn lock_from(board: &mut Board, from: usize, policy: Policy) {
+    if !policy.lock {
+        return;
+    }
     let start = from.min(board.tracks.len());
     for t in board.tracks[start..].iter_mut() {
         crate::freeze::set_track_locked(t, true);
+    }
+}
+
+/// R4-08 — is this track item locked? (`clean` has the same predicate; the
+/// KiCad file format carries a bare `(locked yes)` with no owner — see
+/// `BOARD_ITEM::m_isLocked` — so "who locked it" is NOT recoverable from the
+/// board, which is why `autoroute` has to report the count itself.)
+fn is_locked(t: &TrackItem) -> bool {
+    match t {
+        TrackItem::Track(x) => x.item.is_locked,
+        TrackItem::Arc(x) => x.track.item.is_locked,
+        TrackItem::Via(x) => x.track.item.is_locked,
     }
 }
 
@@ -1169,7 +1391,38 @@ fn rip_up_retry(
         let ranked = pick_blockers(board, records, &connected, i, policy.rip_up);
         if ranked.is_empty() {
             stats.no_victims += 1;
-            progress_line(policy, &format!("{tag}: nothing committed in its way to rip"));
+            // R4-10 — "no victims" used to mean two very different things and
+            // said the same sentence for both. The victim pool is ONLY the
+            // connections THIS invocation committed (`records`), so a pass
+            // scoped with `--nets` (or a second pass over a part-routed board)
+            // could name `blocked by F.Cu track [D2]` in the very same report
+            // and then say "nothing committed in its way to rip". Look for the
+            // copper the pass cannot touch and say so, with the command.
+            let outside = out_of_scope_blockers(board, records, i);
+            if outside.is_empty() {
+                progress_line(policy, &format!("{tag}: no copper of another net is in its way to rip"));
+            } else {
+                stats.no_victims_in_scope += 1;
+                let cmds: Vec<String> =
+                    outside.iter().map(|n| format!("pcbr rip --net {n}")).collect();
+                let note = format!(
+                    "blocked by copper of {} that THIS pass did not commit ({}) — rip-up can only \
+                     rip connections it committed itself, so widen the pass (drop --nets/--except, \
+                     or add {}) or free them first: {}",
+                    if outside.len() == 1 { "another net" } else { "other nets" },
+                    outside.join(", "),
+                    outside.join(","),
+                    cmds.join(" ; ")
+                );
+                progress_line(policy, &format!("{tag}: {note}"));
+                stats.out_of_scope.push(json!({
+                    "connection": records[i].planned,
+                    "net_name": records[i].net_name,
+                    "blocking_nets": outside,
+                    "commands": cmds,
+                    "why": note,
+                }));
+            }
             continue;
         }
         // R3-03 — ESCALATE: rip the single best victim first, then two, then
@@ -1220,7 +1473,7 @@ fn rip_up_retry(
                 );
                 continue;
             }
-            lock_from(board, base.len());
+            lock_from(board, base.len(), policy);
             // 2. every ripped connection back again.
             let mut redone: Vec<ConnOutcome> = Vec::with_capacity(n);
             let mut lost = 0usize;
@@ -1238,7 +1491,7 @@ fn rip_up_retry(
                     policy,
                 );
                 if r.attempt.connected() {
-                    lock_from(board, base.len());
+                    lock_from(board, base.len(), policy);
                 } else {
                     lost += 1;
                 }
@@ -1306,6 +1559,55 @@ fn rip_up_retry(
 /// stuck connection's miss NAMED (a blocker beside its pad, or the spot of a
 /// conflict its route would have made) to count as that miss's cause.
 const HOT_RADIUS_MM: f64 = 0.5;
+
+/// A track item's net code.
+fn track_net(t: &TrackItem) -> i32 {
+    match t {
+        TrackItem::Track(x) => x.connected.net_code,
+        TrackItem::Arc(x) => x.track.connected.net_code,
+        TrackItem::Via(x) => x.track.connected.net_code,
+    }
+}
+
+/// R4-10 — the NET NAMES of copper that is in stuck connection `i`'s way but
+/// that the rip-up pass cannot touch, because THIS invocation did not commit it.
+///
+/// Verified cause of the finding: [`pick_blockers`] only ever considers other
+/// `records` of the same pass, so `autoroute --nets "+5V,D11_MOSI" --rip-up 3`
+/// has a victim pool of at most those two nets' own connections — every other
+/// net's copper, including the `blocked by F.Cu track [D2]` the same report
+/// names, is invisible. The same blind spot applies to a second pass over a
+/// part-routed board, where none of the existing copper belongs to the pass.
+///
+/// Same geometry as [`pick_blockers`]: copper within [`HOT_RADIUS_MM`] of a
+/// point the miss itself named, or within [`BLOCK_CORRIDOR_MM`] of the straight
+/// pad-to-pad line. Names are returned sorted and de-duplicated so the row is
+/// deterministic.
+fn out_of_scope_blockers(board: &Board, records: &[Record], i: usize) -> Vec<String> {
+    let mine: HashSet<&String> = records.iter().flat_map(|r| r.added.iter()).collect();
+    let a = records[i].pads.from;
+    let b = records[i].pads.to;
+    let pa = crate::load::pad_pos(board, a.fp, a.pad);
+    let pb = crate::load::pad_pos(board, b.fp, b.pad);
+    let line = ((iu_mm(pa.x), iu_mm(pa.y)), (iu_mm(pb.x), iu_mm(pb.y)));
+    let hot = &records[i].detail.hot;
+    let index = crate::netindex::NetIndex::build(board);
+    let mut names: Vec<String> = board
+        .tracks
+        .iter()
+        .filter(|t| track_net(t) != records[i].net && !mine.contains(&track_uuid(t)))
+        .filter(|t| {
+            let s = track_span(t);
+            hot.iter().any(|&p| point_seg_mm(p, s.0, s.1) <= HOT_RADIUS_MM)
+                || seg_seg_mm(line, s) <= BLOCK_CORRIDOR_MM
+        })
+        .map(|t| index.code_name(track_net(t)))
+        .filter(|n| !n.is_empty())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
 
 /// The committed connections whose copper blocks connection `i`, best victim
 /// first, at most `limit`.
@@ -1418,7 +1720,7 @@ fn sweep_dead_copper(
             policy,
         );
         if a.attempt.connected() {
-            lock_from(board, freed.len());
+            lock_from(board, freed.len(), policy);
             records[i].apply(a, ReasonAsOf::Sweep);
             progress_line(policy, &format!("{tag}: shoved apart earlier, re-routed"));
             continue;
@@ -1752,7 +2054,7 @@ pub fn autoroute(cmd: AutorouteCmd) {
     });
 
     let policy = Policy { clean, ..policy };
-    let (records, rip) =
+    let (records, rip, locked) =
         run_pass(&mut board, &edges, &stages, layer_name, width_iu, project.as_ref(), policy);
 
     let dest = out.unwrap_or(board_path);
@@ -1764,7 +2066,7 @@ pub fn autoroute(cmd: AutorouteCmd) {
     let args = nets.map(|n| format!("nets={n}")).unwrap_or_else(|| "nets=all".to_string());
     let minted = in_place.then(|| state_tag::mint(board_path, "autoroute", &args));
 
-    let extra = Extra { staging: Some(staging_json), rip, policy };
+    let extra = Extra { staging: Some(staging_json), rip, policy, locked };
     report("autoroute", &board, &records, as_json, summary, &extra, minted.as_ref());
 }
 
@@ -1806,7 +2108,7 @@ pub fn route_net(
     sort_edges(&mut edges, Order::Short);
 
     let policy = Policy { progress, ..Policy::default() };
-    let (records, rip) =
+    let (records, rip, locked) =
         run_pass(&mut board, &edges, &[], "F.Cu", width_iu, project.as_ref(), policy);
 
     let dest = out.unwrap_or(board_path);
@@ -1817,7 +2119,7 @@ pub fn route_net(
     write_board(&board, dest);
     let minted = in_place.then(|| state_tag::mint(board_path, "route-net", &format!("net={net_name}")));
 
-    let extra = Extra { staging: None, rip, policy };
+    let extra = Extra { staging: None, rip, policy, locked };
     report("route-net", &board, &records, as_json, summary, &extra, minted.as_ref());
 }
 
@@ -1829,6 +2131,8 @@ struct Extra {
     staging: Option<Value>,
     rip: RipStats,
     policy: Policy,
+    /// R4-08 — how many pieces of copper THIS pass committed and locked.
+    locked: usize,
 }
 
 /// Report the pass. The HEADLINE `connected` count is the honest one: a single
@@ -1929,6 +2233,17 @@ fn report(
         "used": alt_used,
         "tried_rows": records.iter().filter(|r| !r.alt_tried.is_empty()).count(),
     });
+    // R4-01/R4-02 — the two detour numbers the pass actually ran with, so an
+    // agent reading the report never has to guess whether a default applied.
+    let (dip_ratio, dip_excess) = dip_thresholds();
+    let detour_json = json!({
+        "max": extra.policy.max_detour,
+        "default": DEFAULT_MAX_DETOUR,
+        "dip_try_ratio": dip_ratio,
+        "dip_try_excess_mm": dip_excess,
+        "skipped": skipped_detour,
+        "excessive_kept": detours.len(),
+    });
     let rip_json = {
         let mut v = extra.rip.to_json();
         v["k"] = json!(extra.policy.rip_up);
@@ -1961,6 +2276,8 @@ fn report(
             "length_mm_total": length_mm_total,
             "vias_total": vias_total,
             "excessive_detours": detours.len(),
+            "detour": detour_json,
+            "locked": extra.locked,
             "alt_pairs": alt_json,
             "rip_up": rip_json,
         });
@@ -2006,6 +2323,41 @@ fn report(
                 r.length_mm,
                 d.straight_mm,
                 d.ratio.unwrap_or(0.0)
+            );
+        }
+        // R4-01 — say which budget was in force. A `skipped_detour` row is the
+        // pass DECLINING to eat a corridor, not a failure to route.
+        match extra.policy.max_detour {
+            Some(max) => println!(
+                "  detour budget {max:.2}x (default {DEFAULT_MAX_DETOUR:.2}x, the same one \
+                 `route` applies to an unsteered route); {skipped_detour} connection(s) refused \
+                 for exceeding it on every layer tried — route those deliberately, or re-run with \
+                 --max-detour off"
+            ),
+            None => println!(
+                "  detour budget OFF (--max-detour off): every route that connects was kept, \
+                 however far it wrapped — {} kept at >= 2.00x",
+                detours.len()
+            ),
+        }
+        // R4-08 — the locking is now stated by the command that does it.
+        if extra.locked > 0 {
+            println!(
+                "  locked {} piece(s) of copper this pass committed, so a later route walks \
+                 AROUND them instead of shoving them apart. They stay locked on the written \
+                 board: `pcbr freeze --thaw --board B` releases every lock (yours and these), \
+                 and `--no-lock` skips it. `clean --dangling` will refuse to remove locked scrap.",
+                extra.locked
+            );
+        }
+        // R4-10 — a stuck connection the rip-up pass could not help because the
+        // copper in its way is outside the pass's scope.
+        for row in &extra.rip.out_of_scope {
+            println!(
+                "  rip-up OUT OF SCOPE {} [{}]: {}",
+                row["connection"].as_str().unwrap_or(""),
+                row["net_name"].as_str().unwrap_or(""),
+                row["why"].as_str().unwrap_or("")
             );
         }
         if let Some(m) = minted {

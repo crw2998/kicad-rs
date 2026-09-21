@@ -31,6 +31,7 @@ use kicad_math::vector2d::Vector2I;
 use kicad_pcb::board::Board;
 use kicad_pcb::footprint::{Footprint, FootprintGraphicItem, FP_IS_LOCKED};
 use kicad_pcb::layer_ids::PcbLayerId;
+use kicad_pcb::lset::Lset;
 use serde_json::{json, Value};
 
 use crate::connect::ratsnest;
@@ -667,8 +668,11 @@ pub fn place(
     }
 }
 
-/// `X,Y` (mm).
-fn parse_xy(s: &str) -> (f64, f64) {
+/// `X,Y` (mm). `pub(crate)` so `footprint --at X,Y` parses its target with the
+/// SAME code `place --at X,Y` parses it with — a prediction that disagreed with
+/// the mover about what "10.5, 4" means would be worse than no prediction at
+/// all. [R4-03]
+pub(crate) fn parse_xy(s: &str) -> (f64, f64) {
     let (x, y) = s
         .split_once(',')
         .unwrap_or_else(|| die(&format!("bad --at '{s}' (want X,Y in mm)")));
@@ -1131,6 +1135,45 @@ pub struct PlaceCheckOpts {
     /// a congestion signal — they dominate the crossing count and drown out the
     /// signal fan the placement can actually fix.
     pub except_nets: Vec<String>,
+    /// [R4-03] `--from CAND.json`: score a CANDIDATE placement. The moves are
+    /// applied to an in-memory copy of the board and the board file is NOT
+    /// written — until now the only way to evaluate a floorplan was to commit
+    /// it. Same file format `place --from` takes.
+    pub from: Option<String>,
+    /// [R4-03] `--ref R --at X,Y [--rot DEG]`: the one-part form of the above,
+    /// for the "would this part fit here?" probe that used to cost a `place`, a
+    /// `place-check` and a `place` back again.
+    pub cand_ref: Option<String>,
+    pub cand_at: Option<String>,
+    pub cand_rot: Option<f64>,
+}
+
+impl PlaceCheckOpts {
+    /// The candidate moves to apply in memory before scoring, if any.
+    /// `--from FILE` and `--ref/--at` are mutually exclusive.
+    fn candidate_specs(&self) -> Vec<PlaceSpec> {
+        match (&self.from, &self.cand_ref) {
+            (Some(_), Some(_)) => die(
+                "place-check: --from FILE.json and --ref R --at X,Y are two ways to say the \
+                 same thing; pass one",
+            ),
+            (Some(file), None) => parse_from_file(file),
+            (None, Some(r)) => {
+                let at = self
+                    .cand_at
+                    .as_deref()
+                    .unwrap_or_else(|| die("place-check --ref needs --at X,Y"));
+                let (x, y) = parse_xy(at);
+                vec![PlaceSpec { refdes: r.clone(), x, y, rot: self.cand_rot }]
+            }
+            (None, None) => {
+                if self.cand_at.is_some() {
+                    die("place-check --at needs --ref R");
+                }
+                Vec::new()
+            }
+        }
+    }
 }
 
 /// Which of a footprint's items leave the board outline, and by how much.
@@ -1194,7 +1237,29 @@ fn offboard_detail(e: &FpExtents, ob: &Rect) -> Vec<Value> {
 }
 
 pub fn place_check(board_path: &str, opts: &PlaceCheckOpts, as_json: bool) {
-    let board = load(board_path);
+    let mut board = load(board_path);
+
+    // --- [R4-03] candidate placement: score it WITHOUT writing the board ---
+    //
+    // "The only way to evaluate a floorplan is to commit it" was the second
+    // half of R4-03: an agent that wanted to know whether a part fits at (x,y)
+    // had to `place` it, `place-check`, and `place` it back — three writes and
+    // a snapshot per probe, on a board that may already be routed (where the
+    // first `place` is refused outright by the copper contract).
+    //
+    // The candidate moves go through the SAME `apply_place` the real `place`
+    // uses, on an in-memory copy, so the score is the score the committed board
+    // would get. Nothing is written and no snapshot is minted. The copper
+    // contract is deliberately NOT applied here: refusing to *measure* a move
+    // because the part carries copper would defeat the point, and a measurement
+    // cannot short anything. Tracks are left where they are, so on a routed
+    // board treat `ratsnest_len_mm` as the placement's, not the routing's.
+    let candidate = opts.candidate_specs();
+    let candidate_moves: Vec<Value> = candidate
+        .iter()
+        .map(|s| apply_place(&mut board, s, false, None))
+        .collect();
+    let board = board;
 
     // --- extents per footprint ---
     let ext: Vec<FpExtents> = board.footprints.iter().map(footprint_extents).collect();
@@ -1445,6 +1510,62 @@ pub fn place_check(board_path: &str, opts: &PlaceCheckOpts, as_json: bool) {
         }
     }
 
+    // --- keepouts / rule areas ALREADY on the board ---
+    //
+    // [R4-05, raised by the keepout group; placement-time half] `place-check`
+    // has always reported `stranded_keepouts` — a keepout left at its
+    // library-local position by an older `pcbr` — but said nothing at all about
+    // a CORRECTLY placed one. That is the case that costs time: the trail-cam
+    // agent's `RF_Module:ESP32-WROOM-32` drops a 48 x 21 mm no-copper region on
+    // the board, 21 % of its area, and the agent found out by seeing a void in
+    // a render after routing. At `place-check` time the part can still be
+    // moved; after routing it cannot.
+    //
+    // Board-owned rule areas are listed alongside footprint-owned ones: an
+    // agent that drew one by hand ten commands ago is no better placed to
+    // remember it than one that inherited it from a library part.
+    //
+    // Under `--from`/`--ref --at` these are the CANDIDATE positions: a
+    // footprint's zones are transformed with it by `transform_footprint`, so
+    // moving the module moves its antenna keep-out, and the row says where the
+    // keep-out would land.
+    //
+    // Read-only, through the existing helpers (`query::all_zones`,
+    // `zone::Forbids::of`), so there is exactly one definition of "what does
+    // this rule area forbid" across `zones`, `locate --region` and here.
+    let mut keepouts: Vec<Value> = Vec::new();
+    {
+        let board_area = outline.as_ref().map(|o| o.width() * o.height()).filter(|a| *a > 0.0);
+        let enabled = board.enabled_layers();
+        for (owner, z) in crate::query::all_zones(&board) {
+            if !z.is_rule_area || z.poly.outline_count() == 0 {
+                continue;
+            }
+            let r = poly_rect(&z.poly);
+            // `area()` is IU² (nm²); 1 mm² = 1e12 nm².
+            let area = z.poly.area() / 1.0e12;
+            // Intersect with the board's ENABLED layers: a library keep-out
+            // declares all 32 copper layers, and printing 32 names to say
+            // "both sides of a 2-layer board" buries the line being read.
+            let ls = z.layer_set & enabled;
+            let layers: Vec<String> =
+                ls.cu_stack().into_iter().filter(|&l| ls.test(l)).map(Lset::name).collect();
+            keepouts.push(json!({
+                "ref": owner,
+                "layers": layers,
+                "forbids": crate::zone::Forbids::of(z).names(),
+                "bbox_mm": rect4(&r),
+                "size_mm": [round3(r.width()), round3(r.height())],
+                "area_mm2": round3(area),
+                "board_area_pct": board_area.map(|b| round3(area / b * 100.0)),
+            }));
+        }
+        // Biggest first: the one that will cost the most routing space.
+        keepouts.sort_by(|a, b| {
+            b["area_mm2"].as_f64().unwrap_or(0.0).total_cmp(&a["area_mm2"].as_f64().unwrap_or(0.0))
+        });
+    }
+
     // --- edge clearance: the DRC keep-out band `offboard` does not know about ---
     //
     // [R3-34] `offboard` answers "does any of this part's geometry leave the
@@ -1613,6 +1734,17 @@ pub fn place_check(board_path: &str, opts: &PlaceCheckOpts, as_json: bool) {
 
     if as_json {
         let doc = json!({
+            // [R4-03] What was scored: the board as stored, or the board with
+            // these candidate moves applied IN MEMORY. `written: false` is
+            // always true of place-check — it is stated here so a reader of the
+            // JSON alone cannot mistake a scored candidate for a committed one.
+            "candidate": (!candidate_moves.is_empty()).then(|| json!({
+                "from": opts.from,
+                "moves": candidate_moves,
+                "written": false,
+                "note": "scored on an in-memory copy; the board file is UNCHANGED. \
+                         Re-run `pcbr place` with the same --from/--ref --at to commit it.",
+            })),
             "overlaps": overlaps,
             "graphic_overlaps": graphic_overlaps,
             "offboard": offboard,
@@ -1633,6 +1765,12 @@ pub fn place_check(board_path: &str, opts: &PlaceCheckOpts, as_json: bool) {
             "crossings_excluded_nets": excluded,
             "worst_edges": worst_edges,
             "outline_present": outline.is_some(),
+            // [R4-05] Rule areas ALREADY on the board, biggest first — the
+            // no-copper regions the router and the filler will honour and that
+            // nothing announced while the part could still be moved. Distinct
+            // from `stranded_keepouts` below, which are keepouts in the WRONG
+            // place; these are the correctly placed ones.
+            "keepouts": keepouts,
             "stranded_keepouts": stranded,
             // [R3-50] Pairs deliberately NOT listed as graphic_overlaps, and why.
             "graphic_overlaps_suppressed": {
@@ -1642,6 +1780,27 @@ pub fn place_check(board_path: &str, opts: &PlaceCheckOpts, as_json: bool) {
         });
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
+        // [R4-03] Say up front that this is a HYPOTHETICAL score, and of what.
+        if !candidate_moves.is_empty() {
+            let moved: Vec<String> = candidate_moves
+                .iter()
+                .map(|m| {
+                    format!(
+                        "{} -> {:.3},{:.3} rot {:.1}",
+                        m["ref"].as_str().unwrap_or("?"),
+                        m["to"]["x"].as_f64().unwrap_or(0.0),
+                        m["to"]["y"].as_f64().unwrap_or(0.0),
+                        m["to"]["rot"].as_f64().unwrap_or(0.0),
+                    )
+                })
+                .collect();
+            println!(
+                "place-check: scoring a CANDIDATE placement ({} move(s)): {}\n  \
+                 (applied in memory only — the board file is UNCHANGED)",
+                candidate_moves.len(),
+                moved.join("; ")
+            );
+        }
         println!(
             "place-check: {} overlap pair(s), {} offboard, {} edge-clearance, rats {:.3} mm, \
              {} crossings ({} signal){}{}",
@@ -1758,6 +1917,40 @@ pub fn place_check(board_path: &str, opts: &PlaceCheckOpts, as_json: bool) {
                 row["overhang_mm"].as_f64().unwrap_or(0.0),
                 row["side"].as_str().unwrap_or("?"),
             );
+        }
+        // [R4-05] The no-copper regions already on the board, while the parts
+        // that carry them can still be moved.
+        if !keepouts.is_empty() {
+            println!(
+                "  {} KEEPOUT / rule area(s) on this board — no copper may be routed or poured \
+                 inside them:",
+                keepouts.len()
+            );
+            for k in &keepouts {
+                let bb = &k["bbox_mm"];
+                println!(
+                    "    {:<6} {:.2} x {:.2} mm{} at ({:.2},{:.2})-({:.2},{:.2})  forbids {}  on {}",
+                    k["ref"].as_str().unwrap_or("(board)"),
+                    k["size_mm"][0].as_f64().unwrap_or(0.0),
+                    k["size_mm"][1].as_f64().unwrap_or(0.0),
+                    k["board_area_pct"]
+                        .as_f64()
+                        .map(|p| format!(" ({p:.1}% of the board)"))
+                        .unwrap_or_default(),
+                    bb[0].as_f64().unwrap_or(0.0),
+                    bb[1].as_f64().unwrap_or(0.0),
+                    bb[2].as_f64().unwrap_or(0.0),
+                    bb[3].as_f64().unwrap_or(0.0),
+                    k["forbids"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(","))
+                        .unwrap_or_default(),
+                    k["layers"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(","))
+                        .unwrap_or_default(),
+                );
+            }
         }
         for z in &stranded {
             let zb: Vec<f64> = z["zone_bbox_mm"]

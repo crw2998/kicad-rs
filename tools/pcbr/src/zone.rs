@@ -433,6 +433,389 @@ fn other_net_overlaps(
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// Rule areas / keepouts  [R4-05]
+// ---------------------------------------------------------------------------
+//
+// `zone` could only pour copper (`--net` mandatory), so there was NO way to
+// create a rule area from the CLI — even though the DRC engine, the router, the
+// filler, `via`'s rule guard and `locate --grid`'s `K` cell all understand one.
+// A board whose module needs an antenna keep-out therefore carried an
+// UNENFORCED keep-out: the next `autoroute` would route straight through it.
+//
+// A rule area is the same `ZONE` object with `m_isRuleArea` set (`zone.h:49`),
+// no net, and the five keepout flags; the writer already emits
+// `(keepout (tracks …) (vias …) (pads …) (copperpour …) (footprints …))`
+// (`pcb_io_kicad_sexpr.rs` `format_zone`). That spelling is byte-identical in
+// KiCad 9.0.2 (`pcb_io_kicad_sexpr.cpp:2544`) and at the pinned master commit
+// (`:3107`) — only the accessor name differs (`GetDoNotAllowCopperPour` ->
+// `GetDoNotAllowZoneFills`); 9.0.2 additionally prefixes `(net 0) (net_name "")`
+// for a rule area, which the writer's `old_net_format()` branch already emits.
+// Verified too against the stock library footprints `RF_Module:ESP32-WROOM-32` /
+// `ESP32-C3-WROOM-02`, which carry exactly that block.
+
+/// What a rule area forbids — KiCad's five `ZONE` keepout flags
+/// (`m_doNotAllowTracks` … `m_doNotAllowFootprints`, `zone.h`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Forbids {
+    pub tracks: bool,
+    pub vias: bool,
+    pub pads: bool,
+    /// `m_doNotAllowZoneFills`, spelled `copperpour` in the file format.
+    pub copperpour: bool,
+    pub footprints: bool,
+}
+
+impl Forbids {
+    /// The `pcbr` default for a new rule area: everything that would put COPPER
+    /// inside the area (tracks, vias, pads and zone fills), leaving footprint
+    /// PLACEMENT allowed.
+    ///
+    /// NOTE(kicad parity): KiCad's own `ZONE_SETTINGS::ZONE_SETTINGS()`
+    /// (`zone_settings.cpp:95-100` at the pinned master commit; identical at
+    /// `9.0.2:78-84`, only the accessor is spelled `SetDoNotAllowCopperPour`)
+    /// defaults a rule area to
+    /// tracks/vias/pads = not allowed but `SetDoNotAllowZoneFills( false )`, so
+    /// the dialog's default lets a ground pour flood the area. We deliberately
+    /// add `copperpour` because the caller here is an agent that cannot see the
+    /// board: an antenna keep-out that a `--full-board` GND pour floods is the
+    /// exact failure this command exists to prevent, and every stock KiCad
+    /// library footprint that ships an antenna keep-out
+    /// (`RF_Module:ESP32-WROOM-32`, `ESP32-C3-WROOM-02`) sets all five flags.
+    /// `--forbid tracks,vias,pads` reproduces KiCad's dialog default exactly.
+    fn default_set() -> Forbids {
+        Forbids { tracks: true, vias: true, pads: true, copperpour: true, footprints: false }
+    }
+
+    fn any(&self) -> bool {
+        self.tracks || self.vias || self.pads || self.copperpour || self.footprints
+    }
+
+    /// The flags that are set, in file order — the `forbids` list `zones` and
+    /// `locate --region` print.
+    pub fn names(&self) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        for (on, n) in [
+            (self.tracks, "tracks"),
+            (self.vias, "vias"),
+            (self.pads, "pads"),
+            (self.copperpour, "copperpour"),
+            (self.footprints, "footprints"),
+        ] {
+            if on {
+                v.push(n);
+            }
+        }
+        v
+    }
+
+    /// The flags of an existing zone (board- or footprint-owned).
+    pub fn of(z: &Zone) -> Forbids {
+        Forbids {
+            tracks: z.do_not_allow_tracks,
+            vias: z.do_not_allow_vias,
+            pads: z.do_not_allow_pads,
+            copperpour: z.do_not_allow_zone_fills,
+            footprints: z.do_not_allow_footprints,
+        }
+    }
+}
+
+const FORBID_CHOICES: &str = "tracks, vias, pads, copperpour, footprints, all";
+
+/// Parse `--forbid tracks,vias,...`. `all` sets every flag. `copperpour` is
+/// also accepted as `zone_fills` / `pours` / `copper_pour` (the file format
+/// spells it `copperpour`; the KiCad dialog says "Keep out copper pours").
+pub(crate) fn parse_forbid(spec: &str) -> Result<Forbids, String> {
+    let mut f = Forbids::default();
+    for term in spec.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        match term.to_ascii_lowercase().replace('-', "_").as_str() {
+            "all" => {
+                f = Forbids { tracks: true, vias: true, pads: true, copperpour: true, footprints: true }
+            }
+            "tracks" | "track" | "traces" => f.tracks = true,
+            "vias" | "via" => f.vias = true,
+            "pads" | "pad" => f.pads = true,
+            "copperpour" | "copper_pour" | "copperpours" | "zone_fills" | "zones" | "pours"
+            | "pour" | "fill" | "fills" => f.copperpour = true,
+            "footprints" | "footprint" | "parts" => f.footprints = true,
+            other => {
+                return Err(format!(
+                    "--forbid {other:?}: unknown keepout class (choose from {FORBID_CHOICES})"
+                ))
+            }
+        }
+    }
+    if !f.any() {
+        return Err(format!(
+            "--forbid lists nothing; a rule area that forbids nothing has no effect \
+             (choose from {FORBID_CHOICES})"
+        ));
+    }
+    Ok(f)
+}
+
+/// Resolve `--layer` for a rule area: a COMMA LIST of copper layers, or `all`
+/// (every copper layer the board enables). A keepout is normally wanted on the
+/// whole stack — the stock `RF_Module:ESP32-WROOM-32` antenna keep-out is on
+/// all four copper layers of a 4-layer board — so a single-layer-only `--layer`
+/// would have been the wrong primitive.
+fn keepout_layers(board: &Board, spec: &str) -> Vec<PcbLayerId> {
+    let enabled = board.enabled_layers().cu_stack();
+    let s = spec.trim();
+    if s.eq_ignore_ascii_case("all") || s == "*" {
+        return enabled;
+    }
+    let mut out: Vec<PcbLayerId> = Vec::new();
+    for name in s.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        let l = copper_layer(board, name);
+        if !out.contains(&l) {
+            out.push(l);
+        }
+    }
+    if out.is_empty() {
+        die("zone --keepout: --layer wants one or more copper layers, or `all`");
+    }
+    out
+}
+
+/// The outline the three shape flags describe, shared by the pour and keepout
+/// paths. Returns `(vertices IU, is_polygon)`.
+fn resolve_outline(
+    board: &Board,
+    what: &str,
+    full_board: bool,
+    area: Option<Rect>,
+    points: Option<&str>,
+) -> (Vec<Vector2I>, bool) {
+    let given = [full_board, area.is_some(), points.is_some()].iter().filter(|b| **b).count();
+    if given > 1 {
+        die(&format!(
+            "{what}: give exactly ONE of --full-board, --area x0,y0,x1,y1 or --points \"x,y;x,y;...\""
+        ));
+    }
+    match (full_board, area, points) {
+        (true, _, _) => (rect_outline_iu(&board_edge_bbox(board)), false),
+        (false, Some(r), _) => {
+            let r = r.normalized();
+            if r.width() <= 0.0 || r.height() <= 0.0 {
+                die(&format!(
+                    "{what}: --area {},{},{},{} has zero width or height",
+                    r.x0, r.y0, r.x1, r.y1
+                ));
+            }
+            (rect_outline_iu(&r), false)
+        }
+        (false, None, Some(spec)) => {
+            let pts = parse_points(spec).unwrap_or_else(|e| die(&format!("{what}: {e}")));
+            (validate_polygon(&pts).unwrap_or_else(|e| die(&format!("{what}: {e}"))), true)
+        }
+        (false, None, None) => {
+            die(&format!("{what} needs --full-board, --area x0,y0,x1,y1 or --points \"x,y;x,y;...\""))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zone indices move when the file is re-sorted  [R4 tier-4]
+// ---------------------------------------------------------------------------
+//
+// The index `zones` prints (and `zone --index` takes) is the zone's position in
+// the FILE, and the writer sorts board zones by layer set then UUID
+// (`cmp::sorted_board_zones`). So adding or removing one zone can RENUMBER the
+// others: two `zone --full-board` adds (B.Cu then F.Cu) both reported
+// `index: 0`, correctly, and `zones` then listed them as 0 and 1 — a stored
+// index from the first add silently named the wrong zone. `silk --index`
+// already warns about the same hazard; `zone` did not.
+
+/// File-order position of every zone, keyed by UUID.
+fn file_indices(zones: &[Zone]) -> std::collections::HashMap<kicad_core::kiid::Kiid, usize> {
+    kicad_pcb::pcb_io_kicad_sexpr::cmp::sorted_board_zones(zones)
+        .iter()
+        .enumerate()
+        .map(|(i, z)| (z.item.uuid, i))
+        .collect()
+}
+
+/// A short label for a zone that is not (or no longer) in a board slot.
+fn zone_brief(board: &Board, z: &Zone) -> String {
+    let layers: Vec<String> =
+        z.layer_set.cu_stack().into_iter().filter(|&l| z.layer_set.test(l)).map(Lset::name).collect();
+    let net = if z.is_rule_area {
+        "keepout".to_string()
+    } else if z.connected.net_code > 0 {
+        format!("net={}", crate::netindex::NetIndex::build(board).code_name(z.connected.net_code))
+    } else {
+        "net=<none>".to_string()
+    };
+    format!("{net} layers={}", layers.join(","))
+}
+
+/// Existing zones whose FILE index moved because of this write, as
+/// `(label, old_index, new_index)`.
+fn index_shifts(board: &Board, before: &[Zone], after: &[Zone]) -> Vec<(String, usize, usize)> {
+    let (b, a) = (file_indices(before), file_indices(after));
+    let mut out: Vec<(String, usize, usize)> = Vec::new();
+    for z in before {
+        if let (Some(&ob), Some(&na)) = (b.get(&z.item.uuid), a.get(&z.item.uuid)) {
+            if ob != na {
+                out.push((zone_brief(board, z), ob, na));
+            }
+        }
+    }
+    out.sort_by_key(|s| s.1);
+    out
+}
+
+/// stderr NOTE + JSON rows for the zones this write renumbered.
+fn report_index_shifts(shifts: &[(String, usize, usize)], board_path: &str) -> Vec<serde_json::Value> {
+    if !shifts.is_empty() {
+        let moved: Vec<String> =
+            shifts.iter().map(|(l, o, n)| format!("#{o} ({l}) is now #{n}")).collect();
+        eprintln!(
+            "zone: NOTE — a zone's index is its position in the RE-SORTED file, so this write \
+             renumbered {} existing zone(s): {}. An index you stored earlier may now name a \
+             DIFFERENT zone — re-run `pcbr zones --board {board_path}` before any \
+             `zone --index N --remove/--set-priority`.",
+            shifts.len(),
+            moved.join("; ")
+        );
+    }
+    shifts
+        .iter()
+        .map(|(l, o, n)| json!({ "zone": l, "was_index": o, "now_index": n }))
+        .collect()
+}
+
+/// Arguments of `zone --keepout` (create a rule area).
+pub struct ZoneKeepout<'a> {
+    pub board_path: &'a str,
+    /// Comma list of copper layers, or `all`.
+    pub layer_spec: &'a str,
+    pub full_board: bool,
+    pub area: Option<Rect>,
+    pub points: Option<&'a str>,
+    /// Raw `--forbid a,b,c`; `None` = the `Forbids::default_set()` default.
+    pub forbid: Option<&'a str>,
+    pub name: Option<&'a str>,
+    pub out: Option<&'a str>,
+    pub as_json: bool,
+}
+
+/// `zone --board B --keepout --layer L[,L…]|all (--full-board | --area … |
+/// --points …) [--forbid tracks,vias,pads,copperpour,footprints] [--name S]`
+///
+/// Adds a RULE AREA (KiCad's keepout): no net, no fill, and the DRC engine
+/// refuses copper of the forbidden classes inside it. `via` refuses outright
+/// (`refused_rules` / `items_not_allowed`), the PNS router routes around it,
+/// the zone filler keeps pours out of it when `copperpour` is forbidden, and
+/// `locate --region … --grid P` marks its cells `K`. [R4-05]
+pub fn zone_keepout(cmd: ZoneKeepout) {
+    let ZoneKeepout { board_path, layer_spec, full_board, area, points, forbid, name, out, as_json } =
+        cmd;
+    let mut board = load(board_path);
+    let layers = keepout_layers(&board, layer_spec);
+    let forbids = match forbid {
+        Some(s) => parse_forbid(s).unwrap_or_else(|e| die(&format!("zone --keepout: {e}"))),
+        None => Forbids::default_set(),
+    };
+    let (outline_iu, is_polygon) = resolve_outline(&board, "zone --keepout", full_board, area, points);
+    let rect = outline_rect(&outline_iu);
+    let new_poly = poly_of(&outline_iu);
+    let new_area = new_poly.area() / 1.0e12;
+
+    let before = board.zones.clone();
+
+    let mut z = Zone {
+        is_rule_area: true,
+        layer_set: Lset::from_layers(&layers),
+        do_not_allow_tracks: forbids.tracks,
+        do_not_allow_vias: forbids.vias,
+        do_not_allow_pads: forbids.pads,
+        do_not_allow_zone_fills: forbids.copperpour,
+        do_not_allow_footprints: forbids.footprints,
+        zone_name: name.unwrap_or_default().to_string(),
+        ..Zone::default()
+    };
+    // A rule area carries no net (`format_zone` writes net 0 / "" for one).
+    z.connected.net_code = 0;
+    z.item.layer = layers[0];
+    let mut chain = ShapeLineChain::new();
+    for p in &outline_iu {
+        chain.append(*p);
+    }
+    chain.set_closed(true);
+    z.poly.add_outline(&chain);
+    let new_uuid = z.item.uuid;
+    board.zones.push(z);
+
+    let shifts = index_shifts(&board, &before, &board.zones);
+
+    let dest = out.unwrap_or(board_path);
+    let in_place = out.is_none();
+    if in_place {
+        state_tag::seed_baseline(board_path);
+    }
+    write_board(&board, dest);
+    let minted = in_place.then(|| {
+        state_tag::mint(board_path, "keepout", &format!("layers={} forbids={}", layers.len(), forbids.names().join("+")))
+    });
+
+    let file_order = kicad_pcb::pcb_io_kicad_sexpr::cmp::sorted_board_zones(&board.zones);
+    let new_index =
+        file_order.iter().position(|z| z.item.uuid == new_uuid).unwrap_or(usize::MAX);
+    let shift_rows = report_index_shifts(&shifts, board_path);
+
+    let layer_names: Vec<String> = layers.iter().map(|l| board.layer_name(*l)).collect();
+    let forbid_names = forbids.names();
+
+    if as_json {
+        let mut doc = json!({
+            "kind": "keepout",
+            "rule_area": true,
+            "index": new_index,
+            "name": name.unwrap_or_default(),
+            "layers": layer_names,
+            "forbids": forbid_names,
+            "outline": if is_polygon { "polygon" } else { "rect" },
+            "area_mm": [rect.x0, rect.y0, rect.x1, rect.y1],
+            "outline_area_mm2": (new_area * 1000.0).round() / 1000.0,
+            "zones_total": board.zones.len(),
+            "index_shifts": shift_rows,
+            "out": dest,
+        });
+        if is_polygon {
+            doc["points_mm"] = json!(outline_iu
+                .iter()
+                .map(|p| [crate::load::iu_mm(p.x), crate::load::iu_mm(p.y)])
+                .collect::<Vec<_>>());
+        }
+        if let Some(m) = &minted {
+            state_tag::put(&mut doc, m);
+        }
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+    } else {
+        let shape = if is_polygon {
+            format!("a {}-vertex polygon (bbox ({:.2},{:.2})-({:.2},{:.2}) mm)", outline_iu.len(), rect.x0, rect.y0, rect.x1, rect.y1)
+        } else {
+            format!("({:.2},{:.2})-({:.2},{:.2}) mm", rect.x0, rect.y0, rect.x1, rect.y1)
+        };
+        println!(
+            "zone: added KEEPOUT (rule area) #{new_index} on {} over {shape}, \
+             forbidding {}. It carries no net and is never filled; `route`/`autoroute` \
+             route around it, `via` refuses inside it, `drc` reports items_not_allowed for \
+             copper that gets in, and `pcbr locate --region … --grid P` marks its cells `K`. \
+             {}wrote {dest}",
+            layer_names.join(","),
+            forbid_names.join(", "),
+            if forbids.copperpour { "Run `pcbr fill` to re-pour around it. " } else { "" },
+        );
+        if let Some(m) = &minted {
+            println!("{}", state_tag::line(m));
+        }
+    }
+}
+
 /// Arguments of the ADD form of `zone`.
 pub struct ZoneAdd<'a> {
     pub board_path: &'a str,
@@ -553,7 +936,10 @@ pub fn zone(cmd: ZoneAdd) {
             }
         })
         .collect();
+    // [R4 tier-4] the file order BEFORE this add, so a renumbering can be named.
+    let before = board.zones.clone();
     board.zones.push(z);
+    let shifts = index_shifts(&board, &before, &board.zones);
 
     let dest = out.unwrap_or(board_path);
     let in_place = out.is_none();
@@ -570,6 +956,7 @@ pub fn zone(cmd: ZoneAdd) {
     let file_order = kicad_pcb::pcb_io_kicad_sexpr::cmp::sorted_board_zones(&board.zones);
     let file_index = |u: kicad_core::kiid::Kiid| file_order.iter().position(|z| z.item.uuid == u).unwrap_or(usize::MAX);
     let new_index = file_index(new_uuid);
+    let shift_rows = report_index_shifts(&shifts, board_path);
 
     // Any tie left after the priority choice is reported, naming today's winner.
     for t in &ties {
@@ -615,6 +1002,7 @@ pub fn zone(cmd: ZoneAdd) {
                 "winner_by_uuid": if t.new_wins { "new" } else { "existing" },
             })).collect::<Vec<_>>(),
             "zones_total": board.zones.len(),
+            "index_shifts": shift_rows,
             "out": dest,
         });
         if is_polygon {
@@ -690,10 +1078,41 @@ fn select_zone(
 ) -> usize {
     if let Some(i) = index {
         if i >= board.zones.len() {
+            // [R4-05] `zones` also lists FOOTPRINT-owned zones (an antenna
+            // keep-out that ships inside the module's footprint), numbered after
+            // the board's own. Those are part of the footprint, not the board, so
+            // `zone --index` cannot edit them — say which one was named instead
+            // of only quoting the board range.
+            let fp_zones: Vec<(usize, String)> = board
+                .footprints
+                .iter()
+                .flat_map(|fp| fp.zones.iter().map(|_| fp.reference().to_string()))
+                .enumerate()
+                .map(|(k, r)| (board.zones.len() + k, r))
+                .collect();
+            if let Some((_, owner)) = fp_zones.iter().find(|(k, _)| *k == i) {
+                die(&format!(
+                    "zone --index {i} is a zone OWNED BY FOOTPRINT {owner}, not a board zone: it \
+                     travels with the part and cannot be edited or removed with `zone --index` \
+                     (move or swap the footprint instead). The board's own zones are 0..{}.",
+                    board.zones.len().saturating_sub(1)
+                ));
+            }
             die(&format!(
-                "zone --index {i}: the board has {} zone(s) (0..{}); `pcbr zones --board B` lists them",
+                "zone --index {i}: the board has {} own zone(s) (0..{}){}; \
+                 `pcbr zones --board B` lists them",
                 board.zones.len(),
-                board.zones.len().saturating_sub(1)
+                board.zones.len().saturating_sub(1),
+                if fp_zones.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " plus {} footprint-owned zone(s) ({}..{}) that `zone` cannot edit",
+                        fp_zones.len(),
+                        board.zones.len(),
+                        board.zones.len() + fp_zones.len() - 1
+                    )
+                }
             ));
         }
         return i;
@@ -742,25 +1161,38 @@ pub fn zone_edit(cmd: ZoneEdit) {
     let ZoneEdit { board_path, index, net_spec, layer_name, remove, set_priority, out, as_json } = cmd;
     let mut board = load(board_path);
     if board.zones.is_empty() {
+        // [R4-05] `zones` lists footprint-owned zones too, so "no zones" would
+        // contradict what the caller just read. Say which kind is missing.
+        let fp_zones: usize = board.footprints.iter().map(|fp| fp.zones.len()).sum();
+        if fp_zones > 0 {
+            die(&format!(
+                "zone: the board has no zones of its OWN to edit — the {fp_zones} zone(s) \
+                 `pcbr zones` lists are owned by footprints (`owner: REF`) and travel with \
+                 those parts; `zone` cannot edit or remove one"
+            ));
+        }
         die("zone: the board has no zones to edit");
     }
     let i = select_zone(&board, index, net_spec, layer_name);
     let label = zone_label(&board, i);
     let was_filled = board.zones[i].is_filled;
+    // [R4 tier-4] a removal renumbers every zone after it in the file.
+    let before = board.zones.clone();
 
     let (verb, detail) = if remove {
         board.zones.remove(i);
         ("removed", String::new())
     } else {
         let p = set_priority.expect("zone_edit called with neither --remove nor --set-priority");
-        let before = board.zones[i].priority;
+        let was = board.zones[i].priority;
         board.zones[i].priority = p;
         // A priority change invalidates the stored fill: what each zone owns
         // where they overlap is decided at FILL time.
         board.zones[i].is_filled = false;
         board.zones[i].filled_polys_list.clear();
-        ("priority", format!(" {before} -> {p}"))
+        ("priority", format!(" {was} -> {p}"))
     };
+    let shifts = index_shifts(&board, &before, &board.zones);
 
     let dest = out.unwrap_or(board_path);
     let in_place = out.is_none();
@@ -775,6 +1207,7 @@ pub fn zone_edit(cmd: ZoneEdit) {
             &format!("zone={label}"),
         )
     });
+    let shift_rows = report_index_shifts(&shifts, board_path);
 
     if as_json {
         let mut doc = json!({
@@ -784,6 +1217,7 @@ pub fn zone_edit(cmd: ZoneEdit) {
             "priority": set_priority,
             "zones_total": board.zones.len(),
             "refill_needed": remove || was_filled,
+            "index_shifts": shift_rows,
             "out": dest,
         });
         if let Some(m) = &minted {

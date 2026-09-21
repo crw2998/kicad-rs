@@ -470,9 +470,10 @@ fn init_reports_parts_that_do_not_fit_the_outline() {
 // ===========================================================================
 
 /// C2 (clean 2-part board, two 0603s side by side): at 2.90 mm the courtyards
-/// overlap (by 0.06 mm) but the pads do not → kind "courtyard"; at 2.40 mm the
-/// pads overlap (0.05 mm) → kind "pads"; at 3.20 mm nothing. Text names the
-/// kind and the two parts.
+/// overlap (by 0.05 mm — the drawn 0.06 mm less the 2 x 5 µm
+/// `BuildCourtyardCaches` shrink) but the pads do not → kind "courtyard"; at
+/// 2.40 mm the pads overlap (0.05 mm) → kind "pads"; at 3.20 mm nothing. Text
+/// names the kind and the two parts.
 #[test]
 fn place_check_names_collision_kind_parts_and_depth() {
     let b = scratch(&["two_0603.net"]);
@@ -492,10 +493,18 @@ fn place_check_names_collision_kind_parts_and_depth() {
     pair.sort();
     assert_eq!(pair, ["R1", "R2"], "{o}");
     assert_eq!(o[0]["kind"], "courtyard", "{o}");
-    assert!(near(o[0]["overlap_mm"].as_f64().unwrap(), 0.06), "{o}");
+    // 0.05, not 0.06: `place-check` measures penetration between the CACHED
+    // COURTYARD POLYGONS, and `FOOTPRINT::BuildCourtyardCaches`
+    // (`pcbnew/footprint.cpp:3765`) ends with
+    // `Inflate( -maxError, CHAMFER_ACUTE_CORNERS, maxError )`, maxError = 5 µm
+    // — the shrink that makes TOUCHING courtyards legal. Both polygons lose
+    // 5 µm on the facing edge, so a courtyard penetration reads 0.01 mm
+    // shallower than the drawn centrelines. `clear_by_mm` / `fix.dist_mm`
+    // still read 0.06 because they come from the drawn-graphics bbox.
+    assert!(near(o[0]["overlap_mm"].as_f64().unwrap(), 0.05), "{o}");
     let t = pcbr_board(&b, "place-check", &[]);
     assert!(
-        t.contains("R1~R2 (courtyard overlap 0.060 mm)") || t.contains("R2~R1 (courtyard overlap 0.060 mm)"),
+        t.contains("R1~R2 (courtyard overlap 0.050 mm)") || t.contains("R2~R1 (courtyard overlap 0.050 mm)"),
         "{}",
         t.out()
     );

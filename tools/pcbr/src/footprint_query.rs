@@ -30,11 +30,30 @@
 //! Coordinates are relative to the footprint ORIGIN (which is where
 //! `place --ref R --at X,Y` puts the part), so `x + at_x` is the board
 //! coordinate of a pad once placed.
+//!
+//! ## Round 4 added two things [R4-03, R4-04]
+//!
+//! **`--at X,Y`** does that `x + at_x` addition. Four of six round-4 agents
+//! asked for it independently, having done it by hand for dozens of pads
+//! ("~20 min of hand arithmetic", "the largest single block of my time"). With
+//! `--at` every coordinate is ABSOLUTE BOARD mm for the hypothetical placement,
+//! produced by the same `translate_footprint` `place` uses — so it equals what
+//! `locate --ref` reports once the part is really there, which
+//! `tests/section_32_placement_queries.rs` asserts directly rather than
+//! assuming.
+//!
+//! **The courtyard's real outline and per-layer graphics extents.** A bounding
+//! box is not a shape: an ESP32 module's 48 x 41 mm `courtyard_mm` is a T, and
+//! whether a decoupling cap may sit beside the antenna depends entirely on
+//! which. And "which way does this USB-C opening face" is only answerable from
+//! the F.Fab body drawing. Both are now reported.
 
 use std::path::PathBuf;
 
 use kicad_math::eda_angle::{EdaAngle, EdaAngleUnit};
-use kicad_pcb::footprint::Footprint;
+use kicad_math::shape_poly_set::ShapePolySet;
+use kicad_math::vector2d::Vector2I;
+use kicad_pcb::footprint::{Footprint, FootprintGraphicItem};
 use kicad_pcb::lset::Lset;
 use kicad_pcb::padstack::{PadShape, ALL_LAYERS};
 use kicad_pcb::pcb_io_kicad_sexpr_parser::parse_footprint_bytes;
@@ -42,7 +61,11 @@ use serde_json::{json, Value};
 
 use crate::geom::Rect;
 use crate::load::{die, iu_mm};
-use crate::place::{footprint_bbox, footprint_courtyard_rect, pad_box, rotate_footprint};
+use crate::place::{
+    footprint_bbox, footprint_courtyard_rect, pad_box, parse_xy, rotate_footprint,
+    translate_footprint,
+};
+use crate::route::mm_to_iu;
 
 /// Where `init` looks for footprints when `--fp-dir` is not given.
 const DEFAULT_FP_DIR: &str = "/usr/share/kicad/footprints";
@@ -230,8 +253,192 @@ fn min_pad_gap(boxes: &[Rect]) -> Option<f64> {
     best
 }
 
-/// `pcbr footprint --lib-id LIB:NAME [--rot DEG] [--fp-dir DIR] [--json]`.
-pub fn footprint_info(lib_id: &str, fp_dir: Option<&str>, rot: Option<f64>, as_json: bool) {
+// ---------------------------------------------------------------------------
+// [R4-04] Real outlines — a bounding box is not a shape.
+//
+// `courtyard_mm` was the courtyard's BOUNDING BOX and nothing else. For an
+// ESP32-WROOM module that box is 48 x 41 mm; the courtyard itself is a T (the
+// antenna end is the full width, the body end is 19.5 mm wide), so 40 % of that
+// box is free space a decoupling cap may legally sit in. Nothing in the CLI
+// said which it was, so the only way to find out was to `place` a probe part in
+// the notch and see whether `place-check` complained — three throwaway writes.
+//
+// Two numbers answer it outright (`courtyard_is_bbox`, `courtyard_fill_pct`)
+// and the polygon itself answers everything else. The polygon comes from the
+// SAME builder `place-check`'s overlap test and `drc`'s courtyard_clearance
+// provider use (`kicad_drc::board_adapter::footprint_courtyard`, the port of
+// FOOTPRINT::BuildCourtyardCaches' outline chaining), so the shape printed here
+// is the shape those two will test — not a second reading of the same lines.
+// ---------------------------------------------------------------------------
+
+/// A vertex budget for the printed courtyard. Real courtyards are 4–12
+/// vertices; a circular one polygonises to ~32, and `ARC_LOW_DEF` chaining can
+/// push an arc-cornered outline higher. 256 keeps a pathological part from
+/// burying the rest of the report while never truncating a real one.
+const MAX_CRTYD_POINTS: usize = 256;
+
+/// A footprint's courtyard as the POLYGON it really is. Prefers the front
+/// courtyard; falls back to the back one (a bottom-side-only library part).
+/// `None` when the footprint draws no courtyard at all — the same condition
+/// `footprint_courtyard_rect` reports as `null` and `drc` as
+/// `missing_courtyard`.
+fn courtyard_poly(fp: &Footprint) -> Option<(&'static str, ShapePolySet)> {
+    for (side, front) in [("front", true), ("back", false)] {
+        let poly = kicad_drc::board_adapter::footprint_courtyard(fp, front);
+        if poly.outline_count() > 0 {
+            return Some((side, poly));
+        }
+    }
+    None
+}
+
+/// One outline's vertices as `[[x,y], …]` mm, offset by `(-ox,-oy)`, capped at
+/// `MAX_CRTYD_POINTS`. Returns `(points, truncated)`.
+fn outline_points(poly: &ShapePolySet, index: i32, ox: f64, oy: f64) -> (Vec<Value>, bool) {
+    let chain = poly.outline(index);
+    let n = chain.point_count().max(0) as usize;
+    let take = n.min(MAX_CRTYD_POINTS);
+    let pts = (0..take)
+        .map(|i| {
+            let p = chain.cpoint(i as i32);
+            json!([round3(iu_mm(p.x) - ox), round3(iu_mm(p.y) - oy)])
+        })
+        .collect();
+    (pts, n > take)
+}
+
+/// The per-layer graphics summary. [R4-04, pdtrigger]
+///
+/// "Which way does this USB-C connector's opening face?" is only answerable
+/// from the F.Fab BODY drawing, and `footprint` reported one bbox over every
+/// layer at once — so the agent read the `.kicad_mod` directly, which the
+/// command's own help tells it not to do. When a tool's help forbids the only
+/// route to an answer, that is the tool's problem.
+///
+/// One row per layer the footprint actually draws on (≈3–6 for a real part), so
+/// the output stays bounded whatever the part: a module with 200 silk segments
+/// still costs one row. The individual segments are available on demand through
+/// `--graphics LAYER`, which is where an unbounded dump belongs.
+fn graphics_by_layer(fp: &Footprint, rel: impl Fn(&Rect) -> Rect) -> Value {
+    let mut rows: Vec<(String, usize, Rect)> = Vec::new();
+    for g in &fp.drawings {
+        let FootprintGraphicItem::Shape(s) = g else { continue };
+        let name = Lset::name(s.item.layer);
+        let slot = match rows.iter().position(|(n, _, _)| n == &name) {
+            Some(i) => i,
+            None => {
+                rows.push((name, 0, Rect::empty()));
+                rows.len() - 1
+            }
+        };
+        rows[slot].1 += 1;
+        rows[slot].2.add_shape(&s.shape);
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = serde_json::Map::new();
+    for (name, count, bb) in rows {
+        if !bb.valid() {
+            continue;
+        }
+        let r = rel(&bb);
+        out.insert(
+            name,
+            json!({
+                "shapes": count,
+                "bbox_mm": rect4(&r),
+                "size_mm": [round3(r.width()), round3(r.height())],
+            }),
+        );
+    }
+    Value::Object(out)
+}
+
+/// `--graphics F.Fab` (or `all`): the individual shapes on the named layers —
+/// the opt-in, unbounded view. Off by default precisely because a large module
+/// has hundreds of segments and an agent's context is finite.
+fn graphics_detail(fp: &Footprint, want: &str, rel: impl Fn(&Rect) -> Rect) -> Value {
+    use kicad_eda::eda_shape::ShapeT;
+    /// Enough to draw any real footprint body; a truncation is announced.
+    const MAX_ROWS: usize = 400;
+
+    let all = want.eq_ignore_ascii_case("all");
+    let wanted: Vec<&str> = want.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let mut rows: Vec<Value> = Vec::new();
+    let mut truncated = 0usize;
+    for g in &fp.drawings {
+        let FootprintGraphicItem::Shape(s) = g else { continue };
+        let name = Lset::name(s.item.layer);
+        if !all && !wanted.iter().any(|w| w.eq_ignore_ascii_case(&name)) {
+            continue;
+        }
+        if rows.len() >= MAX_ROWS {
+            truncated += 1;
+            continue;
+        }
+        let mut bb = Rect::empty();
+        bb.add_shape(&s.shape);
+        let bb = rel(&bb);
+        let kind = match s.shape.shape {
+            ShapeT::Segment => "segment",
+            ShapeT::Rectangle => "rect",
+            ShapeT::Arc => "arc",
+            ShapeT::Circle => "circle",
+            ShapeT::Poly => "poly",
+            ShapeT::Bezier => "bezier",
+            _ => "shape",
+        };
+        // A bare point, carried through the same `rel` offset as every rect.
+        let at = |x: i32, y: i32| {
+            let r = rel(&Rect::new(iu_mm(x), iu_mm(y), iu_mm(x), iu_mm(y)));
+            json!([round3(r.x0), round3(r.y0)])
+        };
+        let mut row = json!({
+            "layer": name,
+            "kind": kind,
+            "bbox_mm": rect4(&bb),
+            "width_mm": round3(iu_mm(s.shape.stroke.width)),
+        });
+        match s.shape.shape {
+            ShapeT::Poly => {
+                let mut pts: Vec<Value> = Vec::new();
+                for p in s.shape.poly.iterate_with_holes() {
+                    if pts.len() >= MAX_CRTYD_POINTS {
+                        break;
+                    }
+                    pts.push(at(p.x, p.y));
+                }
+                row["points_mm"] = Value::Array(pts);
+            }
+            _ => {
+                row["start_mm"] = at(s.shape.start.x, s.shape.start.y);
+                row["end_mm"] = at(s.shape.end.x, s.shape.end.y);
+            }
+        }
+        rows.push(row);
+    }
+    json!({ "shapes": rows, "omitted": truncated })
+}
+
+/// Everything `footprint` was asked for in one place, so the call site does not
+/// grow a seventh positional argument every round.
+pub struct FootprintQuery<'a> {
+    pub lib_id: &'a str,
+    pub fp_dir: Option<&'a str>,
+    /// `--rot DEG`, ABSOLUTE, exactly as `place --rot` means it.
+    pub rot: Option<f64>,
+    /// [R4-03] `--at X,Y`: report BOARD coordinates for a hypothetical
+    /// placement instead of footprint-relative ones.
+    pub at: Option<&'a str>,
+    /// `--side top|bottom`, as `place --side` means it.
+    pub side: Option<&'a str>,
+    /// `--graphics F.Fab[,F.SilkS]` or `all`: list the individual graphics.
+    pub graphics: Option<&'a str>,
+    pub as_json: bool,
+}
+
+/// `pcbr footprint --lib-id LIB:NAME [--rot DEG] [--at X,Y] [--fp-dir DIR] [--json]`.
+pub fn footprint_info(q: &FootprintQuery) {
+    let (lib_id, fp_dir, rot, as_json) = (q.lib_id, q.fp_dir, q.rot, q.as_json);
     let dir = fp_dir.unwrap_or(DEFAULT_FP_DIR);
     let path = resolve(dir, lib_id).unwrap_or_else(|e| die(&e));
     let bytes = std::fs::read(&path)
@@ -252,9 +459,45 @@ pub fn footprint_info(lib_id: &str, fp_dir: Option<&str>, rot: Option<f64>, as_j
         rotate_footprint(&mut fp, origin, delta);
     }
 
-    let (ox, oy) = (iu_mm(origin.x), iu_mm(origin.y));
-    // Report everything RELATIVE to the footprint origin: that is the point
-    // `place --at` positions, so `pad.x + at_x` is the board coordinate.
+    // --- [R4-03] `--at X,Y`: answer in BOARD coordinates ---
+    //
+    // Four of six round-4 agents asked for exactly this. `--rot` gave
+    // footprint-relative pad coordinates and `place --help` gave the rotation
+    // formula, so every one of them added the origin to every pad BY HAND —
+    // "~20 min of hand arithmetic" for 40 pads, "the largest single block of my
+    // time" for 30 parts. The tool already knew the answer.
+    //
+    // The transform is not a second model of placement: `place` translates by
+    // `mm_to_iu(at) - fp.pos` and then rotates about the new origin, and
+    // rotating about the OLD origin and then translating by the same integer
+    // vector is the identical integer result (the rotation sees the same
+    // relative vector either way). So this calls the same `translate_footprint`
+    // with the same delta, and what comes out is what `locate --ref` will
+    // report once the part is really placed — which the tests assert directly.
+    let at_mm: Option<(f64, f64)> = q.at.map(parse_xy);
+    if let Some((ax, ay)) = at_mm {
+        let delta = Vector2I::new(mm_to_iu(ax), mm_to_iu(ay)) - fp.pos;
+        translate_footprint(&mut fp, delta);
+    }
+
+    // `--side top|bottom`, accepted and validated exactly as `place --side` is.
+    // NOTE: `place --side bottom` sets the footprint's LAYER FLAG and does not
+    // geometrically mirror the part (its own help says so), so a bottom-side
+    // prediction has the same coordinates as a top-side one. We say that out
+    // loud rather than silently printing mirrored numbers `place` would not
+    // produce.
+    let side = match q.side {
+        Some("bottom") => "bottom",
+        Some("top") | None => "top",
+        Some(other) => die(&format!("--side must be top|bottom (got {other})")),
+    };
+
+    // Frame: relative to the footprint origin by default (`x + at_x` is the
+    // board coordinate), ABSOLUTE board mm once `--at` names the placement.
+    let (ox, oy) = match at_mm {
+        Some(_) => (0.0, 0.0),
+        None => (iu_mm(origin.x), iu_mm(origin.y)),
+    };
     let rel = |r: &Rect| Rect::new(r.x0 - ox, r.y0 - oy, r.x1 - ox, r.y1 - oy);
 
     let boxes: Vec<Rect> = fp.pads.iter().map(pad_box).collect();
@@ -303,6 +546,64 @@ pub fn footprint_info(lib_id: &str, fp_dir: Option<&str>, rot: Option<f64>, as_j
     let pitch = min_pad_pitch(&fp);
     let gap = min_pad_gap(&cu_boxes);
 
+    // --- [R4-04] the courtyard's real SHAPE, not just its box ---
+    let cpoly = courtyard_poly(&fp);
+    let mut crtyd_side: Option<&'static str> = None;
+    let mut crtyd_points: Option<Value> = None;
+    let mut crtyd_outlines: Option<Value> = None;
+    let mut crtyd_outline_count = 0i32;
+    let mut crtyd_holes = 0i32;
+    let mut crtyd_area: Option<f64> = None;
+    let mut crtyd_fill_pct: Option<f64> = None;
+    let mut crtyd_is_bbox: Option<bool> = None;
+    let mut crtyd_truncated = false;
+    if let Some((cside, poly)) = &cpoly {
+        crtyd_side = Some(cside);
+        crtyd_outline_count = poly.outline_count();
+        crtyd_holes = (0..crtyd_outline_count).map(|i| poly.hole_count(i)).sum();
+        let (p0, trunc) = outline_points(poly, 0, ox, oy);
+        crtyd_truncated = trunc;
+        crtyd_points = Some(Value::Array(p0));
+        if crtyd_outline_count > 1 {
+            let mut all: Vec<Value> = Vec::new();
+            for i in 0..crtyd_outline_count {
+                let (p, t) = outline_points(poly, i, ox, oy);
+                crtyd_truncated |= t;
+                all.push(Value::Array(p));
+            }
+            crtyd_outlines = Some(Value::Array(all));
+        }
+        // `area()` is IU² (nm²); 1 mm² = 1e12 nm².
+        let a = poly.area() / 1.0e12;
+        crtyd_area = Some(round3(a));
+        // Measure the fill against the POLYGON's own bounding box, not against
+        // `courtyard_mm`.
+        //
+        // NOTE(kicad parity): `chain_courtyard_shapes` ends with
+        // `Inflate(-maxError, …)`, the verbatim port of
+        // `FOOTPRINT::BuildCourtyardCaches` (`pcbnew/footprint.cpp:3765`) —
+        // KiCad shrinks the cached courtyard by 5 µm so that *touching*
+        // courtyards stay legal despite arc polygonisation deviating outwards.
+        // So the polygon sits 5 µm inside the drawn centreline that
+        // `courtyard_mm` bounds. Dividing by `courtyard_mm`'s area would charge
+        // that 5 µm to the shape and report a plain 1.5 x 0.9 mm 0603 courtyard
+        // as 98 % filled — i.e. "not a rectangle", which is exactly the wrong
+        // answer. Against its own box a rectangle is 100.000 %.
+        let bb = poly.bbox(0);
+        let box_area = iu_mm(bb.get_width() as i32) * iu_mm(bb.get_height() as i32);
+        if box_area > 0.0 {
+            let frac = a / box_area;
+            crtyd_fill_pct = Some(round3(frac * 100.0));
+            // A rectangular courtyard chains to a polygon with EXACTLY its box
+            // area, so this is a tight test; the 0.1 % slack only absorbs the
+            // chamfer the shrink leaves at an arc-polygonised corner.
+            crtyd_is_bbox = Some(frac >= 0.999);
+        }
+    }
+    let gfx_layers = graphics_by_layer(&fp, rel);
+    let gfx_detail = q.graphics.map(|w| graphics_detail(&fp, w, rel));
+    let frame = if at_mm.is_some() { "board" } else { "footprint" };
+
     if as_json {
         let doc = json!({
             "lib_id": lib_id,
@@ -325,15 +626,64 @@ pub fn footprint_info(lib_id: &str, fp_dir: Option<&str>, rot: Option<f64>, as_j
             "courtyard_size_mm": crtyd
                 .as_ref()
                 .map(|c| json!([round3(c.width()), round3(c.height())])),
+            // [R4-04] …and the courtyard's ACTUAL OUTLINE, because a module's
+            // is routinely a T or an L and the box says nothing about the
+            // 40 % of it that is free space. Built by the same
+            // `footprint_courtyard` chaining `place-check` and `drc` test.
+            "courtyard_side": crtyd_side,
+            "courtyard_is_bbox": crtyd_is_bbox,
+            "courtyard_points_mm": crtyd_points,
+            "courtyard_outlines": (crtyd_outline_count > 0).then_some(crtyd_outline_count),
+            "courtyard_outlines_mm": crtyd_outlines,
+            "courtyard_holes": (crtyd_holes > 0).then_some(crtyd_holes),
+            "courtyard_area_mm2": crtyd_area,
+            "courtyard_fill_pct": crtyd_fill_pct,
+            "courtyard_points_truncated": crtyd_truncated.then_some(true),
+            "courtyard_points_note": crtyd_points.is_some().then_some(
+                "the polygon sits 5 µm (COURTYARD_MAX_ERROR) inside the drawn courtyard \
+                 centreline that courtyard_mm bounds — KiCad's own \
+                 FOOTPRINT::BuildCourtyardCaches Inflate(-maxError), which is what keeps \
+                 TOUCHING courtyards legal. It is the polygon place-check and drc test, so \
+                 use it, not courtyard_mm, to decide whether a part fits in a notch.",
+            ),
+            // [R4-04] Per-LAYER graphics extents. The F.Fab body drawing is
+            // what says which way a connector's opening faces; one bbox over
+            // every layer at once cannot. One row per layer keeps it bounded —
+            // `--graphics F.Fab` lists the individual segments.
+            "graphics_by_layer": gfx_layers,
+            "graphics": gfx_detail,
             "min_pad_pitch_mm": pitch.map(round3),
             "min_pad_gap_mm": gap.map(round3),
-            "note": "coordinates are RELATIVE to the footprint origin — the point \
-                     `place --ref R --at X,Y` positions. Add (X,Y) for board coordinates.",
+            // [R4-03] Which frame the numbers above are in, and where the part
+            // was assumed to be.
+            "frame": frame,
+            "at_mm": at_mm.map(|(x, y)| json!([round3(x), round3(y)])),
+            "side": side,
+            "side_note": (side == "bottom").then_some(
+                "pcbr's `place --side bottom` sets the footprint's LAYER FLAG only and does \
+                 NOT geometrically mirror the part, so these coordinates and pad layers are \
+                 the same as --side top. That is what `place` will produce.",
+            ),
+            "note": match frame {
+                "board" => "coordinates are ABSOLUTE BOARD mm for a part placed at `at_mm` \
+                     with `rot` — the numbers `locate --ref` will report once you run the \
+                     `place` command below. Nothing has been written.",
+                _ => "coordinates are RELATIVE to the footprint origin — the point \
+                     `place --ref R --at X,Y` positions. Add (X,Y) for board coordinates, \
+                     or pass --at X,Y to have that done here.",
+            },
+            "place_command": at_mm.map(|(x, y)| format!(
+                "pcbr place --board <B> --ref <R> --at {x:.3},{y:.3} --rot {rot_deg:.1}"
+            )),
         });
         println!("{}", serde_json::to_string_pretty(&doc).unwrap());
     } else {
         println!(
-            "{lib_id}  rot {rot_deg:.1}°  {} pad(s)   [{}]",
+            "{lib_id}  rot {rot_deg:.1}°{}  {} pad(s)   [{}]",
+            match at_mm {
+                Some((x, y)) => format!("  at ({x:.3}, {y:.3}) BOARD mm"),
+                None => String::new(),
+            },
             fp.pads.len(),
             path.display()
         );
@@ -342,11 +692,66 @@ pub fn footprint_info(lib_id: &str, fp_dir: Option<&str>, rot: Option<f64>, as_j
             bbox.x0, bbox.y0, bbox.x1, bbox.y1, bbox.width(), bbox.height()
         );
         match &crtyd {
-            Some(c) => println!(
-                "  courtyard ({:.3}, {:.3})-({:.3}, {:.3}) mm  {:.3} x {:.3} mm",
-                c.x0, c.y0, c.x1, c.y1, c.width(), c.height()
-            ),
+            Some(c) => {
+                println!(
+                    "  courtyard ({:.3}, {:.3})-({:.3}, {:.3}) mm  {:.3} x {:.3} mm",
+                    c.x0, c.y0, c.x1, c.y1, c.width(), c.height()
+                );
+                // [R4-04] Is that box the SHAPE, or only its bound?
+                match (crtyd_is_bbox, crtyd_fill_pct) {
+                    (Some(true), _) => println!(
+                        "            outline: a plain RECTANGLE ({} vertices on {} side)",
+                        crtyd_points.as_ref().and_then(|p| p.as_array()).map_or(0, |a| a.len()),
+                        crtyd_side.unwrap_or("front"),
+                    ),
+                    (Some(false), Some(pct)) => println!(
+                        "            outline: NOT a rectangle — {} vertices filling {:.1}% of \
+                         that box ({} side). Points: {}",
+                        crtyd_points.as_ref().and_then(|p| p.as_array()).map_or(0, |a| a.len()),
+                        pct,
+                        crtyd_side.unwrap_or("front"),
+                        crtyd_points.as_ref().map(|p| p.to_string()).unwrap_or_default(),
+                    ),
+                    _ => {}
+                }
+            }
             None => println!("  courtyard: none drawn (drc reports missing_courtyard)"),
+        }
+        // [R4-04] Per-layer graphics extents — the F.Fab body drawing is what
+        // says which way a connector faces.
+        if let Some(obj) = gfx_layers.as_object() {
+            for (layer, row) in obj {
+                let b = &row["bbox_mm"];
+                println!(
+                    "  graphics  {:<9} {:>2} shape(s)  ({:.3}, {:.3})-({:.3}, {:.3}) mm  \
+                     {:.3} x {:.3} mm",
+                    layer,
+                    row["shapes"].as_u64().unwrap_or(0),
+                    b[0].as_f64().unwrap_or(0.0),
+                    b[1].as_f64().unwrap_or(0.0),
+                    b[2].as_f64().unwrap_or(0.0),
+                    b[3].as_f64().unwrap_or(0.0),
+                    row["size_mm"][0].as_f64().unwrap_or(0.0),
+                    row["size_mm"][1].as_f64().unwrap_or(0.0),
+                );
+            }
+        }
+        if let Some(d) = &gfx_detail {
+            for s in d["shapes"].as_array().into_iter().flatten() {
+                println!(
+                    "    {} {} {} {}",
+                    s["layer"].as_str().unwrap_or("?"),
+                    s["kind"].as_str().unwrap_or("?"),
+                    s.get("start_mm").map(|v| v.to_string()).unwrap_or_default(),
+                    s.get("end_mm")
+                        .or_else(|| s.get("points_mm"))
+                        .map(|v| v.to_string())
+                        .unwrap_or_default(),
+                );
+            }
+            if d["omitted"].as_u64().unwrap_or(0) > 0 {
+                println!("    ({} more shape(s) omitted)", d["omitted"]);
+            }
         }
         if let (Some(p), Some(g)) = (pitch, gap) {
             println!("  closest pads: pitch {p:.3} mm, copper gap {g:.3} mm");
@@ -374,9 +779,22 @@ pub fn footprint_info(lib_id: &str, fp_dir: Option<&str>, rot: Option<f64>, as_j
                     .unwrap_or_default(),
             );
         }
-        println!(
-            "  (coordinates are RELATIVE to the footprint origin — add the `place --at X,Y` \
-             you intend to use for board coordinates.)"
-        );
+        match at_mm {
+            Some((x, y)) => println!(
+                "  (coordinates are ABSOLUTE BOARD mm for this hypothetical placement — what \
+                 `locate --ref` will report after `pcbr place --board <B> --ref <R> \
+                 --at {x:.3},{y:.3} --rot {rot_deg:.1}`. Nothing was written.)"
+            ),
+            None => println!(
+                "  (coordinates are RELATIVE to the footprint origin — add the `place --at X,Y` \
+                 you intend to use for board coordinates, or pass --at X,Y to have it done here.)"
+            ),
+        }
+        if side == "bottom" {
+            println!(
+                "  NOTE: `place --side bottom` sets the LAYER FLAG only and does not mirror the \
+                 part, so a bottom placement has these same coordinates and pad layers."
+            );
+        }
     }
 }

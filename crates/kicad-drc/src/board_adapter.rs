@@ -61,6 +61,21 @@ use crate::pcbexpr::GeometryProvider;
 /// `ARC_LOW_DEF` (`base_units.h`): 0.02 mm in IU.
 pub const ARC_LOW_DEF: i32 = 20_000;
 
+/// `FOOTPRINT::BuildCourtyardCaches`' local `maxError`
+/// (`pcbnew/footprint.cpp:3754`): `pcbIUScale.mmToIU( 0.005 )`.
+///
+/// NOTE(kicad parity): the courtyard builder does NOT use `ARC_LOW_DEF` — it
+/// declares its own, four-times tighter, polygonization tolerance, and then
+/// deflates the finished polygon by the same amount (see
+/// [`chain_courtyard_shapes`]).
+pub const COURTYARD_MAX_ERROR: i32 = 5_000;
+
+/// `FOOTPRINT::BuildCourtyardCaches`' local `chainingEpsilon`
+/// (`pcbnew/footprint.cpp:3755`): `pcbIUScale.mmToIU( 0.02 )` — the largest
+/// gap between one shape's end point and the next one's start point that still
+/// chains into a single outline.
+pub const COURTYARD_CHAINING_EPSILON: i64 = 20_000;
+
 /// `BOARD_DESIGN_SETTINGS::GetDRCEpsilon()`:
 /// `ADVANCED_CFG::m_DRCEpsilon` = 0.0005 mm in IU.
 pub const DRC_EPSILON: i32 = 500;
@@ -639,6 +654,16 @@ pub struct ZoneMeta {
 pub struct FootprintMeta {
     pub uuid: String,
     pub reference: String,
+    /// `FOOTPRINT::GetPosition()` — `m_pos`, the placement anchor. This is the
+    /// coordinate `RC_ITEM::GetJsonViolation` reports for an affected
+    /// footprint (`common/rc_item.cpp:200-206`).
+    pub position: Vector2I,
+    /// `BOARD_ITEM::GetLayer()` — F.Cu / B.Cu for a footprint.
+    pub layer: PcbLayerId,
+    /// The footprint as the rule engine sees it (`EvalRules( ..., fpA, fpB,
+    /// ... )` in `drc_test_provider_courtyard_clearance.cpp` passes the
+    /// FOOTPRINT itself, not one of its children).
+    pub drc: DrcItem,
     /// Chained courtyard polygons (`FOOTPRINT::GetCourtyard`).
     pub courtyard_front: ShapePolySet,
     pub courtyard_back: ShapePolySet,
@@ -955,6 +980,15 @@ pub struct BoardSnapshot {
     pub net_names: HashMap<i32, String>,
     /// UUID → item id.
     pub item_by_uuid: HashMap<String, usize>,
+    /// Footprint UUID → index into [`BoardSnapshot::footprints`].
+    ///
+    /// Footprints are NOT pushed into `items` (only their pads / fields /
+    /// graphics / zones are), so `item_by_uuid` can never resolve a footprint
+    /// UUID. The courtyard and footprint-check providers set FOOTPRINT uuids
+    /// on their violations (`drcItem->SetItems( fpA, fpB )`), so the report
+    /// resolver needs this second map to give those violations a description
+    /// and a position at all.
+    pub footprint_by_uuid: HashMap<String, usize>,
     /// `m_IntersectsAreaCache` analogue: (zone item id, item id, layer).
     intersects_area_cache: RefCell<HashMap<(usize, usize, PcbLayerId), bool>>,
     /// Deflated rule-area outlines (`m_DeflatedZoneOutlineCache`).
@@ -1229,6 +1263,7 @@ impl BoardSnapshot {
             copper_tree: DrcRtree::default(),
             net_names: HashMap::new(),
             item_by_uuid: HashMap::new(),
+            footprint_by_uuid: HashMap::new(),
             intersects_area_cache: RefCell::new(HashMap::new()),
             deflated_outline_cache: RefCell::new(HashMap::new()),
             groups: Vec::new(),
@@ -1307,6 +1342,9 @@ impl BoardSnapshot {
             snap.footprints.push(FootprintMeta {
                 uuid: fp.item.uuid.as_string(),
                 reference: fp.reference().to_string(),
+                position: fp.pos,
+                layer: fp.item.layer,
+                drc: footprint_drc_item(fp),
                 courtyard_front: ShapePolySet::new(),
                 courtyard_back: ShapePolySet::new(),
                 is_net_tie: !fp.net_tie_pad_groups.is_empty(),
@@ -1384,6 +1422,12 @@ impl BoardSnapshot {
 
         snap.item_by_uuid =
             snap.items.iter().map(|i| (i.uuid.clone(), i.id)).collect();
+        snap.footprint_by_uuid = snap
+            .footprints
+            .iter()
+            .enumerate()
+            .map(|(idx, fm)| (fm.uuid.clone(), idx))
+            .collect();
 
         snap.build_net_tie_cache();
         snap.build_courtyard_caches();
@@ -3615,6 +3659,35 @@ fn check_net_tie_pad_groups(fp: &Footprint, fp_uuid: &str, out: &mut Vec<Footpri
     }
 }
 
+/// The `DrcItem` view of a FOOTPRINT itself.
+///
+/// `drc_test_provider_courtyard_clearance.cpp` calls
+/// `EvalRules( COURTYARD_CLEARANCE_CONSTRAINT, fpA, fpB, F_Cu )` with the
+/// FOOTPRINTs, so the rule engine must see a real footprint here — before this
+/// existed the adapter looked the footprint up in `item_by_uuid` (which only
+/// holds the footprint's *children*) and silently fell back to
+/// `DrcItem::default()`, whose `kicad_type` is `None`, so `A.Type ==
+/// 'Footprint'` / `A.Reference == ...` conditions could never match.
+///
+/// NOTE(kicad parity): `FOOTPRINT` does not override `GetLayerSet()`, so the
+/// C++ layer set is `BOARD_ITEM::GetLayerSet()` = `LSET( { m_layer } )` — the
+/// single F.Cu / B.Cu placement layer, NOT the union of the children's layers.
+/// `FOOTPRINT` is not a `BOARD_CONNECTED_ITEM`, so it carries no net, no
+/// netclass and no clearance override of its own.
+fn footprint_drc_item(fp: &Footprint) -> DrcItem {
+    DrcItem {
+        kicad_type: Some(KicadT::Footprint),
+        layer: Some(fp.item.layer),
+        layer_set: Lset::from_layers(&[fp.item.layer]),
+        position: Some((fp.pos.x, fp.pos.y)),
+        orientation: Some(fp.orientation.as_degrees()),
+        reference: Some(fp.reference().to_string()),
+        uuid: Some(fp.item.uuid.as_string()),
+        on_copper_layer: (Lset::from_layers(&[fp.item.layer]) & Lset::all_cu()).count() > 0,
+        ..Default::default()
+    }
+}
+
 /// Build the courtyard_clearance inputs from the snapshot's per-footprint
 /// chained courtyard polygons. The footprints are UUID-sorted (matching the
 /// C++ deterministic pairwise loop), and the front-front / back-back overlaps
@@ -3633,15 +3706,12 @@ fn build_courtyard_inputs(board: &Board, snapshot: &BoardSnapshot, out: &mut Tie
         .iter()
         .enumerate()
         .map(|(idx, fm)| {
-            let item = snapshot
-                .item_by_uuid
-                .get(&fm.uuid)
-                .map(|&id| snapshot.items[id].drc.clone())
-                .unwrap_or_default();
             (
                 idx,
                 FootprintCourtyard {
-                    item,
+                    // The FOOTPRINT itself, as `EvalRules( ..., fpA, fpB, ...)`
+                    // sees it. (Footprints are not in `item_by_uuid`.)
+                    item: fm.drc.clone(),
                     uuid: fm.uuid.clone(),
                     front_outline_count: fm.courtyard_front.outline_count(),
                     back_outline_count: fm.courtyard_back.outline_count(),
@@ -3714,8 +3784,6 @@ fn build_courtyard_inputs(board: &Board, snapshot: &BoardSnapshot, out: &mut Tie
 pub fn chain_courtyard_shapes<'a>(
     shapes: impl Iterator<Item = &'a OwnedShape>,
 ) -> ShapePolySet {
-    const CHAIN_EPS: i64 = 10_000; // 0.01 mm
-
     let mut poly = ShapePolySet::new();
     let mut segs: Vec<(Vector2I, Vector2I)> = Vec::new();
 
@@ -3725,7 +3793,7 @@ pub fn chain_courtyard_shapes<'a>(
                 segs.push((seg.get_seg().a, seg.get_seg().b));
             }
             OwnedShape::Arc(arc) => {
-                let pts = arc.convert_to_polyline(ARC_LOW_DEF, None);
+                let pts = arc.convert_to_polyline(COURTYARD_MAX_ERROR, None);
                 for pair in pts.windows(2) {
                     segs.push((pair[0], pair[1]));
                 }
@@ -3762,7 +3830,7 @@ pub fn chain_courtyard_shapes<'a>(
     let close = |a: Vector2I, b: Vector2I| -> bool {
         let dx = (a.x - b.x) as i64;
         let dy = (a.y - b.y) as i64;
-        dx * dx + dy * dy <= CHAIN_EPS * CHAIN_EPS
+        dx * dx + dy * dy <= COURTYARD_CHAINING_EPSILON * COURTYARD_CHAINING_EPSILON
     };
 
     while !segs.is_empty() {
@@ -3788,6 +3856,31 @@ pub fn chain_courtyard_shapes<'a>(
             poly.boolean_add(&p);
         }
     }
+
+    // `FOOTPRINT::BuildCourtyardCaches` (`pcbnew/footprint.cpp:3765`, and the
+    // identical back-layer arm at :3792), verbatim:
+    //
+    // ```cpp
+    // // Touching courtyards, or courtyards -at- the clearance distance are legal.
+    // // Use maxError here because that is the allowed deviation when transforming
+    // // arcs/circles to polygons.
+    // m_courtyard_cache->front.Inflate( -maxError, CORNER_STRATEGY::CHAMFER_ACUTE_CORNERS,
+    //                                   maxError );
+    // ```
+    //
+    // NOTE(kicad parity): this shrink is NOT cosmetic — it is what makes
+    // *touching* courtyards legal. Arc/circle polygonization is allowed to
+    // deviate outwards by up to `maxError`, so without it a curved courtyard
+    // (an HC49 crystal's two 180° end arcs, say) bulges past its true outline
+    // and collides with a neighbour that is really `maxError`-and-a-bit away.
+    // That produced a false `courtyards_overlap` between footprints whose real
+    // courtyards are 0.010 mm apart.
+    poly.inflate(
+        -COURTYARD_MAX_ERROR,
+        CornerStrategy::ChamferAcuteCorners,
+        COURTYARD_MAX_ERROR,
+        false,
+    );
 
     poly
 }

@@ -159,6 +159,30 @@ ported faithfully (bug-for-bug, incl. the hole-size max-then-min message
 override and the annular min-then-max override). Each non-trivial deviation is
 flagged in the module docs.
 
+**Courtyard polygonisation (round 5, was a deviation, now exact).**
+`chain_courtyard_shapes` is the port of the `ConvertOutlineToPolygon` call
+inside `FOOTPRINT::BuildCourtyardCaches` (`pcbnew/footprint.cpp:3717-3817`)
+and now mirrors all three of its numbers: `maxError = 0.005 mm`
+(`COURTYARD_MAX_ERROR` — *not* `ARC_LOW_DEF`), `chainingEpsilon = 0.02 mm`
+(`COURTYARD_CHAINING_EPSILON`), and the closing
+`Inflate( -maxError, CHAMFER_ACUTE_CORNERS, maxError )` that shrinks the cached
+courtyard so *touching* courtyards stay legal. It previously used `ARC_LOW_DEF`
+(0.02 mm), a 0.01 mm chaining epsilon, and no shrink, which let a curved
+courtyard bulge ~0.0105 mm past its true outline and produce false
+`courtyards_overlap` errors against neighbours 0.01 mm away. `GetCourtyard()` /
+`GetCachedCourtyard()` are KiCad's only courtyard accessors and both return the
+shrunk cache, so every consumer (DRC overlap, `intersectsCourtyard`,
+placement checks) sees the same polygon.
+
+**Footprints as DRC items.** Footprints are not pushed into
+`BoardSnapshot::items` (only their pads / fields / graphics / zones are), so
+`item_by_uuid` cannot resolve a footprint UUID. `BoardSnapshot::footprint_by_uuid`
+plus `FootprintMeta::{position, layer, drc}` cover the two places that need it:
+`EvalRules( COURTYARD_CLEARANCE_CONSTRAINT, fpA, fpB, … )` (which previously got
+a `DrcItem::default()`, so `A.Type == 'Footprint'` could never match), and the
+report resolver, which previously gave every footprint-addressed violation an
+empty description at position (0,0).
+
 ### Verification
 * **Unit/integration tests** (`tests/providers_manufacturing.rs`,
   `tests/providers_algorithmic.rs`): min/max enforcement and skip conditions

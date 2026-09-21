@@ -87,6 +87,33 @@ proptest! {
         let max_len = PCB_IU_SCALE.mm_to_iu(1.0);
         let max_width = PCB_IU_SCALE.mm_to_iu(2.0);
 
+        // The generator's ranges overlap the production code's documented
+        // "no teardrop here" guard, so restrict them to inputs for which a
+        // teardrop is actually expected.
+        //
+        // `TeardropManager::try_via_teardrops` (port of `teardrop.cpp:280-287`
+        // at `87de73b`, identical at tag `9.0.2`) returns early, emitting
+        // ZERO teardrops, when
+        //
+        // ```cpp
+        // if( track->GetWidth() >= tdParams.m_TdMaxWidth
+        //     || track->GetWidth() >= annularWidth * tdParams.m_BestWidthRatio
+        //     || track->GetWidth() >= annularWidth * tdParams.m_WidthtoSizeFilterRatio )
+        //     continue;
+        // ```
+        //
+        // With `via_mm` up to 3.0 and `track_ratio` up to 0.7, `track_w`
+        // reaches 2.1 mm — past the hard-coded 2.0 mm `max_width` — so about
+        // one case in 600 legitimately produced no teardrop while the body
+        // below asserts exactly one. (Measured: ~10% of 64-case runs hit it.)
+        // The production code is right; this is the generator's bug, so it is
+        // fixed here rather than by weakening `tds.len() == 1` to `<= 1`,
+        // which would delete the invariant this test exists to enforce.
+        let annular_width = via_d; // `PCB_VIA::GetWidth( layer )` for a round via
+        prop_assume!(track_w < max_width);
+        prop_assume!((track_w as f64) < annular_width as f64 * 1.0); // best_width_ratio
+        prop_assume!((track_w as f64) < annular_width as f64 * 0.9); // width_to_size_filter_ratio
+
         let board = build_board(via_d, track_w, track_len, curved, max_len, max_width, 0.5, 1.0);
         let tds = gen(&board);
 
@@ -191,4 +218,44 @@ fn symmetric_config_is_symmetric() {
         });
         assert!(found, "no mirror for vertex ({}, {})", p.x, p.y);
     }
+}
+
+/// The exact input proptest shrank `outline_bounded_and_anchored` to on the
+/// oracle VM (KiCad 9.0.2 installed), pinned as an ordinary test so the
+/// regression cannot come back only ~10% of the time.
+///
+/// `via_mm = 2.923050994391209`, `track_ratio = 0.6925128223568591`,
+/// `curved = false` gives `track_w = 2.024249 mm >= td_max_width = 2.0 mm`, so
+/// `teardrop.cpp`'s first guard fires and **zero** teardrops is the correct
+/// answer — real KiCad does the same (the guard is byte-identical at `87de73b`
+/// and at tag `9.0.2`). The bug was the generator producing this case at all
+/// while the property body asserted exactly one teardrop.
+#[test]
+fn guarded_input_from_the_oracle_run_emits_no_teardrop() {
+    let via_d = PCB_IU_SCALE.mm_to_iu(2.923_050_994_391_209);
+    let track_w = ((via_d as f64) * 0.692_512_822_356_859_1) as i32;
+    let max_width = PCB_IU_SCALE.mm_to_iu(2.0);
+
+    // This is the sliver the generator used to reach: wider track than the
+    // teardrop is allowed to be.
+    assert!(
+        track_w >= max_width,
+        "fixture no longer exercises the guard: track_w={track_w} max_width={max_width}"
+    );
+
+    let board = build_board(
+        via_d,
+        track_w,
+        via_d * 3,
+        false,
+        PCB_IU_SCALE.mm_to_iu(1.0),
+        max_width,
+        0.5,
+        1.0,
+    );
+    assert_eq!(
+        gen(&board).len(),
+        0,
+        "track_w >= td_max_width must emit no teardrop (teardrop.cpp early return)"
+    );
 }

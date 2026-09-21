@@ -674,7 +674,23 @@ fn to_resolved(
                     };
                     (pos, board_item_description(snap, id))
                 }
-                None => (r.position, String::new()),
+                // A FOOTPRINT is not one of the snapshot's `items` (only its
+                // pads / fields / graphics / zones are), so `item_by_uuid`
+                // cannot resolve it. The courtyard provider
+                // (`drcItem->SetItems( fpA, fpB )`) and the footprint checks
+                // report footprint UUIDs, and without this arm they resolved to
+                // an empty description at the marker position — which for the
+                // bare-sink providers is (0,0). That is what produced
+                // `courtyards_overlap` violations reading
+                // `[{"what":"","x":0,"y":0},{"what":"","x":0,"y":0}]`:
+                // an error naming nothing an agent could act on.
+                None => match snap.footprint_by_uuid.get(uuid) {
+                    Some(&fp_idx) => {
+                        let fm = &snap.footprints[fp_idx];
+                        (fm.position, footprint_description(&fm.reference))
+                    }
+                    None => (r.position, String::new()),
+                },
             };
             AffectedItem {
                 uuid: uuid.clone(),
@@ -697,6 +713,25 @@ fn to_resolved(
 /// affected items (track/arc, via, pad, zone, footprint, text/graphic). The
 /// length/units-dependent suffixes use the same `MessageTextFromValue` mm
 /// scale as the providers (`crate::providers::message_text_from_value`).
+/// `FOOTPRINT::GetItemDescription` (`pcbnew/footprint.cpp:2746-2754`):
+///
+/// ```cpp
+/// wxString reference = GetReference();
+/// if( reference.IsEmpty() )
+///     reference = _( "<no reference designator>" );
+/// return wxString::Format( _( "Footprint %s" ), reference );
+/// ```
+///
+/// NOTE(kicad parity): no layer suffix — unlike most `BOARD_ITEM`s, a
+/// footprint's description is just the reference designator.
+fn footprint_description(reference: &str) -> String {
+    if reference.is_empty() {
+        "Footprint <no reference designator>".to_string()
+    } else {
+        format!("Footprint {reference}")
+    }
+}
+
 fn board_item_description(snap: &BoardSnapshot, id: usize) -> String {
     let item = snap.item(id);
     let net = net_msg(snap, item.net_code, item.is_connected);
@@ -753,7 +788,7 @@ fn board_item_description(snap: &BoardSnapshot, id: usize) -> String {
         KicadT::Footprint => {
             let reference =
                 item.parent_fp.map(|f| snap.footprints[f].reference.clone()).unwrap_or_default();
-            format!("Footprint {reference} on {}", snap.layer_name(item.layer))
+            footprint_description(&reference)
         }
         _ => {
             // Graphics / text / fields: "<Type> on <layer>".
