@@ -23,7 +23,8 @@ It hides the fiddly invariants required for a *valid, connected* file:
 * IU scaling (1 mm = 10000 IU);
 * the placed-symbol contract — a flattened `lib_symbol` (so `kicad-sch-conn`
   sees pins), instance `pins` (so the writer emits them), and an `(instances)`
-  block carrying the reference on the root sheet path;
+  block carrying the reference on **every sheet path the symbol's screen is
+  reached by** (derived at save time — see "Hierarchical sheets" below);
 * pin connection points via the symbol transform
   (`pos + transform·lib_pin.position`, matching `symbol_pin_position`) —
   including for **rotated / mirrored** placements (`place_rot`,
@@ -84,7 +85,33 @@ kicad-cli-rs sch export svg --output . trailcam.kicad_sch
 itself, so the library nicknames on the sheet actually resolve. Use it instead
 of `finish()` unless you only want the text.
 
-Two smaller examples live beside it:
+### Hierarchical sheets
+
+`save()` emits a **file set**, so a design can be split across sheets:
+
+```rust
+let div = b.sheet("divider", "divider", SheetRect::new(88.9, 33.02, 25.4, 25.4));
+let pin_in  = b.sheet_pin(div, "IN",  SheetSide::Left, 7.62);
+let pin_out = b.sheet_pin_shaped(div, "OUT", SheetSide::Right, 15.24, LabelFlagShape::Output);
+
+let c = b.sheet_body(div);                 // author the child's own .kicad_sch
+c.hier_label(at(50.8, 30.48), "IN", LabelFlagShape::Input);
+```
+
+`sheet_again(handle, …)` places the same child screen a second time — one
+file, one set of symbols, several `(sheet …)` items.
+
+Nothing about the hierarchical file format has to be book-kept by hand:
+instance paths (`/<root uuid>/<sheet item uuid>`), the sheet item's own
+`(instances)` block with its page number, and the root-only
+`(sheet_instances …)` are all derived at save time. Annotation is per instance
+path, so each placement of a repeated sheet gets its own reference designators
+and the flattened design stays unique. A sheet pin without a matching
+`hier_label` (silent connectivity loss, and the hardest hierarchy bug to see)
+fails the save loudly. `tests/hierarchy.rs` pins the structure against the
+KiCad C++ and `demos/complex_hierarchy`.
+
+Three smaller examples live beside it:
 
 ```
 # a fully wire-routed sheet, no labels anywhere
@@ -94,6 +121,10 @@ kicad-cli-rs sch export netlist /tmp/wire/wire_demo.kicad_sch -o /tmp/wire/wire_
 # the visual check for rotated / mirrored parts and field placement
 cargo run -p trailcam-gen --bin orient_demo -- /tmp/orient
 kicad-cli-rs sch export svg --output /tmp/orient /tmp/orient/orient_demo.kicad_sch
+
+# a two-sheet hierarchy: root + child, sheet pins, hierarchical labels
+cargo run -p trailcam-gen --bin hier_demo -- /tmp/hier
+kicad-cli-rs sch export svg --output /tmp/hier/svg/ /tmp/hier/hier.kicad_sch
 ```
 
 ## Verification

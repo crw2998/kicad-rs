@@ -4,9 +4,13 @@
 //!   * IU scaling (1 mm = 10000 IU on the schematic),
 //!   * the placed-symbol contract (a flattened `lib_symbol` for connectivity,
 //!     instance `pins` for the writer, and an `instances` block carrying the
-//!     reference on the root sheet path),
+//!     reference on every sheet path that reaches the symbol's screen —
+//!     derived by `save()`/`finish()`, see `Builder::materialise`),
 //!   * computing a pin's absolute connection point from the symbol transform,
-//!   * power symbols (global-power lib symbol + `#PWRxx` placement).
+//!   * power symbols (global-power lib symbol + `#PWRxx` placement),
+//!   * hierarchical sheets: `sheet()` / `sheet_again()` / `sheet_pin()` /
+//!     `hier_label()`, with `save()` emitting the whole file SET and deriving
+//!     every instance path, page number and `sheet_instances` block.
 //!
 //! Two connection styles, both first-class:
 //!   * **wires** — [`Builder::wire`] emits a real `SchLine` on
@@ -40,9 +44,18 @@ use kicad_sch::symbol::symbol_orientation::{
 use kicad_sch::{
     save_schematic_to_string, save_symbol_lib_to_string, ElectricalPinType, FieldParentKind, FieldT,
     LibSymbol, LibSymbolDrawing, LibSymbolOptions, PinOrientation, SchField, SchGlobalLabel,
-    SchItem, SchJunction, SchLayerId, SchLine, SchNoConnect, SchPin, SchShape, SchSymbol,
-    SchSymbolInstance, SchText, SchematicFile, SpinStyle, SymbolLibFile, Transform,
+    SchHierLabel, SchItem, SchJunction, SchLayerId, SchLine, SchNoConnect, SchPin, SchShape,
+    SchSheet, SchSheetPin, SchSymbol, SchSymbolInstance, SchText, SchematicFile, SpinStyle,
+    SymbolLibFile, Transform,
 };
+
+/// The shape drawn on a hierarchical label or sheet pin (`L_INPUT`,
+/// `L_OUTPUT`, `L_BIDI`, `L_TRISTATE`, `L_UNSPECIFIED`). Re-exported so a
+/// generator need not depend on `kicad-sch` directly.
+pub use kicad_sch::LabelFlagShape;
+/// Which edge of a sheet body a sheet pin sits on. Re-exported for
+/// [`Builder::sheet_pin`].
+pub use kicad_sch::SheetSide;
 
 /// Every point in this API is a `Vector2I` in schematic internal units;
 /// re-exported so callers need not depend on `kicad-math` directly.
@@ -501,12 +514,81 @@ impl Place {
 
 const LIB: &str = "trailcam";
 
+/// A sheet body rectangle on the parent sheet, in mm, snapped to the schematic
+/// grid like every other point in this API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SheetRect {
+    pub pos: Vector2I,
+    pub size: Vector2I,
+}
+
+impl SheetRect {
+    /// `(x, y)` = the rectangle's top-left corner in mm, `(w, h)` = its size.
+    pub fn new(x: f64, y: f64, w: f64, h: f64) -> Self {
+        SheetRect {
+            pos: at(x, y),
+            size: Vector2I::new(snap_iu(mm(w)), snap_iu(mm(h))),
+        }
+    }
+}
+
+/// A handle to one **placement** of a child sheet on its parent.
+///
+/// It names both the child *screen* (the `.kicad_sch` file holding the
+/// contents, reachable with [`Builder::sheet_body`]) and the `(sheet …)` item
+/// that places it (which owns the sheet pins). [`Builder::sheet_again`] makes a
+/// second placement of the same screen — that is what a repeated sheet is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SheetHandle {
+    screen: usize,
+    item: usize,
+}
+
+/// One child `.kicad_sch` file: its name on disk and the `Builder` authoring it.
+struct ChildScreen {
+    filename: String,
+    builder: Builder,
+}
+
+/// One `(sheet …)` item on this sheet, and the child screen it points at.
+struct SheetRec {
+    screen: usize,
+    sheet: SchSheet,
+}
+
+/// Bookkeeping carried down the sheet tree while instance data is attached.
+struct HierCtx {
+    /// Next page number to hand out (the root sheet is page 1).
+    page: u32,
+    /// Every reference designator already taken **anywhere in the flattened
+    /// design**. Hierarchical annotation is per instance path, and KiCad's
+    /// ERC rejects two instances that resolve to the same designator
+    /// (`ERCE_DUPLICATE_REFERENCE`, `sch_reference_list.cpp:676-712`).
+    used: HashSet<String>,
+    project: String,
+}
+
 pub struct Builder {
     pub file: SchematicFile,
-    root: Kiid,
     parts: HashMap<String, LibSymbol>,
     real_parts: HashMap<String, LibSymbol>,
+    /// Reference designators taken **on this sheet**. Annotation namespaces are
+    /// per screen while authoring (so two sheets may both author `R1`); the
+    /// flat design is made unique per instance path at [`Builder::finish`] /
+    /// [`Builder::save`] time.
     used_refs: HashSet<String>,
+    /// The designator each placed symbol was authored with, in `file.items`
+    /// symbol order — the input to per-instance-path annotation. It must be
+    /// kept separately because `SCH_SYMBOL::AddHierarchicalReference` rewrites
+    /// the REFERENCE field from the first instance.
+    authored_refs: Vec<String>,
+    /// Child screens created with [`Builder::sheet`], one per `.kicad_sch`.
+    children: Vec<ChildScreen>,
+    /// `(sheet …)` items on this sheet, one per placement.
+    sheets: Vec<SheetRec>,
+    /// The project name written into every `(instances (project …))` clause;
+    /// [`Builder::save`] fills it from the root file name.
+    project: String,
     /// Connection point → unit OUTWARD direction (away from the symbol body),
     /// so labels/power symbols can be stubbed clear of the pin text instead of
     /// dropped on the pin. Derived from the pin's offset from the symbol origin
@@ -527,17 +609,27 @@ impl Builder {
             ..Default::default()
         };
         file.title_block.title = title.to_string();
-        let root = file.uuid;
         Builder {
             file,
-            root,
             parts: HashMap::new(),
             real_parts: HashMap::new(),
             used_refs: HashSet::new(),
+            authored_refs: Vec::new(),
+            children: Vec::new(),
+            sheets: Vec::new(),
+            project: String::new(),
             pin_dirs: HashMap::new(),
             pwr_count: 0,
             loaded_libs: BTreeMap::new(),
         }
+    }
+
+    /// The project name written into `(instances (project "…"))` clauses.
+    /// [`Builder::save`] defaults it to the root schematic's file name, which
+    /// is what KiCad itself stores; set it explicitly when the `.kicad_pro`
+    /// has a different stem.
+    pub fn set_project_name(&mut self, name: &str) {
+        self.project = name.to_string();
     }
 
     /// Define a normal (non-power) library symbol.
@@ -743,13 +835,17 @@ impl Builder {
             }
         }
 
-        let mut inst = SchSymbolInstance::new();
-        inst.path = KiidPath(vec![self.root]);
-        inst.reference = refdes.clone();
-        inst.unit = 1;
-        inst.project_name = String::new();
-        s.add_hierarchical_reference(inst);
-
+        // NOTE(kicad parity): the `(instances …)` block is NOT written here.
+        // A symbol's instance key is `SCH_SHEET_PATH::Path()`
+        // (`sch_symbol.cpp:886`, `sch_sheet_path.cpp:438`) — the root SHEET's
+        // uuid followed by one uuid per `(sheet …)` item down to this screen —
+        // and a screen does not know its own paths until the whole tree is
+        // assembled. Writing `KiidPath(vec![<this file's uuid>])` here (what
+        // this did before) is structurally wrong for every child sheet and
+        // silently survives, because `AddHierarchicalReference` copies the
+        // first instance's reference into the REFERENCE field and resolution
+        // falls back to it. Annotation now happens in `materialise()`.
+        self.authored_refs.push(refdes.clone());
         self.file.items.push(SchItem::Symbol(Box::new(s)));
         Sym { pos, transform, pins: local, reference: refdes }
     }
@@ -984,24 +1080,182 @@ impl Builder {
             .push(SchItem::Text(SchText::new(p, s, SchLayerId::Notes)));
     }
 
+    // -----------------------------------------------------------------
+    // Hierarchical sheets
+    // -----------------------------------------------------------------
+
+    /// Add a child sheet: a `(sheet …)` item on *this* sheet plus a brand-new
+    /// child `.kicad_sch` screen to author into with [`Builder::sheet_body`].
+    ///
+    /// `name` is the sheet's `Sheetname` (it also names the sheet in
+    /// hierarchical net names, e.g. `/divider/OUT`); `filename` is the child
+    /// file written next to the root by [`Builder::save`] (`.kicad_sch` is
+    /// appended if missing). The child inherits every library and synthetic
+    /// part this builder has loaded so far.
+    ///
+    /// Everything the file format needs beyond that — instance paths, the
+    /// sheet item's `(instances)` block, page numbers — is derived at
+    /// [`Builder::save`] / [`Builder::finish`] time; there is nothing to
+    /// bookkeep by hand.
+    pub fn sheet(&mut self, name: &str, filename: &str, rect: SheetRect) -> SheetHandle {
+        let filename = if filename.ends_with(".kicad_sch") {
+            filename.to_string()
+        } else {
+            format!("{filename}.kicad_sch")
+        };
+        if self.children.iter().any(|c| c.filename == filename) {
+            panic!(
+                "sheet {filename:?} already exists on this sheet — use `sheet_again` for a \
+                 second placement of the same child screen"
+            );
+        }
+
+        let mut child = Builder::new(&self.file.title_block.title);
+        child.parts = self.parts.clone();
+        child.real_parts = self.real_parts.clone();
+        child.loaded_libs = self.loaded_libs.clone();
+
+        let screen = self.children.len();
+        self.children.push(ChildScreen { filename: filename.clone(), builder: child });
+        let item = self.push_sheet_item(screen, name, &filename, rect);
+        SheetHandle { screen, item }
+    }
+
+    /// Place an **already-created** child screen a second (third, …) time.
+    ///
+    /// This is a repeated sheet: one `.kicad_sch`, one set of symbols, several
+    /// `(sheet …)` items. Each placement is its own instance path, so every
+    /// symbol in the shared screen gets one `(path … (reference …))` entry per
+    /// placement, and the designators are made unique across the flattened
+    /// design automatically.
+    pub fn sheet_again(&mut self, base: SheetHandle, name: &str, rect: SheetRect) -> SheetHandle {
+        let filename = self.children[base.screen].filename.clone();
+        let item = self.push_sheet_item(base.screen, name, &filename, rect);
+        SheetHandle { screen: base.screen, item }
+    }
+
+    fn push_sheet_item(
+        &mut self,
+        screen: usize,
+        name: &str,
+        filename: &str,
+        rect: SheetRect,
+    ) -> usize {
+        let mut sheet = SchSheet::new(rect.pos, rect.size);
+        if let Some(f) = sheet.fields.iter_mut().find(|f| f.id == FieldT::SheetName) {
+            f.set_text(name);
+        }
+        if let Some(f) = sheet.fields.iter_mut().find(|f| f.id == FieldT::SheetFilename) {
+            f.set_text(filename);
+        }
+        autoplace_sheet_fields(&mut sheet);
+        let item = self.sheets.len();
+        self.sheets.push(SheetRec { screen, sheet });
+        item
+    }
+
+    /// The [`Builder`] authoring the child sheet's own `.kicad_sch`.
+    ///
+    /// ```ignore
+    /// let div = b.sheet("divider", "divider", SheetRect::new(50.0, 40.0, 25.0, 20.0));
+    /// let c = b.sheet_body(div);
+    /// let r1 = c.place_real("Device:R", "R1", "10k", "", 50.0, 40.0);
+    /// ```
+    pub fn sheet_body(&mut self, sheet: SheetHandle) -> &mut Builder {
+        &mut self.children[sheet.screen].builder
+    }
+
+    /// Add a sheet pin to one placement, on `side` of the body, `offset` mm
+    /// along that edge from the rectangle's top-left corner. Returns the pin's
+    /// **connection point**, ready to wire to.
+    ///
+    /// The pin connects to the `SchHierLabel` of the same name inside the child
+    /// screen — [`Builder::hier_label`] — and that pairing is checked when the
+    /// file set is written.
+    ///
+    /// The side is taken explicitly rather than derived from a position:
+    /// `SCH_SHEET_PIN::SetSide` (`sch_sheet_pin.cpp:161`) *moves* the pin to
+    /// the named edge, so a pin whose side and position disagree silently
+    /// relocates on the next round-trip and takes its net with it.
+    pub fn sheet_pin(
+        &mut self,
+        sheet: SheetHandle,
+        name: &str,
+        side: SheetSide,
+        offset: f64,
+    ) -> Vector2I {
+        self.sheet_pin_shaped(sheet, name, side, offset, LabelFlagShape::Input)
+    }
+
+    /// [`Builder::sheet_pin`] with an explicit label shape (input / output /
+    /// bidirectional / tri-state / passive).
+    pub fn sheet_pin_shaped(
+        &mut self,
+        sheet: SheetHandle,
+        name: &str,
+        side: SheetSide,
+        offset: f64,
+        shape: LabelFlagShape,
+    ) -> Vector2I {
+        let rec = &mut self.sheets[sheet.item];
+        let (pos, size) = (rec.sheet.pos, rec.sheet.size);
+        let off = snap_iu(mm(offset));
+
+        let (p, span) = match side {
+            SheetSide::Left => (Vector2I::new(pos.x, pos.y + off), size.y),
+            SheetSide::Right => (Vector2I::new(pos.x + size.x, pos.y + off), size.y),
+            SheetSide::Top => (Vector2I::new(pos.x + off, pos.y), size.x),
+            SheetSide::Bottom => (Vector2I::new(pos.x + off, pos.y + size.y), size.x),
+            SheetSide::Undefined => {
+                panic!("sheet_pin {name:?}: SheetSide::Undefined is not an edge")
+            }
+        };
+        assert!(
+            (0..=span).contains(&off),
+            "sheet_pin {name:?}: offset {offset} mm is off the {side:?} edge \
+             (0 .. {} mm)",
+            span as f64 / 10000.0
+        );
+        if rec.sheet.pins.iter().any(|q| q.label.text.text.text == name) {
+            panic!("sheet_pin {name:?}: this sheet already has a pin with that name");
+        }
+
+        // `SchSheetPin::new` DERIVES the edge from the position
+        // (`ConstrainOnEdge( pos, true )`), which is ambiguous at a corner and
+        // at the midpoint of a square sheet. The side is authored here, so
+        // apply it explicitly and then re-apply the along-edge coordinate:
+        // `set_side` only snaps the perpendicular one
+        // (`sch_sheet_pin.cpp:161`), and `constrain_on_edge(.., false)`
+        // re-applies the *current* edge and takes the along-edge coordinate
+        // from `p` (`sch_sheet_pin.cpp:205`).
+        let mut pin = SchSheetPin::with_default_side(pos, size, p, name);
+        pin.label.shape = shape;
+        pin.set_side(side, pos, size);
+        pin.constrain_on_edge(p, pos, size, false);
+        let connection = pin.label.text.text.pos;
+        rec.sheet.pins.push(pin);
+        connection
+    }
+
+    /// A hierarchical label — the child-side terminal that a sheet pin of the
+    /// same name connects to. Stubbed clear of a pin exactly like
+    /// [`Builder::glabel`] when `p` is a symbol pin point.
+    pub fn hier_label(&mut self, p: Vector2I, name: &str, shape: LabelFlagShape) {
+        let (q, spin) = self.stub(p);
+        let mut l = SchHierLabel::new(q, name);
+        l.label.shape = shape;
+        // NOTE(kicad parity): `SCH_HIERLABEL::SetSpinStyle` (`sch_label.cpp`)
+        // also re-centres vertically, unlike the global-label form.
+        l.label.set_spin_style_centered(spin);
+        self.file.items.push(SchItem::HierLabel(l));
+    }
+
     /// Reference designators are authored per-block, so blocks collide (two
     /// `U1`s, two `J1`s). Keep the first occurrence; bump the trailing number
     /// on any collision so the whole sheet has unique references (required for
     /// a valid netlist / ERC).
     fn unique_ref(&mut self, refdes: &str) -> String {
-        if self.used_refs.insert(refdes.to_string()) {
-            return refdes.to_string();
-        }
-        let prefix: String = refdes.trim_end_matches(|c: char| c.is_ascii_digit()).to_string();
-        let start: u32 = refdes[prefix.len()..].parse().unwrap_or(0);
-        let mut n = start;
-        loop {
-            n += 1;
-            let cand = format!("{prefix}{n}");
-            if self.used_refs.insert(cand.clone()) {
-                return cand;
-            }
-        }
+        next_free_ref(&mut self.used_refs, refdes)
     }
 
     fn ensure_cached(&mut self, ls: &LibSymbol) {
@@ -1030,30 +1284,28 @@ impl Builder {
     /// [`Builder::load_lib`] keep their absolute path (they live outside the
     /// project).
     ///
-    /// Returns the schematic's path.
-    pub fn save(self, dir: &std::path::Path, name: &str) -> std::io::Result<std::path::PathBuf> {
+    /// A hierarchy is written as a **file set**: the root plus one
+    /// `.kicad_sch` per child screen created with [`Builder::sheet`], named as
+    /// that call named it. Libraries are collected over the whole tree.
+    ///
+    /// Returns the ROOT schematic's path.
+    pub fn save(mut self, dir: &std::path::Path, name: &str) -> std::io::Result<std::path::PathBuf> {
         std::fs::create_dir_all(dir)?;
 
-        // Group the sheet's lib_symbols by nickname; anything whose nickname
-        // was not `load_lib`ed is ours to export.
-        let mut own: BTreeMap<String, Vec<LibSymbol>> = BTreeMap::new();
-        let mut used: BTreeMap<String, String> = BTreeMap::new();
-        for (_, ls) in &self.file.lib_symbols {
-            let nick = ls.lib_id.library_name.clone();
-            if nick.is_empty() {
-                continue;
-            }
-            match self.loaded_libs.get(&nick) {
-                Some(path) => {
-                    used.insert(nick, path.clone());
-                }
-                None => own.entry(nick).or_default().push(ls.clone()),
-            }
+        if self.project.is_empty() {
+            self.project = name.to_string();
         }
+
+        // Group every sheet's lib_symbols by nickname; anything whose nickname
+        // was not `load_lib`ed is ours to export. Deduplicated by symbol name
+        // because child screens carry their own copy of a shared symbol.
+        let mut own: BTreeMap<String, BTreeMap<String, LibSymbol>> = BTreeMap::new();
+        let mut used: BTreeMap<String, String> = BTreeMap::new();
+        self.collect_libs(&mut own, &mut used);
 
         for (nick, symbols) in &own {
             let mut lib = SymbolLibFile::default();
-            for s in symbols {
+            for s in symbols.values() {
                 let mut s = s.clone();
                 // A library file keeps the bare symbol name; the nickname
                 // lives in the table row.
@@ -1076,17 +1328,103 @@ impl Builder {
         table.push_str(")\n");
         std::fs::write(dir.join("sym-lib-table"), table)?;
 
-        let sch = dir.join(format!("{name}.kicad_sch"));
-        std::fs::write(&sch, self.finish())?;
-        Ok(sch)
+        let files = self.finish_all(name);
+        for (file_name, text) in &files {
+            std::fs::write(dir.join(file_name), text)?;
+        }
+        Ok(dir.join(format!("{name}.kicad_sch")))
     }
 
-    /// Finalize: add the root sheet instance and serialize to `.kicad_sch` text.
+    fn collect_libs(
+        &self,
+        own: &mut BTreeMap<String, BTreeMap<String, LibSymbol>>,
+        used: &mut BTreeMap<String, String>,
+    ) {
+        for (_, ls) in &self.file.lib_symbols {
+            let nick = ls.lib_id.library_name.clone();
+            if nick.is_empty() {
+                continue;
+            }
+            match self.loaded_libs.get(&nick) {
+                Some(path) => {
+                    used.insert(nick, path.clone());
+                }
+                None => {
+                    own.entry(nick).or_default().insert(ls.name.clone(), ls.clone());
+                }
+            }
+        }
+        for c in &self.children {
+            c.builder.collect_libs(own, used);
+        }
+    }
+
+    /// Finalize the whole hierarchy: `(file name, contents)` for every
+    /// `.kicad_sch` in the design, **root first**.
+    pub fn finish_all(mut self, name: &str) -> Vec<(String, String)> {
+        self.materialise();
+        let mut out = vec![(
+            format!("{name}.kicad_sch"),
+            save_schematic_to_string(&self.file),
+        )];
+        self.emit_children(&mut out);
+        out
+    }
+
+    fn emit_children(&self, out: &mut Vec<(String, String)>) {
+        for c in &self.children {
+            out.push((c.filename.clone(), save_schematic_to_string(&c.builder.file)));
+            c.builder.emit_children(out);
+        }
+    }
+
+    /// Finalize and serialize the ROOT sheet to `.kicad_sch` text.
+    ///
+    /// A hierarchy is a file *set*, so this is only the whole design when there
+    /// are no child sheets; use [`Builder::finish_all`] or [`Builder::save`]
+    /// otherwise.
     pub fn finish(mut self) -> String {
+        self.materialise();
+        save_schematic_to_string(&self.file)
+    }
+
+    /// Attach all hierarchical instance data to the tree and fold the
+    /// `(sheet …)` items into `file.items`.
+    ///
+    /// NOTE(kicad parity), verified against
+    /// `87de73b20bb971b71dcf7f67d54867249acbeb98`:
+    ///
+    /// * a **symbol**'s instance key is `SCH_SHEET_PATH::Path()`
+    ///   (`sch_symbol.cpp:886` `GetRef`, built in `sch_sheet_path.cpp:438`):
+    ///   the root SHEET's uuid — which is the root file's `(uuid …)` — then one
+    ///   uuid per `(sheet …)` item down to the screen. So a root symbol is
+    ///   `/<root>` and a child symbol `/<root>/<sheet item>`;
+    /// * a **sheet item**'s instance key is that same path with its own uuid
+    ///   popped off, i.e. the path of the sheet that *contains* it
+    ///   (`SCH_SHEET_PATH::SetPageNumber`, `sch_sheet_path.cpp:773-792`, and
+    ///   `SCH_SHEET_LIST::AddNewSheetInstances`, `:1713`), and it carries the
+    ///   page number;
+    /// * the trailing `(sheet_instances …)` block holds only the **root**
+    ///   instance — `SCH_IO_KICAD_SEXPR::Format` writes it under
+    ///   `aSheet->HasRootInstance()`, true only for a zero-length path
+    ///   (`sch_io_kicad_sexpr.cpp:616-623`, `sch_sheet.cpp:1766`). A child
+    ///   `.kicad_sch` therefore has **no** `sheet_instances` at all, which is
+    ///   exactly what `demos/complex_hierarchy/ampli_ht.kicad_sch` shows.
+    fn materialise(&mut self) {
+        self.check_sheet_pins();
+
+        let root_uuid = self.file.uuid;
+        let mut ctx = HierCtx {
+            page: 1,
+            used: HashSet::new(),
+            project: self.project.clone(),
+        };
+        hier_pass(self, &[root_uuid], &mut ctx);
+
         self.file.sheet_instances.push(SchSheetInstance {
             path: KiidPath::from_string("/"),
             page_number: "1".to_string(),
-            project_name: String::new(),
+            project_name: ctx.project.clone(),
             dnp: false,
             excluded_from_bom: false,
             excluded_from_sim: false,
@@ -1094,7 +1432,169 @@ impl Builder {
             excluded_from_pos_files: false,
             variants: Default::default(),
         });
-        save_schematic_to_string(&self.file)
+
+        flush_sheets(self);
+    }
+
+    /// Every sheet pin must have a hierarchical label of the same name inside
+    /// the child screen, and vice versa.
+    ///
+    /// A mismatch is silent connectivity loss — the net simply stops at the
+    /// sheet boundary — and it is what KiCad's ERC reports as
+    /// `ERCE_HIERACIAL_LABEL`. It is far cheaper to fail here, at generation
+    /// time, with both names in hand.
+    fn check_sheet_pins(&self) {
+        for rec in &self.sheets {
+            let child = &self.children[rec.screen].builder;
+            let labels: HashSet<&str> = child
+                .file
+                .items
+                .iter()
+                .filter_map(|it| match it {
+                    SchItem::HierLabel(l) => Some(l.label.text.text.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let pins: HashSet<&str> = rec
+                .sheet
+                .pins
+                .iter()
+                .map(|p| p.label.text.text.text.as_str())
+                .collect();
+            let sheet_name = rec.sheet.name().to_string();
+            for p in &pins {
+                assert!(
+                    labels.contains(p),
+                    "sheet {sheet_name:?}: pin {p:?} has no matching hier_label in \
+                     {:?} — the net would stop at the sheet boundary",
+                    self.children[rec.screen].filename
+                );
+            }
+            for l in &labels {
+                assert!(
+                    pins.contains(l),
+                    "sheet {sheet_name:?}: hier_label {l:?} in {:?} has no matching \
+                     sheet_pin — the net would stop at the sheet boundary",
+                    self.children[rec.screen].filename
+                );
+            }
+        }
+        for c in &self.children {
+            c.builder.check_sheet_pins();
+        }
+    }
+}
+
+/// Walk one screen at one instance path: annotate its symbols for that path,
+/// then descend into every `(sheet …)` item it places.
+///
+/// A screen placed more than once is visited once per placement, which is how
+/// its symbols acquire one `(path … (reference …))` entry per instance.
+fn hier_pass(b: &mut Builder, path: &[Kiid], ctx: &mut HierCtx) {
+    let mut nth = 0usize;
+    for item in &mut b.file.items {
+        let SchItem::Symbol(s) = item else { continue };
+        let authored = b
+            .authored_refs
+            .get(nth)
+            .cloned()
+            .unwrap_or_else(|| s.field(FieldT::Reference).map_or(String::new(), |f| f.text.text.clone()));
+        nth += 1;
+
+        let mut inst = SchSymbolInstance::new();
+        inst.path = KiidPath(path.to_vec());
+        inst.reference = next_free_ref(&mut ctx.used, &authored);
+        inst.unit = 1;
+        inst.project_name = ctx.project.clone();
+        s.add_hierarchical_reference(inst);
+    }
+
+    for i in 0..b.sheets.len() {
+        ctx.page += 1;
+        let page_number = ctx.page.to_string();
+        let sheet_uuid = b.sheets[i].sheet.common.uuid;
+        let screen = b.sheets[i].screen;
+
+        b.sheets[i].sheet.instances.push(SchSheetInstance {
+            path: KiidPath(path.to_vec()),
+            page_number,
+            project_name: ctx.project.clone(),
+            dnp: false,
+            excluded_from_bom: false,
+            excluded_from_sim: false,
+            excluded_from_board: false,
+            excluded_from_pos_files: false,
+            variants: Default::default(),
+        });
+
+        let mut child_path = path.to_vec();
+        child_path.push(sheet_uuid);
+        hier_pass(&mut b.children[screen].builder, &child_path, ctx);
+    }
+}
+
+/// Move each screen's `(sheet …)` items into its `file.items`, once.
+fn flush_sheets(b: &mut Builder) {
+    for rec in std::mem::take(&mut b.sheets) {
+        b.file.items.push(SchItem::Sheet(rec.sheet));
+    }
+    for c in &mut b.children {
+        flush_sheets(&mut c.builder);
+    }
+}
+
+/// Take `refdes` if free, else bump its trailing number until one is.
+/// Zero padding is preserved (`#PWR01` → `#PWR03`, not `#PWR3`).
+fn next_free_ref(used: &mut HashSet<String>, refdes: &str) -> String {
+    if used.insert(refdes.to_string()) {
+        return refdes.to_string();
+    }
+    let prefix: String = refdes.trim_end_matches(|c: char| c.is_ascii_digit()).to_string();
+    let digits = &refdes[prefix.len()..];
+    let width = if digits.starts_with('0') { digits.len() } else { 1 };
+    let start: u32 = digits.parse().unwrap_or(0);
+    let mut n = start;
+    loop {
+        n += 1;
+        let cand = format!("{prefix}{n:0width$}");
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+    }
+}
+
+/// `SCH_SHEET::AutoplaceFields` (`sch_sheet.cpp:901-941`): the sheet name sits
+/// one margin ABOVE the top-left corner, left/bottom justified; the file name
+/// one (smaller) margin BELOW the bottom-left corner, left/top justified. The
+/// margin is `round(penWidth/2) + 4` IU plus half (name) or 0.4× (file name)
+/// the larger text dimension. A sheet taller than it is wide puts both fields
+/// down the sides, rotated.
+fn autoplace_sheet_fields(sheet: &mut SchSheet) {
+    let vertical = sheet.is_vertical_orientation();
+    let (pos, size) = (sheet.pos, sheet.size);
+    let border = (sheet.border_width as f64 / 2.0).round() as i32 + 4;
+
+    for (id, scale) in [(FieldT::SheetName, 0.5f64), (FieldT::SheetFilename, 0.4f64)] {
+        let Some(f) = sheet.fields.iter_mut().find(|f| f.id == id) else {
+            continue;
+        };
+        let ts = f.text.attrs.size;
+        let margin = border + (ts.x.max(ts.y) as f64 * scale).round() as i32;
+        let name = id == FieldT::SheetName;
+
+        f.text.pos = match (vertical, name) {
+            (true, true) => Vector2I::new(pos.x - margin, pos.y + size.y),
+            (true, false) => Vector2I::new(pos.x + size.x + margin, pos.y + size.y),
+            (false, true) => Vector2I::new(pos.x, pos.y - margin),
+            (false, false) => Vector2I::new(pos.x, pos.y + size.y + margin),
+        };
+        f.text.attrs.angle = if vertical { ANGLE_90 } else { ANGLE_0 };
+        f.text.attrs.halign = GrTextHAlign::Left;
+        f.text.attrs.valign = if name {
+            GrTextVAlign::Bottom
+        } else {
+            GrTextVAlign::Top
+        };
     }
 }
 

@@ -235,15 +235,12 @@ impl SchIoKicadSexprParser<'_> {
             return Err(self.parse_error("Empty sheet pin name"));
         }
 
-        let mut pin = SchSheetPin::new(Vector2I::new(0, 0), &name);
-
-        // SCH_SHEET_PIN ctor: side per the parent sheet's orientation
-        // (`sch_sheet_pin.cpp:56`).
-        if sheet.is_vertical_orientation() {
-            pin.set_side(SheetSide::Top, sheet.pos, sheet.size);
-        } else {
-            pin.set_side(SheetSide::Left, sheet.pos, sheet.size);
-        }
+        // `std::make_unique<SCH_SHEET_PIN>( aSheet, VECTOR2I( 0, 0 ), name )`
+        // — the bare ctor, whose side is the parent sheet's orientation
+        // default (`sch_sheet_pin.cpp:56`).  The `(at …)` clause below
+        // replaces it.
+        let mut pin =
+            SchSheetPin::with_default_side(sheet.pos, sheet.size, Vector2I::new(0, 0), &name);
 
         match self.next_tok()? {
             Token::Keyword(K::Input) => pin.label.shape = LabelFlagShape::Input,
@@ -268,9 +265,14 @@ impl SchIoKicadSexprParser<'_> {
 
             match self.next_tok()? {
                 Token::Keyword(K::At) => {
-                    // SCH_LABEL_BASE::SetPosition — moves text (no fields on
-                    // a sheet pin).
-                    pin.label.text.text.pos = self.parse_xy(false)?;
+                    // `sheetPin->SetPosition( parseXY() )` — SCH_SHEET_PIN
+                    // overrides `SetPosition` with `ConstrainOnEdge( aPos,
+                    // true )` (`sch_sheet_pin.h:199`), which snaps the pin to
+                    // the sheet outline and derives the edge from the
+                    // position.  The angle below then re-applies the stored
+                    // edge.
+                    let pos = self.parse_xy(false)?;
+                    pin.set_position(pos, sheet.pos, sheet.size);
 
                     let angle = self.parse_double("sheet pin angle (side)")?;
 

@@ -32,7 +32,7 @@ unsupported (`SchPlotError::Unsupported`).
 
 | C++ source | Status | Notes |
 |---|---|---|
-| `sch_plotter.cpp` orchestration | **ported** | sheet-list build + page-number sort + page selection; per-format setup (PDF multi-page, SVG/PS/DXF per-sheet); page sizing (AUTO/A4/A); viewport (`schIUScale.IU_PER_MILS/10`); background fill; output-file naming with sheet-path separator sanitisation. |
+| `sch_plotter.cpp` orchestration | **ported** | sheet-list build + page-number sort + page selection; per-format setup (PDF multi-page, SVG/PS/DXF per-sheet); page sizing (AUTO/A4/A); viewport (`schIUScale.IU_PER_MILS/10`); background fill; output-file naming via `SCHEMATIC::GetUniqueFilenameForCurrentSheet` (`schematic.cpp:1114`) — root file stem + `-<sheet name>` per level — plus the `/`/`\` sanitisation. |
 | `command_sch_export_plot.cpp` | **ported (option mapping)** | `SchPlotOpts` mirrors `SCH_PLOT_OPTS`; HPGL rejected. |
 | `builtin_color_themes.h` (sch subset) | **ported** | `theme.rs` — the default theme colours used headless. |
 | `sch_line.cpp::Plot` | **ported** | wire/bus/graphic dash styles, default net-class widths (6 mil wire / 12 mil bus). PDF hyperlink popups not emitted (see gaps). |
@@ -51,7 +51,7 @@ unsupported (`SchPlotError::Unsupported`).
 | `sch_label.cpp::Plot` (all 4 kinds, directive, intersheet refs) | **ported (text + shapes)** | label **text** for local / global / hier / sheet-pin labels via the kind-specific `GetSchematicTextOffset` (`items.rs`): base (`dist = textOffset + penWidth`), `SCH_HIERLABEL` (`+ GetTextWidth()`), `SCH_GLOBALLABEL` (`GetLabelBoxExpansion` + triangle proxy).  Hier-label / sheet-pin graphic shapes ported.  **Local-label text oracle-exact; hier-label text positioning exact** (only the bus-vs-hier *colour* differs, a connectivity gap).  The **global-label body outline** (`SCH_GLOBALLABEL::CreateGraphicShape`, `sch_label.cpp:2305`) is now ported too — `items.rs::global_label_graphic_shape`, the six-point flag scaled by `GetTextBox().GetWidth() + 2*margin` with the INPUT/OUTPUT/BIDI/TRISTATE arrow variants and the spin rotation.  **9.0.2 is character-identical** to the pinned master revision here (only `GetTextBox()` gains a settings argument), so there is no version gap.  Verified against KiCad's own stored output: `tests/items.rs::global_label_body_length_matches_kicad_autoplace` reproduces every autoplaced intersheet-ref field offset in the corpus **exactly** (`AutoplaceFields`, `sch_label.cpp:652`, places it at `GetBodyBoundingBox().GetSizeMax() + 2*GetTextOffset()`).  Directive-label `F_DOT`/`F_ROUND` shapes + label field text still pending. |
 | `sch_sheet_pin.cpp::CreateGraphicShape` | **ported (shape + text)** | sheet-pin graphic outline (INPUT/OUTPUT swap) + sheet-pin text (hier offset). |
 | `sch_table.cpp`, `sch_tablecell.cpp::Plot` | **not ported** | |
-| `sch_sheet.cpp::Plot` | **partial** | sheet pins' graphic shapes + text ported; sheet rectangle/background and sheet name/file fields not yet wired. |
+| `sch_sheet.cpp::Plot` | **ported** | `items.rs::plot_sheet_body` + the `SchItem::Sheet` arms of `sch_plotter.rs`: body rectangle in both passes (`sch_sheet.cpp:1550-1561`), border colour `LAYER_SHEET` / background `LAYER_SHEET_BACKGROUND` with the UNSPECIFIED→layer fallback, `GetEffectivePenWidth()` over `SCH_SHEET::GetPenWidth` (`sch_sheet.cpp:889`), then the pins (`:1583`) and the `Sheetname` / `Sheetfile` fields (`:1587`) via `text.rs::plot_sheet_field` + `sheet_field_shown_text` (the `File: ` prefix, `sch_field.cpp:288`).  **Gap:** the DNP cross-out (`sch_sheet.cpp:1591-1611`) and master's `aDimmed || dnp` border desaturation (`:1543`, master-only; 9.0.2 does not desaturate) need `SCH_SHEET::GetBoundingBox()`, i.e. field text measurement — not ported.  No corpus schematic has a DNP sheet. |
 | `sch_bitmap.cpp::Plot` | **not ported** | needs `REFERENCE_IMAGE::PlotImage`. |
 | `sch_rule_area.cpp::Plot` | **ported** | `items.rs::plot_rule_area` — closed poly (first point re-appended) on `LAYER_RULE_AREAS`, background-fill + foreground passes. Oracle-validated. |
 | `common_plot_functions.cpp::PlotDrawingSheet` | **stub** | see below. |
@@ -123,7 +123,7 @@ positioning (`#725600`, modulo the bus-colour connectivity gap).
    outline, the global-label flag outline and all label *text* are ported;
    directive-label `F_DOT`/`F_ROUND` shapes (`sch_label.cpp:1512`/`:1521`) are
    pending.
-8. **`SCH_SHEET` rectangle / `SCH_BITMAP`** — not wired.
+8. **`SCH_BITMAP`** — not wired.  (`SCH_SHEET` bodies/fields are now plotted; only the DNP cross-out is outstanding, see the table.)
 9. **Drawing sheet** — no-op pending the kicad-wks `SyncDrawItems` draw-item
    port (above).  The drawing-sheet oracle path therefore confirms only that
    enabling the frame leaves the schematic-item geometry unchanged.

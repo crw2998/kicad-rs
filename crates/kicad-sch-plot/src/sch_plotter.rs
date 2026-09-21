@@ -123,23 +123,31 @@ impl SchPlotter {
         path.last_screen()
     }
 
-    /// `getUniqueFilenameForCurrentSheet` + separator sanitisation.
+    /// `SCHEMATIC::GetUniqueFilenameForCurrentSheet` (`eeschema/schematic.cpp:1114`),
+    /// plus the `/` and `\` sanitisation the plot paths apply afterwards
+    /// (`eeschema/sch_plotter.cpp:79-80, 384-385, 539-540, 899-900`).
+    ///
+    /// > Filename is rootSheetName-sheetName-...-sheetName
+    ///
+    /// i.e. the *root file's* stem, then `"-" + SCH_SHEET::GetName()` for every
+    /// further node on the path — **not** the `/`-joined human-readable path.
+    /// 9.0.2 (`schematic.cpp:656`) is identical apart from master's
+    /// virtual-root skip (`schematic.cpp:1120-1127`), which has no analogue
+    /// here: our [`SheetPath`] never carries a virtual root node.
     fn sheet_filename(&self, path: &SheetPath) -> String {
-        // Root sheet → the schematic's own base name; sub-sheets → the
-        // human-readable path with separators replaced.
-        let human = path.path_human_readable(&self.schematic, true, false);
+        // `wxFileName rootFn( CurrentSheet().at( 0 )->GetFileName() ); rootFn.GetName()`
+        let mut base = self
+            .schematic
+            .screens
+            .get(self.schematic.root_screen)
+            .and_then(|s| s.abs_path.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Schematic".to_owned());
 
-        let base = if path.size() <= 1 {
-            // Root: use the root screen's file stem.
-            self.schematic
-                .screens
-                .get(self.schematic.root_screen)
-                .and_then(|s| s.abs_path.file_stem())
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Schematic".to_owned())
-        } else {
-            human
-        };
+        for node in path.nodes.iter().skip(1) {
+            base.push('-');
+            base.push_str(&self.schematic.sheet_shown_name(node));
+        }
 
         // `fname.Replace( "/", "_" ); fname.Replace( "\\", "_" );`
         base.replace(['/', '\\'], "_")
@@ -363,6 +371,14 @@ impl SchPlotter {
                 SchItem::TextBox(tb) => {
                     items::plot_textbox(plotter, true, tb, color_mode);
                 }
+                // `SCH_SHEET::Plot` runs in *both* passes (`SCH_SCREEN::Plot`,
+                // `sch_screen.cpp:983-987`): the background pass paints the
+                // body fill (or, with a transparent sheet background, strokes
+                // the border — see `items::plot_sheet_body`).  The pins and
+                // fields return early on the background pass, as in the C++.
+                SchItem::Sheet(sh) => {
+                    items::plot_sheet_body(plotter, true, sh, color_mode);
+                }
                 _ => {}
             }
         }
@@ -397,12 +413,38 @@ impl SchPlotter {
                 }
                 SchItem::Text(t) => items::plot_text_item(plotter, t, color_mode),
                 SchItem::TextBox(tb) => items::plot_textbox(plotter, false, tb, color_mode),
+                // `SCH_SHEET::Plot` (`sch_sheet.cpp:1512`): body, then the
+                // sheet pins (`:1583`), then the sheet fields (`:1587`).
                 SchItem::Sheet(sh) => {
+                    items::plot_sheet_body(plotter, false, sh, color_mode);
+
                     for pin in &sh.pins {
                         let bus = is_bus(&pin.label.text.common.uuid);
                         items::plot_sheet_pin_shape(plotter, false, pin, color_mode);
                         items::plot_label_text_kind(
                             plotter, &pin.label, color_mode, items::LabelKind::Hier, bus,
+                        );
+                    }
+
+                    for field in &sh.fields {
+                        // `SCH_FIELD::Plot`: layer colour with the field's own
+                        // text-colour override (`sch_field.cpp:1347-1354`).
+                        let color = if !color_mode
+                            || crate::convert::is_unspecified(field.text.color)
+                        {
+                            theme::default_layer_color(field.default_layer())
+                        } else {
+                            crate::convert::color(field.text.color)
+                        };
+
+                        let shown = crate::text::sheet_field_shown_text(field);
+                        crate::text::plot_sheet_field(
+                            plotter,
+                            false,
+                            &field.text,
+                            field.text.visible,
+                            &shown,
+                            color,
                         );
                     }
                 }

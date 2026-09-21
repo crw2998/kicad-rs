@@ -43,6 +43,21 @@
 //! * `#725600` hier-label / sheet-pin graphic shape **+ hier-label text** —
 //!   subset of `#725600 ∪ #000084` (bus-connected labels get the bus colour;
 //!   our positioning is exact).
+//!
+//!   **New and unvalidated since `SCH_SHEET::Plot` landed.**  `LAYER_SHEETFILENAME`
+//!   is also `#725600`, so a hierarchical schematic's `File: <name>` field text
+//!   now contributes glyph paths to this strict "zero extras" group.  The
+//!   anchor is trivial (`SCH_FIELD::Plot` uses the field's own `(at …)` and
+//!   justification verbatim for a sheet parent — `sch_field.cpp:1379-1436`, no
+//!   bbox-centre math), and the glyph machinery is the same `plot_one_text`
+//!   that makes `#0F0F0F` local-label text **exact**.  It was nevertheless
+//!   never run against `kicad-cli`, which was absent when it was written.
+//!   Whoever installs 9.0.2 should check `demos/complex_hierarchy` first; if
+//!   the `File:` glyphs show up as extras, fix `text::plot_sheet_field` /
+//!   `text::get_text_box` rather than relaxing this assertion.
+//!
+//!   The sheet **border** does *not* enter any group here: `SVG_PLOTTER::Rect`
+//!   emits a `<rect>`, and `collect()` below only walks `<path>` elements.
 //! * `#A90000` pin-number text, `#0F0F0F` local-label text — **exact**.
 //! * `#0000C2` symbol-reference text — subset (no extras).
 //!

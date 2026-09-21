@@ -455,6 +455,91 @@ pub fn plot_symbol_field(
     plot_one_text(plotter, textpos, color, &shown, &attrs);
 }
 
+/// `SCH_FIELD::GetShownText( aPath, /* aAllowExtraText */ true, … )`
+/// (`eeschema/sch_field.cpp:277`) for a **sheet** field.
+///
+/// Two prefixes exist, and only these two:
+///
+/// * `sch_field.cpp:282-283` — `GetShownName() << ": " << text` when the field
+///   is flagged to show its name.  `GetShownName()` is `GetName()`
+///   (`sch_field.cpp:271`), which for a mandatory field is the *canonical*
+///   name (`sch_field.cpp:1220-1221`) — i.e. `Sheetname` / `Sheetfile`, not
+///   `Sheet` / `File`.
+/// * `sch_field.cpp:288-289` — an unconditional `"File: "` on
+///   `FIELD_T::SHEET_FILENAME` when the name is *not* shown.
+///
+/// So a sheet name plots bare unless `show_name` is set (there is no
+/// unconditional `"Sheet: "` prefix), while a sheet filename always plots as
+/// `File: <filename>`.  9.0.2 (`sch_field.cpp:318-322`) is equivalent: it
+/// reaches the same `File:` prefix through an `m_parent->Type() ==
+/// SCH_SHEET_T` branch.
+///
+/// NOTE(kicad parity): `ResolveText` (`${...}` text variables) is the same
+/// documented gap as everywhere else in this crate.
+pub fn sheet_field_shown_text(field: &kicad_sch::sch_field::SchField) -> String {
+    let mut text = get_shown_text(&field.text.text);
+
+    if field.show_name {
+        // `GetShownName()`: the generated-field display name, else GetName().
+        let name = if field.is_generated_field {
+            field.name.trim_start_matches("${").trim_end_matches('}').to_owned()
+        } else {
+            field.get_canonical_name()
+        };
+
+        text = format!("{name}: {text}");
+    } else if field.id == kicad_sch::FieldT::SheetFilename {
+        text = format!("File: {text}");
+    }
+
+    text
+}
+
+/// `SCH_FIELD::Plot` (`eeschema/sch_field.cpp:1335`) for a field whose parent
+/// is **not** a symbol / lib symbol / global or directive label — i.e. a sheet
+/// field.  None of the `m_parent->Type()` branches at `sch_field.cpp:1386-1425`
+/// apply, so the field's own position and justification are used verbatim and
+/// the text is emitted as a single run (`attrs.m_Multiline = false`,
+/// `sch_field.cpp:1432`).
+///
+/// `shown` is [`sheet_field_shown_text`]; `color` is resolved by the caller
+/// (`renderSettings->GetLayerColor( GetLayer() )` with the text-colour
+/// override, `sch_field.cpp:1347-1354`).
+pub fn plot_sheet_field(
+    plotter: &mut dyn Plotter,
+    background: bool,
+    field: &EdaText,
+    visible: bool,
+    shown: &str,
+    color: Color4D,
+) {
+    // sch_field.cpp:1343 — hidden / empty / background pass: nothing to plot.
+    // (`IsForceVisible` and `m_ShowHiddenFields` are both false headless.)
+    if background || !visible || shown.is_empty() {
+        return;
+    }
+
+    // sch_field.cpp:1349-1369.
+    let mut pen = field
+        .get_effective_text_pen_width(rs::default_pen_width())
+        .max(rs::min_pen_width());
+    // "clamp the pen width to be sure the text is readable"
+    pen = pen.min(field.attrs.size.x.min(field.attrs.size.y) / 4);
+
+    let attrs = attrs_single(
+        field.attrs.size,
+        field.attrs.angle,
+        field.attrs.halign,
+        field.attrs.valign,
+        pen,
+        field.attrs.bold,
+        field.attrs.italic,
+        field.attrs.mirrored,
+    );
+
+    plot_one_text(plotter, field.pos, color, shown, &attrs);
+}
+
 /// `SCH_FIELD::GetBoundingBox().Centre()` for a symbol field
 /// (`eeschema/sch_field.cpp:505`).
 fn symbol_field_bbox_centre(

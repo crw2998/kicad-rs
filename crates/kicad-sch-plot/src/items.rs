@@ -17,6 +17,7 @@ use kicad_sch::sch_label::{LabelFlagShape, SchHierLabel, SpinStyle};
 use kicad_sch::sch_line::SchLine;
 use kicad_sch::sch_no_connect::SchNoConnect;
 use kicad_sch::sch_shape::SchShape;
+use kicad_sch::sch_sheet::SchSheet;
 use kicad_sch::sch_sheet_pin::SchSheetPin;
 
 use crate::convert::{color as to_plot_color, is_unspecified, line_style};
@@ -475,6 +476,79 @@ pub fn plot_background_rect(plotter: &mut dyn Plotter, color: Color4D, end: Vect
 /// Identity transform (used when no symbol transform applies).
 pub fn identity(p: Vector2I) -> Vector2I {
     p
+}
+
+/// `SCH_SHEET::GetPenWidth()` (`eeschema/sch_sheet.cpp:889`) run through
+/// `SCH_ITEM::GetEffectivePenWidth()` (`eeschema/sch_item.cpp:794`).
+///
+/// `GetPenWidth()` returns the explicit border width when it is > 0, else the
+/// schematic's `m_DefaultLineWidth` (headless: `MilsToIU( DEFAULT_LINE_WIDTH_MILS )`,
+/// the same 6 mils the C++ falls back to when the item has no `SCHEMATIC`).
+/// It is therefore never <= 0, so `GetEffectivePenWidth` takes the
+/// `max( penWidth, minPenWidth )` branch.
+fn sheet_pen_width(sheet: &SchSheet) -> i32 {
+    let pen = if sheet.border_width > 0 { sheet.border_width } else { rs::default_pen_width() };
+
+    pen.max(rs::min_pen_width())
+}
+
+/// `SCH_SHEET::Plot` (`eeschema/sch_sheet.cpp:1512`) — the sheet body only.
+///
+/// The C++ method also plots the sheet pins and the sheet fields
+/// (`sch_sheet.cpp:1583-1589`); those are driven by the caller here so the
+/// per-item helpers keep their existing signatures.
+///
+/// NOTE(kicad parity): `sch_sheet.cpp:1550-1561` guards the *fill* with
+/// `aBackground && backgroundColor.a > 0.0` and lets **every other**
+/// combination fall into the `else`, which strokes the border.  With the
+/// default theme `LAYER_SHEET_BACKGROUND` is fully transparent
+/// (`builtin_color_themes.h`, CSS 255,255,255,0.0), so the background pass
+/// takes the `else` too and the border is stroked once per pass — twice in
+/// total.  KiCad does this; it is reproduced verbatim (the duplicate stroke is
+/// invisible in the rendered output).
+///
+/// NOTE(kicad parity / scope): the DNP cross-out (`sch_sheet.cpp:1591-1611`)
+/// and master's `aDimmed || dnp` colour desaturation (`sch_sheet.cpp:1543-1547`,
+/// master-only — 9.0.2 has no desaturation) are not ported; they need
+/// `SCH_SHEET::GetBoundingBox()`, i.e. field text measurement.  No corpus
+/// schematic has a DNP sheet.
+pub fn plot_sheet_body(
+    plotter: &mut dyn Plotter,
+    background: bool,
+    sheet: &SchSheet,
+    color_mode: bool,
+) {
+    // sch_sheet.cpp:1515 — the background pass is a no-op in black & white.
+    if background && !color_mode {
+        return;
+    }
+
+    // sch_sheet.cpp:1531-1535: an UNSPECIFIED item colour resolves to the
+    // layer colour.  `m_OverrideItemColors` is false headless.
+    let border_color = if is_unspecified(sheet.border_color) {
+        default_layer_color(SchLayerId::Sheet)
+    } else {
+        to_plot_color(sheet.border_color)
+    };
+
+    let background_color = if is_unspecified(sheet.background_color) {
+        default_layer_color(SchLayerId::SheetBackground)
+    } else {
+        to_plot_color(sheet.background_color)
+    };
+
+    let end = sheet.pos + sheet.size;
+
+    if background && background_color.a > 0.0 {
+        plotter.set_color(background_color);
+        plotter.rect(sheet.pos, end, FillType::FilledShape, 1, 0);
+    } else {
+        plotter.set_color(border_color);
+
+        let pen = sheet_pen_width(sheet);
+        plotter.set_current_line_width(pen, None);
+        plotter.rect(sheet.pos, end, FillType::NoFill, pen, 0);
+    }
 }
 
 // ---------------------------------------------------------------------------
