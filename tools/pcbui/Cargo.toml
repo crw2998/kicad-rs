@@ -18,6 +18,10 @@ kicad-pcb-painter = { workspace = true }
 kicad-pcb-tools = { workspace = true }
 kicad-drc = { workspace = true } # [serve hook: in-process DRC overlay]
 kicad-wks = { workspace = true } # [sheet-ratsnest hook]
+kicad-sch = { workspace = true } # [project hook: schematic follow]
+kicad-sch-conn = { workspace = true } # [project hook]
+kicad-sch-plot = { workspace = true } # [project hook]
+kicad-plot = { workspace = true } # [project hook]
 serde_json = { workspace = true }
 tiny-skia = { workspace = true }
 

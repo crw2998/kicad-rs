@@ -12,9 +12,12 @@ mod board_diff; // [serve hook: changed-item diff]
 mod create; // [create hook]
 mod drc_overlay; // [serve hook: DRC marker run]
 mod history;
+mod present; // [project hook: presenter commands]
+mod project; // [project hook: schematic follow]
 mod render;
 mod render_sheet_ratsnest; // [sheet-ratsnest hook]
 mod serve; // [serve hook]
+mod show; // [project hook: agent-side presenter client]
 
 use std::process::ExitCode;
 
@@ -49,17 +52,33 @@ USAGE:
       against the KIID selection, then save. --undo-out records the board
       after undoing --undo-count levels (default = #actions).
 
-  pcbui serve <board.kicad_pcb> [--port 8321] [--host 127.0.0.1]
-              [--web-dist <dir>] [--poll-ms 120]
+  pcbui serve <project.kicad_pro | dir | root.kicad_sch | board.kicad_pcb>
+              [--port 8321] [--host 127.0.0.1] [--web-dist <dir>] [--poll-ms 120]
 
-      Live, read-only FOLLOW viewer. Serves the built web app (web/dist) +
-      the wasm pkg over localhost HTTP and a /ws WebSocket on the same port,
-      then watches the board file: on every distinct, cleanly-parsing change
-      it pushes the whole board bytes + a JSON meta frame (name, sha, state
-      tag, timestamp) to every connected browser, which re-renders while
-      preserving the viewport. Whole-file push; no editing in the browser.
-      Open the printed URL; Ctrl-C to stop. web/dist is auto-located, or set
-      it via --web-dist / PCBUI_WEB_DIST.
+      Live, read-only FOLLOW viewer for a whole project. Serves the built web
+      app (web/dist) + the wasm pkg over localhost HTTP and a /ws WebSocket on
+      the same port, then watches the board file AND every sheet of the
+      schematic hierarchy: on every distinct, cleanly-parsing change it pushes
+      the new board / re-rendered pages to every connected browser, which
+      re-renders while preserving the viewport and flashes what changed.
+      Siblings are found by stem (x.kicad_pro -> x.kicad_sch + x.kicad_pcb).
+      The browser has a project navigator (pages + board) and a command box;
+      what it shows is driven by the presenter commands below. Open the
+      printed URL; Ctrl-C to stop. web/dist is auto-located, or set it via
+      --web-dist / PCBUI_WEB_DIST.
+
+  pcbui show [--port 8321] [--host 127.0.0.1] [--json] <command...>
+
+      Drive a running `pcbui serve` — the same commands the browser's buttons
+      and command box use; every linked viewer follows:
+        sheet <page|name|/path/|file>   show a schematic page (alias: page)
+        sch | board                     switch to the schematic / the board
+        next | prev | up                step pages (then the board) / parent sheet
+        focus <REF> [sch|board]         zoom to a symbol or footprint
+        fit                             zoom the current view to fit
+        say <text>                      caption shown to viewers (`say` clears)
+        status                          current view, pages, refs, viewers
+      Host/port also from PCBUI_SERVE=host:port.
 
   pcbui undo|redo <board.kicad_pcb> [--count N]
       Walk the pcbr-compatible .history state tags.
@@ -87,13 +106,14 @@ fn main() -> ExitCode {
             }
         },
         "serve" => dispatch(serve::cmd_serve(&args[1..]), "serve"), // [serve hook]
+        "show" => dispatch(show::cmd_show(&args[1..]), "show"), // [project hook]
         "create" => dispatch(create::cmd_create(&args[1..]), "create"), // [create hook]
         "act" => dispatch(act::cmd_act(&args[1..]), "act"),
         "undo" => dispatch(act::cmd_undo(&args[1..]), "undo"),
         "redo" => dispatch(act::cmd_redo(&args[1..]), "redo"),
         "actions" => dispatch(act::cmd_actions(&args[1..]), "actions"),
         other => {
-            eprintln!("pcbui: unknown subcommand '{other}' (expected: render, serve, act, undo, redo, actions)");
+            eprintln!("pcbui: unknown subcommand '{other}' (expected: render, serve, show, act, undo, redo, actions)");
             eprintln!("Run `pcbui --help` for usage.");
             ExitCode::from(2)
         }

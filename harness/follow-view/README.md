@@ -60,3 +60,23 @@ re-rendered fresh each run (cached under `out/native/` within a run only).
   comparison is the same contract the M3 keystone established.
 
 No refs, thresholds, or gates under `harness/gui-parity/` are touched.
+
+## project-e2e.mjs — project mode (schematic + presenter)
+
+`node harness/follow-view/project-e2e.mjs [project-dir]` (default
+`scratch/hier_demo`; any hierarchical project, board optional) copies the
+project to a temp dir, serves it, and drives headless Chromium plus
+`pcbui show`:
+
+| check | what it exercises |
+|---|---|
+| page list / inline SVG | `sch` frame on connect; `/sch/<idx>.svg` |
+| agent `sheet` / `focus` / `say` | `POST /api/cmd` → `present` broadcast → browser moves, zooms + rings, captions |
+| UI tree click / command box | WS `cmd` → same presenter; `pcbui show status` reports `by: ui` |
+| agent `board` / `focus <REF> board` | view switch + board fit/zoom (with a board) |
+| sub-sheet edit on disk | hierarchy reload → changed pages marked, view jumps, modified item flashes |
+| linked toggle | unlinked viewers ignore the shared view; relink snaps back |
+
+Screenshots + `results.json` go to `out/project/` (git-ignored). Verified
+11/11 on KiCad's `demos/complex_hierarchy` (3 pages incl. a twice-instanced
+sub-sheet, 68-footprint board).

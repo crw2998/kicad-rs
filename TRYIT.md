@@ -114,3 +114,63 @@ FP_B=00000000-0000-0000-0000-000032307dc0   # another footprint
   happens on a background thread either way, so the viewer never blocks.
 - `interf_u` is a demo board; `pcbr via`/`fill` on it are just to make the view
   move — they are not meant to produce a manufacturable result.
+
+---
+
+# Project mode: follow the schematic too, and *present* it
+
+`pcbui serve` also takes a whole project — a `.kicad_pro`, a project directory,
+or a root `.kicad_sch` (siblings are found by stem, so `x.kicad_pro` brings in
+`x.kicad_sch` and `x.kicad_pcb`). The browser then gets a **project navigator**
+(every schematic page as a hierarchy tree, plus the board), and every sheet of
+the hierarchy is watched like the board is:
+
+- each page is rendered to SVG server-side (the same `kicad-sch-plot` path as
+  `kicad-cli-rs sch export svg`) and re-rendered when any of its files change;
+- torn writes are never shown (the whole hierarchy must load), `touch` and
+  no-op rewrites are ignored, and a sheet file the root references but that
+  doesn't exist yet is picked up when it appears;
+- edited items flash (green added / cyan modified / red removed), edited pages
+  get a ● in the tree, and with **jump to edited page** on, the view switches to
+  whatever page the agent just changed.
+
+```bash
+pcbui serve /path/to/project.kicad_pro --port 8321     # or: pcbui serve /path/to/project/
+```
+
+## Presenter commands — same language from the browser and from the agent
+
+What the linked browsers show is one shared view, driven by a small command
+language. The agent uses `pcbui show`; the browser's tree, ◀ Prev / ↑ Up /
+Next ▶ buttons and command box send the very same commands.
+
+| command | effect |
+|---|---|
+| `sheet <page\|name\|/path/\|file>` (alias `page`) | show that schematic page |
+| `sch` / `board` | switch to the schematic (last page shown) / the board |
+| `next` / `prev` / `up` | step pages (then the board) / go to the parent sheet |
+| `focus <REF> [sch\|board]` | zoom to a symbol or footprint and ring it (current view searched first) |
+| `fit` | zoom the current view to fit |
+| `say <text>` | caption banner shown to every viewer (`say` alone clears it) |
+| `status` | read-only: what's shown (and who changed it last), pages with their refs, board footprints, viewer count |
+
+```bash
+export PCBUI_SERVE=127.0.0.1:8321        # or --port / --host on each call
+pcbui show status
+pcbui show say "Adding the input filter on the amplifier sheet"
+pcbui show sheet /ampli_ht_vertical/
+pcbui show focus C204
+pcbui show focus R203 board
+pcbui show next
+```
+
+- **Two-way.** A human clicking around changes the shared view too, and
+  `pcbui show status` reports it (`last change by ui`), so an agent can see
+  where the person is looking.
+- **linked** (status bar, on by default): unticked, a viewer ignores the shared
+  view and its clicks only move its own view; ticking it again snaps back.
+- Raw API: `POST /api/cmd` with the command line (or `{"cmd": "…"}`) returns
+  `{ok, message | error}`; `GET /api/state` is `status`. Keyboard:
+  PageUp/PageDown = prev/next, `/` = command box, `f` = fit.
+- `node harness/follow-view/ws-probe.mjs ws://127.0.0.1:8321/ws` prints every
+  frame the server pushes — handy to see what an agent's edit produced.

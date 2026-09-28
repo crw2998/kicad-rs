@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>kicad-rs board viewer</title>
+    <title>kicad-rs project viewer</title>
     <style>
       :root { color-scheme: dark; }
       * { box-sizing: border-box; }
@@ -52,6 +52,49 @@
       .hist-item .op { color: #9ab; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .hist-item .when { color: #667; flex: none; }
       #main { display: grid; grid-template-columns: 1fr 220px; overflow: hidden; }
+      /* project mode (pcbui serve with a schematic): navigator | stage | panel */
+      #main.project { grid-template-columns: 230px 1fr 220px; }
+      #main.project.mode-sch { grid-template-columns: 230px 1fr 0; }
+      #main.project.mode-sch #panel { display: none; }
+      #nav { display: none; background: #232323; border-right: 1px solid #333; overflow-y: auto; padding: 8px; font-size: 13px; }
+      #main.project #nav { display: block; }
+      #nav h3 { margin: 8px 4px; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: #888; }
+      #nav .navbtns { display: flex; gap: 4px; margin: 4px 0 8px; flex-wrap: wrap; }
+      #nav .navbtns button { flex: 1; background: #333; color: #ddd; border: 1px solid #444; border-radius: 4px; padding: 4px 6px; cursor: pointer; font-size: 12px; }
+      #nav .navbtns button:hover { background: #3d3d3d; }
+      .nav-row { display: flex; align-items: center; gap: 6px; padding: 4px 6px; border-radius: 3px; cursor: pointer; }
+      .nav-row:hover { background: #2c2c2c; }
+      .nav-row.current { background: #2f3b46; color: #fff; }
+      .nav-row .pg { flex: none; min-width: 20px; text-align: center; font-size: 10px; color: #9ab; background: #2a2f35; border-radius: 3px; padding: 1px 4px; }
+      .nav-row .nm { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .nav-row .ed { flex: none; font-size: 10px; color: #6d9; }
+      .nav-row.edited .nm::after { content: " ●"; color: #6d9; }
+      .nav-row.edited-hot { animation: edpulse 1.2s ease-out 2; }
+      @keyframes edpulse { from { background: #2d5a3a; } to { background: transparent; } }
+      #nav label.opt { display: flex; align-items: center; gap: 6px; color: #9ab; font-size: 12px; padding: 4px; cursor: pointer; }
+      #stage { position: relative; overflow: hidden; }
+      #stage > #canvas-wrap { position: absolute; inset: 0; }
+      #sch-wrap { position: absolute; inset: 0; overflow: hidden; background: #3a3a3a; display: none; cursor: grab; touch-action: none; }
+      #main.mode-sch #sch-wrap { display: block; }
+      #main.mode-sch #canvas-wrap { display: none; }
+      #sch-wrap.panning { cursor: grabbing; }
+      #sch-page { position: absolute; left: 0; top: 0; box-shadow: 0 2px 12px rgba(0,0,0,.5); background: #fff; }
+      #sch-page svg { display: block; width: 100%; height: 100%; }
+      #sch-overlay { position: absolute; inset: 0; pointer-events: none; }
+      .flash { position: absolute; border: 2px solid; border-radius: 3px; animation: flashfade 3s ease-out forwards; }
+      .flash.added { border-color: #2ecc71; background: rgba(46,204,113,.18); }
+      .flash.modified { border-color: #1fb5d6; background: rgba(31,181,214,.18); }
+      .flash.removed { border-color: #e74c3c; background: rgba(231,76,60,.15); }
+      .flash.focus { border-color: #f5b041; border-width: 3px; background: rgba(245,176,65,.12); animation: focusfade 5s ease-out forwards; }
+      @keyframes flashfade { 0%,60% { opacity: 1; } 100% { opacity: 0; } }
+      @keyframes focusfade { 0%,70% { opacity: 1; } 100% { opacity: .0; } }
+      #caption { position: absolute; left: 50%; top: 12px; transform: translateX(-50%); max-width: 80%; background: rgba(20,24,30,.92); color: #eef; border: 1px solid #4a6a8a; border-radius: 6px; padding: 8px 14px; font-size: 14px; display: none; z-index: 5; box-shadow: 0 3px 14px rgba(0,0,0,.5); }
+      #caption.on { display: block; }
+      #caption .by { color: #89a; font-size: 11px; margin-left: 8px; }
+      #follow-bar input#cmd { background: #1a221a; color: #dfe; border: 1px solid #3d5d3d; border-radius: 4px; padding: 3px 8px; font: 12px ui-monospace, monospace; width: 220px; }
+      #follow-bar #cmd-result { color: #9ab; max-width: 360px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      #follow-bar #cmd-result.err { color: #f99; }
+      #follow-bar label.linked { display: inline-flex; align-items: center; gap: 4px; color: #9ab; cursor: pointer; }
       #canvas-wrap { position: relative; overflow: hidden; background: #111; }
       #canvas { display: block; touch-action: none; cursor: grab; }
       #canvas.panning { cursor: grabbing; }
@@ -89,6 +132,8 @@
         <span class="dot"></span>
         <span class="field" id="follow-conn">connecting…</span>
         <span class="sep">|</span>
+        <span class="field">showing <b id="follow-view">—</b></span>
+        <span class="sep">|</span>
         <span class="field">board <b id="follow-name">—</b></span>
         <span class="sep">|</span>
         <span class="field">tag <b id="follow-tag">—</b></span>
@@ -99,11 +144,35 @@
         <button id="drc-btn" title="Run DRC on the current board">DRC</button>
         <label class="autodrc" title="Re-run DRC on every board change"><input type="checkbox" id="drc-auto" /> auto</label>
         <span class="field" id="drc-summary"></span>
+        <span class="sep">|</span>
+        <label class="linked" title="Follow the shared view (the agent's `pcbui show` commands and other linked viewers). Unlinked, clicks only move your own view."><input type="checkbox" id="linked" checked /> linked</label>
+        <input id="cmd" placeholder="command — e.g. focus R12, sheet 2, board" title="Same commands as `pcbui show` (press / to focus)" autocomplete="off" />
+        <span class="field" id="cmd-result"></span>
       </div>
       <div id="main">
-        <div id="canvas-wrap">
-          <canvas id="canvas" width="800" height="600"></canvas>
-          <div id="empty">Open a <code>.kicad_pcb</code> file to view it.</div>
+        <div id="nav">
+          <h3 id="nav-project">Project</h3>
+          <div class="navbtns">
+            <button id="nav-prev" title="Previous page (PageUp)">◀ Prev</button>
+            <button id="nav-up" title="Parent sheet">↑ Up</button>
+            <button id="nav-next" title="Next page (PageDown)">Next ▶</button>
+          </div>
+          <h3>Schematic</h3>
+          <div id="sheet-tree"><div class="muted">no schematic</div></div>
+          <h3>Board</h3>
+          <div id="board-entry"><div class="muted">no board</div></div>
+          <label class="opt" title="When a page you are not looking at is edited, switch to it (your view only)"><input type="checkbox" id="jump-edits" checked /> jump to edited page</label>
+        </div>
+        <div id="stage">
+          <div id="canvas-wrap">
+            <canvas id="canvas" width="800" height="600"></canvas>
+            <div id="empty">Open a <code>.kicad_pcb</code> file to view it.</div>
+          </div>
+          <div id="sch-wrap">
+            <div id="sch-page"></div>
+            <div id="sch-overlay"></div>
+          </div>
+          <div id="caption"><span id="caption-text"></span><span class="by" id="caption-by"></span></div>
         </div>
         <div id="panel">
           <h3>Layers</h3>

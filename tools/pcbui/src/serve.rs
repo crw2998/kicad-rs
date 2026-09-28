@@ -49,6 +49,20 @@
 //!
 //! These use workspace crates for the board *model* and DRC; the HTTP/WS
 //! transport and the DRC worker are std-only (threads + `Condvar`, no tokio).
+//!
+//! ## Project mode: schematics + the presenter
+//!   - The argument may be a `.kicad_pro`, a project dir, a root `.kicad_sch`
+//!     or a `.kicad_pcb` (`project::resolve`); board and schematic are each
+//!     optional. The schematic hierarchy is watched as a set of files (every
+//!     loaded sub-sheet), reloaded whole on any change (a torn write fails the
+//!     load and is retried, like the board's parse gate), rendered per page to
+//!     SVG server-side, and announced by a `{type:"sch"}` frame; browsers
+//!     fetch page SVGs from `GET /sch/<idx>.svg`.
+//!   - The presenter (`present.rs`) is the shared view state — which page /
+//!     the board, zoom target, caption. Browsers send `{type:"cmd", cmd}` over
+//!     the WS; agents `POST /api/cmd` (what `pcbui show` does). Both run the
+//!     same command language and every change is broadcast as
+//!     `{type:"present"}`. `GET /api/state` is the read-only status.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -60,6 +74,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::board_diff::{self, BoardIndex};
 use crate::drc_overlay;
+use crate::present::{Ctx, Presenter, View};
+use crate::project::{self, Project, SchSnapshot};
 
 const DEFAULT_PORT: u16 = 8321;
 const DEFAULT_HOST: &str = "127.0.0.1";
@@ -71,7 +87,7 @@ const MAGIC: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 // ---------------------------------------------------------------------------
 
 struct ServeArgs {
-    board: PathBuf,
+    target: PathBuf,
     host: String,
     port: u16,
     web_dist: PathBuf,
@@ -79,7 +95,7 @@ struct ServeArgs {
 }
 
 fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
-    let mut board: Option<PathBuf> = None;
+    let mut target: Option<PathBuf> = None;
     let mut host = DEFAULT_HOST.to_string();
     let mut port = DEFAULT_PORT;
     let mut web_dist: Option<PathBuf> = None;
@@ -113,12 +129,14 @@ fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
                     .map_err(|_| "bad --poll-ms")?;
             }
             flag if flag.starts_with("--") => return Err(format!("unknown flag {flag}")),
-            positional => board = Some(PathBuf::from(positional)),
+            positional => target = Some(PathBuf::from(positional)),
         }
         i += 1;
     }
 
-    let board = board.ok_or("no board file given (usage: pcbui serve <board.kicad_pcb>)")?;
+    let target = target.ok_or(
+        "nothing to serve (usage: pcbui serve <project.kicad_pro | dir | root.kicad_sch | board.kicad_pcb>)",
+    )?;
     let web_dist = match web_dist {
         Some(d) => d,
         None => match std::env::var_os("PCBUI_WEB_DIST") {
@@ -131,7 +149,7 @@ fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
     };
 
     Ok(ServeArgs {
-        board,
+        target,
         host,
         port,
         web_dist,
@@ -235,9 +253,159 @@ impl Hub {
         });
     }
 
+    /// Send one text frame (a `sch` / `present` frame) to every live client.
+    fn broadcast_text(&self, text: &str) {
+        let clients = self.clients.lock().unwrap();
+        for c in clients.iter() {
+            if !c.alive.load(Ordering::Relaxed) {
+                continue;
+            }
+            let mut s = match c.tx.lock() {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            if ws_write(&mut s, 0x1, text.as_bytes()).is_err() {
+                c.alive.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+
     fn client_count(&self) -> usize {
         self.clients.lock().unwrap().len()
     }
+}
+
+/// The latest rendered schematic hierarchy + per-page change bookkeeping.
+struct SchState {
+    snap: SchSnapshot,
+    seq: u64,
+    ts: u64,
+    /// Page key → changed-item diff vs the previous version of that page.
+    changed: HashMap<String, serde_json::Value>,
+    /// Page key → when its rendering last changed (ms since epoch).
+    changed_ms: HashMap<String, u64>,
+}
+
+/// Everything the connection handlers and watchers share.
+struct Shared {
+    project: Project,
+    /// `None` for a schematic-only project.
+    board: Option<Mutex<BoardState>>,
+    sch: Mutex<Option<SchState>>,
+    present: Mutex<Presenter>,
+    hub: Hub,
+}
+
+impl Shared {
+    /// Run `f` with a presenter [`Ctx`] over the current pages + board. Lock
+    /// order everywhere: `sch` → `board` → `present`.
+    fn with_ctx<R>(&self, f: impl FnOnce(&Ctx) -> R) -> R {
+        let sch = self.sch.lock().unwrap();
+        let sheets = sch.as_ref().map(|s| &s.snap.sheets[..]).unwrap_or(&[]);
+        let board = self.board.as_ref().map(|b| {
+            let g = b.lock().unwrap();
+            (g.bytes.clone(), g.name.clone())
+        });
+        let ctx = Ctx { sheets, board: board.as_ref().map(|(b, n)| (&b[..], n.as_str())) };
+        f(&ctx)
+    }
+
+    fn present_frame(&self) -> String {
+        self.with_ctx(|ctx| self.present.lock().unwrap().frame(ctx)).to_string()
+    }
+
+    fn sch_frame(&self) -> Option<String> {
+        let sch = self.sch.lock().unwrap();
+        sch.as_ref().map(|st| sch_frame_json(&self.project.name, st).to_string())
+    }
+
+    /// Execute one presenter command line (from the agent's `POST /api/cmd` or
+    /// a browser's WS `cmd`), broadcasting the new view on change. Returns the
+    /// JSON reply `{ok, message, …}`; `status`-like verbs return the state.
+    fn exec(&self, line: &str, by: &str) -> serde_json::Value {
+        let verb = line.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        if matches!(verb.as_str(), "status" | "state" | "sheets" | "list" | "ls") {
+            let mut st = self.status();
+            st["ok"] = serde_json::json!(true);
+            return st;
+        }
+        let r = self.with_ctx(|ctx| {
+            let mut p = self.present.lock().unwrap();
+            p.exec(line, by, ctx).map(|(msg, changed)| (msg, changed.then(|| p.frame(ctx))))
+        });
+        match r {
+            Ok((message, frame)) => {
+                if let Some(f) = &frame {
+                    self.hub.broadcast_text(&f.to_string());
+                    eprintln!("pcbui serve: [{by}] {line} -> {message}");
+                }
+                serde_json::json!({"ok": true, "message": message, "view": frame})
+            }
+            Err(e) => serde_json::json!({"ok": false, "error": e}),
+        }
+    }
+
+    /// `GET /api/state` / `pcbui show status`: what is up, what exists.
+    fn status(&self) -> serde_json::Value {
+        let present = self.with_ctx(|ctx| self.present.lock().unwrap().frame(ctx));
+        let pages: Vec<serde_json::Value> = {
+            let sch = self.sch.lock().unwrap();
+            sch.as_ref()
+                .map(|st| {
+                    st.snap
+                        .sheets
+                        .iter()
+                        .map(|s| {
+                            // Multi-unit parts appear once per unit — list each ref once.
+                            let mut seen = std::collections::HashSet::new();
+                            let refs: Vec<&String> =
+                                s.symbols.iter().map(|y| &y.reference).filter(|r| seen.insert(*r)).collect();
+                            serde_json::json!({
+                                "page": s.page, "name": s.name, "path": s.path, "file": s.file,
+                                "symbols": refs,
+                                "changedMs": st.changed_ms.get(&s.key),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let board = self.board.as_ref().map(|b| {
+            let g = b.lock().unwrap();
+            serde_json::json!({
+                "name": g.name, "seq": g.seq, "tag": g.tag,
+                "footprints": project::board_references(&g.bytes, &g.name),
+            })
+        });
+        serde_json::json!({
+            "project": self.project.name,
+            "present": present,
+            "pages": pages,
+            "board": board,
+            "viewers": self.hub.client_count(),
+        })
+    }
+}
+
+fn sch_frame_json(project: &str, st: &SchState) -> serde_json::Value {
+    let sheets: Vec<serde_json::Value> = st
+        .snap
+        .sheets
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            serde_json::json!({
+                "idx": i, "page": s.page, "name": s.name, "path": s.path, "key": s.key,
+                "file": s.file, "depth": s.depth, "sha": s.sha,
+                "changedMs": st.changed_ms.get(&s.key),
+                "changed": st.changed.get(&s.key),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "type": "sch", "project": project, "seq": st.seq, "ts": st.ts,
+        "sheets": sheets, "warnings": st.snap.warnings,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -373,68 +541,100 @@ fn send_board(tx: &Arc<Mutex<TcpStream>>, bytes: &[u8], meta: &str) -> bool {
 
 pub fn cmd_serve(args: &[String]) -> Result<(), String> {
     let a = parse_args(args)?;
+    let project = project::resolve(&a.target)?;
 
-    let board_path = a
-        .board
-        .canonicalize()
-        .unwrap_or_else(|_| a.board.clone());
-    let name = board_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("board.kicad_pcb")
-        .to_string();
+    // Board half (optional). Initial read + parse is a hard error; the parsed
+    // board seeds the changed-item diff baseline.
+    let mut board_seed: Option<(PathBuf, String, BoardIndex)> = None;
+    let board_state = match &project.board {
+        Some(board_path) => {
+            let name = board_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("board.kicad_pcb")
+                .to_string();
+            let bytes =
+                std::fs::read(board_path).map_err(|e| format!("read {}: {e}", board_path.display()))?;
+            let board = parse_board(&bytes, &name).map_err(|e| format!("{}: {e}", board_path.display()))?;
+            let path_str = board_path.display().to_string();
+            board_seed = Some((board_path.clone(), name.clone(), board_diff::index(&board)));
+            Some(Mutex::new(BoardState {
+                name,
+                sha: sha1_hex(&bytes),
+                bytes,
+                tag: crate::history::current_tag(&path_str),
+                updated_ms: now_ms(),
+                seq: 1,
+                changed: serde_json::Value::Null, // first board — no predecessor
+                tags: serde_json::json!(crate::history::recent_tags(&path_str, 20)),
+            }))
+        }
+        None => None,
+    };
 
-    // Initial read + parse (a bad board here is a hard error). The parsed board
-    // seeds the changed-item diff baseline.
-    let bytes = std::fs::read(&board_path).map_err(|e| format!("read {}: {e}", board_path.display()))?;
-    let board = parse_board(&bytes, &name).map_err(|e| format!("{}: {e}", board_path.display()))?;
-    let sha = sha1_hex(&bytes);
-    let path_str = board_path.display().to_string();
-    let tag = crate::history::current_tag(&path_str);
-    let tags = serde_json::json!(crate::history::recent_tags(&path_str, 20));
+    // Schematic half (optional). A schematic that fails to load at startup is
+    // a hard error too — the watcher only tolerates *transient* failures.
+    let sch_state = match &project.schematic {
+        Some(root) => {
+            let snap = project::load_schematic(root).map_err(|e| format!("{}: {e}", root.display()))?;
+            for w in &snap.warnings {
+                eprintln!("pcbui serve: schematic: {w}");
+            }
+            Some(SchState { snap, seq: 1, ts: now_ms(), changed: HashMap::new(), changed_ms: HashMap::new() })
+        }
+        None => None,
+    };
 
-    let state = Arc::new(Mutex::new(BoardState {
-        name: name.clone(),
-        bytes,
-        sha,
-        tag,
-        updated_ms: now_ms(),
-        seq: 1,
-        changed: serde_json::Value::Null, // first board — no predecessor
-        tags,
-    }));
-    let hub = Arc::new(Hub::new(path_str.clone()));
+    let initial_view = match &sch_state {
+        Some(st) if !st.snap.sheets.is_empty() => View::Sheet(st.snap.sheets[0].key.clone()),
+        _ => View::Board,
+    };
+    let board_path_str = project.board.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+    let shared = Arc::new(Shared {
+        project: project.clone(),
+        board: board_state,
+        sch: Mutex::new(sch_state),
+        present: Mutex::new(Presenter::new(initial_view)),
+        hub: Hub::new(board_path_str),
+    });
     let web_dist = Arc::new(a.web_dist.clone());
-    let baseline_index = board_diff::index(&board);
 
-    // Watcher thread.
-    {
-        let state = state.clone();
-        let hub = hub.clone();
-        let path = board_path.clone();
-        let name = name.clone();
+    if let Some((path, name, baseline_index)) = board_seed {
+        let shared = shared.clone();
         let poll = a.poll;
-        std::thread::spawn(move || watch_loop(&path, &name, state, hub, poll, baseline_index));
+        std::thread::spawn(move || watch_loop(&path, &name, shared, poll, baseline_index));
+    }
+    if let Some(root) = project.schematic.clone() {
+        let shared = shared.clone();
+        let poll = a.poll;
+        std::thread::spawn(move || sch_watch_loop(&root, shared, poll));
     }
 
     let listener = TcpListener::bind((a.host.as_str(), a.port))
         .map_err(|e| format!("bind {}:{}: {e}", a.host, a.port))?;
     let local = listener.local_addr().map_err(|e| e.to_string())?;
 
-    eprintln!("pcbui serve — following {}", board_path.display());
+    eprintln!("pcbui serve — project {}", project.name);
+    if let Some(p) = &project.schematic {
+        let n = shared.sch.lock().unwrap().as_ref().map_or(0, |s| s.snap.sheets.len());
+        eprintln!("  schematic: {} ({n} page(s))", p.display());
+    }
+    if let Some(p) = &project.board {
+        eprintln!("  board    : {}", p.display());
+    }
     eprintln!("  web/dist : {}", a.web_dist.display());
     eprintln!("  open     : http://{local}/   (read-only follow viewer)");
     eprintln!("  ws       : ws://{local}/ws");
+    eprintln!("  present  : pcbui show --port {} <cmd>   (or POST http://{local}/api/cmd)", local.port());
     eprintln!("  Ctrl-C to stop.");
 
     for conn in listener.incoming() {
         match conn {
             Ok(stream) => {
-                let state = state.clone();
-                let hub = hub.clone();
+                let shared = shared.clone();
                 let web_dist = web_dist.clone();
                 std::thread::spawn(move || {
-                    let _ = handle_conn(stream, &web_dist, &state, &hub);
+                    let _ = handle_conn(stream, &web_dist, &shared);
                 });
             }
             Err(e) => eprintln!("pcbui serve: accept error: {e}"),
@@ -479,11 +679,12 @@ fn stat_sig(path: &Path) -> Option<Sig> {
 fn watch_loop(
     path: &Path,
     name: &str,
-    state: Arc<Mutex<BoardState>>,
-    hub: Arc<Hub>,
+    shared: Arc<Shared>,
     poll: Duration,
     baseline_index: BoardIndex,
 ) {
+    let Some(state) = shared.board.as_ref() else { return };
+    let hub = &shared.hub;
     let mut last_sig: Option<Sig> = stat_sig(path);
     let mut last_sha = state.lock().unwrap().sha.clone();
     let mut bad_sig: Option<Sig> = None;
@@ -550,6 +751,101 @@ fn watch_loop(
     }
 }
 
+/// Poll the schematic hierarchy; on any change, reload + re-render it whole
+/// and push a `sch` frame (then a `present` frame — page indices may shift).
+///
+/// The watch set is every `.kicad_sch` the last good load read, plus the root's
+/// directory (whose mtime moves when an agent *creates* a new sub-sheet file
+/// that the root already references). A failed load — a torn write in any
+/// file, or a root referencing a sheet not written yet — is remembered by its
+/// signature set and retried when anything changes, or every ~2 s regardless.
+fn sch_watch_loop(root: &Path, shared: Arc<Shared>, poll: Duration) {
+    let root_dir = root.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let watch_set = |files: &[PathBuf]| -> Vec<PathBuf> {
+        let mut v = files.to_vec();
+        v.push(root_dir.clone());
+        v
+    };
+    let sigs = |files: &[PathBuf]| -> Vec<Option<Sig>> { files.iter().map(|f| stat_sig(f)).collect() };
+
+    let mut files = watch_set(&shared.sch.lock().unwrap().as_ref().map(|s| s.snap.files.clone()).unwrap_or_default());
+    let mut last = sigs(&files);
+    let mut bad: Option<(Vec<Option<Sig>>, std::time::Instant)> = None;
+
+    loop {
+        std::thread::sleep(poll);
+        let now = sigs(&files);
+        let retry_due = bad.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(2));
+        if now == last && !retry_due {
+            continue;
+        }
+        if bad.as_ref().is_some_and(|(b, _)| *b == now) && !retry_due {
+            continue;
+        }
+        let snap = match project::load_schematic(root) {
+            Ok(s) => s,
+            Err(e) => {
+                if bad.is_none() {
+                    eprintln!("pcbui serve: schematic not loadable yet ({e}); will retry");
+                }
+                bad = Some((now, std::time::Instant::now()));
+                continue;
+            }
+        };
+        bad = None;
+        files = watch_set(&snap.files);
+        last = sigs(&files);
+
+        let frame = {
+            let mut guard = shared.sch.lock().unwrap();
+            let Some(st) = guard.as_mut() else { return };
+            let same = st.snap.sheets.len() == snap.sheets.len()
+                && st.snap.sheets.iter().zip(&snap.sheets).all(|(a, b)| a.key == b.key && a.sha == b.sha && a.page == b.page && a.path == b.path);
+            if same {
+                continue; // e.g. `touch`, or an edit that renders identically
+            }
+            let ts = now_ms();
+            let mut changed = HashMap::new();
+            let mut touched = Vec::new();
+            for sheet in &snap.sheets {
+                let prev = st.snap.sheets.iter().find(|p| p.key == sheet.key);
+                if prev.is_some_and(|p| p.sha == sheet.sha) {
+                    continue;
+                }
+                changed.insert(sheet.key.clone(), project::diff_sheet(prev, sheet));
+                st.changed_ms.insert(sheet.key.clone(), ts);
+                touched.push(format!("{} {}", sheet.page, sheet.path));
+            }
+            st.snap = snap;
+            st.seq += 1;
+            st.ts = ts;
+            st.changed = changed;
+            eprintln!(
+                "pcbui serve: schematic seq={} changed: {} -> {} client(s)",
+                st.seq,
+                if touched.is_empty() { "(pages renumbered)".to_string() } else { touched.join(", ") },
+                shared.hub.client_count()
+            );
+            sch_frame_json(&shared.project.name, st).to_string()
+        };
+        shared.hub.broadcast_text(&frame);
+
+        // If the page being presented vanished, fall back to the root page.
+        let vanished = {
+            let sch = shared.sch.lock().unwrap();
+            let p = shared.present.lock().unwrap();
+            match (&p.view, sch.as_ref()) {
+                (View::Sheet(k), Some(st)) => !st.snap.sheets.iter().any(|s| &s.key == k),
+                _ => false,
+            }
+        };
+        if vanished {
+            shared.exec("sch", "server");
+        }
+        shared.hub.broadcast_text(&shared.present_frame());
+    }
+}
+
 // ---------------------------------------------------------------------------
 // HTTP + WebSocket connection handling
 // ---------------------------------------------------------------------------
@@ -558,10 +854,14 @@ struct Request {
     method: String,
     path: String,
     headers: HashMap<String, String>,
+    body: Vec<u8>,
 }
 
-/// Read + parse an HTTP request head (request line + headers, up to the blank
-/// line). Bounded to 16 KiB — this server only ever sees small GET requests.
+/// Max request body we accept (only `POST /api/cmd` has one: a command line).
+const MAX_BODY: usize = 64 * 1024;
+
+/// Read + parse an HTTP request: head (request line + headers, up to the blank
+/// line, bounded to 16 KiB) then a `Content-Length` body (bounded to 64 KiB).
 fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
     let mut buf = Vec::with_capacity(1024);
     let mut byte = [0u8; 1];
@@ -593,19 +893,21 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
-    Ok(Request { method, path, headers })
+    let len: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    if len > MAX_BODY {
+        return Err("request body too large".into());
+    }
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body).map_err(|e| e.to_string())?;
+    Ok(Request { method, path, headers, body })
 }
 
-fn handle_conn(
-    mut stream: TcpStream,
-    web_dist: &Path,
-    state: &Arc<Mutex<BoardState>>,
-    hub: &Arc<Hub>,
-) -> Result<(), String> {
+fn handle_conn(mut stream: TcpStream, web_dist: &Path, shared: &Arc<Shared>) -> Result<(), String> {
     stream.set_nodelay(true).ok();
     let req = read_request(&mut stream)?;
 
-    // Route: /ws → WebSocket upgrade; everything else → static file.
+    // Route: /ws → WebSocket upgrade; /api/* + /sch/* → project API;
+    // everything else → static file.
     let path_only = req.path.split('?').next().unwrap_or("/");
     let is_ws = path_only == "/ws"
         && req
@@ -613,13 +915,60 @@ fn handle_conn(
             .get("upgrade")
             .map(|u| u.eq_ignore_ascii_case("websocket"))
             .unwrap_or(false);
+    let get = req.method.eq_ignore_ascii_case("GET");
 
     if is_ws {
-        serve_ws(stream, &req, state, hub)
-    } else if req.method.eq_ignore_ascii_case("GET") {
+        serve_ws(stream, &req, shared)
+    } else if path_only == "/api/cmd" && req.method.eq_ignore_ascii_case("POST") {
+        let line = command_line(&req.body);
+        let reply = shared.exec(&line, "agent");
+        write_json(&mut stream, &reply)
+    } else if path_only == "/api/state" && get {
+        write_json(&mut stream, &shared.status())
+    } else if let (Some(rest), true) = (path_only.strip_prefix("/sch/"), get) {
+        serve_sheet_svg(&mut stream, rest, shared)
+    } else if get {
         serve_static(&mut stream, path_only, web_dist)
     } else {
-        write_simple(&mut stream, "405 Method Not Allowed", "only GET is served")
+        write_simple(&mut stream, "405 Method Not Allowed", "only GET (and POST /api/cmd) are served")
+    }
+}
+
+/// A `POST /api/cmd` body is either the bare command line or
+/// `{"cmd": "<line>"}`.
+fn command_line(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body).trim().to_string();
+    if text.starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(c) = v.get("cmd").and_then(|c| c.as_str()) {
+                return c.to_string();
+            }
+        }
+    }
+    text
+}
+
+fn write_json(stream: &mut TcpStream, v: &serde_json::Value) -> Result<(), String> {
+    let body = format!("{v:#}\n");
+    let head = http_head("200 OK", "", body.len(), "application/json; charset=utf-8");
+    stream.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
+    stream.write_all(body.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// `GET /sch/<idx>.svg` — one rendered page of the current hierarchy.
+fn serve_sheet_svg(stream: &mut TcpStream, rest: &str, shared: &Arc<Shared>) -> Result<(), String> {
+    let idx: Option<usize> = rest.strip_suffix(".svg").and_then(|n| n.parse().ok());
+    let svg = idx.and_then(|i| {
+        let sch = shared.sch.lock().unwrap();
+        sch.as_ref().and_then(|st| st.snap.sheets.get(i).map(|s| s.svg.clone()))
+    });
+    match svg {
+        Some(bytes) => {
+            let head = http_head("200 OK", "", bytes.len(), "image/svg+xml");
+            stream.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
+            stream.write_all(&bytes).map_err(|e| e.to_string())
+        }
+        None => write_simple(stream, "404 Not Found", "no such page"),
     }
 }
 
@@ -691,12 +1040,8 @@ fn write_simple(stream: &mut TcpStream, status: &str, body: &str) -> Result<(), 
 
 // ---- websocket -------------------------------------------------------------
 
-fn serve_ws(
-    stream: TcpStream,
-    req: &Request,
-    state: &Arc<Mutex<BoardState>>,
-    hub: &Arc<Hub>,
-) -> Result<(), String> {
+fn serve_ws(stream: TcpStream, req: &Request, shared: &Arc<Shared>) -> Result<(), String> {
+    let hub = &shared.hub;
     let key = req
         .headers
         .get("sec-websocket-key")
@@ -716,7 +1061,8 @@ fn serve_ws(
         w.write_all(resp.as_bytes()).map_err(|e| e.to_string())?;
     }
 
-    // Register + push the current board immediately.
+    // Register + push the current state immediately: board (if any), then the
+    // schematic page list (if any), then the presenter view.
     let alive = Arc::new(AtomicBool::new(true));
     let auto_drc = Arc::new(AtomicBool::new(false));
     let drc = DrcWorker::spawn(writer.clone(), hub.board_path.clone());
@@ -724,9 +1070,15 @@ fn serve_ws(
         static NEXT: AtomicU64 = AtomicU64::new(1);
         NEXT.fetch_add(1, Ordering::Relaxed)
     };
-    let snapshot = state.lock().unwrap().clone();
-    let meta = meta_json(&snapshot);
-    if !send_board(&writer, &snapshot.bytes, &meta) {
+    let mut ok = true;
+    if let Some(board) = &shared.board {
+        let snapshot = board.lock().unwrap().clone();
+        ok = send_board(&writer, &snapshot.bytes, &meta_json(&snapshot));
+    }
+    for text in [shared.sch_frame(), Some(shared.present_frame())].into_iter().flatten() {
+        ok = ok && ws_write(&mut writer.lock().unwrap(), 0x1, text.as_bytes()).is_ok();
+    }
+    if !ok {
         drc.shutdown();
         return Ok(()); // client vanished during the handshake
     }
@@ -738,9 +1090,10 @@ fn serve_ws(
     });
     eprintln!("pcbui serve: client #{id} connected ({} total)", hub.client_count());
 
-    // Reader loop: honor ping/close + the (read-only-safe) client control
-    // messages {type:"drc"} / {type:"autodrc", on}. Any error means the client
-    // is gone. These commands only ever *read* the board — they never mutate it.
+    // Reader loop: honor ping/close + the client control messages
+    // {type:"drc"} / {type:"autodrc", on} (read-only) and {type:"cmd"} (the
+    // presenter — changes what is *shown*, never the design). Any error means
+    // the client is gone.
     loop {
         match ws_read_frame(&mut reader) {
             Ok((0x8, _)) => break, // close
@@ -751,7 +1104,7 @@ fn serve_ws(
                     break;
                 }
             }
-            Ok((0x1, payload)) => handle_client_msg(&payload, state, &auto_drc, &drc),
+            Ok((0x1, payload)) => handle_client_msg(&payload, shared, &writer, &auto_drc, &drc),
             Ok(_) => {} // client binary/pong — ignored
             Err(_) => break,
         }
@@ -762,30 +1115,42 @@ fn serve_ws(
     Ok(())
 }
 
-/// Handle a client control message (a WS text frame). The follow viewer is
-/// read-only, so the only understood commands trigger a DRC run or toggle the
-/// per-client auto-DRC — both of which merely *read* the current board.
+/// Handle a client control message (a WS text frame): DRC run / auto toggle
+/// (both merely *read* the board) and presenter commands, whose reply
+/// `{type:"cmdResult", id, …}` goes back to the sender only (the view change
+/// itself is broadcast to everyone by `Shared::exec`).
 fn handle_client_msg(
     payload: &[u8],
-    state: &Arc<Mutex<BoardState>>,
+    shared: &Arc<Shared>,
+    writer: &Arc<Mutex<TcpStream>>,
     auto_drc: &AtomicBool,
     drc: &DrcWorker,
 ) {
     let Ok(text) = std::str::from_utf8(payload) else { return };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { return };
+    let board_bytes = || shared.board.as_ref().map(|b| b.lock().unwrap().bytes.clone());
     match v.get("type").and_then(|t| t.as_str()) {
         Some("drc") => {
-            let bytes = state.lock().unwrap().bytes.clone();
-            drc.request(bytes);
+            if let Some(bytes) = board_bytes() {
+                drc.request(bytes);
+            }
         }
         Some("autodrc") => {
             let on = v.get("on").and_then(serde_json::Value::as_bool).unwrap_or(false);
             auto_drc.store(on, Ordering::Relaxed);
             if on {
                 // Kick off one run immediately so enabling shows results now.
-                let bytes = state.lock().unwrap().bytes.clone();
-                drc.request(bytes);
+                if let Some(bytes) = board_bytes() {
+                    drc.request(bytes);
+                }
             }
+        }
+        Some("cmd") => {
+            let line = v.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
+            let mut reply = shared.exec(line, "ui");
+            reply["type"] = serde_json::json!("cmdResult");
+            reply["id"] = v.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            let _ = ws_write(&mut writer.lock().unwrap(), 0x1, reply.to_string().as_bytes());
         }
         _ => {}
     }
@@ -916,7 +1281,7 @@ fn sha1(data: &[u8]) -> [u8; 20] {
     out
 }
 
-fn sha1_hex(data: &[u8]) -> String {
+pub(crate) fn sha1_hex(data: &[u8]) -> String {
     let d = sha1(data);
     let mut s = String::with_capacity(40);
     for b in d {

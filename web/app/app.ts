@@ -13,6 +13,7 @@
  */
 
 import { KicadClient } from "../src/client.js";
+import { SchView, type SchChanged } from "./sch_view.js";
 import type { LayerInfo, RenderFrame, ScenarioInputs } from "../pkg/kicad_wasm";
 
 type Renderer = "raster" | "webgl";
@@ -214,6 +215,10 @@ el<HTMLInputElement>("file").addEventListener("change", async (e) => {
 });
 
 el<HTMLButtonElement>("fit").addEventListener("click", async () => {
+  if (project?.isSchematicShown()) {
+    schView.fit();
+    return;
+  }
   if (viewerHandle === null) return;
   await client.call("viewerFit", [viewerHandle]);
   void scheduleRender();
@@ -671,6 +676,12 @@ class FollowController {
       this.onDrc(msg as DrcFrame);
       return;
     }
+    // Project mode frames (schematic pages, shared presenter view, replies).
+    const pmsg = msg as unknown as ProjectFrame;
+    if (pmsg.type === "sch" || pmsg.type === "present" || pmsg.type === "cmdResult") {
+      project.onFrame(pmsg);
+      return;
+    }
     if (msg.type !== "board" || !this.pendingBytes) return;
     const meta = msg as FollowMeta;
     const bytes = new Uint8Array(this.pendingBytes);
@@ -702,6 +713,7 @@ class FollowController {
         this.latest = null;
         try {
           await applyFollowBoard(b, m.name);
+          project.onBoard(m.name);
           this.appliedSeq = m.seq;
           this.updateStatus(m);
           // Wave-2: flash changed items, refresh the (read-only) history panel,
@@ -776,7 +788,328 @@ class FollowController {
   }
 }
 
+// ---- project mode: schematic pages + the shared presenter view -------------
+//
+// When `pcbui serve` follows a project with a schematic, the server also sends
+// `{type:"sch"}` (the page list; SVGs are fetched per page) and
+// `{type:"present"}` (the shared view: which page / the board, zoom target,
+// caption). Every navigation control here issues the SAME command language as
+// `pcbui show` — over the WS, so the server applies it and every *linked*
+// viewer (and the agent's `pcbui show status`) sees it. Unlinked, the controls
+// only move this browser's own view.
+
+interface SchSheetInfo {
+  idx: number;
+  page: string;
+  name: string;
+  path: string;
+  key: string;
+  file: string;
+  depth: number;
+  sha: string;
+  changedMs?: number | null;
+  changed?: SchChanged | null;
+}
+
+interface SchFrame {
+  type: "sch";
+  project: string;
+  seq: number;
+  ts: number;
+  sheets: SchSheetInfo[];
+  warnings: string[];
+}
+
+type PresentTarget =
+  | { kind: "fit" }
+  | { kind: "box"; x0: number; y0: number; x1: number; y1: number }
+  | { kind: "point"; x: number; y: number };
+
+interface PresentFrame {
+  type: "present";
+  seq: number;
+  view: { kind: "board" } | { kind: "sheet"; key: string; idx: number | null };
+  title: string;
+  target: PresentTarget;
+  focus: string | null;
+  note: string | null;
+  by: string;
+}
+
+interface CmdResult {
+  type: "cmdResult";
+  id: number;
+  ok: boolean;
+  message?: string;
+  error?: string;
+}
+
+type ProjectFrame = SchFrame | PresentFrame | CmdResult;
+type LocalView = { kind: "board" } | { kind: "sheet"; key: string };
+
+const mainEl = el<HTMLDivElement>("main");
+const schView = new SchView(el<HTMLDivElement>("sch-wrap"), el<HTMLDivElement>("sch-page"), el<HTMLDivElement>("sch-overlay"));
+
+/** The board canvas may have been sized while hidden (schematic up): match
+ * the viewer to the visible canvas before any fit math. */
+async function syncBoardCanvas(): Promise<void> {
+  if (viewerHandle === null) return;
+  const [w, h] = canvasSize();
+  await client.call("viewerSetCanvasSize", [viewerHandle, w, h]).catch(() => {});
+}
+
+/** Zoom the board view onto a world point (nm) and ring it briefly. */
+async function boardFocus(x: number, y: number): Promise<void> {
+  if (viewerHandle === null) return;
+  const vh = viewerHandle;
+  await syncBoardCanvas();
+  await client.call("viewerFit", [vh]);
+  const vp = await client.call<number[]>("viewerViewport", [vh]).catch(() => null);
+  const fitScale = vp && vp.length === 3 ? vp[0] : 0.02;
+  await client.call("viewerSetViewport", [vh, fitScale * 8, x, y]).catch(() => {});
+  await client.call("viewerSetHighlight", [vh, JSON.stringify([{ x, y, kind: 1 }])]).catch(() => {});
+  void scheduleRender();
+  clearTimeout(highlightTimer);
+  highlightTimer = setTimeout(() => {
+    if (viewerHandle !== null) {
+      void client.call("viewerClearHighlight", [viewerHandle]).then(() => scheduleRender()).catch(() => {});
+    }
+  }, 4000);
+}
+
+class ProjectController {
+  sheets: SchSheetInfo[] = [];
+  view: LocalView | null = null;
+  lastPresent: PresentFrame | null = null;
+  linked = true;
+  boardName: string | null = null;
+  private appliedPresentSeq = 0;
+  private schFrames = 0;
+  private cmdSeq = 0;
+  private pending = new Map<number, (r: CmdResult) => void>();
+  private resultTimer: ReturnType<typeof setTimeout> | undefined;
+
+  private tree = el<HTMLDivElement>("sheet-tree");
+  private boardEntry = el<HTMLDivElement>("board-entry");
+  private viewField = el<HTMLElement>("follow-view");
+  private caption = el<HTMLDivElement>("caption");
+  private cmdInput = el<HTMLInputElement>("cmd");
+  private cmdResult = el<HTMLSpanElement>("cmd-result");
+  private jump = el<HTMLInputElement>("jump-edits");
+
+  constructor(private send: (obj: unknown) => void) {
+    const linkedBox = el<HTMLInputElement>("linked");
+    linkedBox.addEventListener("change", () => {
+      this.linked = linkedBox.checked;
+      if (this.linked && this.lastPresent) {
+        this.appliedPresentSeq = 0; // re-apply the shared view now
+        void this.applyPresent(this.lastPresent);
+      }
+    });
+    el<HTMLButtonElement>("nav-prev").addEventListener("click", () => this.nav("prev"));
+    el<HTMLButtonElement>("nav-next").addEventListener("click", () => this.nav("next"));
+    el<HTMLButtonElement>("nav-up").addEventListener("click", () => this.nav("up"));
+    this.cmdInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && this.cmdInput.value.trim()) {
+        const line = this.cmdInput.value.trim();
+        void this.cmd(line).then((r) => {
+          if (r.ok) this.cmdInput.value = "";
+        });
+      } else if (e.key === "Escape") {
+        this.cmdInput.blur();
+      }
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.target instanceof HTMLInputElement) return;
+      if (e.key === "PageDown") this.nav("next");
+      else if (e.key === "PageUp") this.nav("prev");
+      else if (e.key === "/") {
+        e.preventDefault();
+        this.cmdInput.focus();
+      } else if (e.key === "f") el<HTMLButtonElement>("fit").click();
+      else return;
+      e.preventDefault();
+    });
+    setInterval(() => this.renderTree(), 5000); // age the "edited" marks
+  }
+
+  isSchematicShown(): boolean {
+    return this.view?.kind === "sheet";
+  }
+
+  onFrame(f: ProjectFrame): void {
+    if (f.type === "sch") void this.onSch(f);
+    else if (f.type === "present") void this.onPresent(f);
+    else this.onCmdResult(f);
+  }
+
+  onBoard(name: string): void {
+    this.boardName = name;
+    this.renderTree();
+  }
+
+  /** Run a presenter command on the server (shared view). */
+  cmd(line: string, timeoutMs = 15000): Promise<CmdResult> {
+    const id = ++this.cmdSeq;
+    this.send({ type: "cmd", cmd: line, id });
+    return new Promise((resolve) => {
+      const done = (r: CmdResult) => {
+        this.pending.delete(id);
+        this.cmdResult.textContent = r.ok ? r.message ?? "ok" : r.error ?? "failed";
+        this.cmdResult.classList.toggle("err", !r.ok);
+        clearTimeout(this.resultTimer);
+        this.resultTimer = setTimeout(() => (this.cmdResult.textContent = ""), r.ok ? 4000 : 9000);
+        resolve(r);
+      };
+      this.pending.set(id, done);
+      setTimeout(() => {
+        if (this.pending.has(id)) done({ type: "cmdResult", id, ok: false, error: `${line}: no reply (disconnected?)` });
+      }, timeoutMs);
+    });
+  }
+
+  private onCmdResult(r: CmdResult): void {
+    this.pending.get(r.id)?.(r);
+  }
+
+  /** Navigation from the UI: shared when linked, local otherwise. */
+  private nav(line: string, local?: LocalView): void {
+    if (this.linked) {
+      void this.cmd(line);
+      return;
+    }
+    const order: LocalView[] = this.sheets.map((s) => ({ kind: "sheet", key: s.key }) as LocalView);
+    if (this.boardName) order.push({ kind: "board" });
+    const cur = order.findIndex((v) => sameView(v, this.view));
+    let next: LocalView | undefined = local;
+    if (!next && (line === "next" || line === "prev") && order.length > 0) {
+      const n = order.length;
+      next = order[line === "next" ? (cur + 1 + n) % n : (cur - 1 + n) % n];
+    } else if (!next && line === "up" && this.view?.kind === "sheet") {
+      const me = this.sheets.find((s) => s.key === (this.view as { key: string }).key);
+      const parent = me ? me.path.replace(/[^/]+\/$/, "") : "";
+      const p = this.sheets.find((s) => s.path === parent);
+      if (p) next = { kind: "sheet", key: p.key };
+    }
+    if (next) void this.showView(next, { kind: "fit" });
+  }
+
+  private async onSch(f: SchFrame): Promise<void> {
+    const first = this.schFrames++ === 0;
+    mainEl.classList.add("project");
+    el<HTMLElement>("nav-project").textContent = f.project;
+    const prevSha = new Map(this.sheets.map((s) => [s.key, s.sha]));
+    this.sheets = f.sheets;
+    // Pages edited in THIS update (not on the connect snapshot).
+    const edited = first ? [] : f.sheets.filter((s) => prevSha.get(s.key) !== s.sha);
+    this.renderTree(edited.map((s) => s.key));
+
+    const cur = this.view?.kind === "sheet" ? f.sheets.find((s) => s.key === (this.view as { key: string }).key) : undefined;
+    if (cur && edited.some((s) => s.key === cur.key)) {
+      await schView.show(cur.idx, cur.key, cur.sha);
+      schView.flash(cur.changed);
+    } else if (edited.length > 0 && this.jump.checked) {
+      const target = edited[0];
+      await this.showView({ kind: "sheet", key: target.key }, { kind: "fit" });
+      schView.flash(target.changed);
+    } else if (cur) {
+      await schView.show(cur.idx, cur.key, cur.sha); // idx may have shifted
+    }
+  }
+
+  private async onPresent(f: PresentFrame): Promise<void> {
+    this.lastPresent = f;
+    this.caption.classList.toggle("on", !!f.note);
+    el<HTMLSpanElement>("caption-text").textContent = f.note ?? "";
+    el<HTMLSpanElement>("caption-by").textContent = f.note ? `— ${f.by}` : "";
+    if (!this.linked && this.view !== null) return;
+    await this.applyPresent(f);
+  }
+
+  private async applyPresent(f: PresentFrame): Promise<void> {
+    // The server re-sends the current frame after schematic reloads (page
+    // indices may shift); only a NEW seq re-applies the zoom target.
+    if (f.seq === this.appliedPresentSeq) return;
+    this.appliedPresentSeq = f.seq;
+    const v: LocalView = f.view.kind === "board" ? { kind: "board" } : { kind: "sheet", key: f.view.key };
+    await this.showView(v, f.target, f.focus);
+  }
+
+  /** Switch this browser's view and apply a zoom target. */
+  private async showView(v: LocalView, target: PresentTarget, focus?: string | null): Promise<void> {
+    this.view = v;
+    mainEl.classList.toggle("mode-sch", v.kind === "sheet");
+    if (v.kind === "sheet") {
+      const s = this.sheets.find((x) => x.key === v.key);
+      if (!s) return;
+      await schView.show(s.idx, s.key, s.sha).catch((e) => setStatus(`page load failed: ${e}`));
+      if (target.kind === "box") schView.focusBox(target.x0, target.y0, target.x1, target.y1);
+      else schView.fit();
+      this.viewField.textContent = `page ${s.page} ${s.path}${focus ? ` · ${focus}` : ""}`;
+    } else {
+      this.viewField.textContent = `board${focus ? ` · ${focus}` : ""}`;
+      if (target.kind === "point") await boardFocus(target.x, target.y);
+      else if (viewerHandle !== null) {
+        await syncBoardCanvas();
+        await client.call("viewerFit", [viewerHandle]).catch(() => {});
+        void scheduleRender();
+      }
+    }
+    this.renderTree();
+  }
+
+  renderTree(hot: string[] = []): void {
+    const now = Date.now();
+    this.tree.textContent = "";
+    if (this.sheets.length === 0) {
+      this.tree.innerHTML = '<div class="muted">no schematic</div>';
+    }
+    for (const s of this.sheets) {
+      const row = document.createElement("div");
+      row.className = "nav-row";
+      if (this.view?.kind === "sheet" && this.view.key === s.key) row.classList.add("current");
+      const age = s.changedMs ? now - s.changedMs : Infinity;
+      if (age < 120_000) row.classList.add("edited");
+      if (hot.includes(s.key)) row.classList.add("edited-hot");
+      row.style.paddingLeft = `${6 + s.depth * 14}px`;
+      row.title = `${s.path}  (${s.file})`;
+      const pg = document.createElement("span");
+      pg.className = "pg";
+      pg.textContent = s.page;
+      const nm = document.createElement("span");
+      nm.className = "nm";
+      nm.textContent = s.depth === 0 ? `${s.name} (root)` : s.name;
+      const ed = document.createElement("span");
+      ed.className = "ed";
+      ed.textContent = age < 120_000 ? `${Math.round(age / 1000)}s` : "";
+      row.append(pg, nm, ed);
+      row.addEventListener("click", () => this.nav(`sheet ${s.path}`, { kind: "sheet", key: s.key }));
+      this.tree.append(row);
+    }
+    this.boardEntry.textContent = "";
+    if (this.boardName) {
+      const row = document.createElement("div");
+      row.className = "nav-row" + (this.view?.kind === "board" ? " current" : "");
+      const nm = document.createElement("span");
+      nm.className = "nm";
+      nm.textContent = this.boardName;
+      row.append(nm);
+      row.addEventListener("click", () => this.nav("board", { kind: "board" }));
+      this.boardEntry.append(row);
+    } else {
+      this.boardEntry.innerHTML = '<div class="muted">no board</div>';
+    }
+  }
+}
+
+function sameView(a: LocalView | null, b: LocalView | null): boolean {
+  if (!a || !b) return false;
+  if (a.kind === "board" || b.kind === "board") return a.kind === b.kind;
+  return a.key === b.key;
+}
+
 const follow = followMode ? new FollowController() : null;
+const project = new ProjectController((obj) => follow?.send(obj));
 
 if (follow) {
   followBar?.classList.add("on");
@@ -854,8 +1187,23 @@ declare global {
     kicadHarness: typeof harness;
     kicadClient: KicadClient;
     kicadFollow: typeof followHarness;
+    kicadProject: typeof projectHarness;
   }
 }
 window.kicadHarness = harness;
 window.kicadClient = client;
 window.kicadFollow = followHarness;
+
+/** Project-mode test/automation surface. */
+const projectHarness = {
+  state: () => ({
+    view: project.view,
+    linked: project.linked,
+    sheets: project.sheets.map((s) => ({ page: s.page, path: s.path, key: s.key, sha: s.sha })),
+    present: project.lastPresent,
+  }),
+  cmd: (line: string) => project.cmd(line),
+  schViewport: () => schView.viewport(),
+  schKey: () => schView.key,
+};
+window.kicadProject = projectHarness;
