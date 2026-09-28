@@ -32,16 +32,22 @@ use crate::erc::Violation;
 use crate::ErceT;
 use crate::erc_settings::{ErcSettings, Severity};
 
-/// One row of a sym-lib-table.
-#[derive(Debug, Clone)]
+/// One row of a library table (`sym-lib-table` or `fp-lib-table` — the two
+/// share the `(lib (name …)(type …)(uri …))` grammar).
+#[derive(Debug, Clone, Default)]
 pub struct LibTableRow {
     pub nickname: String,
     pub uri: String,
+    /// `LIBRARY_TABLE_ROW::Type()` — the plugin name (`"KiCad"`, `"Legacy"`,
+    /// `"Altium Designer"`, …). `PCB_IO_MGR::EnumFromStr` /
+    /// `SCH_IO_MGR::EnumFromStr` compare it case-insensitively.
+    pub lib_type: String,
     pub disabled: bool,
 }
 
-/// Parse the `(sym_lib_table (lib (name X)(type T)(uri U)…)…)` format. A
-/// minimal recursive S-expression scan — the table grammar is flat.
+/// Parse the `(sym_lib_table (lib (name X)(type T)(uri U)…)…)` format — and
+/// the identical `(fp_lib_table …)` one. A minimal recursive S-expression
+/// scan; the table grammar is flat.
 pub fn parse_lib_table(text: &str) -> Vec<LibTableRow> {
     let mut rows = Vec::new();
     let mut chars = text.char_indices().peekable();
@@ -85,11 +91,7 @@ pub fn parse_lib_table(text: &str) -> Vec<LibTableRow> {
         if tokens[i] == "(" && i + 1 < tokens.len() && tokens[i + 1] == "lib" {
             let mut depth = 1;
             let mut j = i + 2;
-            let mut row = LibTableRow {
-                nickname: String::new(),
-                uri: String::new(),
-                disabled: false,
-            };
+            let mut row = LibTableRow::default();
 
             while j < tokens.len() && depth > 0 {
                 match tokens[j].as_str() {
@@ -105,6 +107,11 @@ pub fn parse_lib_table(text: &str) -> Vec<LibTableRow> {
                                 "uri" => {
                                     if j + 2 < tokens.len() {
                                         row.uri = unq(&tokens[j + 2]);
+                                    }
+                                }
+                                "type" => {
+                                    if j + 2 < tokens.len() {
+                                        row.lib_type = unq(&tokens[j + 2]);
                                     }
                                 }
                                 "disabled" => row.disabled = true,
@@ -231,10 +238,11 @@ pub fn expand_uri_vars_in_project(uri: &str, project_dir: Option<&Path>) -> Stri
     out
 }
 
-/// The global sym-lib-table path: `$KICAD_CONFIG_HOME/<major.minor>/…`.
-fn global_table_path(settings_version: &str) -> Option<PathBuf> {
+/// The global library-table path: `$KICAD_CONFIG_HOME/<major.minor>/<name>`,
+/// where `<name>` is `sym-lib-table` or `fp-lib-table`.
+pub(crate) fn global_table_path(settings_version: &str, file_name: &str) -> Option<PathBuf> {
     let home = std::env::var("KICAD_CONFIG_HOME").ok()?;
-    Some(PathBuf::from(home).join(settings_version).join("sym-lib-table"))
+    Some(PathBuf::from(home).join(settings_version).join(file_name))
 }
 
 /// Run the lib-symbol-issues check over every screen.
@@ -253,7 +261,7 @@ pub fn test_lib_symbol_issues(
     let mut rows: HashMap<String, LibTableRow> = HashMap::new();
 
     // Global table first, then the project table overrides.
-    if let Some(global) = global_table_path(settings_version) {
+    if let Some(global) = global_table_path(settings_version, "sym-lib-table") {
         if let Ok(text) = std::fs::read_to_string(&global) {
             for row in parse_lib_table(&text) {
                 rows.insert(row.nickname.clone(), row);
@@ -370,6 +378,7 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].nickname, "Device");
         assert_eq!(rows[0].uri, "${KICAD9_SYMBOL_DIR}/Device.kicad_sym");
+        assert_eq!(rows[0].lib_type, "KiCad");
         assert!(!rows[0].disabled);
         assert!(rows[1].disabled);
     }

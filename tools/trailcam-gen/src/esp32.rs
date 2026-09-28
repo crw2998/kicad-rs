@@ -114,9 +114,25 @@ pub fn build(b: &mut Builder) {
     );
 
     // ---- power & ground ----
-    b.power("+3V3", u.pin("2"));
+    // A long stub for +3V3: the default 2.54 mm one put the glyph on the row
+    // above, where its UPWARD arrow tip landed exactly on the ESP_EN stub of
+    // pin 3 — `lint()`'s `symbol_graphic_on_foreign_wire`, i.e. a sheet that
+    // READS as connected where it is not.
+    let v3 = b.power_on_pin_len("+3V3", u.pin("2"), 12.7);
+    let v3 = v3.reference().to_string();
+    b.set_field_pos(&v3, kicad_sch::FieldT::Value, -2.54, -3.81);
     for g in ["1", "15", "37", "38"] {
-        b.power("GND", u.pin(g));
+        let glyph = b.power_on_pin("GND", u.pin(g));
+        // The left/right pin columns are 2.54 mm apart and every neighbouring
+        // row carries a global label whose text runs back across this column,
+        // so push the rail name out of the label band.
+        let r = glyph.reference().to_string();
+        // 12.7 mm, not a token nudge: every neighbouring row's global label
+        // runs ~7 mm back across this column, so anything closer is still in
+        // the label band. There is no room to go vertically — consecutive rows
+        // are 2.54 mm apart and a text box is ~1.75 mm tall.
+        let dx = if u.pin(g).x < u.pos().x { -12.7 } else { 12.7 };
+        b.set_field_pos(&r, kicad_sch::FieldT::Value, dx, 3.81);
     }
 
     // ---- EN (pin 3) reset strap: 10k pull-up + 100nF to GND + reset button ----
@@ -124,7 +140,8 @@ pub fn build(b: &mut Builder) {
     b.net("ESP_EN", &[u.pin("3"), r_en.pin("2")]);
     b.power("+3V3", r_en.pin("1"));
 
-    let c_en = b.place("C", "C1", "100nF", "C_0402_1005Metric", 170.0, 46.0);
+    // Moved right: at x=170 its ESP_EN label text printed on top of R1's.
+    let c_en = b.place("C", "C1", "100nF", "C_0402_1005Metric", 176.0, 46.0);
     b.net("ESP_EN", &[c_en.pin("1")]);
     b.power("GND", c_en.pin("2"));
 
@@ -142,11 +159,17 @@ pub fn build(b: &mut Builder) {
     b.power("GND", sw_io0.pin("2"));
 
     // ---- decoupling: 100nF on the 3V3 pin + 10µF bulk across +3V3/GND ----
-    let c_dec = b.place("C", "C2", "100nF", "C_0402_1005Metric", 160.0, 112.0);
+    // Fields LEFT: the default beside-placement put the Value under the ESP_EN
+    // global label's text.
+    let c_dec = b.place_with(
+        Place::part("C", "C2", "100nF", "C_0402_1005Metric", 150.0, 112.0)
+            .fields_beside(Side::Left),
+    );
     b.power("+3V3", c_dec.pin("1"));
     b.power("GND", c_dec.pin("2"));
 
-    let c_bulk = b.place("C", "C3", "10uF", "C_0805_2012Metric", 176.0, 124.0);
+    // Moved clear of U3's Value text, which is ~20 mm wide under the module.
+    let c_bulk = b.place("C", "C3", "10uF", "C_0805_2012Metric", 200.0, 128.0);
     b.power("+3V3", c_bulk.pin("1"));
     b.power("GND", c_bulk.pin("2"));
 

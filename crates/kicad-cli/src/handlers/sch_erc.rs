@@ -151,6 +151,17 @@ pub fn run(args: &ParsedArgs) -> Output {
         &settings_version,
     ));
 
+    // TestFootprintLinkIssues (`eeschema/erc.cpp:2413`) — a symbol's
+    // `Footprint` field that does not resolve through `fp-lib-table`.  The C++
+    // gates it on the cvpcb kiface being loadable; headless we always run it,
+    // the same way `test_lib_symbol_issues` is called from here rather than
+    // from `run_erc`.
+    violations.extend(kicad_erc::footprint_link_issues::test_footprint_link_issues(
+        &graph,
+        &settings,
+        &settings_version,
+    ));
+
     let date = iso8601_now();
     // WriteJsonReport: source = wxFileName( sch->GetFileName() ).GetFullName()
     // (file name with extension, no directory).

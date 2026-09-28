@@ -209,6 +209,17 @@ pub fn plot_shape(
     plotter.set_dash(pen, LineStyle::Solid);
 }
 
+// NOTE(kicad parity): a SOLID shape can still *render* dashed in SVG, and the
+// bug is upstream's, not this function's.  `SVG_PLOTTER::setSVGPlotStyle`
+// writes `stroke-dasharray` only for the non-solid styles (`//do nothing` in
+// the `LINE_STYLE::SOLID` arm, `common/plotters/SVG_plotter.cpp:284-289`), and
+// `SVG_PLOTTER::PlotPoly` (`SVG_plotter.cpp:622-646`) is the one primitive that
+// emits an inline `style=` without re-opening the `<g>` — so a POLY/BEZIER
+// plotted after any dashed rect/line/arc inherits that group's dash.  Reported
+// from the field as "Notes-layer polylines plot with inconsistent dash style".
+// Pinned by `tests/notes_poly_dash.rs`; fixing it means deviating from
+// `kicad-cli`'s byte output in `kicad-plot`.
+
 fn plot_shape_geometry(
     plotter: &mut dyn Plotter,
     s: &kicad_eda::eda_shape::EdaShape,

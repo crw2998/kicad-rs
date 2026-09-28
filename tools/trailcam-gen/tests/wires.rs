@@ -80,11 +80,18 @@ fn a_wire_only_sheet_connects_with_no_labels_anywhere() {
 }
 
 /// **The tee rule, half one:** a wire END landing in the MIDDLE of another
-/// wire does NOT connect. The trunk has to be split at the tee. (KiCad's wire
-/// tool splits it for you; a programmatic author must do it.)
+/// wire does NOT connect *as written*. The trunk has to be split at the tee.
+///
+/// R7-03 note: this pins the FILE-FORMAT rule, so it has to opt out of the
+/// `finish()`-time schematic cleanup — which exists precisely to stop an author
+/// shipping this geometry, and which makes the same sheet connect (see
+/// `cleanup_splits_an_unsplit_trunk_so_a_mid_segment_end_connects`). Before
+/// round 7 there was no cleanup and no `set_cleanup` call here; the assertion
+/// itself is unchanged.
 #[test]
 fn a_wire_end_mid_segment_does_not_connect() {
     let mut b = Builder::new("tee");
+    b.set_cleanup(false);
     define_parts(&mut b);
 
     let r1 = b.place("P2", "R1", "1k", "", 50.0, 40.0);
@@ -296,4 +303,190 @@ fn wires_emits_a_connected_polyline() {
         nets.contains(&vec!["R1.2".to_string(), "R2.1".to_string()]),
         "the run must be one net; got {nets:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// R7-03 — the finish()-time schematic cleanup
+// ---------------------------------------------------------------------------
+
+/// Every wire on the sheet, as (start, end).
+fn wires_of(b: &Builder) -> Vec<(Vector2I, Vector2I)> {
+    b.file
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            SchItem::Line(w) if w.common.layer == SchLayerId::Wire => Some((w.start, w.end)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn junctions_of(b: &Builder) -> Vec<Vector2I> {
+    b.file
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            SchItem::Junction(j) => Some(j.pos),
+            _ => None,
+        })
+        .collect()
+}
+
+/// **R7-03, the ordinary-authoring-order hazard.** A branch drawn so its END
+/// lands mid-trunk, with no `tee()` at all, is exactly what eeschema's wire tool
+/// turns into a dot-plus-split the moment you release the mouse
+/// (`JUNCTION_HELPERS::AnalyzePoint` sees 3 exit angles). The cleanup pass does
+/// the same, so the written sheet means one net in every KiCad version — with no
+/// call from the author.
+#[test]
+fn cleanup_splits_an_unsplit_trunk_so_a_mid_segment_end_connects() {
+    let mut b = Builder::new("cleanup");
+    define_parts(&mut b);
+
+    let r1 = b.place("P2", "R1", "1k", "", 50.0, 40.0);
+    let r2 = b.place("P2", "R2", "1k", "", 50.0, 60.0);
+    let r3 = b.place("P2", "R3", "1k", "", 70.0, 50.0);
+
+    let top = r1.pin("2");
+    let bottom = Vector2I::new(top.x, r2.pin("2").y);
+    let mid = Vector2I::new(top.x, (top.y + bottom.y) / 2);
+    b.wire(top, bottom); // ONE unsplit trunk, no tee anywhere
+    b.wire(r2.pin("2"), bottom);
+    b.wire(r3.pin("1"), mid);
+
+    // Before finish(): the raw geometry still has the unsplit trunk.
+    assert!(wires_of(&b).contains(&(top, bottom)));
+    assert!(junctions_of(&b).is_empty());
+
+    let warnings = b.cleanup_now();
+    assert!(warnings.is_empty(), "nothing to warn about here: {warnings:?}");
+    let wires = wires_of(&b);
+    assert!(
+        wires.contains(&(top, mid)) && wires.contains(&(mid, bottom)),
+        "cleanup must split the trunk at the branch end; got {wires:?}"
+    );
+    assert!(!wires.contains(&(top, bottom)), "unsplit trunk survived: {wires:?}");
+    assert_eq!(junctions_of(&b), vec![mid], "and add the dot eeschema would add");
+
+    let nets = nets_of(b, "cleanup_mid");
+    assert!(
+        nets.iter().any(|n| n.contains(&"R3.1".to_string())
+            && n.contains(&"R1.2".to_string())
+            && n.contains(&"R2.2".to_string())),
+        "after cleanup the branch is on the trunk's net; got {nets:?}"
+    );
+}
+
+/// **R7-03, the order-dependence.** `tee(p)` called BEFORE the trunk through
+/// `p` exists leaves a dot and an unsplit trunk — silently, and reachable from
+/// perfectly ordinary authoring order. Cleanup splits it at write time, so the
+/// order stops mattering.
+#[test]
+fn cleanup_fixes_a_tee_called_before_the_trunk_was_drawn() {
+    let mut b = Builder::new("cleanup");
+    define_parts(&mut b);
+
+    let r1 = b.place("P2", "R1", "1k", "", 50.0, 40.0);
+    let r2 = b.place("P2", "R2", "1k", "", 50.0, 60.0);
+    let r3 = b.place("P2", "R3", "1k", "", 70.0, 50.0);
+
+    let top = r1.pin("2");
+    let bottom = Vector2I::new(top.x, r2.pin("2").y);
+    let mid = Vector2I::new(top.x, (top.y + bottom.y) / 2);
+
+    // The mistake: tee FIRST …
+    b.tee(mid);
+    // … then the trunk and the branch.
+    b.wire(top, bottom);
+    b.wire(r2.pin("2"), bottom);
+    b.wire(r3.pin("1"), mid);
+
+    // `tee` had nothing to split, so it only left a dot.
+    assert_eq!(junctions_of(&b), vec![mid]);
+    assert!(wires_of(&b).contains(&(top, bottom)), "the trunk is unsplit");
+
+    b.cleanup_now();
+    let wires = wires_of(&b);
+    assert!(
+        wires.contains(&(top, mid)) && wires.contains(&(mid, bottom)),
+        "cleanup must split the trunk under the pre-existing dot; got {wires:?}"
+    );
+    assert_eq!(junctions_of(&b), vec![mid], "and not duplicate the dot");
+}
+
+/// Cleanup must NOT invent a dot at a plain L-corner or at a straight
+/// continuation drawn as two abutting segments — two exit angles, not three
+/// (`AnalyzePoint` merges collinear wires first, which is the subtle half).
+#[test]
+fn cleanup_adds_no_dot_at_a_corner_or_a_straight_continuation() {
+    let mut b = Builder::new("cleanup");
+    define_parts(&mut b);
+    let r1 = b.place("P2", "R1", "1k", "", 50.0, 50.0);
+    let r2 = b.place("P2", "R2", "1k", "", 80.0, 70.0);
+    let a = r1.pin("2");
+    let z = r2.pin("1");
+    // L-route: corner at (z.x, a.y). Plus the first leg drawn as two abutting
+    // collinear halves, so the half-way point is a straight continuation.
+    let corner = Vector2I::new(z.x, a.y);
+    let half = Vector2I::new((a.x + corner.x) / 2, a.y);
+    b.wires(&[a, half, corner, z]);
+
+    b.cleanup_now();
+    assert!(
+        junctions_of(&b).is_empty(),
+        "no dot belongs at a corner or a continuation; got {:?}",
+        junctions_of(&b)
+    );
+    assert_eq!(wires_of(&b).len(), 3, "and nothing gets split: {:?}", wires_of(&b));
+}
+
+/// A run drawn as OVERLAPPING collinear wires: the exact duplicate is removed
+/// and the partial overlap is warned about. Both were silent before.
+#[test]
+fn cleanup_removes_duplicate_wires_and_warns_about_partial_overlaps() {
+    let mut b = Builder::new("cleanup");
+    define_parts(&mut b);
+    let r1 = b.place("P2", "R1", "1k", "", 50.0, 50.0);
+    let r2 = b.place("P2", "R2", "1k", "", 80.0, 50.0);
+    let a = r1.pin("2");
+    let z = r2.pin("1");
+    b.wire(a, z);
+    b.wire(a, z); // exact duplicate
+    b.wire(a, Vector2I::new((a.x + z.x) / 2, a.y)); // partial overlap
+
+    let warnings = b.cleanup_now();
+    assert_eq!(
+        wires_of(&b).len(),
+        2,
+        "the exact duplicate must go: {:?}",
+        wires_of(&b)
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("duplicate wire")),
+        "a duplicate must be warned about: {warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("overlapping collinear")),
+        "a partial overlap must be warned about: {warnings:?}"
+    );
+}
+
+/// `set_cleanup(false)` really does leave the geometry alone.
+#[test]
+fn set_cleanup_false_writes_the_geometry_verbatim() {
+    let mut b = Builder::new("cleanup");
+    b.set_cleanup(false);
+    define_parts(&mut b);
+    let r1 = b.place("P2", "R1", "1k", "", 50.0, 40.0);
+    let r2 = b.place("P2", "R2", "1k", "", 50.0, 60.0);
+    let top = r1.pin("2");
+    let bottom = Vector2I::new(top.x, r2.pin("2").y);
+    let mid = Vector2I::new(top.x, (top.y + bottom.y) / 2);
+    b.wire(top, bottom);
+    b.wire(Vector2I::new(top.x + mm(10.0), mid.y), mid);
+
+    let text = b.finish();
+    // Two wires written, and the trunk still spans top..bottom.
+    assert_eq!(text.matches("(wire").count(), 2, "{text}");
+    assert_eq!(text.matches("(junction").count(), 0, "{text}");
 }

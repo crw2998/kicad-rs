@@ -1,0 +1,16 @@
+{
+  "erc": {
+    "erc_exclusions": [],
+    "meta": {
+      "version": 0
+    },
+    "pin_map": [],
+    "rule_severities": {
+      "footprint_link_issues": "error"
+    }
+  },
+  "meta": {
+    "filename": "fplink.kicad_pro",
+    "version": 1
+  }
+}

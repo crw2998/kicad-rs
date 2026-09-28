@@ -1,0 +1,5 @@
+(fp_lib_table
+	(version 7)
+	(lib (name "fpdemo")(type "KiCad")(uri "${KIPRJMOD}/fpdemo.pretty")(options "")(descr "project specific"))
+	(lib (name "offlib")(type "KiCad")(uri "${KIPRJMOD}/fpdemo.pretty")(options "")(descr "")(disabled))
+)

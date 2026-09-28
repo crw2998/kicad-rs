@@ -1,0 +1,5 @@
+(sym_lib_table
+  (version 7)
+  (lib (name "power")(type "KiCad")(uri "${KIPRJMOD}/power.kicad_sym")(options "")(descr ""))
+  (lib (name "trailcam")(type "KiCad")(uri "${KIPRJMOD}/trailcam.kicad_sym")(options "")(descr ""))
+)

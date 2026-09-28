@@ -45,7 +45,8 @@ Entry point: `kicad_erc::run_erc(&graph, &settings, show_all_errors)` →
 | `erc.cpp` `TestTextVars` / `TestFieldNameWhitespace` | **Deferred** — text-variable expansion (`${VAR}`) is not modeled in `kicad-sch-conn` (NOTE(kicad parity) there), and the drawing-sheet items need the worksheet layer | — |
 | `erc.cpp` `TestSimModelIssues` | **Deferred** — needs the SPICE sim library manager | — |
 | `erc.cpp` `TestLibSymbolIssues` (library-presence subset) | **Ported** — global + project-local `sym-lib-table`, `${VAR}` / `${KIPRJMOD}` expansion, missing-nickname / unloadable-library / missing-symbol messages. The `ERCE_LIB_SYMBOL_MISMATCH` deep `Compare` is deferred. | `lib_symbol_issues.rs` |
-| `erc.cpp` `TestFootprintLinkIssues` / `TestFootprintFilters` | **Deferred** — need the footprint library table (CvPcb) | — |
+| `erc.cpp` `TestFootprintLinkIssues` | **Ported** — global + project-local `fp-lib-table`, `${VAR}` / `${KIPRJMOD}` expansion, and all three `cvpcb/cvpcb.cpp:40` outcomes (missing nickname / `(disabled)` row / footprint absent from the `.pretty`). Non-`KiCad` library types and text-variable footprint fields are skipped rather than guessed; see the module header. | `footprint_link_issues.rs` |
+| `erc.cpp` `TestFootprintFilters` | **Deferred** — needs `LIB_SYMBOL::GetFPFilters` plus wildcard matching. Default severity is `Ignore` (`erc_settings.cpp:115`), so this is not a behaviour gap under default settings. | — |
 | `erc.cpp` `RunRuleAreaERC` / rule areas | **Deferred** — rule areas are not consulted by `kicad-sch-conn` | — |
 | `connection_graph.cpp` `RunERC` driver loop, `seenDriverInstances` dedup | **Ported** | `run_connection_graph_erc` |
 | `connection_graph.cpp` `ercCheckMultipleDrivers` | **Ported** | `erc_check_multiple_drivers` |
@@ -155,6 +156,28 @@ design reported 502). Two mechanisms, both already honoured, remove it:
 `ErcReport::counts()` returns the `(total, errors, warnings)` split the text
 report's footer prints, so a host can show the error/warning split on stdout
 instead of a bare total.
+
+## `footprint_link_issues`: a check the caller has to opt into calling
+
+`footprint_link_issues` is a **warning by default** (`erc_settings.cpp:114`) —
+unlike `footprint_filter`, which is `Ignore` — but like `TestLibSymbolIssues` it
+is **not** part of `run_erc`, because the C++ only runs it when the CvPcb kiface
+is present (`erc.cpp:2413`, `… && aCvPcb`). A host that wants it must call
+`footprint_link_issues::test_footprint_link_issues(&graph, &settings, "<maj.min>")`
+and extend its violation list, exactly as `kicad-cli-rs sch erc` already does for
+`lib_symbol_issues::test_lib_symbol_issues`.
+
+**As of this change `kicad-cli-rs sch erc` does not yet call it** (the CLI crate
+was owned by another agent in the same wave), so a schematic with a broken
+`Footprint` link still reports clean through the CLI. The wiring is a five-line
+addition next to the existing `test_lib_symbol_issues` call in
+`crates/kicad-cli/src/handlers/sch_erc.rs`.
+
+The check needs a project-local `fp-lib-table` beside the schematic to be able
+to say anything useful; without one, every assigned footprint is "the current
+configuration does not include the footprint library '<nickname>'", the same
+per-instance noise shape `lib_symbol_issues` has, and the same two escapes
+(`${KIPRJMOD}`-based project table, or `rule_severities.footprint_link_issues`).
 
 ## Semantic deviations / known gaps
 

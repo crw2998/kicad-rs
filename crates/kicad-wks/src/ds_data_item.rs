@@ -7,9 +7,11 @@
 //! to draw/plot units is `DS_DATA_MODEL::m_WSunits2Iu`.
 //!
 //! The C++ `SyncDrawItems` machinery (conversion to `DS_DRAW_ITEM_*` view
-//! items) is out of scope for the file-IO port; the pure data/geometry
-//! methods are ported with the owning [`DsDataModel`] passed explicitly
-//! instead of through the C++ singleton `DS_DATA_MODEL::GetTheInstance()`.
+//! items) is out of scope for *this module*; it is ported in
+//! [`crate::ds_draw_item`] alongside `DS_DRAW_ITEM_LIST::BuildDrawItemsList`.
+//! The pure data/geometry methods here are ported with the owning
+//! [`DsDataModel`] passed explicitly instead of through the C++ singleton
+//! `DS_DATA_MODEL::GetTheInstance()`.
 
 use kicad_eda::Color4d;
 use kicad_eda::{GrTextHAlign, GrTextVAlign};

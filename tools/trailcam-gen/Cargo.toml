@@ -15,7 +15,13 @@ kicad-core = { workspace = true }
 kicad-math = { workspace = true }
 kicad-eda = { workspace = true }
 kicad-sch = { workspace = true }
+# Text extents for the field/lint geometry: the stroke font IS the headless font,
+# so `text_width_mm` measures exactly what the plotter draws.
+kicad-font = { workspace = true }
 
 [dev-dependencies]
 # The wire-routing tests run the real connection graph over Builder output.
 kicad-sch-conn = { workspace = true }
+# `tests/fp_lib_table.rs` asserts the emitted fp-lib-table against the REAL
+# `footprint_link_issues` ERC rule — the check and the emission are a pair.
+kicad-erc = { workspace = true }

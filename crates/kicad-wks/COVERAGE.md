@@ -25,7 +25,9 @@ nanometres — the Rust types mirror the C++ types exactly.
 | `ds_data_model_io.cpp` | `DS_DATA_MODEL_IO::Format` (full model, items list, per-item formats, `formatCoordinate`, `formatRepeatParameters`, `formatOptions`), `DS_DATA_MODEL_STRINGIO`, `DS_DATA_MODEL_FILEIO` | Ported: `save_in_string` (compact `STRING_FORMATTER` form), `save_items_in_string`, `save_file_string` (= compact form run through `Prettify`, the `PRETTIFIED_FILE_OUTPUTFORMATTER` behaviour). Atomic-rename/fsync file plumbing not ported (caller writes the returned bytes) | `ds_data_model_io.rs` |
 | `drawing_sheet_default_description.cpp` | `defaultDrawingSheet`, `emptyDrawingSheet` | Ported byte-identically | `drawing_sheet_default_description.rs` |
 | `common/io/kicad/kicad_io_utils.cpp` | `KICAD_FORMAT::Prettify` (all three `FORMAT_MODE`s), `FormatStreamData` (76-char base64 chunks) | Ported (needed by the file writer; lives here because no shared crate exposes it yet) | `kicad_io_utils.rs` |
-| `ds_draw_item.h/.cpp`, `ds_painter.h/.cpp`, `ds_proxy_view_item.*`, `ds_proxy_undo_item.*` | draw-list construction, painting, view proxies, undo wrappers | Deliberately omitted: rendering/UI layer, not part of the data model + file IO scope (this includes `SyncDrawItems`) | — |
+| `ds_draw_item.h/.cpp` + `ds_data_item.cpp:81-763` | `DS_DRAW_ITEM_LIST::BuildDrawItemsList`, `DS_DRAW_ITEM_{LINE,RECT,POLYPOLYGONS,TEXT,BITMAP}` geometry, `DS_DATA_ITEM*::SyncDrawItems` (repeated-item expansion + `SetConstrainedTextSize`) | **Ported.** Draw items are plain geometry records in IU; the injected [`DsTextMeasurer`] supplies the `EDA_TEXT::GetTextBox` metrics `maxlen`/`maxheight` need (neither built-in sheet uses them). Consumers: `kicad-pcb-painter::ds_view` (GAL) and `kicad-sch-plot::drawing_sheet` (`PlotDrawingSheet`) | `ds_draw_item.rs` |
+| `ds_painter.h/.cpp` | `DS_DRAW_ITEM_LIST::BuildFullText` / `GetTextVars`, `TITLE_BLOCK::TextVarResolver`, `PROJECT::TextVarResolver`, `ExpandTextVars` | Ported (**9.0.2** token set). Master's `${VARIANT}` / `${VARIANT_DESC}` and the `@{...}` expression evaluator do not exist in 9.0.2 and are not ported. The GAL painting half (`KIGFX::DS_PAINTER`) lives in `kicad-pcb-painter::ds_view` | `ds_draw_item.rs` |
+| `ds_proxy_view_item.*`, `ds_proxy_undo_item.*` | view proxies, undo wrappers | Deliberately omitted: UI layer. The headless equivalent of `DS_PROXY_VIEW_ITEM` is `kicad-pcb-painter::ds_view::DsProxyViewItem` | — |
 
 ## Constants / defaults mirrored
 
@@ -116,9 +118,14 @@ nanometres — the Rust types mirror the C++ types exactly.
 
 ## Known gaps
 
-- Rendering/draw-list layer (`ds_draw_item`, `ds_painter`, proxies,
-  `SyncDrawItems`, `DS_DATA_ITEM_TEXT::SetConstrainedTextSize` bbox
-  shrink) — out of scope for this crate.
+- View proxies / undo wrappers (`ds_proxy_view_item`, `ds_proxy_undo_item`)
+  and the GAL painting half of `ds_painter` — UI layer, out of scope.  The
+  draw-list layer itself (`ds_draw_item`, `SyncDrawItems`,
+  `DS_DATA_ITEM_TEXT::SetConstrainedTextSize`, `BuildFullText`) **is**
+  ported, in `ds_draw_item.rs`.
+- `DS_DRAW_ITEM_BITMAP` carries the encoded bytes only; no consumer in this
+  workspace decodes or blits them, so a drawing sheet with a bitmap loses the
+  image (the sch plotter warns about it).
 - Bitmap image decoding/PPI handling (`BITMAP_BASE` beyond the stored
   bytes + scale).
 - `DS_DATA_MODEL::ResolvePath` (wx path/env expansion).

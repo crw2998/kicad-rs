@@ -77,6 +77,41 @@ b.tee(p: Vector2I)                        // branch point: splits the wires thro
 b.junction(p: Vector2I)                   // just the dot (prefer `tee` at a branch)
 b.no_connect(p: Vector2I)                 // mark an intentionally unconnected pin
 b.text(p: Vector2I, s: &str)              // notes text
+
+// ---- placing by PIN, not by origin (use this for wire-first authoring) ----
+let r = b.place_pin_at(Place::real("Device:R","R1","10k","",0.0,0.0).rot(Rot::R180),
+                       "1", at(100.0, 60.0));   // pin "1" lands EXACTLY there
+//   `pin` matches pin NUMBERS first, then pin NAMES. The `(x,y)` in the Place
+//   is ignored. Works at every Rot/Mirror — no more hard-coding the 3.81 mm
+//   Device:R pin offset.
+r.bbox();        // (top-left, bottom-right) on the sheet: body AND pins
+r.body_bbox();   // …body graphics only
+
+// ---- routing helpers ----
+b.route_hv(a, z) -> Vector2I   // L-route, horizontal leg first; returns the corner
+b.route_vh(a, z) -> Vector2I   // L-route, vertical leg first
+b.route_z_h(a, z, x)           // Z-route, dog-leg on the vertical line x
+b.route_z_v(a, z, y)           // Z-route, dog-leg on the horizontal line y
+b.fan(&pins, &rows, x_out) -> Vec<Vector2I>
+//   Order-preserving, non-crossing fan from a pin column to arbitrary rows,
+//   each route in its own 2.54 mm lane, all ending at x_out. Asserts that the
+//   pins and the rows are monotone the same way (that IS "order preserving").
+
+// ---- measuring text (so you never have to estimate it) ----
+text_width_mm(s: &str, size_mm: f64) -> f64     // real stroke-font width
+text_height_mm(s: &str, size_mm: f64) -> f64
+DEFAULT_TEXT_MM                                  // 1.27 mm, what every field uses
+
+// ---- checking the sheet WITHOUT rendering it ----
+let report = b.lint();                 // see "Linting" below
+report.assert_clean();                 // or count(LintKind::…) in a test
+
+// ---- writing ----
+b.cleanup_now() -> Vec<String>          // run the schematic cleanup early (see below)
+b.set_cleanup(false)                    // opt out of it at write time
+b.load_fp_lib("Resistor_SMD", "/usr/share/kicad/footprints/Resistor_SMD.pretty");
+//   …so `save()` can emit an fp-lib-table row and ERC's footprint_link_issues
+//   stays quiet. `b.footprint_libs_unresolved(dir)` lists what it cannot place.
 ```
 
 ### Coordinates (read once, save an hour)
@@ -137,9 +172,28 @@ You usually do not have to think about this:
    `Device:R`'s Value) gets it placed just clear of the body-and-pins bounding
    box — Reference above, Value below, horizontal and centred — flipping to the
    other side if that is where the other field already is;
-3. `.ref_at(dx,dy)` / `.value_at(dx,dy)` override, in **sheet** mm from the
+3. **except** for a 2-pin part whose pins are TOP and BOTTOM after the
+   transform (a vertical `Device:R` in a series run — the commonest part on any
+   schematic). Its wire runs straight down through the origin, so "below" is
+   the wire. Those go **beside** the body instead, stacked with whichever field
+   already sits beside it. Before this, every capacitor and every vertical
+   resistor in the trail-camera design had BOTH its Reference and its Value
+   printed on its own wire: `lint()` counted 20 `text_over_wire` hits, now 5.
+4. `.ref_at(dx,dy)` / `.value_at(dx,dy)` override, in **sheet** mm from the
    symbol origin (what you see when you look at the render), centred and
    horizontal whatever the rotation.
+5. `.ref_at_anchored(dx,dy,Anchor::Left)` / `.value_at_anchored(…)` put the
+   text's **left edge** (or right edge) on the offset instead of its centre, so
+   a stack of fields shares a margin whatever the strings are. Use
+   `text_width_mm()` if you need the number yourself.
+6. `.fields_beside(Side::Right)` is the one-call form of the commonest override
+   there is: Reference over Value, clear of the body-and-pins bbox on that
+   side, left-aligned to a shared margin.
+
+`Anchor::Left`/`Right` are **emulated**: the stored justification stays
+`Center`/`Center` (the only orientation-independent one — see below) and the
+position is shifted by half the measured text width. So they cannot flip under
+a mirror, unlike a stored `Right` justification.
 
 Two rendering rules worth knowing if you poke fields by hand:
 
@@ -224,6 +278,53 @@ silently:
 
 All of these are pinned by `tests/wires.rs`, which runs the real connection
 graph over Builder output.
+
+**You get a safety net for all of it.** `finish()` / `save()` run a schematic
+cleanup pass first (`b.set_cleanup(false)` opts out; `b.cleanup_now()` runs it
+early so you can look at the result):
+
+* every wire is **split at every junction and at every point that needs one**,
+  so `tee(p)` no longer has to be called after the wires through `p` — call it
+  whenever you like, or not at all;
+* exact **duplicate wires are removed** and partial collinear overlaps are
+  **warned** about on stderr. Both were previously silent, and both were present
+  in the shipped trail-camera design.
+
+"Needs a junction" is `JUNCTION_HELPERS::AnalyzePoint`'s own rule — three or more
+wire exit angles at the point, with collinear wires merged first — so a plain
+L-corner and a straight continuation get nothing, while a branch END landing
+mid-trunk gets a dot and a split. That is what eeschema's wire tool does for a
+human the instant the mouse is released, so the pass is catching up with the
+interactive editor rather than inventing a rule. `tests/cleanup_netdiff.rs`
+checks that it does not move the trail-camera netlist by a single node.
+
+### Linting (stop rendering to find collisions)
+
+`b.lint()` answers the questions that used to need a render — two generator
+agents logged "≈25 render-look cycles this round" — as **structured findings you
+can assert on**, bounded to 20 per kind / 100 total:
+
+```rust
+let report = b.lint();
+assert_eq!(report.count(LintKind::SymbolGraphicOnForeignWire), 0, "{report}");
+report.assert_clean();          // or just print it
+```
+
+The kinds:
+
+| kind | what it means |
+|------|---------------|
+| `UnconnectedWireEnd` | a wire end touching nothing — ERC's `unconnected_wire_endpoint`, one write-and-ERC round trip earlier |
+| `TextOverWire` / `TextOverSymbol` | a visible field or notes text crossing a wire / another symbol's body, measured with the real stroke font |
+| `SymbolGraphicOnForeignWire` | **the one that is a correctness trap**: a symbol's drawn graphic touching a wire that is not on its net. The netlist is right and the drawing lies — a reviewer reads it as connected. It found a `+12V` arrow tip resting on a `GND` stub in this repo's own trail-camera design |
+| `WireThroughSymbolBody` | a wire crossing a body it does not connect to |
+| `SymbolBodiesOverlap` | "a GND symbol landing on a +3V3 symbol" |
+| `OverlappingCollinearWires` | a duplicated or unsplit trunk |
+
+`lint()` covers ONE screen; in a hierarchy call it on each `sheet_body()`
+builder too. The net question it asks (`same net?`) is answered by a local,
+deliberately over-connecting geometric union-find, not by the connection graph —
+so it may miss a case, but it will not cry wolf on a correct sheet.
 
 ### ERC hygiene
 - A power/ground rail needs at least one **driver**: give the SOURCE pin

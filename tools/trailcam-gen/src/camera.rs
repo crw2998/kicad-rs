@@ -52,13 +52,20 @@ pub fn build(b: &mut Builder) {
     );
 
     // ---- Place the module ------------------------------------------------
-    let u = b.place(
-        "OV2640",
-        "U4",
-        "OV2640",
-        "PinHeader_1x18_P2.54mm_Vertical",
-        290.0,
-        65.0,
+    // Fields out to the RIGHT of the body corners: the default above/below
+    // placement landed the Reference on the VCC stub wire and the Value on the
+    // GND stub wire (both run straight out of the body's vertical centreline).
+    let u = b.place_with(
+        Place::part(
+            "OV2640",
+            "U4",
+            "OV2640",
+            "PinHeader_1x18_P2.54mm_Vertical",
+            290.0,
+            65.0,
+        )
+        .ref_at_anchored(12.7, -22.86, Anchor::Left)
+        .value_at_anchored(12.7, 24.13, Anchor::Left),
     );
 
     // ---- Power -----------------------------------------------------------
@@ -95,16 +102,18 @@ pub fn build(b: &mut Builder) {
     b.net("CAM_SDA", &[r_sda.pin("1")]);
     b.power("+3V3", r_sda.pin("2"));
 
-    let r_scl = b.place("R", "R11", "4.7k", "R_0402_1005Metric", 282.0, 40.0);
+    // One row up: on y=40 its +3V3 glyph stood 1.27 mm from U4's own +3V3
+    // glyph and the two bodies overlapped.
+    let r_scl = b.place("R", "R11", "4.7k", "R_0402_1005Metric", 282.0, 32.0);
     b.net("CAM_SCL", &[r_scl.pin("1")]);
     b.power("+3V3", r_scl.pin("2"));
 
     // ---- VCC decoupling (100nF + 10µF across +3V3 / GND) -----------------
-    let c1 = b.place("C", "C20", "100nF", "C_0402_1005Metric", 312.0, 40.0);
+    let c1 = b.place("C", "C20", "100nF", "C_0402_1005Metric", 318.0, 40.0);
     b.power("+3V3", c1.pin("1"));
     b.power("GND", c1.pin("2"));
 
-    let c2 = b.place("C", "C21", "10uF", "C_0805_2012Metric", 326.0, 40.0);
+    let c2 = b.place("C", "C21", "10uF", "C_0805_2012Metric", 332.0, 40.0);
     b.power("+3V3", c2.pin("1"));
     b.power("GND", c2.pin("2"));
 }

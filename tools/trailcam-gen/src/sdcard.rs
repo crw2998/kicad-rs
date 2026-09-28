@@ -72,19 +72,25 @@ pub fn build(b: &mut Builder) {
         ("R24", "SD_D3", 330.0, 135.0),
     ];
     for (refdes, net, x, y) in pullups {
-        let r = b.place("R", refdes, "47k", "R_0402_1005Metric", x, y);
+        // Fields BELOW the body: a horizontal part's Reference defaults ABOVE
+        // it, and a label's text also sits above its wire, so the pull-up's
+        // designator printed on top of the SD_* net name it pulls up.
+        let r = b.place_with(
+            Place::part("R", refdes, "47k", "R_0402_1005Metric", x, y)
+                .fields_beside(Side::Bottom),
+        );
         b.net(net, &[r.pin("1")]);
         b.power("+3V3", r.pin("2"));
     }
 
     // ---- VDD decoupling: 100nF + 10µF across +3V3 / GND --------------------
-    let c1 = b.place("C", "C20", "100nF", "C_0402_1005Metric", 270.0, 190.0);
+    let c1 = b.place("C", "C20", "100nF", "C_0402_1005Metric", 270.0, 196.0);
     b.power("+3V3", c1.pin("1"));
     b.power("GND", c1.pin("2"));
 
-    let c2 = b.place("C", "C21", "10uF", "C_0805_2012Metric", 285.0, 190.0);
+    let c2 = b.place("C", "C21", "10uF", "C_0805_2012Metric", 285.0, 196.0);
     b.power("+3V3", c2.pin("1"));
     b.power("GND", c2.pin("2"));
 
-    b.text(at(262.0, 205.0), "microSD 4-bit SD_MMC storage");
+    b.text(at(262.0, 215.0), "microSD 4-bit SD_MMC storage");
 }

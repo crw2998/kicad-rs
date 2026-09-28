@@ -548,3 +548,55 @@ fn a_nested_hierarchy_keys_the_leaf_by_the_full_path() {
         "nets: {nets:#?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// R7-02 / R7-03 — the sheet-pin blind spot
+// ---------------------------------------------------------------------------
+
+/// A `(sheet …)` item lives in the Builder's own list until `finish()` folds it
+/// into `file.items`, so anything reading `file.items` alone cannot see its
+/// pins. Both the lint and the cleanup pass must ask for them separately, or a
+/// wire running into a child sheet reads as a dangling end (`lint`) and a wire
+/// crossing a sheet pin never gets split (`cleanup`).
+#[test]
+fn a_wire_into_a_sheet_pin_is_not_a_dangling_end() {
+    let mut b = Builder::new("hier lint");
+    define_r(&mut b);
+    let sh = b.sheet("child", "child", SheetRect::new(120.0, 40.0, 25.0, 20.0));
+    let pin = b.sheet_pin(sh, "IN", SheetSide::Left, 5.08);
+
+    let r1 = b.place("R", "R1", "10k", "", 100.0, 45.72);
+    b.wire(r1.pin("2"), Vector2I::new(r1.pin("2").x, pin.y));
+    b.wire(Vector2I::new(r1.pin("2").x, pin.y), pin);
+
+    assert!(
+        b.pending_sheet_pins().contains(&pin),
+        "the sheet pin must be reported while it is still pending"
+    );
+    let report = b.lint();
+    assert_eq!(
+        report.count(trailcam_gen::lint::LintKind::UnconnectedWireEnd),
+        0,
+        "a wire ending on a sheet pin is connected:\n{report}"
+    );
+
+    // …and the cleanup pass counts the sheet pin as a connection too: a wire
+    // passing THROUGH it plus the arriving wire is three exit angles, so it
+    // gets a dot and a split.
+    let child = b.sheet_body(sh);
+    child.hier_label(at(125.0, 45.72), "IN", LabelFlagShape::Input);
+    let w = write(b, "sheetpin_lint", "root");
+    let root = parse(&w.root);
+    let wires = root
+        .items
+        .iter()
+        .filter(|it| matches!(it, SchItem::Line(l) if l.common.layer == kicad_sch::SchLayerId::Wire))
+        .count();
+    let dots = root
+        .items
+        .iter()
+        .filter(|it| matches!(it, SchItem::Junction(_)))
+        .count();
+    assert_eq!(wires, 2, "both legs survive the cleanup");
+    assert_eq!(dots, 0, "and nothing spurious is added at the corner");
+}

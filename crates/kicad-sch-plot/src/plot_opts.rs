@@ -66,6 +66,21 @@ pub struct SchPlotOpts {
     /// `m_pngAntialias` (PNG only).
     pub png_antialias: bool,
 
+    /// **Not in `SCH_PLOT_OPTS`.**  The `.kicad_wks` drawing-sheet
+    /// description to lay the page out with, i.e. the C++
+    /// `SCHEMATIC_SETTINGS::m_SchDrawingSheetFileName` /
+    /// `DS_DATA_MODEL::LoadDrawingSheet` argument, which reaches
+    /// `PlotDrawingSheet` through the `DS_DATA_MODEL` singleton rather than
+    /// through the options.  Empty (the default) selects the built-in default
+    /// sheet, exactly like `DS_DATA_MODEL::SetDefaultLayout()`.
+    pub drawing_sheet_file: String,
+
+    /// **Not in `SCH_PLOT_OPTS`.**  `GetBaseVersion()` for the drawing
+    /// sheet's `${KICAD_VERSION}`.  The C++ resolves that token only when
+    /// `PgmOrNull()` is non-null (`ds_painter.cpp:123`), which is the case for
+    /// `kicad-cli`; `None` leaves the reference verbatim.
+    pub kicad_version: Option<String>,
+
     /// **Deviation switch (not in `SCH_PLOT_OPTS`).**  When `true`, plot
     /// Do-Not-Populate symbols the way KiCad *master* does — the symbol body /
     /// pins plus the `PlotDNP` cross-out marker.  `kicad-cli` 9.0.2 (our oracle)
@@ -95,6 +110,8 @@ impl Default for SchPlotOpts {
             dxf_file_unit: DxfUnits::Inch,
             png_dpi: 300,
             png_antialias: true,
+            drawing_sheet_file: String::new(),
+            kicad_version: Some(crate::render_settings::BASE_VERSION.to_owned()),
             plot_dnp_master: false,
         }
     }

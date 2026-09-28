@@ -431,14 +431,13 @@ impl DsDrawItemList {
             return;
         };
 
-        let multilines;
-        if model.edit_mode {
+        let multilines = if model.edit_mode {
             text.full_text = text.text_base.clone();
-            multilines = false;
+            false
         } else {
             text.full_text = self.build_full_text(&text.text_base);
-            multilines = text.replace_anti_slash_sequence();
-        }
+            text.replace_anti_slash_sequence()
+        };
 
         if pensize == 0 {
             pensize = self.default_pen_size;

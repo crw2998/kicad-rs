@@ -54,21 +54,64 @@ unsupported (`SchPlotError::Unsupported`).
 | `sch_sheet.cpp::Plot` | **ported** | `items.rs::plot_sheet_body` + the `SchItem::Sheet` arms of `sch_plotter.rs`: body rectangle in both passes (`sch_sheet.cpp:1550-1561`), border colour `LAYER_SHEET` / background `LAYER_SHEET_BACKGROUND` with the UNSPECIFIED→layer fallback, `GetEffectivePenWidth()` over `SCH_SHEET::GetPenWidth` (`sch_sheet.cpp:889`), then the pins (`:1583`) and the `Sheetname` / `Sheetfile` fields (`:1587`) via `text.rs::plot_sheet_field` + `sheet_field_shown_text` (the `File: ` prefix, `sch_field.cpp:288`).  **Gap:** the DNP cross-out (`sch_sheet.cpp:1591-1611`) and master's `aDimmed || dnp` border desaturation (`:1543`, master-only; 9.0.2 does not desaturate) need `SCH_SHEET::GetBoundingBox()`, i.e. field text measurement — not ported.  No corpus schematic has a DNP sheet. |
 | `sch_bitmap.cpp::Plot` | **not ported** | needs `REFERENCE_IMAGE::PlotImage`. |
 | `sch_rule_area.cpp::Plot` | **ported** | `items.rs::plot_rule_area` — closed poly (first point re-appended) on `LAYER_RULE_AREAS`, background-fill + foreground passes. Oracle-validated. |
-| `common_plot_functions.cpp::PlotDrawingSheet` | **stub** | see below. |
+| `common_plot_functions.cpp::PlotDrawingSheet` | **ported** | `drawing_sheet.rs` — see below. |
 
 ## Drawing sheet (`PlotDrawingSheet`)
 
 `PlotDrawingSheet` delegates to `DS_DRAW_ITEM_LIST::BuildDrawItemsList`, which
 expands the drawing-sheet **data model** into concrete draw items
 (`common/drawing_sheet/ds_data_item.cpp` `SyncDrawItems`), performing
-title-block text-var substitution and repeated-item expansion.  The kicad-wks
-port ships the data model and per-item coordinate maths but **not** that
-draw-item generation (explicitly stubbed in `kicad-wks/src/ds_data_item.rs`).
+title-block text-var substitution and repeated-item expansion.
 
-Decision: `drawing_sheet::plot_drawing_sheet` is a documented no-op so the
-orchestration is fully wired; full support requires porting `SyncDrawItems`
-additively into kicad-wks first.  The oracle path runs with
-`--exclude-drawing-sheet`.
+That expansion **is** ported, in `kicad-wks::ds_draw_item`
+(`DsDrawItemList::build_draw_items_list`), and `drawing_sheet.rs` is now the
+plotter-side consumer of it — the `PlotDrawingSheet` body itself.  A schematic
+with no `.kicad_wks` gets the built-in `defaultDrawingSheet`
+(`DS_DATA_MODEL::SetDefaultLayout`, installed by `BuildDrawItemsList` when the
+model is empty), so the default `--exclude-drawing-sheet`-less run draws the
+standard A-series frame, coordinate band and title block, with
+`${TITLE}`/`${REVISION}`/`${ISSUE_DATE}`/`${COMPANY}`/`${COMMENT1..4}`/`${#}`/
+`${##}`/`${PAPER}`/`${FILENAME}`/`${SHEETPATH}`/`${KICAD_VERSION}` resolved.
+
+Context wiring (`sch_plotter.rs::plot_sheet_contents`, mirroring
+`SCH_PLOTTER::plotOneSheet*`): page number from the sheet path, sheet count from
+the whole hierarchy's sheet list (`SCHEMATIC::SetSheetNumberAndCount`),
+`is_first_page` from the virtual page number, sheet name/path from
+`SCH_SHEET_PATH::Last()->GetName()` / `PathHumanReadable()`, file name from the
+screen's path, colour `LAYER_SCHEMATIC_DRAWINGSHEET` (BLACK in B&W mode).
+
+`SchPlotOpts::drawing_sheet_file` selects a custom `.kicad_wks`; the CLI fills
+it from `--drawing-sheet` (`COMMAND::addDrawingSheetArg`) falling back to the
+project's `schematic.page_layout_descr_file`
+(`SCHEMATIC_SETTINGS::m_SchDrawingSheetFileName`), mirroring
+`EESCHEMA_JOBS_HANDLER::InitRenderSettings`.
+
+**Deviations / gaps**, each reported through `SchPlotter::warnings()` and
+printed to stderr by `kicad-cli-rs sch export …`:
+
+* `WSG_BITMAP_T` draw items are not plotted (no `BITMAP_BASE::PlotImage`
+  analogue in kicad-plot).  Neither built-in sheet contains one.
+* a `.kicad_wks` that cannot be read falls back to the built-in sheet (as in
+  the C++) **and says so**; upstream reports the same condition through its
+  `REPORTER`.
+* `(font (face …))` outline fonts fall back to the stroke font, like a KiCad
+  host without that face installed.
+* `${CURRENT_DATE}` resolves to the empty string, not the wall clock, so plots
+  are reproducible.  No built-in sheet references it.
+* `${VARIANT}` / `${VARIANT_DESC}` are master-only tokens that 9.0.2 lacks and
+  kicad-wks does not port.
+* `PROJECT::TextVarResolver` resolves `${PROJECTNAME}` (from the root
+  schematic's stem, `Schematic::project_name`) but **not** the `.kicad_pro`
+  `text_variables` map — unresolved references stay verbatim, exactly as they
+  do elsewhere in this crate (see gap 1 below).  No built-in sheet uses one.
+
+**Oracle note:** `tests/oracle_svg.rs`, `tests/oracle_pdf.rs`, `tests/sheet.rs`
+and `tests/smoke.rs` all run with `plot_drawing_sheet = false`, so they are
+untouched.  `tests/oracle_drawing_sheet.rs` runs with the sheet **on** but
+compares only `#009600` (wire) path geometry, which the sheet never draws.  The
+`kicad-cli` plot-corpus tests assert a non-empty file and an exit code.  Those
+oracles are skipped on a box without `kicad-cli` and have not been re-run
+against the real binary since this landed.
 
 ## Text-positioning port (`text.rs`)
 
@@ -88,6 +131,20 @@ Rendering matches `kicad-cli` because both stroke text via the embedded
 newstroke font.  Oracle-**exact** classes: pin-number text (`#A90000`),
 local-label text (`#0F0F0F`), symbol-reference text (`#0000C2`), hier-label text
 positioning (`#725600`, modulo the bus-colour connectivity gap).
+
+## Notes-layer polylines and dash style (upstream SVG bug, reproduced)
+
+A `SCH_SHAPE` `POLY` with `LINE_STYLE::SOLID` can render **dashed** in SVG when
+any dashed rect/line/arc was plotted before it.  `SVG_PLOTTER::setSVGPlotStyle`
+emits `stroke-dasharray` only for the non-solid styles (`//do nothing` in the
+`SOLID` arm, `common/plotters/SVG_plotter.cpp:284-289`), and
+`SVG_PLOTTER::PlotPoly` (`:622-646`) is the only primitive that writes an inline
+`style=` **without** re-opening the `</g><g style="…">`, so the poly inherits the
+group's dash.  This is byte-faithful to upstream @ `87de73b2` and is **not**
+fixed here; `tests/notes_poly_dash.rs` pins it, and `items.rs::plot_shape`
+carries the `NOTE(kicad parity)`.  A fix belongs in
+`kicad-plot::svg_plotter` (`stroke-dasharray:none` in the SOLID arm) and would
+be a deliberate divergence from `kicad-cli`'s byte output.
 
 ## Known gaps (summary)
 

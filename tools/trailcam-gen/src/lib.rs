@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 pub mod builder;
+pub mod lint;
 pub mod camera;
 pub mod common;
 pub mod esp32;

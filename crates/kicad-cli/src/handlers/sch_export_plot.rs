@@ -75,6 +75,26 @@ pub fn run(args: &ParsedArgs, kind: Kind) -> Output {
     }
 
     opts.plot_drawing_sheet = !args.flag("--exclude-drawing-sheet");
+
+    // `EESCHEMA_JOBS_HANDLER::InitRenderSettings`
+    // (`eeschema/eeschema_jobs_handler.cpp:244-275`): the `--drawing-sheet`
+    // override first, then the project's own
+    // `schematic.page_layout_descr_file`; an empty result means the built-in
+    // default sheet.
+    opts.drawing_sheet_file = {
+        let override_path = args.get_or_default("--drawing-sheet", "");
+
+        if override_path.is_empty() {
+            project_drawing_sheet(Path::new(input)).unwrap_or_default()
+        } else {
+            override_path.to_owned()
+        }
+    };
+
+    // `${KICAD_VERSION}` in the drawing sheet's title block: the C++ resolves
+    // it from `GetBaseVersion()` whenever `PgmOrNull()` is non-null, which it
+    // is for `kicad-cli` (`kicad/kicad_cli.cpp:681` calls `SetPgm`).
+    opts.kicad_version = Some(crate::handlers::version::MAJOR_MINOR_PATCH.to_owned());
     opts.black_and_white = args.flag("-b") || args.flag("--black-and-white");
     opts.use_background_color = !args.flag("--no-background-color");
     opts.theme = args.get_or_default("--theme", "").to_owned();
@@ -156,6 +176,15 @@ pub fn run(args: &ParsedArgs, kind: Kind) -> Output {
         Err(_) => return Output::code(exit_codes::ERR_UNKNOWN),
     };
 
+    // `REPORTER::Report( …, RPT_SEVERITY_WARNING )`: drawing-sheet content that
+    // was requested but could not be drawn.  Silence here is what sent two
+    // schematic-generator agents hunting for a missing option, so it goes to
+    // stderr rather than nowhere.
+    let mut stderr = String::new();
+    for warning in plotter.warnings() {
+        stderr.push_str(&format!("Warning: {warning}\n"));
+    }
+
     // SCH_PLOTTER per-file reporter line + the "Done." tail
     // (sch_plotter.cpp:565 / :729).
     let mut stdout = String::new();
@@ -167,12 +196,45 @@ pub fn run(args: &ParsedArgs, kind: Kind) -> Output {
             }
         }
         if std::fs::write(&out.path, &out.bytes).is_err() {
-            return Output::code(exit_codes::ERR_INVALID_OUTPUT_CONFLICT).out(stdout);
+            return Output::code(exit_codes::ERR_INVALID_OUTPUT_CONFLICT).out(stdout).err(stderr);
         }
         stdout.push_str(&format!("Plotted to '{}'.\n", out.path.display()));
     }
 
     stdout.push_str("Done.\n");
 
-    Output::code(exit_codes::OK).out(stdout)
+    Output::code(exit_codes::OK).out(stdout).err(stderr)
+}
+
+/// `SCHEMATIC_SETTINGS::m_SchDrawingSheetFileName`
+/// (`eeschema/schematic_settings.cpp:214`, the project file's
+/// `schematic.page_layout_descr_file`), resolved the way
+/// `FILENAME_RESOLVER::ResolvePath` does for the two forms that occur in
+/// practice: `${KIPRJMOD}/...` and a path relative to the project directory.
+///
+/// Returns `None` when there is no project file or the key is absent/empty.
+fn project_drawing_sheet(sch: &Path) -> Option<String> {
+    let dir = sch.parent()?;
+    let pro = dir.join(sch.file_stem()?).with_extension("kicad_pro");
+    let text = std::fs::read_to_string(&pro).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+
+    let raw = json
+        .get("schematic")?
+        .get("page_layout_descr_file")?
+        .as_str()?
+        .trim();
+
+    if raw.is_empty() {
+        return None;
+    }
+
+    let expanded = raw.replace("${KIPRJMOD}", &dir.to_string_lossy());
+    let path = Path::new(&expanded);
+
+    Some(if path.is_absolute() {
+        expanded
+    } else {
+        dir.join(path).to_string_lossy().into_owned()
+    })
 }

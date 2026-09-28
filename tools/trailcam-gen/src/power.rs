@@ -25,9 +25,15 @@ pub fn build(b: &mut Builder) {
         "Conn_01x02",
         "Conn_01x02",
         "J",
+        // R7 shipped-design fix: +12V is the UPPER pin and GND the lower one.
+        // With them the other way round the `+12V` glyph (which points UP) and
+        // the `GND` glyph (which points DOWN) each reached 2.54 mm into the
+        // other's pin row, so the two power symbols occupied the same 2.54 mm
+        // and the +12V arrow tip rested on the GND stub — `lint()` reported it
+        // as `symbol_bodies_overlap` plus two `symbol_graphic_on_foreign_wire`.
         &[
-            Pin::new("1", "+12V", -2.54, 2.54, Side::Left, Et::PowerOut),
-            Pin::new("2", "GND", -2.54, 0.0, Side::Left, Et::PowerOut),
+            Pin::new("1", "+12V", -2.54, 0.0, Side::Left, Et::PowerOut),
+            Pin::new("2", "GND", -2.54, 2.54, Side::Left, Et::PowerOut),
         ],
         vec![rect(0.0, -1.27, 2.54, 3.81)],
     );
@@ -84,7 +90,9 @@ pub fn build(b: &mut Builder) {
     b.power("+12V", c1.pin("1"));
     b.power("GND", c1.pin("2"));
 
-    let c2 = b.place("C", "C2", "100nF", "C_0603_1608Metric", 56.0, 50.0);
+    // Away from U1's left-hand rail column: on the old spot its Value text sat
+    // on the VIN/EN power glyphs' text.
+    let c2 = b.place("C", "C2", "100nF", "C_0603_1608Metric", 48.0, 72.0);
     b.power("+12V", c2.pin("1"));
     b.power("GND", c2.pin("2"));
 
@@ -92,10 +100,13 @@ pub fn build(b: &mut Builder) {
     // 2) TPS563201 synchronous buck: 12 V -> 5 V
     // ====================================================================
     let u1 = b.place("TPS563201", "U1", "TPS563201", "SOT-23-6", 78.0, 55.0);
-    b.power("+12V", u1.pin("3")); // VIN
+    // VIN, EN and GND are on three left-side rows 2.54 mm apart, and every
+    // power glyph is 2.54 mm long — so the default stub stacked them on top of
+    // each other. Stagger the stub lengths instead (`pin_stub`).
+    b.power_on_pin_len("+12V", u1.pin("3"), 7.62); // VIN
     // EN abs max = 19 V (datasheet), so tie EN directly to +12V to enable.
-    b.power("+12V", u1.pin("5")); // EN tied high -> enable
-    b.power("GND", u1.pin("1")); // GND
+    b.power_on_pin_len("+12V", u1.pin("5"), 2.54); // EN tied high -> enable
+    b.power_on_pin_len("GND", u1.pin("1"), 12.70); // GND
 
     // SW node: feeds the inductor and the bootstrap cap. No catch diode — the
     // TPS563201's internal low-side NFET freewheels (synchronous).
@@ -111,13 +122,19 @@ pub fn build(b: &mut Builder) {
     // Power inductor SW -> +5V (22 µH).
     let l1 = b.place("L", "L1", "22uH", "L_Bourns_SRN6045TA", 96.0, 45.0);
     b.net("SW_5V", &[l1.pin("1")]);
-    b.power("+5V", l1.pin("2"));
+    // ONE stub, shared by the rail symbol and the flag: `power()` and
+    // `pwr_flag()` each draw their own 2.54 mm stub from a pin, so calling both
+    // on the same pin emitted two identical wires (`lint()`:
+    // `overlapping_collinear_wires`).
+    let n5v = b.pin_stub(l1.pin("2"), 2.54);
+    b.power_at("+5V", n5v);
     // The +5V rail is fed through the inductor (a passive node), so add a
     // PWR_FLAG so ERC sees it as driven.
-    b.pwr_flag("+5V", l1.pin("2"));
+    b.pwr_flag("+5V", n5v);
 
     // Output cap on +5V (22 µF).
-    let c4 = b.place("C", "C4", "22uF", "C_0805_2012Metric", 108.0, 52.0);
+    // One row band up: at y=52 its GND glyph's Value text met R1's Reference.
+    let c4 = b.place("C", "C4", "22uF", "C_0805_2012Metric", 108.0, 46.0);
     b.power("+5V", c4.pin("1"));
     b.power("GND", c4.pin("2"));
 
@@ -138,13 +155,24 @@ pub fn build(b: &mut Builder) {
     // ====================================================================
     // 3) AMS1117-3.3 LDO: 5 V -> 3.3 V
     // ====================================================================
-    let u2 = b.place("AMS1117-3.3", "U2", "AMS1117-3.3", "SOT-223-3_TabPin2", 70.0, 100.0);
+    // U2's GND pin points UP, so its GND glyph sits above the body — exactly
+    // where the field fallback wanted to put the Reference. Stack the fields
+    // below instead.
+    let u2 = b.place_with(
+        Place::part("AMS1117-3.3", "U2", "AMS1117-3.3", "SOT-223-3_TabPin2", 70.0, 100.0)
+            .fields_beside(Side::Bottom),
+    );
     b.power("+5V", u2.pin("3")); // VIN
     b.power("+3V3", u2.pin("2")); // VOUT
     b.power("GND", u2.pin("1")); // GND
 
     // Input cap on +5V (10 µF).
-    let c5 = b.place("C", "C5", "10uF", "C_0805_2012Metric", 56.0, 102.0);
+    // Fields to the LEFT: the bbox fallback put C5's Reference on U2's own +5V
+    // stub wire AND over the #PWR +5V glyph next to it.
+    let c5 = b.place_with(
+        Place::part("C", "C5", "10uF", "C_0805_2012Metric", 56.0, 102.0)
+            .fields_beside(Side::Left),
+    );
     b.power("+5V", c5.pin("1"));
     b.power("GND", c5.pin("2"));
 
@@ -160,11 +188,20 @@ pub fn build(b: &mut Builder) {
     // ====================================================================
     // 4) Power-on LED: +3V3 -> R3 -> LED -> GND
     // ====================================================================
-    let r3 = b.place("R", "R3", "1k", "R_0402_1005Metric", 44.0, 115.0);
+    // Fields BELOW: a horizontal part's Reference defaults above the body, and
+    // a label's text also sits above its wire, so the two met on the LED_PWR
+    // net. Moved down a band as well, clear of C5's GND rail text.
+    let r3 = b.place_with(
+        Place::part("R", "R3", "1k", "R_0402_1005Metric", 44.0, 124.0)
+            .fields_beside(Side::Bottom),
+    );
     b.power("+3V3", r3.pin("1"));
     b.net("LED_PWR", &[r3.pin("2")]);
 
-    let led1 = b.place("LED", "LED1", "GRN", "LED_0603_1608Metric", 60.0, 115.0);
+    let led1 = b.place_with(
+        Place::part("LED", "LED1", "GRN", "LED_0603_1608Metric", 60.0, 124.0)
+            .fields_beside(Side::Bottom),
+    );
     b.net("LED_PWR", &[led1.pin("1")]); // anode -> series resistor
     b.power("GND", led1.pin("2")); // cathode -> GND
 }

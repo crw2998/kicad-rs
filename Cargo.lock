@@ -2141,6 +2141,8 @@ version = "0.1.0"
 dependencies = [
  "kicad-core",
  "kicad-eda",
+ "kicad-erc",
+ "kicad-font",
  "kicad-math",
  "kicad-sch",
  "kicad-sch-conn",

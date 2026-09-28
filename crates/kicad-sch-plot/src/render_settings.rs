@@ -3,6 +3,13 @@
 
 use kicad_core::base_units::SCH_IU_SCALE;
 
+/// `GetBaseVersion()` (`common/kicad_curl/../build_version.cpp`) — the version
+/// the drawing sheet's `${KICAD_VERSION}` resolves to.  Kept in step with
+/// `kicad-cli-rs`'s `version::MAJOR_MINOR_PATCH` (this crate cannot depend on
+/// the CLI); the CLI overrides it through
+/// [`crate::SchPlotOpts::kicad_version`] anyway.
+pub const BASE_VERSION: &str = "10.99.0";
+
 /// `DEFAULT_LINE_WIDTH_MILS` (6 mils) in schematic IU — the schematic default
 /// pen width and `SCH_RENDER_SETTINGS::GetDefaultPenWidth()`.
 pub const DEFAULT_LINE_WIDTH_MILS: i32 = 6;

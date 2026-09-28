@@ -808,6 +808,14 @@ fn build_sch_export_bom() -> Parser {
 fn add_sch_plot_args(c: &mut Parser, name: &str) {
     c.add_positional(pos_input_file());
     c.add_optional(opt_output_file());
+    // `COMMAND::addDrawingSheetArg()` (`kicad/cli/command.cpp:204`), which
+    // `SCH_EXPORT_PLOT_COMMAND` calls right after `addCommonArgs`.
+    c.add_optional(opt_str(
+        vec!["--drawing-sheet"],
+        Some("SHEET_PATH"),
+        "Path to drawing sheet, this overrides any existing project defined sheet when used",
+        "",
+    ));
     c.add_optional(opt_define_var());
     c.add_optional(opt_str(vec!["-t", "--theme"], Some("THEME_NAME"), "Color theme to use (will default to schematic settings)", ""));
     c.add_optional(flag(vec!["-b", "--black-and-white"], "Black and white only"));

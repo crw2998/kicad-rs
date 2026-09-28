@@ -79,6 +79,66 @@ fn snap_iu(v: i32) -> i32 {
     ((v as f64 / GRID as f64).round() as i32) * GRID
 }
 
+/// The schematic default text height (`DEFAULT_SIZE_TEXT` = 50 mil), in mm.
+/// Every mandatory field a `Builder` places uses it.
+pub const DEFAULT_TEXT_MM: f64 = 1.27;
+
+/// The embedded newstroke font — the ONLY font the headless plotters use, so
+/// measuring with it measures exactly what `sch export svg` draws.
+fn stroke_font() -> &'static kicad_font::StrokeFont {
+    use std::sync::OnceLock;
+    static F: OnceLock<kicad_font::StrokeFont> = OnceLock::new();
+    F.get_or_init(|| {
+        kicad_font::StrokeFont::load_font("").expect("the embedded stroke font always loads")
+    })
+}
+
+/// The rendered extents of a **single line** of text, in IU.
+///
+/// This is `KIFONT::FONT::StringBoundaryLimits` (`common/font/font.cpp:451`)
+/// over the newstroke stroke font with the normal (non-bold) pen width
+/// (`GetPenSizeForNormal`, `gr_text.cpp`), i.e. the same measurement
+/// `EDA_TEXT::GetTextBox` makes when the schematic plotter lays a field out.
+/// The stroke branch inflates the box by 1.5 × the pen width on every side, so
+/// the result is the *inked* extent, not the bare glyph advance.
+///
+/// Multi-line text is not handled here (the mandatory fields are single-line);
+/// measure each line and take the widest.
+///
+/// One deliberate deviation: an EMPTY string measures `(0, 0)`. The C++ still
+/// inflates the (empty) box by the pen width and hands back ~0.48 mm, which is
+/// correct for a plotter and a trap for an authoring helper — it would shift an
+/// `Anchor::Left` field that has no text.
+pub fn text_extents_iu(s: &str, size: i32) -> Vector2I {
+    use kicad_font::Font;
+    if s.is_empty() {
+        return Vector2I::new(0, 0);
+    }
+    let thickness = kicad_font::gr_text::get_pen_size_for_normal(size);
+    stroke_font().string_boundary_limits(
+        s,
+        Vector2I::new(size, size),
+        thickness,
+        false,
+        false,
+        kicad_font::FontMetrics::default_metrics(),
+    )
+}
+
+/// Rendered WIDTH of `s` in mm at text height `size_mm` — the number a
+/// generator needs to left-align a field without rendering it.
+///
+/// Replaces the `2.2 + 0.55 × chars` estimate two generators wrote by hand.
+pub fn text_width_mm(s: &str, size_mm: f64) -> f64 {
+    text_extents_iu(s, mm(size_mm)).x as f64 / 10000.0
+}
+
+/// Rendered HEIGHT of `s` in mm at text height `size_mm` (taller than
+/// `size_mm` itself: the pen inflation and any descender count).
+pub fn text_height_mm(s: &str, size_mm: f64) -> f64 {
+    text_extents_iu(s, mm(size_mm)).y as f64 / 10000.0
+}
+
 /// Which side of the symbol **body** a pin sits on.
 ///
 /// This is the authoring-friendly way to say where a pin is, and it is the
@@ -221,8 +281,42 @@ impl Pin {
 /// A rectangle body outline for a library symbol (local mm coords).
 pub fn rect(x1: f64, y1: f64, x2: f64, y2: f64) -> LibSymbolDrawing {
     let mut sh = SchShape::new(ShapeT::Rectangle, SchLayerId::Device, mm(0.1524), FillT::NoFill);
-    sh.shape.start = at(x1, y1);
-    sh.shape.end = at(x2, y2);
+    sh.shape.start = lib_pt(x1, y1);
+    sh.shape.end = lib_pt(x2, y2);
+    LibSymbolDrawing::Shape(sh)
+}
+
+/// A point in **library-local** coordinates: scaled to IU but deliberately NOT
+/// snapped to the 1.27 mm schematic grid.
+///
+/// Snapping belongs to *sheet* points, because a connection point off the grid
+/// is an ERC finding. Body artwork is not a connection point, and snapping it
+/// destroys the drawing: this used to go through [`at`], which rounded a
+/// capacitor's two plates at ±0.508 mm to ±0 mm — **both plates on top of each
+/// other** — the tapered bars of the synthetic `GND` glyph from 1.905/2.286 mm
+/// to 2.54/2.54 mm, and `Device:R`'s 2.032 mm-tall body to 2.54 mm. Pin
+/// positions still go through [`at`], which is where the grid matters.
+fn lib_pt(x: f64, y: f64) -> Vector2I {
+    Vector2I::new(mm(x), mm(y))
+}
+
+/// [`rect`] with KiCad's **background fill** — the way every stock library part
+/// draws its body, so a custom symbol stops rendering hollow beside them.
+///
+/// NOTE(kicad parity): the fill is `FillT::FilledWithBgBodycolor`, written as
+/// `(fill (type background))`. That is what `Device:R_Small` and friends carry,
+/// and it is theme-coloured at plot time; `FillT::FilledShape`
+/// (`(type outline)`) would paint the body in the *outline* colour and swallow
+/// the pin names drawn over it. Use [`rect`] for a deliberately hollow body.
+pub fn rect_filled(x1: f64, y1: f64, x2: f64, y2: f64) -> LibSymbolDrawing {
+    let mut sh = SchShape::new(
+        ShapeT::Rectangle,
+        SchLayerId::Device,
+        mm(0.1524),
+        FillT::FilledWithBgBodycolor,
+    );
+    sh.shape.start = lib_pt(x1, y1);
+    sh.shape.end = lib_pt(x2, y2);
     LibSymbolDrawing::Shape(sh)
 }
 
@@ -252,7 +346,7 @@ pub fn poly(pts: &[(f64, f64)]) -> LibSymbolDrawing {
         sh.shape
             .poly
             .outline_mut(0)
-            .append_with_duplication(at(x, y), true);
+            .append_with_duplication(lib_pt(x, y), true);
     }
     LibSymbolDrawing::Shape(sh)
 }
@@ -272,6 +366,10 @@ pub struct Sym {
     pins: Vec<(String, String, Vector2I)>,
     /// The FINAL reference designator, after collision renumbering.
     reference: String,
+    /// Body-graphics-only bbox, transformed, **relative to `pos`**.
+    body_box: Option<(i32, i32, i32, i32)>,
+    /// Body-AND-pins bbox, transformed, **relative to `pos`**.
+    outline_box: Option<(i32, i32, i32, i32)>,
 }
 
 impl Sym {
@@ -345,6 +443,28 @@ impl Sym {
     /// Every pin as (number, name) — for introspecting a loaded real symbol.
     pub fn pin_list(&self) -> Vec<(String, String)> {
         self.pins.iter().map(|(n, nm, _)| (n.clone(), nm.clone())).collect()
+    }
+
+    /// The symbol's bounding box on the sheet as `(top_left, bottom_right)` in
+    /// IU, **body graphics and pins**, with the placement rotation/mirror
+    /// applied. `None` for a symbol with neither graphics nor pins.
+    ///
+    /// This is the box to keep wires and text out of; `Builder::lint` uses the
+    /// same one. Fields are NOT included — they move independently.
+    pub fn bbox(&self) -> Option<(Vector2I, Vector2I)> {
+        self.outline_box.map(|b| self.abs_box(b))
+    }
+
+    /// [`Sym::bbox`] with pins excluded — just the drawn body.
+    pub fn body_bbox(&self) -> Option<(Vector2I, Vector2I)> {
+        self.body_box.map(|b| self.abs_box(b))
+    }
+
+    fn abs_box(&self, (x0, y0, x1, y1): (i32, i32, i32, i32)) -> (Vector2I, Vector2I) {
+        (
+            Vector2I::new(self.pos.x + x0, self.pos.y + y0),
+            Vector2I::new(self.pos.x + x1, self.pos.y + y1),
+        )
     }
 }
 
@@ -433,6 +553,29 @@ enum PartRef {
 ///         .value_at(4.0, 0.0),         // value to the RIGHT of the part, on the sheet
 /// );
 /// ```
+/// Where a field's anchor point sits relative to the text it carries.
+///
+/// KiCad stores a justification on the field, but only `Center`/`Center` is
+/// orientation independent: `SCH_FIELD::Plot` builds the text box in the
+/// symbol's *unrotated* frame and then transforms it, so a `Right`-justified
+/// field renders left-justified under `Mirror::Y` or `Rot::R180`. So a
+/// non-centre anchor here is *emulated*: the stored justification stays
+/// `Center`/`Center` and the stored position is shifted by half the measured
+/// text width ([`text_width_mm`]). The rendered result is identical and it
+/// cannot flip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Anchor {
+    /// The point is the text's centre (KiCad's own default for a field).
+    #[default]
+    Center,
+    /// The point is the LEFT edge of the text — what "stack Ref and Value
+    /// beside a vertical part" wants, because the two lines then share a left
+    /// margin whatever their lengths.
+    Left,
+    /// The point is the RIGHT edge of the text.
+    Right,
+}
+
 #[derive(Clone)]
 pub struct Place {
     part: PartRef,
@@ -444,6 +587,23 @@ pub struct Place {
     mirror: Mirror,
     ref_at: Option<Vector2I>,
     value_at: Option<Vector2I>,
+    ref_anchor: Anchor,
+    value_anchor: Anchor,
+    /// [`Place::fields_beside`]: stack Reference over Value clear of the
+    /// body-and-pins bbox on this side, overriding both the library offsets and
+    /// the bbox fallback.
+    beside: Option<Side>,
+    /// [`Place::dnp`] — `(dnp yes)` on the symbol, drawn with the DNP cross and
+    /// skipped by the board/BOM unless plotted with `--plot-dnp`.
+    dnp: bool,
+    /// [`Place::no_bom`] — `(exclude_from_sim no) (in_bom no)`.
+    exclude_from_bom: bool,
+    /// [`Place::no_board`] — `(on_board no)`.
+    exclude_from_board: bool,
+    /// [`Place::datasheet`] — the mandatory `Datasheet` field's text.
+    datasheet: Option<String>,
+    /// [`Place::field`] — extra user fields, in call order.
+    user_fields: Vec<(String, String, bool)>,
 }
 
 impl Place {
@@ -469,7 +629,76 @@ impl Place {
             mirror: Mirror::None,
             ref_at: None,
             value_at: None,
+            ref_anchor: Anchor::Center,
+            value_anchor: Anchor::Center,
+            beside: None,
+            dnp: false,
+            exclude_from_bom: false,
+            exclude_from_board: false,
+            datasheet: None,
+            user_fields: Vec::new(),
         }
+    }
+
+    /// Mark the part **Do Not Populate**.
+    ///
+    /// Writes `(dnp yes)` on the symbol — the thing `sch export svg --plot-dnp`
+    /// draws the cross for and the thing a netlist/BOM consumer filters on.
+    ///
+    /// Replaces the `b.file.items.last_mut()` poke: agents were reaching into
+    /// the item list right after `place_with` and relying on the undocumented
+    /// "the symbol is pushed last".
+    pub fn dnp(mut self, dnp: bool) -> Self {
+        self.dnp = dnp;
+        self
+    }
+
+    /// Exclude from the BOM (`(in_bom no)`) — a mounting hole, a test point, a
+    /// fiducial.
+    pub fn no_bom(mut self, exclude: bool) -> Self {
+        self.exclude_from_bom = exclude;
+        self
+    }
+
+    /// Exclude from the board (`(on_board no)`) — a symbol that exists only on
+    /// the schematic (a net-tie note, a simulation-only part).
+    pub fn no_board(mut self, exclude: bool) -> Self {
+        self.exclude_from_board = exclude;
+        self
+    }
+
+    /// Set the mandatory **Datasheet** field (hidden, like KiCad's own).
+    pub fn datasheet(mut self, url: &str) -> Self {
+        self.datasheet = Some(url.to_string());
+        self
+    }
+
+    /// Add a **user field** (`MPN`, `LCSC`, `Tolerance`, …), hidden — the form
+    /// a BOM reads and a sheet does not draw.
+    ///
+    /// Repeating a name replaces the value rather than emitting the field
+    /// twice: KiCad requires field names to be unique within a symbol
+    /// (`SCH_SYMBOL::AddField`), and a duplicate is a file that fails to load
+    /// cleanly.
+    pub fn field(self, name: &str, value: &str) -> Self {
+        self.field_visible(name, value, false)
+    }
+
+    /// [`Place::field`] with explicit visibility — a *visible* user field is
+    /// drawn on the sheet, so it needs somewhere to go; it is stacked under the
+    /// Value text.
+    pub fn field_visible(mut self, name: &str, value: &str, visible: bool) -> Self {
+        assert!(
+            !name.is_empty(),
+            "Place::field: a user field must have a name"
+        );
+        match self.user_fields.iter_mut().find(|(n, _, _)| n == name) {
+            Some(slot) => *slot = (name.to_string(), value.to_string(), visible),
+            None => self
+                .user_fields
+                .push((name.to_string(), value.to_string(), visible)),
+        }
+        self
     }
 
     pub fn rot(mut self, rot: Rot) -> Self {
@@ -496,6 +725,38 @@ impl Place {
     /// As [`Place::ref_at`], for the Value text.
     pub fn value_at(mut self, dx: f64, dy: f64) -> Self {
         self.value_at = Some(Vector2I::new(mm(dx), mm(dy)));
+        self
+    }
+
+    /// [`Place::ref_at`] with an explicit [`Anchor`]: `Anchor::Left` makes
+    /// `(dx, dy)` the text's LEFT edge instead of its centre, so a stack of
+    /// fields lines up.
+    pub fn ref_at_anchored(mut self, dx: f64, dy: f64, anchor: Anchor) -> Self {
+        self.ref_at = Some(Vector2I::new(mm(dx), mm(dy)));
+        self.ref_anchor = anchor;
+        self
+    }
+
+    /// [`Place::value_at`] with an explicit [`Anchor`].
+    pub fn value_at_anchored(mut self, dx: f64, dy: f64, anchor: Anchor) -> Self {
+        self.value_at = Some(Vector2I::new(mm(dx), mm(dy)));
+        self.value_anchor = anchor;
+        self
+    }
+
+    /// Stack Reference over Value **beside** the symbol, clear of its
+    /// body-and-pins bounding box on `side`, with the two lines sharing a
+    /// margin (left-aligned for `Side::Right`, right-aligned for `Side::Left`).
+    ///
+    /// This is the commonest override there is — "put the designator and the
+    /// value next to this vertical resistor" — and doing it by hand needs the
+    /// transformed bbox and the text width, neither of which the author had.
+    /// It overrides both the library's own field offsets and the bbox fallback.
+    ///
+    /// `Side::Top` / `Side::Bottom` stack the pair above / below the body,
+    /// centred.
+    pub fn fields_beside(mut self, side: Side) -> Self {
+        self.beside = Some(side);
         self
     }
 
@@ -565,6 +826,11 @@ struct HierCtx {
     /// ERC rejects two instances that resolve to the same designator
     /// (`ERCE_DUPLICATE_REFERENCE`, `sch_reference_list.cpp:676-712`).
     used: HashSet<String>,
+    /// Every reference designator pinned by [`Builder::set_instance_ref`],
+    /// anywhere in the tree. Reserved BEFORE annotation so an unoverridden
+    /// instance cannot claim one, and so a clash is reported instead of
+    /// silently renaming the instance that did not ask for anything.
+    reserved: HashSet<String>,
     project: String,
 }
 
@@ -598,6 +864,23 @@ pub struct Builder {
     /// nickname → absolute path of every library passed to `load_lib`, so a
     /// project `sym-lib-table` can be emitted for them.
     loaded_libs: BTreeMap<String, String>,
+    /// nickname → absolute path of every FOOTPRINT library registered with
+    /// [`Builder::load_fp_lib`], for the project `fp-lib-table`.
+    fp_libs: BTreeMap<String, String>,
+    /// Run [`Builder::cleanup_now`] from `finish`/`finish_all`/`save`.
+    /// Default-ON: see that method for why, and
+    /// [`Builder::set_cleanup`] for the opt-out.
+    cleanup: bool,
+    /// Warnings the cleanup pass raised, most recent run last.
+    cleanup_warnings: Vec<String>,
+    /// The library nickname [`Builder::define`]d parts are filed under, and the
+    /// stem of the `.kicad_sym` [`Builder::save`] writes for them.
+    /// [`Builder::with_lib_name`] changes it.
+    lib_name: String,
+    /// Per-placement reference-designator overrides: `(sheet …)` item index →
+    /// authored ref → the ref that placement's instance must carry. Set by
+    /// [`Builder::set_instance_ref`] / [`Builder::sheet_again_with_refs`].
+    instance_refs: HashMap<usize, BTreeMap<String, String>>,
 }
 
 impl Builder {
@@ -621,7 +904,51 @@ impl Builder {
             pin_dirs: HashMap::new(),
             pwr_count: 0,
             loaded_libs: BTreeMap::new(),
+            fp_libs: BTreeMap::new(),
+            cleanup: true,
+            cleanup_warnings: Vec::new(),
+            lib_name: LIB.to_string(),
+            instance_refs: HashMap::new(),
         }
+    }
+
+    /// Rename the **custom symbol library** this builder files
+    /// [`Builder::define`]d parts under (default `"trailcam"`).
+    ///
+    /// Why it matters: the nickname is not cosmetic. It is the `lib_id`
+    /// library part of every synthetic symbol, the row [`Builder::save`] writes
+    /// into the project `sym-lib-table`, and the *file name* of the
+    /// `.kicad_sym` it exports next to the schematic — so an unrelated project
+    /// generated with this crate ended up carrying a `trailcam.kicad_sym`.
+    ///
+    /// Must be called before the first `define` / `place`: a nickname change
+    /// after a symbol has been *placed* would leave the sheet's `lib_symbols`
+    /// cache keyed under the old id, which is a silently broken file. Already
+    /// `define`d parts ARE retargeted, so `Builder::new(..)` →
+    /// `with_lib_name(..)` → `define(..)` and `define(..)` →
+    /// `with_lib_name(..)` behave the same.
+    ///
+    /// `"power"` is left alone: the synthetic power symbols and `PWR_FLAG`s
+    /// deliberately impersonate KiCad's own `power` library.
+    pub fn with_lib_name(&mut self, nickname: &str) {
+        assert!(
+            self.authored_refs.is_empty() && self.file.lib_symbols.is_empty(),
+            "with_lib_name({nickname:?}): a symbol has already been PLACED, so the \
+             sheet's lib_symbols cache is keyed under {:?} — call this before the \
+             first place*()",
+            self.lib_name
+        );
+        let old = std::mem::replace(&mut self.lib_name, nickname.to_string());
+        for ls in self.parts.values_mut() {
+            if ls.lib_id.library_name == old {
+                ls.lib_id = LibId::new(nickname, &ls.name);
+            }
+        }
+    }
+
+    /// The custom-library nickname in force — see [`Builder::with_lib_name`].
+    pub fn lib_name(&self) -> &str {
+        &self.lib_name
     }
 
     /// The project name written into `(instances (project "…"))` clauses.
@@ -642,7 +969,7 @@ impl Builder {
         body: Vec<LibSymbolDrawing>,
     ) {
         let mut ls = LibSymbol::new(name);
-        ls.lib_id = LibId::new(LIB, name);
+        ls.lib_id = LibId::new(&self.lib_name, name);
         ls.unit_count = 1;
         if let Some(f) = ls.field_mut(FieldT::Reference) {
             f.set_text(prefix);
@@ -727,7 +1054,14 @@ impl Builder {
     /// Place a [`Place`] spec (the full-control form: orientation + explicit
     /// field positions).
     pub fn place_with(&mut self, spec: Place) -> Sym {
-        let ls = match &spec.part {
+        let ls = self.lib_symbol_of(&spec.part);
+        self.place_libsym(&ls, &spec)
+    }
+
+    /// The flattened `LibSymbol` a [`Place`] names (panics with the name if it
+    /// was never defined / loaded).
+    fn lib_symbol_of(&self, part: &PartRef) -> LibSymbol {
+        match part {
             PartRef::Synthetic(name) => self
                 .parts
                 .get(name.as_str())
@@ -738,7 +1072,45 @@ impl Builder {
                 .get(lib_id.as_str())
                 .unwrap_or_else(|| panic!("real part {lib_id} not loaded"))
                 .clone(),
-        };
+        }
+    }
+
+    /// **Place a part so that one named pin lands exactly on `point`.**
+    ///
+    /// `Builder::place*` positions by symbol *origin*, which is why wire-first
+    /// authoring had to hard-code each part's pin offset (3.81 mm for
+    /// `Device:R`) and re-derive it for every rotation. This is the inverse: the
+    /// pin position is the input and the origin is solved for, using the very
+    /// same transform `place_libsym` will apply, so `sym.pin(pin) == point`
+    /// holds by construction at every `Rot`/`Mirror`.
+    ///
+    /// `pin` is matched against pin NUMBERS first, then pin NAMES (so
+    /// `place_pin_at(…, "VDD", p)` works on a real library part).
+    ///
+    /// The `(x, y)` in the [`Place`] is ignored — `point` replaces it. Note
+    /// that the resulting origin is NOT re-snapped to the 1.27 mm grid: snapping
+    /// it would move the pin off `point`, which is the one promise this call
+    /// makes. Pass an on-grid `point` and use parts whose pin offsets are grid
+    /// multiples (every KiCad library part is) and the origin lands on-grid too.
+    pub fn place_pin_at(&mut self, spec: Place, pin: &str, point: Vector2I) -> Sym {
+        let ls = self.lib_symbol_of(&spec.part);
+        let local = lib_pin_local(&ls, pin).unwrap_or_else(|| {
+            let known: Vec<String> = ls
+                .drawings
+                .iter()
+                .filter_map(|d| match d {
+                    LibSymbolDrawing::Pin(p) => Some(format!("{}/{}", p.number, p.name)),
+                    _ => None,
+                })
+                .collect();
+            panic!(
+                "place_pin_at: {} has no pin numbered or named {pin:?} (has {known:?})",
+                ls.lib_id.format()
+            )
+        });
+        let t = orientation_transform(spec.rot, spec.mirror).transform_coordinate(local);
+        let mut spec = spec;
+        spec.pos = Vector2I::new(point.x - t.x, point.y - t.y);
         self.place_libsym(&ls, &spec)
     }
 
@@ -762,6 +1134,34 @@ impl Builder {
             .insert(nickname.to_string(), std::fs::canonicalize(path)
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| path.to_string()));
+    }
+
+    /// Register a **footprint** library directory (a `*.pretty`) under
+    /// `nickname`, so [`Builder::save`] can emit a project `fp-lib-table` row
+    /// that resolves it.
+    ///
+    /// Why this exists: ERC's `footprint_link_issues`
+    /// (`ERC_TESTER::TestFootprintLinkIssues`, `eeschema/erc/erc.cpp:1986`,
+    /// default severity **warning**) resolves every symbol's `Footprint` field
+    /// through the footprint-library tables. Without a table row for the
+    /// nickname it reports **once per placed part** — the exact noise shape that
+    /// the round-5 `sym-lib-table` fix removed from `lib_symbol_issues` (68 and
+    /// ~250 warnings → 0 on the two live designs). The check and the emission
+    /// are a matched pair.
+    ///
+    /// Panics if `dir` is not a directory: a row pointing at nothing would just
+    /// move the problem from "no library" to "footprint not found".
+    pub fn load_fp_lib(&mut self, nickname: &str, dir: &str) {
+        let path = std::path::Path::new(dir);
+        assert!(
+            path.is_dir(),
+            "load_fp_lib({nickname:?}): {dir:?} is not a directory — a footprint \
+             library is a `*.pretty` folder of `.kicad_mod` files"
+        );
+        let abs = std::fs::canonicalize(path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| dir.to_string());
+        self.fp_libs.insert(nickname.to_string(), abs);
     }
 
     /// Place a real library symbol previously loaded via [`Builder::load_lib`],
@@ -814,6 +1214,40 @@ impl Builder {
         place_field(&mut s, ls, FieldT::Value, &spec.value, true, spec, transform);
         set_field(&mut s, FieldT::Footprint, &spec.footprint, pos, false);
 
+        // R7-07: DNP / exclusion flags and the metadata fields, so nothing has
+        // to reach into `file.items.last_mut()` after the fact.
+        s.symbol.dnp = spec.dnp;
+        s.symbol.excluded_from_bom = spec.exclude_from_bom;
+        s.symbol.excluded_from_board = spec.exclude_from_board;
+        if let Some(url) = &spec.datasheet {
+            set_field(&mut s, FieldT::Datasheet, url, pos, false);
+        }
+        // Visible user fields stack UNDER the Value text (1.27 mm apart, the
+        // schematic grid pitch KiCad's own autoplace uses between fields);
+        // hidden ones are parked on the Value position because nothing draws
+        // them.
+        let value_pos = s
+            .field(FieldT::Value)
+            .map(|f| f.text.pos)
+            .unwrap_or(pos);
+        let mut drawn = 0i32;
+        for (name, text, visible) in &spec.user_fields {
+            let at_p = if *visible {
+                drawn += 1;
+                Vector2I::new(value_pos.x, value_pos.y + drawn * mm(1.27))
+            } else {
+                value_pos
+            };
+            let ord = s.next_field_ordinal();
+            let mut f = SchField::new(FieldParentKind::Symbol, FieldT::User, name);
+            f.set_ordinal(ord);
+            f.set_text(text);
+            f.text.pos = at_p;
+            f.text.attrs.size = Vector2I::new(mm(DEFAULT_TEXT_MM), mm(DEFAULT_TEXT_MM));
+            f.text.visible = *visible;
+            s.fields.push(f);
+        }
+
         // Instance pins (one per lib pin, matched by number) + (number, name,
         // local position) for the returned handle. Also record each pin's
         // absolute connection point → facing direction, so labels/power
@@ -847,20 +1281,169 @@ impl Builder {
         // falls back to it. Annotation now happens in `materialise()`.
         self.authored_refs.push(refdes.clone());
         self.file.items.push(SchItem::Symbol(Box::new(s)));
-        Sym { pos, transform, pins: local, reference: refdes }
+        Sym {
+            pos,
+            transform,
+            pins: local,
+            reference: refdes,
+            body_box: body_bbox(ls, transform),
+            outline_box: outline_bbox(ls, transform, true),
+        }
     }
 
     /// Place a power symbol so its pin sits exactly on `pin_at`, forming/joining
     /// the global rail named `kind` (e.g. "+12V", "+5V", "+3V3", "GND").
+    /// **Legacy, order-of-magnitude-surprising: prefer
+    /// [`Builder::power_on_pin`] or [`Builder::power_at`].**
+    ///
+    /// Place a synthetic power glyph so it joins the global rail named `kind`
+    /// (e.g. `"+12V"`, `"+5V"`, `"+3V3"`, `"GND"`).
+    ///
+    /// The surprise (R7-08): this call has **two behaviours** chosen by the
+    /// point you hand it. If `pin_at` is a known symbol pin it draws a 2.54 mm
+    /// stub outward and puts the glyph at the far end; if it is a wire node it
+    /// puts the glyph exactly there and draws nothing. Same call, and nothing in
+    /// the name says which you will get — so the two named forms exist and this
+    /// one only dispatches between them.
     pub fn power(&mut self, kind: &str, pin_at: Vector2I) {
+        if self.is_pin_point(pin_at) {
+            self.power_on_pin(kind, pin_at);
+        } else {
+            self.power_at(kind, pin_at);
+        }
+    }
+
+    /// Place a synthetic power glyph for rail `kind` **exactly at `p`**, drawing
+    /// no wire. Use it on a wire node, a junction or a routed corner.
+    pub fn power_at(&mut self, kind: &str, p: Vector2I) -> Sym {
         if !self.parts.contains_key(kind) {
             self.define_power(kind);
         }
-        let (q, _) = self.stub(pin_at);
-        self.pwr_count += 1;
-        let refdes = format!("#PWR{:02}", self.pwr_count);
+        let refdes = self.next_pwr_ref();
         let ls = self.parts.get(kind).unwrap().clone();
-        self.place_libsym_at(&ls, &refdes, kind, q);
+        self.place_libsym_at(&ls, &refdes, kind, p)
+    }
+
+    /// Place a synthetic power glyph for rail `kind` on a **symbol pin**: a
+    /// 2.54 mm stub is drawn outward from the pin (clear of its name text) and
+    /// the glyph sits at the stub's far end.
+    ///
+    /// Panics if `pin` is not a pin connection point of a placed symbol — the
+    /// whole point of the split is that "I meant a pin" is checkable.
+    pub fn power_on_pin(&mut self, kind: &str, pin: Vector2I) -> Sym {
+        assert!(
+            self.is_pin_point(pin),
+            "power_on_pin({kind:?}, {}): that is not a pin connection point of any \
+             placed symbol — use power_at() for a wire node",
+            fmt_mm(pin)
+        );
+        let (q, _) = self.stub(pin);
+        self.power_at(kind, q)
+    }
+
+    /// Place a **real** library power symbol (`"power:GND"`, `"power:+3V3"`, …
+    /// from a library loaded with [`Builder::load_lib`]) so its pin lands on
+    /// `p`, with the `#PWRnn` reference allocated automatically.
+    ///
+    /// This is what `power()` cannot do: the synthetic glyph is a stand-in, and
+    /// a design that wants KiCad's own artwork previously needed
+    /// `place_real("power:GND", "#PWR07", …)` plus the author's own `#PWR`
+    /// counter, kept in step with `power()`'s counter by hand.
+    ///
+    /// The symbol is positioned by its **pin**, not its origin, so it works for
+    /// any library part whatever its internal offset. `p` is treated the way
+    /// [`Builder::power_at`] treats it — exactly, with no stub; pass
+    /// `power_real_on_pin` for the stubbed form.
+    pub fn power_real(&mut self, lib_id: &str, p: Vector2I) -> Sym {
+        let ls = self.lib_symbol_of(&PartRef::Real(lib_id.to_string()));
+        let value = ls.name.clone();
+        let refdes = self.next_pwr_ref();
+        let pin = first_pin_number(&ls).unwrap_or_else(|| {
+            panic!("power_real({lib_id:?}): that symbol has no pins, so it cannot join a rail")
+        });
+        self.place_pin_at(
+            Place::real(lib_id, &refdes, &value, "", 0.0, 0.0),
+            &pin,
+            p,
+        )
+    }
+
+    /// [`Builder::power_real`] on a **symbol pin**: stub outward 2.54 mm first,
+    /// exactly like [`Builder::power_on_pin`].
+    pub fn power_real_on_pin(&mut self, lib_id: &str, pin: Vector2I) -> Sym {
+        assert!(
+            self.is_pin_point(pin),
+            "power_real_on_pin({lib_id:?}, {}): that is not a pin connection point \
+             of any placed symbol — use power_real() for a wire node",
+            fmt_mm(pin)
+        );
+        let (q, _) = self.stub(pin);
+        self.power_real(lib_id, q)
+    }
+
+    /// **Draw a wire outward from a pin** (away from its body, clear of the pin
+    /// name text) and return the far end.
+    ///
+    /// The public, length-controlled form of the 2.54 mm stub `power()`,
+    /// `glabel()` and `hier_label()` draw for you. It is what breaks up a stack
+    /// of power symbols on a 2.54 mm pin pitch: give adjacent pins different
+    /// stub lengths and the glyphs stop landing on each other.
+    ///
+    /// ```ignore
+    /// b.power_on_pin_len("+3V3", u.pin("3"), 2.54);
+    /// b.power_on_pin_len("+3V3", u.pin("5"), 7.62);  // clear of the first
+    /// ```
+    ///
+    /// Panics if `pin` is not a pin connection point — the direction is the
+    /// pin's, and there is none to take otherwise.
+    pub fn pin_stub(&mut self, pin: Vector2I, len_mm: f64) -> Vector2I {
+        let &(ux, uy) = self.pin_dirs.get(&(pin.x, pin.y)).unwrap_or_else(|| {
+            panic!(
+                "pin_stub({}, {len_mm}): that is not a pin connection point of any \
+                 placed symbol",
+                fmt_mm(pin)
+            )
+        });
+        assert!(
+            ux != 0 || uy != 0,
+            "pin_stub({}): this pin has no outward direction (its connection point \
+             is inside its own body)",
+            fmt_mm(pin)
+        );
+        let len = snap_iu(mm(len_mm));
+        let q = Vector2I::new(pin.x + ux * len, pin.y + uy * len);
+        if q != pin {
+            self.wire(pin, q);
+        }
+        q
+    }
+
+    /// [`Builder::power_on_pin`] with an explicit stub length — the one-call form
+    /// of `power_at(kind, pin_stub(pin, len_mm))`, which the borrow checker will
+    /// not let you write inline.
+    pub fn power_on_pin_len(&mut self, kind: &str, pin: Vector2I, len_mm: f64) -> Sym {
+        let q = self.pin_stub(pin, len_mm);
+        self.power_at(kind, q)
+    }
+
+    /// Is `p` the connection point of a pin of an already-placed symbol?
+    ///
+    /// This is the predicate `power()` dispatches on, exposed because an author
+    /// who has to know cannot otherwise find out.
+    pub fn is_pin_point(&self, p: Vector2I) -> bool {
+        self.pin_dirs.contains_key(&(p.x, p.y))
+    }
+
+    /// The next free `#PWRnn` reference. Shared by every power/flag placement
+    /// (synthetic and real) so one counter covers the sheet.
+    fn next_pwr_ref(&mut self) -> String {
+        loop {
+            self.pwr_count += 1;
+            let cand = format!("#PWR{:02}", self.pwr_count);
+            if !self.used_refs.contains(&cand) {
+                return cand;
+            }
+        }
     }
 
     /// `place_libsym` for an already-computed IU position (power symbols and
@@ -982,6 +1565,38 @@ impl Builder {
         }
     }
 
+    /// **Move one field of an already-placed symbol**, addressed by its FINAL
+    /// reference designator, to `(dx, dy)` mm from the symbol origin in SHEET
+    /// coordinates — the same frame [`Place::ref_at`] uses.
+    ///
+    /// [`Place`] covers everything placed through `place_with`, but the power
+    /// and flag helpers ([`Builder::power_at`], [`Builder::pwr_flag`]) build
+    /// their own `Place` internally, so a rail glyph whose `Value` text lands on
+    /// a neighbouring label had nowhere to go. Pass the reference the helper
+    /// returned:
+    ///
+    /// ```ignore
+    /// let g = b.power_on_pin("GND", u.pin("15"));
+    /// b.set_field_pos(g.reference(), FieldT::Value, -3.81, 2.54);
+    /// ```
+    ///
+    /// Panics if no placed symbol on this screen has that reference.
+    pub fn set_field_pos(&mut self, refdes: &str, id: FieldT, dx: f64, dy: f64) {
+        let d = (mm(dx), mm(dy));
+        for it in &mut self.file.items {
+            let SchItem::Symbol(s) = it else { continue };
+            if s.field(FieldT::Reference).map(|f| f.text.text.as_str()) != Some(refdes) {
+                continue;
+            }
+            let pos = Vector2I::new(s.pos.x + d.0, s.pos.y + d.1);
+            if let Some(f) = s.field_mut(id) {
+                f.text.pos = pos;
+            }
+            return;
+        }
+        panic!("set_field_pos: no placed symbol on this screen has reference {refdes:?}");
+    }
+
     pub fn wire(&mut self, a: Vector2I, b: Vector2I) {
         let mut w = SchLine::new(a, SchLayerId::Wire);
         w.end = b;
@@ -1003,6 +1618,113 @@ impl Builder {
                 self.wire(pair[0], pair[1]);
             }
         }
+    }
+
+    /// An L-route from `a` to `b` that goes **horizontal first**, then
+    /// vertical. Returns the corner.
+    ///
+    /// The one-liner every generator wrote by hand: `wires(&[a, at(b.x, a.y),
+    /// b])` with the corner spelled out in absolute coordinates. Degenerate
+    /// routes (already aligned) emit ONE wire, and `a == b` emits none.
+    pub fn route_hv(&mut self, a: Vector2I, b: Vector2I) -> Vector2I {
+        let corner = Vector2I::new(b.x, a.y);
+        self.wires(&[a, corner, b]);
+        corner
+    }
+
+    /// An L-route from `a` to `b` that goes **vertical first**, then
+    /// horizontal. Returns the corner. See [`Builder::route_hv`].
+    pub fn route_vh(&mut self, a: Vector2I, b: Vector2I) -> Vector2I {
+        let corner = Vector2I::new(a.x, b.y);
+        self.wires(&[a, corner, b]);
+        corner
+    }
+
+    /// A Z-route from `a` to `b` with the dog-leg on the vertical line `x`:
+    /// horizontal to `x`, vertical to `b.y`, horizontal to `b`.
+    pub fn route_z_h(&mut self, a: Vector2I, b: Vector2I, x: i32) -> Vector2I {
+        self.wires(&[a, Vector2I::new(x, a.y), Vector2I::new(x, b.y), b]);
+        Vector2I::new(x, a.y)
+    }
+
+    /// A Z-route from `a` to `b` with the dog-leg on the horizontal line `y`.
+    pub fn route_z_v(&mut self, a: Vector2I, b: Vector2I, y: i32) -> Vector2I {
+        self.wires(&[a, Vector2I::new(a.x, y), Vector2I::new(b.x, y), b]);
+        Vector2I::new(a.x, y)
+    }
+
+    /// **Order-preserving fan-out**: route `pins[i]` to sheet row `rows[i]`,
+    /// every route ending at `x_out`, through its own vertical lane so no two
+    /// routes overlap collinearly and (for the intended monotone case) none
+    /// cross.
+    ///
+    /// Each route is `pin → (lane, pin.y) → (lane, row) → (x_out, row)`; the
+    /// lane column is a distinct 2.54 mm step between the pin column and
+    /// `x_out`. Returns each route's final point `(x_out, rows[i])`, in input
+    /// order, ready to label or wire on.
+    ///
+    /// Contract, asserted: `pins.len() == rows.len()`, the pins are strictly
+    /// monotone in y and the rows are monotone the same way (that is what
+    /// "order preserving" means, and it is what a pin header wired to a
+    /// re-ordered connector needs). Lanes are handed out **furthest-travelling
+    /// route first**, which is what makes the routes non-crossing when the rows
+    /// all lie on one side of the pin column; `Builder::lint` catches anything
+    /// unusual that falls outside that case.
+    ///
+    /// Purely geometric: it adds no junctions, because a fan is n separate
+    /// nets.
+    pub fn fan(&mut self, pins: &[Vector2I], rows: &[i32], x_out: i32) -> Vec<Vector2I> {
+        assert_eq!(
+            pins.len(),
+            rows.len(),
+            "fan: {} pins but {} rows",
+            pins.len(),
+            rows.len()
+        );
+        if pins.is_empty() {
+            return Vec::new();
+        }
+        let down = pins.last().unwrap().y > pins[0].y;
+        for w in pins.windows(2) {
+            assert!(
+                (w[1].y > w[0].y) == down && w[1].y != w[0].y,
+                "fan: pins must be strictly monotone in y (got {:?} then {:?})",
+                w[0],
+                w[1]
+            );
+        }
+        for w in rows.windows(2) {
+            assert!(
+                w[1] != w[0] && (w[1] > w[0]) == down,
+                "fan: rows must be distinct and run the same way as the pins \
+                 (got {} then {}), otherwise the routes cross or overlap by \
+                 construction",
+                w[0],
+                w[1]
+            );
+        }
+
+        // Lane direction: away from the pin column, towards `x_out`.
+        let step = if x_out >= pins[0].x { mm(2.54) } else { -mm(2.54) };
+        // Is the row block on the far side (in y) of the pins? The route that
+        // travels FURTHEST in y takes the OUTERMOST lane, so a route's final
+        // horizontal never re-crosses an inner lane.
+        let pin_mid = (pins[0].y as i64 + pins.last().unwrap().y as i64) / 2;
+        let row_mid = (rows[0] as i64 + *rows.last().unwrap() as i64) / 2;
+        let n = pins.len() as i32;
+        let rows_below = row_mid >= pin_mid;
+
+        let mut out = Vec::with_capacity(pins.len());
+        for (i, (&p, &row)) in pins.iter().zip(rows.iter()).enumerate() {
+            // `rank` 0 = outermost lane. With rows below, the topmost pin
+            // travels furthest; with rows above, the bottom-most one does.
+            let rank = if rows_below == down { i as i32 } else { n - 1 - i as i32 };
+            let lane = p.x + step * (n - rank);
+            let end = Vector2I::new(x_out, row);
+            self.wires(&[p, Vector2I::new(lane, p.y), Vector2I::new(lane, row), end]);
+            out.push(end);
+        }
+        out
     }
 
     /// **Make `p` a proper tee**: split every already-emitted wire that passes
@@ -1052,6 +1774,229 @@ impl Builder {
         }
     }
 
+    // -----------------------------------------------------------------
+    // Schematic cleanup (R7-03) — what the wire tool does for a human
+    // -----------------------------------------------------------------
+
+    /// Turn the `finish()`-time schematic cleanup off (it is **on** by
+    /// default).
+    ///
+    /// Leave it on unless you are deliberately pinning raw file geometry: the
+    /// pass only ever makes the written sheet mean the same thing eeschema
+    /// would give it, and running it is what makes `tee()` order-independent.
+    pub fn set_cleanup(&mut self, on: bool) {
+        self.cleanup = on;
+    }
+
+    /// The warnings the last cleanup run raised (also printed to stderr).
+    pub fn cleanup_warnings(&self) -> &[String] {
+        &self.cleanup_warnings
+    }
+
+    /// **Run the schematic cleanup now**, over this screen and every child
+    /// screen, and return the warnings. Called automatically by
+    /// [`Builder::finish`] / [`Builder::finish_all`] / [`Builder::save`] unless
+    /// [`Builder::set_cleanup`] turned it off; call it by hand to see the
+    /// result mid-authoring.
+    ///
+    /// Three things happen, in this order:
+    ///
+    /// 1. **Exact duplicate wires are removed** (same two endpoints, either
+    ///    way round) and warned about. Drawing a chained run as overlapping
+    ///    collinear wires is the authoring mistake that produces them.
+    /// 2. **Partially overlapping collinear wires are warned about** but left
+    ///    alone. They are not a connectivity error, but they are always a
+    ///    drafting mistake, they hide a duplicated trunk, and merging them
+    ///    automatically could delete a segment the author meant to keep. (For
+    ///    comparison, KiCad only trims an overlap in one narrow interactive
+    ///    case — `SCH_LINE_WIRE_BUS_TOOL::TrimOverLappingWires`,
+    ///    `sch_line_wire_bus_tool.cpp:1353`, which needs a *selection* to
+    ///    decide what to trim against.)
+    /// 3. **Junctions are added where one is needed, and every wire is split
+    ///    at every junction.** This is the pass that makes authoring order
+    ///    irrelevant:
+    ///    * `tee(p)` called BEFORE the trunk through `p` existed left a dot and
+    ///      an unsplit trunk. Cleanup splits it.
+    ///    * a branch drawn so its END lands mid-trunk, with no `tee` at all,
+    ///      is the geometry whose meaning is version-dependent (see
+    ///      [`Builder::tee`]). Cleanup gives it a dot and splits the trunk, so
+    ///      it means one net everywhere.
+    ///
+    /// NOTE(kicad parity), read at
+    /// `87de73b20bb971b71dcf7f67d54867249acbeb98`: step 3 is
+    /// `SCH_LINE_WIRE_BUS_TOOL::AddJunctionsIfNeeded` →
+    /// `AddJunction` → `BreakSegments`
+    /// (`eeschema/tools/sch_line_wire_bus_tool.cpp:1397`, `:1485`, `:1444`)
+    /// plus `BreakSegmentsOnJunctions` (`:1459`), with the "is a junction
+    /// needed here?" predicate being `SCH_SCREEN::IsExplicitJunctionNeeded`
+    /// (`eeschema/sch_screen.cpp:538`) over
+    /// `JUNCTION_HELPERS::AnalyzePoint` (`eeschema/junction_helpers.cpp:32`).
+    /// [`needs_junction_at`] is the port of that predicate, including the
+    /// collinear pre-merge and the deferred mid-point exit angles — which is
+    /// why a plain L-corner or a straight continuation gets no dot, and three
+    /// wire ends or a wire end on a trunk do.
+    ///
+    /// So a branch whose end lands mid-trunk **connects in eeschema too**: the
+    /// wire tool adds the dot for you the moment you release the mouse. This
+    /// pass is not inventing a rule, it is catching up with the interactive
+    /// editor, which is why it is default-on.
+    pub fn cleanup_now(&mut self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        self.cleanup_tree(&mut warnings);
+        warnings
+    }
+
+    fn cleanup_tree(&mut self, warnings: &mut Vec<String>) {
+        let start = warnings.len();
+        self.dedupe_wires(warnings);
+        self.warn_collinear_overlaps(warnings);
+        self.break_and_junction();
+        self.cleanup_warnings = warnings[start..].to_vec();
+        for w in &self.cleanup_warnings {
+            eprintln!("trailcam-gen cleanup: {w}");
+        }
+        for c in &mut self.children {
+            c.builder.cleanup_tree(warnings);
+        }
+    }
+
+    /// Step 1: drop exact duplicate wires (same endpoints, either order).
+    fn dedupe_wires(&mut self, warnings: &mut Vec<String>) {
+        let mut seen: HashSet<(i32, i32, i32, i32)> = HashSet::new();
+        let mut drop_idx: HashSet<usize> = HashSet::new();
+        for (i, a, b) in wire_segments(&self.file) {
+            let key = if (a.x, a.y) <= (b.x, b.y) {
+                (a.x, a.y, b.x, b.y)
+            } else {
+                (b.x, b.y, a.x, a.y)
+            };
+            if !seen.insert(key) {
+                drop_idx.insert(i);
+                warnings.push(format!(
+                    "duplicate wire {} → {} removed",
+                    fmt_mm(a),
+                    fmt_mm(b)
+                ));
+            }
+        }
+        if drop_idx.is_empty() {
+            return;
+        }
+        let mut n = 0usize;
+        self.file.items.retain(|_| {
+            let keep = !drop_idx.contains(&n);
+            n += 1;
+            keep
+        });
+    }
+
+    /// Step 2: warn about collinear wires whose spans overlap in more than a
+    /// point (a duplicated or unsplit trunk).
+    fn warn_collinear_overlaps(&mut self, warnings: &mut Vec<String>) {
+        let wires = wire_segments(&self.file);
+        for (i, &(_, a1, b1)) in wires.iter().enumerate() {
+            for &(_, a2, b2) in &wires[i + 1..] {
+                if collinear_overlap_len(a1, b1, a2, b2) > 0 {
+                    warnings.push(format!(
+                        "overlapping collinear wires {} → {} and {} → {}: one net, \
+                         two segments over the shared span — draw the run as \
+                         abutting wires (`wires(&[..])`) instead",
+                        fmt_mm(a1),
+                        fmt_mm(b1),
+                        fmt_mm(a2),
+                        fmt_mm(b2)
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Connection points of sheet pins that are **not yet** in `file.items`.
+    ///
+    /// A `(sheet …)` item lives in `self.sheets` until `materialise()` folds it
+    /// in, so anything that inspects `file.items` alone — the cleanup pass,
+    /// [`Builder::lint`] — would not see a wire's far end landing on a sheet pin
+    /// and would call it dangling. Both ask for this list as well.
+    pub fn pending_sheet_pins(&self) -> Vec<Vector2I> {
+        self.sheets
+            .iter()
+            .flat_map(|rec| rec.sheet.pins.iter().map(|p| p.label.text.text.pos))
+            .collect()
+    }
+
+    /// Step 3: add every needed junction, then split every wire at every
+    /// junction.
+    fn break_and_junction(&mut self) {
+        // Decide from the ORIGINAL geometry: breaking a segment never changes
+        // which points are junctions, so one pass is enough and the result does
+        // not depend on the order the points are visited in.
+        let mut candidates: Vec<Vector2I> = Vec::new();
+        for (_, a, b) in wire_segments(&self.file) {
+            candidates.push(a);
+            candidates.push(b);
+        }
+        let mut dots: HashSet<(i32, i32)> = HashSet::new();
+        for it in &self.file.items {
+            match it {
+                SchItem::Junction(j) => {
+                    candidates.push(j.pos);
+                    dots.insert((j.pos.x, j.pos.y));
+                }
+                SchItem::Symbol(s) => candidates.extend(symbol_pin_points(s).into_iter().map(|(_, p)| p)),
+                _ => {}
+            }
+        }
+        candidates.extend(label_points(&self.file));
+        candidates.extend(sheet_pin_points(&self.file).into_iter().map(|(_, p)| p));
+        let pending = self.pending_sheet_pins();
+        candidates.extend(pending.iter().copied());
+        candidates.sort_by_key(|p| (p.x, p.y));
+        candidates.dedup();
+
+        let mut add: Vec<Vector2I> = Vec::new();
+        let mut split_at: Vec<Vector2I> = Vec::new();
+        for p in candidates {
+            let has_dot = dots.contains(&(p.x, p.y));
+            let is_j = needs_junction_at(&self.file, p, has_dot, &pending);
+            if is_j && !has_dot {
+                add.push(p);
+            }
+            if is_j || has_dot {
+                split_at.push(p);
+            }
+        }
+        for p in split_at {
+            self.split_wires_at(p);
+        }
+        for p in add {
+            self.junction(p);
+        }
+    }
+
+    /// Split every wire that passes strictly through `p` into two segments
+    /// meeting there (`SCH_LINE_WIRE_BUS_TOOL::BreakSegments`, which uses
+    /// `SCH_SCREEN::GetBusesAndWires( p, /* aIgnoreEndpoints */ true )` —
+    /// `sch_screen.cpp:1324` — so a wire that merely ENDS at `p` is left
+    /// alone).
+    fn split_wires_at(&mut self, p: Vector2I) {
+        let mut split = Vec::new();
+        for item in &mut self.file.items {
+            let SchItem::Line(w) = item else { continue };
+            if w.common.layer != SchLayerId::Wire {
+                continue;
+            }
+            if !strictly_inside_segment(w.start, w.end, p) {
+                continue;
+            }
+            let far = w.end;
+            w.end = p;
+            split.push(far);
+        }
+        for far in split {
+            self.wire(p, far);
+        }
+    }
+
     pub fn no_connect(&mut self, p: Vector2I) {
         self.file.items.push(SchItem::NoConnect(SchNoConnect::new(p)));
     }
@@ -1059,10 +2004,72 @@ impl Builder {
     /// A single global label connected to pin point `p` via a short stub so the
     /// label text sits clear of the pin.
     pub fn glabel(&mut self, p: Vector2I, name: &str) {
+        self.glabel_shaped(p, name, LabelFlagShape::Bidi);
+    }
+
+    /// [`Builder::glabel`] with an explicit **flag shape** (Input / Output /
+    /// Bidi / Tristate / Passive), keeping the automatic stub and spin.
+    ///
+    /// The shape is the arrow drawn on the flag — the thing that tells a reader
+    /// which way the signal goes, and the reason both live generators were
+    /// pushing `SchGlobalLabel` onto `file.items` by hand.
+    pub fn glabel_shaped(&mut self, p: Vector2I, name: &str, shape: LabelFlagShape) {
         let (q, spin) = self.stub(p);
         let mut l = SchGlobalLabel::new(q, name);
+        l.label.shape = shape;
         l.label.set_spin_style(spin);
         self.file.items.push(SchItem::GlobalLabel(l));
+    }
+
+    /// A global label at **exactly `p`** with an explicit spin and shape: no
+    /// stub, no guessing.
+    ///
+    /// [`SpinStyle`] is the direction the label's flag points AWAY from its
+    /// connection point — `Right` for a label read left-to-right off the right
+    /// end of a wire, `Left` off the left end, `Up`/`Bottom` for a vertical run.
+    pub fn glabel_at(&mut self, p: Vector2I, name: &str, spin: SpinStyle, shape: LabelFlagShape) {
+        let mut l = SchGlobalLabel::new(p, name);
+        l.label.shape = shape;
+        l.label.set_spin_style(spin);
+        self.file.items.push(SchItem::GlobalLabel(l));
+    }
+
+    /// A **local label** — the plain `(label …)` that names a net inside one
+    /// screen, which this API had no call for at all.
+    ///
+    /// Stubbed and spun automatically like [`Builder::glabel`] when `p` is a
+    /// symbol pin point; placed exactly at `p` otherwise.
+    ///
+    /// A local label's text is drawn **beside its connection point, clear of the
+    /// wire** (`SCH_LABEL_BASE::GetSchematicTextOffset`: `round(0.15 × size) +
+    /// pen width` on the axis across the run), and it extends away from the
+    /// anchor by its *rendered* width, which is the number an author cannot
+    /// guess. Measure it with [`text_width_mm`] and space the labels along the
+    /// run:
+    ///
+    /// ```ignore
+    /// let mut x = first_branch_x;
+    /// for name in names {
+    ///     b.label_at(at(x, trunk_y), name, SpinStyle::Right);
+    ///     x += text_width_mm(name, DEFAULT_TEXT_MM) + 1.27; // no overprint
+    /// }
+    /// ```
+    ///
+    /// Measured, for the record: at the default 1.27 mm height a label box is
+    /// ≈1.75 mm tall and sits ≈0.35 mm off its wire, so labels on adjacent
+    /// **2.54 mm rows** do *not* collide — only names spaced along a run by less
+    /// than their width do. [`crate::lint::LintKind::TextOverText`] reports both.
+    pub fn label(&mut self, p: Vector2I, name: &str) {
+        let (q, spin) = self.stub(p);
+        self.label_at(q, name, spin);
+    }
+
+    /// A local label at **exactly `p`** with an explicit spin — the
+    /// placement-controlled form, for a label on a wire that no pin defines.
+    pub fn label_at(&mut self, p: Vector2I, name: &str, spin: SpinStyle) {
+        let mut l = kicad_sch::SchLabel::new(p, name);
+        l.label.set_spin_style(spin);
+        self.file.items.push(SchItem::Label(l));
     }
 
     /// Connect every point in `pts` onto one named net via coincident global
@@ -1078,6 +2085,64 @@ impl Builder {
         self.file
             .items
             .push(SchItem::Text(SchText::new(p, s, SchLayerId::Notes)));
+    }
+
+    /// **Move everything already authored on THIS screen by (dx, dy) mm.**
+    ///
+    /// Re-homing a flat block onto its own page needed a hand-written shifter
+    /// over symbols and their fields, wires, junctions, no-connects, every label
+    /// kind, text and shapes — including rebuilding `ShapePolySet` outlines by
+    /// hand (R7-12).
+    ///
+    /// **What moves, exhaustively** (the enumeration is the contract; a
+    /// "silently ignores some child kinds" translate is worse than none):
+    ///
+    /// | item | what is shifted |
+    /// |---|---|
+    /// | `Symbol` | position **and every field's text position** |
+    /// | `Line` (wire / bus / notes) | start, end |
+    /// | `Junction`, `NoConnect`, `BusEntry` | position |
+    /// | `Label`, `GlobalLabel`, `HierLabel`, `DirectiveLabel` | position **and their fields** (a global label's intersheet-refs field) |
+    /// | `Text` | position |
+    /// | `TextBox`, `RuleArea` | the box outline and the text |
+    /// | `Shape` | start, end, arc centre/mid, every bezier point, every `ShapePolySet` outline and hole |
+    /// | `Bitmap` | position |
+    /// | `Sheet` | body position, its fields, and every sheet pin — including a `(sheet …)` not yet folded into `file.items` |
+    ///
+    /// **What it PANICS on rather than silently skipping**: `Table` and `Group`.
+    /// A table's cell geometry and a group's membership are not a simple offset
+    /// and this has no test coverage for them, so it refuses loudly.
+    ///
+    /// **What it deliberately does NOT move**: the contents of *child screens*.
+    /// A child `.kicad_sch` has its own coordinate space; moving the parent's
+    /// `(sheet …)` rectangle is the whole of "move the sheet". Call `translate`
+    /// on the child builder ([`Builder::sheet_body`]) to move its insides.
+    ///
+    /// `(dx, dy)` are **snapped to the 1.27 mm grid** like every other point in
+    /// this API, so an on-grid sheet stays on-grid.
+    pub fn translate(&mut self, dx: f64, dy: f64) {
+        self.translate_iu(at(dx, dy));
+    }
+
+    /// [`Builder::translate`] in internal units, unsnapped — for shifting by a
+    /// delta that was computed from existing geometry.
+    pub fn translate_iu(&mut self, d: Vector2I) {
+        if d.x == 0 && d.y == 0 {
+            return;
+        }
+        for it in &mut self.file.items {
+            move_item(it, d);
+        }
+        // `(sheet …)` items still in the pending list (before `materialise`).
+        for rec in &mut self.sheets {
+            move_sheet(&mut rec.sheet, d);
+        }
+        // The pin-point → outward-direction map is keyed by absolute position.
+        self.pin_dirs = self
+            .pin_dirs
+            .drain()
+            .map(|((x, y), v)| ((x + d.x, y + d.y), v))
+            .collect();
     }
 
     // -----------------------------------------------------------------
@@ -1114,6 +2179,9 @@ impl Builder {
         child.parts = self.parts.clone();
         child.real_parts = self.real_parts.clone();
         child.loaded_libs = self.loaded_libs.clone();
+        child.fp_libs = self.fp_libs.clone();
+        child.cleanup = self.cleanup;
+        child.lib_name = self.lib_name.clone();
 
         let screen = self.children.len();
         self.children.push(ChildScreen { filename: filename.clone(), builder: child });
@@ -1237,17 +2305,202 @@ impl Builder {
         connection
     }
 
+    /// **Override where a sheet symbol's own name / filename text goes**
+    /// (R7-13, #65).
+    ///
+    /// `SCH_SHEET::AutoplaceFields` puts both fields **down the sides, rotated
+    /// 90°, for any sheet taller than it is wide** (`is_vertical_orientation`),
+    /// which is most sheets on a portrait page — and there they print straight
+    /// through the sheet-pin names. There was no way to say otherwise.
+    ///
+    /// `(dx, dy)` is in mm from the sheet body's **top-left corner**, in sheet
+    /// coordinates, and the text is forced back to horizontal. Pass
+    /// [`FieldT::SheetName`] or [`FieldT::SheetFilename`].
+    pub fn sheet_field_pos(&mut self, sheet: SheetHandle, id: FieldT, dx: f64, dy: f64) {
+        assert!(
+            matches!(id, FieldT::SheetName | FieldT::SheetFilename),
+            "sheet_field_pos: a (sheet …) has only SheetName and SheetFilename fields, \
+             not {id:?}"
+        );
+        let rec = &mut self.sheets[sheet.item];
+        let pos = rec.sheet.pos;
+        let Some(f) = rec.sheet.fields.iter_mut().find(|f| f.id == id) else {
+            return;
+        };
+        f.text.pos = Vector2I::new(pos.x + mm(dx), pos.y + mm(dy));
+        f.text.attrs.angle = ANGLE_0;
+        f.text.attrs.halign = GrTextHAlign::Left;
+        f.text.attrs.valign = GrTextVAlign::Bottom;
+    }
+
+    /// Keep a tall sheet's name and filename **horizontal**, above and below the
+    /// body the way a wide sheet's are, instead of rotated down its sides.
+    ///
+    /// The common case of [`Builder::sheet_field_pos`]; it re-runs KiCad's own
+    /// autoplace margins with the vertical branch forced off, so the offsets
+    /// match a wide sheet's exactly.
+    pub fn sheet_fields_horizontal(&mut self, sheet: SheetHandle) {
+        let rec = &mut self.sheets[sheet.item];
+        autoplace_sheet_fields_horizontal(&mut rec.sheet);
+    }
+
+    /// A `(sheet …)` item's own fields — `(id, text position, angle in degrees)`
+    /// — before [`Builder::materialise`] folds the item into `file.items`.
+    /// Companion to [`Builder::pending_sheet_pins`], for asserting on field
+    /// placement.
+    pub fn pending_sheet_fields(&self, sheet: SheetHandle) -> Vec<(FieldT, Vector2I, f64)> {
+        self.sheets[sheet.item]
+            .sheet
+            .fields
+            .iter()
+            .map(|f| (f.id, f.text.pos, f.text.attrs.angle.as_degrees()))
+            .collect()
+    }
+
+    /// **Derive this sheet's pins from the child's hierarchical labels**
+    /// (R7-13): one sheet pin per `hier_label` already authored in the child
+    /// screen, on the edge you name, with the shape taken from the label itself
+    /// and the along-edge offsets allocated automatically at 2.54 mm pitch.
+    ///
+    /// Every generator was writing this by hand — recording each `hier_label`
+    /// while authoring and then asserting that the hand-written pin spec covers
+    /// them — because a pin/label mismatch is silent connectivity loss at the
+    /// sheet boundary (what [`Builder::save`] then fails on).
+    ///
+    /// `sides` must name **every** hier label on the child screen and nothing
+    /// else: an uncovered label or an unknown name panics with the name, which
+    /// is the assertion the authors were writing anyway. The shape is *not*
+    /// taken from the caller — the child already declared it on the label, and
+    /// two sources of truth for it is how they drift.
+    ///
+    /// Returns `(name, connection point)` in the order of `sides`, ready to
+    /// route from.
+    pub fn sheet_pins_from_labels(
+        &mut self,
+        sheet: SheetHandle,
+        sides: &[(&str, SheetSide)],
+    ) -> Vec<(String, Vector2I)> {
+        let child = &self.children[sheet.screen].builder;
+        let mut labels: BTreeMap<String, LabelFlagShape> = BTreeMap::new();
+        for it in &child.file.items {
+            if let SchItem::HierLabel(l) = it {
+                labels.insert(l.label.text.text.text.clone(), l.label.shape);
+            }
+        }
+
+        for (name, _) in sides {
+            assert!(
+                labels.contains_key(*name),
+                "sheet_pins_from_labels: {name:?} is not a hier_label on {:?} \
+                 (it has {:?})",
+                self.children[sheet.screen].filename,
+                labels.keys().collect::<Vec<_>>()
+            );
+        }
+        for name in labels.keys() {
+            assert!(
+                sides.iter().any(|(n, _)| n == name),
+                "sheet_pins_from_labels: hier_label {name:?} in {:?} is not in the \
+                 side map, so its net would stop at the sheet boundary",
+                self.children[sheet.screen].filename
+            );
+        }
+
+        // Allocate along-edge offsets at the 2.54 mm pin pitch, starting one
+        // pitch in from the corner (a pin ON a corner is ambiguous) and skipping
+        // anything already occupied by an explicit `sheet_pin` call.
+        let (pos, size) = {
+            let rec = &self.sheets[sheet.item];
+            (rec.sheet.pos, rec.sheet.size)
+        };
+        let mut taken: Vec<(SheetSide, i32)> = self.sheets[sheet.item]
+            .sheet
+            .pins
+            .iter()
+            .map(|p| {
+                let q = p.label.text.text.pos;
+                let side = p.side;
+                let off = match side {
+                    SheetSide::Top | SheetSide::Bottom => q.x - pos.x,
+                    _ => q.y - pos.y,
+                };
+                (side, off)
+            })
+            .collect();
+
+        let pitch = mm(2.54);
+        let mut out = Vec::new();
+        for (name, side) in sides {
+            let span = match side {
+                SheetSide::Top | SheetSide::Bottom => size.x,
+                SheetSide::Left | SheetSide::Right => size.y,
+                SheetSide::Undefined => panic!(
+                    "sheet_pins_from_labels: {name:?} — SheetSide::Undefined is not an edge"
+                ),
+            };
+            let mut off = pitch;
+            while taken.iter().any(|&(s, o)| s == *side && o == off) {
+                off += pitch;
+            }
+            assert!(
+                off <= span - pitch,
+                "sheet_pins_from_labels: the {side:?} edge is full — {name:?} would land \
+                 at {} mm on a {} mm edge. Make the sheet body taller/wider or spread the \
+                 pins over more edges.",
+                off as f64 / 10000.0,
+                span as f64 / 10000.0
+            );
+            taken.push((*side, off));
+            let shape = labels[*name];
+            let at_p =
+                self.sheet_pin_shaped(sheet, name, *side, off as f64 / 10000.0, shape);
+            out.push(((*name).to_string(), at_p));
+        }
+        out
+    }
+
     /// A hierarchical label — the child-side terminal that a sheet pin of the
     /// same name connects to. Stubbed clear of a pin exactly like
     /// [`Builder::glabel`] when `p` is a symbol pin point.
     pub fn hier_label(&mut self, p: Vector2I, name: &str, shape: LabelFlagShape) {
         let (q, spin) = self.stub(p);
-        let mut l = SchHierLabel::new(q, name);
+        self.hier_label_at(q, name, shape, spin);
+    }
+
+    /// A hierarchical label at **exactly `p`** with an explicit spin: no stub,
+    /// no guessing.
+    ///
+    /// [`Builder::hier_label`] could only stub off a *known pin* and chose the
+    /// spin itself, so a label terminating a routed run — which is most of them
+    /// on a wire-first sheet — had no way to say which way its flag points.
+    pub fn hier_label_at(
+        &mut self,
+        p: Vector2I,
+        name: &str,
+        shape: LabelFlagShape,
+        spin: SpinStyle,
+    ) {
+        let mut l = SchHierLabel::new(p, name);
         l.label.shape = shape;
         // NOTE(kicad parity): `SCH_HIERLABEL::SetSpinStyle` (`sch_label.cpp`)
         // also re-centres vertically, unlike the global-label form.
         l.label.set_spin_style_centered(spin);
         self.file.items.push(SchItem::HierLabel(l));
+    }
+
+    /// Every hierarchical-label name on this screen, in authoring order and
+    /// de-duplicated — the input to [`Builder::sheet_pins_from_labels`].
+    pub fn hier_label_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for it in &self.file.items {
+            if let SchItem::HierLabel(l) = it {
+                let n = &l.label.text.text.text;
+                if !out.iter().any(|x| x == n) {
+                    out.push(n.clone());
+                }
+            }
+        }
+        out
     }
 
     /// Reference designators are authored per-block, so blocks collide (two
@@ -1256,6 +2509,163 @@ impl Builder {
     /// a valid netlist / ERC).
     fn unique_ref(&mut self, refdes: &str) -> String {
         next_free_ref(&mut self.used_refs, refdes)
+    }
+
+    /// **Rename an already-placed symbol's reference designator** (R7-11).
+    ///
+    /// `authored_refs` is captured at `place` time and is what
+    /// [`Builder::save`] derives every `(path … (reference …))` entry from, so
+    /// setting the Reference *field* by hand after placement used to be lost in
+    /// a hierarchy with no warning at all — the reported workaround was to
+    /// generate the whole design twice.
+    ///
+    /// This updates the field, the annotation input and the per-screen
+    /// uniqueness set together, so a rename-after-wiring workflow is safe.
+    /// (The silent-loss hole is closed from the other side too: `save()` now
+    /// adopts the live Reference field even if it was poked directly — see
+    /// [`Builder::adopt_live_refs`].)
+    ///
+    /// Panics if `old` is not on this screen, or if `new` is already taken on
+    /// it: both are the mistake, not a thing to paper over.
+    pub fn rename_ref(&mut self, old: &str, new: &str) {
+        if old == new {
+            return;
+        }
+        assert!(
+            !self.used_refs.contains(new),
+            "rename_ref({old:?} → {new:?}): {new:?} is already used on this screen"
+        );
+        let mut nth = 0usize;
+        let mut found = None;
+        for it in &mut self.file.items {
+            let SchItem::Symbol(s) = it else { continue };
+            if s.field(FieldT::Reference).map(|f| f.text.text.as_str()) == Some(old) {
+                if let Some(f) = s.field_mut(FieldT::Reference) {
+                    f.set_text(new);
+                }
+                s.prefix = prefix_of(new);
+                found = Some(nth);
+                break;
+            }
+            nth += 1;
+        }
+        let nth = found.unwrap_or_else(|| {
+            panic!("rename_ref({old:?} → {new:?}): no placed symbol on this screen has reference {old:?}")
+        });
+        if let Some(slot) = self.authored_refs.get_mut(nth) {
+            *slot = new.to_string();
+        }
+        self.used_refs.remove(old);
+        self.used_refs.insert(new.to_string());
+    }
+
+    /// Bring `authored_refs` back in step with the live Reference fields.
+    ///
+    /// The belt to [`Builder::rename_ref`]'s braces: an author who reaches into
+    /// `b.file.items` and sets a Reference field directly (which this crate has
+    /// no way to forbid) used to have the change silently discarded by the
+    /// annotation pass. Run from [`Builder::materialise`] *before* any instance
+    /// is attached, so the live field is still the author's value —
+    /// `SCH_SYMBOL::AddHierarchicalReference` overwrites it from the first
+    /// instance.
+    ///
+    /// Panics if two symbols on one screen carry the same Reference: that is a
+    /// duplicate designator, which ERC rejects
+    /// (`ERCE_DUPLICATE_REFERENCE`), and it can only arise from a hand edit.
+    fn adopt_live_refs(&mut self) {
+        let live: Vec<String> = self
+            .file
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                SchItem::Symbol(s) => Some(
+                    s.field(FieldT::Reference)
+                        .map_or(String::new(), |f| f.text.text.clone()),
+                ),
+                _ => None,
+            })
+            .collect();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for r in &live {
+            assert!(
+                r.is_empty() || seen.insert(r.as_str()),
+                "two symbols on one screen carry the reference {r:?} — a duplicate \
+                 designator ERC rejects. Use rename_ref() rather than setting the \
+                 Reference field by hand."
+            );
+        }
+        for (nth, r) in live.into_iter().enumerate() {
+            if r.is_empty() {
+                continue;
+            }
+            match self.authored_refs.get_mut(nth) {
+                Some(slot) if *slot != r => {
+                    self.used_refs.remove(slot);
+                    self.used_refs.insert(r.clone());
+                    *slot = r;
+                }
+                Some(_) => {}
+                // A symbol pushed onto `file.items` directly: no authored entry
+                // to fix, and `hier_pass` already falls back to the live field.
+                None => {}
+            }
+        }
+        for c in &mut self.children {
+            c.builder.adopt_live_refs();
+        }
+    }
+
+    /// **Pin one placement's reference designators** (R7-10).
+    ///
+    /// `save()` annotates per instance path: the FIRST placement of a screen
+    /// gets the authored refs and every later one gets whatever
+    /// `next_free_ref` hands out, which for a repeated sheet means the second
+    /// channel's parts are named by allocation order. The reported workaround
+    /// was to create the repeated sheet *last* so the single-instance sheets
+    /// claimed their refs first, then rewrite the `(path … (reference …))`
+    /// entries with a Python script.
+    ///
+    /// `sheet` is the placement (a [`SheetHandle`] from [`Builder::sheet`] or
+    /// [`Builder::sheet_again`]); `authored` is the ref the symbol was `place`d
+    /// with **inside the child screen**; `refdes` is what that placement's
+    /// instance must carry.
+    ///
+    /// Scope: the symbols on the screen this `(sheet …)` points AT. Sheets
+    /// nested below it are not covered — give them their own handles.
+    ///
+    /// Every override is reserved before annotation runs, so an unoverridden
+    /// instance can never quietly steal one; a collision, an unknown
+    /// `authored`, or two overrides asking for the same `refdes` all panic.
+    pub fn set_instance_ref(&mut self, sheet: SheetHandle, authored: &str, refdes: &str) {
+        let slot = self.instance_refs.entry(sheet.item).or_default();
+        if let Some(prev) = slot.insert(authored.to_string(), refdes.to_string()) {
+            assert_eq!(
+                prev, refdes,
+                "set_instance_ref: {authored:?} on this placement is already pinned to \
+                 {prev:?}"
+            );
+        }
+    }
+
+    /// [`Builder::sheet_again`] plus a whole [`Builder::set_instance_ref`] map
+    /// in one call — the shape a repeated channel actually wants:
+    ///
+    /// ```ignore
+    /// let ch2 = b.sheet_again_with_refs(ch1, "Channel 2", rect,
+    ///                                   &[("R1", "R11"), ("C1", "C11"), ("U1", "U11")]);
+    /// ```
+    pub fn sheet_again_with_refs(
+        &mut self,
+        base: SheetHandle,
+        name: &str,
+        rect: SheetRect,
+        refs: &[(&str, &str)],
+    ) -> SheetHandle {
+        let h = self.sheet_again(base, name, rect);
+        for (authored, refdes) in refs {
+            self.set_instance_ref(h, authored, refdes);
+        }
+        h
     }
 
     fn ensure_cached(&mut self, ls: &LibSymbol) {
@@ -1328,11 +2738,155 @@ impl Builder {
         table.push_str(")\n");
         std::fs::write(dir.join("sym-lib-table"), table)?;
 
+        self.write_fp_lib_table(dir)?;
+
         let files = self.finish_all(name);
         for (file_name, text) in &files {
             std::fs::write(dir.join(file_name), text)?;
         }
         Ok(dir.join(format!("{name}.kicad_sch")))
+    }
+
+    // -----------------------------------------------------------------
+    // fp-lib-table (the matched pair for ERC's `footprint_link_issues`)
+    // -----------------------------------------------------------------
+
+    /// Every footprint-library nickname the design's `Footprint` fields name,
+    /// over the whole sheet tree, plus how many parts use each.
+    ///
+    /// A field with no `':'` has an EMPTY nickname, which is how it reaches ERC:
+    /// `LIB_ID::Parse` puts the whole string in the item name, and
+    /// `HasLibrary("")` then fails. It is collected here under `""` so
+    /// [`Builder::footprint_libs_unresolved`] can name the problem.
+    pub fn footprint_libs_used(&self) -> BTreeMap<String, usize> {
+        let mut out = BTreeMap::new();
+        self.collect_fp_refs(&mut out);
+        out
+    }
+
+    fn collect_fp_refs(&self, out: &mut BTreeMap<String, usize>) {
+        for it in &self.file.items {
+            let SchItem::Symbol(s) = it else { continue };
+            let Some(f) = s.field(FieldT::Footprint) else { continue };
+            let text = f.text.text.as_str();
+            if text.is_empty() {
+                continue; // `if( footprint.IsEmpty() ) continue;`
+            }
+            if text.contains("${") || text.contains("$(") {
+                continue; // ERC skips text-variable fields too
+            }
+            let nick = text.split_once(':').map(|(n, _)| n).unwrap_or("");
+            *out.entry(nick.to_string()).or_insert(0) += 1;
+        }
+        for c in &self.children {
+            c.builder.collect_fp_refs(out);
+        }
+    }
+
+    /// Where a footprint-library nickname resolves to, if anywhere.
+    ///
+    /// Order: an explicit [`Builder::load_fp_lib`] registration, then
+    /// `<project dir>/<nick>.pretty`, then KiCad's stock footprint directory
+    /// (`$KICAD9_FOOTPRINT_DIR`, `$KICAD_FOOTPRINT_DIR`, then
+    /// `/usr/share/kicad/footprints`) — the last is what the stock GLOBAL
+    /// `fp-lib-table` points at, so a row we write for it resolves to exactly
+    /// the same directory.
+    fn resolve_fp_lib(&self, nick: &str, project_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        if nick.is_empty() {
+            return None;
+        }
+        if let Some(p) = self.fp_libs.get(nick) {
+            return Some(std::path::PathBuf::from(p));
+        }
+        let local = project_dir.join(format!("{nick}.pretty"));
+        if local.is_dir() {
+            return Some(local);
+        }
+        for var in ["KICAD9_FOOTPRINT_DIR", "KICAD_FOOTPRINT_DIR"] {
+            if let Ok(root) = std::env::var(var) {
+                let cand = std::path::Path::new(&root).join(format!("{nick}.pretty"));
+                if cand.is_dir() {
+                    return Some(cand);
+                }
+            }
+        }
+        let stock = std::path::Path::new("/usr/share/kicad/footprints").join(format!("{nick}.pretty"));
+        stock.is_dir().then_some(stock)
+    }
+
+    /// The footprint-library nicknames the design references but that `save()`
+    /// cannot resolve, as `(nickname, how many parts use it)`.
+    ///
+    /// Call it before [`Builder::save`] to fail a build rather than ship a
+    /// design whose parts ERC cannot resolve. `save()` warns about exactly these
+    /// on stderr. The empty nickname `""` means a `Footprint` field with no
+    /// `Library:` prefix.
+    pub fn footprint_libs_unresolved(&self, project_dir: &std::path::Path) -> Vec<(String, usize)> {
+        self.footprint_libs_used()
+            .into_iter()
+            .filter(|(nick, _)| self.resolve_fp_lib(nick, project_dir).is_none())
+            .collect()
+    }
+
+    /// Write `<dir>/fp-lib-table` with one row per **resolvable** footprint
+    /// library the design references.
+    ///
+    /// Two deliberate decisions, because "emit a row for every nickname" would
+    /// move the problem rather than fix it:
+    ///
+    ///  * a nickname that resolves to a directory INSIDE the project gets a
+    ///    `${KIPRJMOD}/<nick>.pretty` URI — the form KiCad itself writes, and
+    ///    the form `footprint_link_issues` expands against the schematic's own
+    ///    directory. One outside the project keeps its absolute path, exactly as
+    ///    `sym-lib-table` already does for a `load_lib`ed symbol library;
+    ///  * a nickname we CANNOT resolve gets **no row at all**, and a warning on
+    ///    stderr naming it and the number of parts affected. Writing a
+    ///    speculative `${KIPRJMOD}/<nick>.pretty` row would be worse twice over:
+    ///    ERC would then report "Footprint 'x' not found in library 'y'" once per
+    ///    part instead of "the configuration does not include 'y'" — same noise,
+    ///    less informative — and, because a project row OVERRIDES the global
+    ///    table by nickname (`footprint_link_issues.rs`, global first then
+    ///    project), it would *break* a nickname the user's global table already
+    ///    resolves correctly.
+    ///
+    /// Rows are `type "KiCad"`: only that plugin gets the footprint-existence
+    /// check, because every other one needs an importer this port does not have.
+    fn write_fp_lib_table(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        let used = self.footprint_libs_used();
+        let mut table = String::from("(fp_lib_table\n  (version 7)\n");
+        for (nick, count) in &used {
+            match self.resolve_fp_lib(nick, dir) {
+                Some(path) => {
+                    let uri = match (std::fs::canonicalize(dir), std::fs::canonicalize(&path)) {
+                        (Ok(d), Ok(p)) => match p.strip_prefix(&d) {
+                            Ok(rel) => format!("${{KIPRJMOD}}/{}", rel.to_string_lossy()),
+                            Err(_) => p.to_string_lossy().into_owned(),
+                        },
+                        _ => path.to_string_lossy().into_owned(),
+                    };
+                    table.push_str(&format!(
+                        "  (lib (name \"{nick}\")(type \"KiCad\")(uri \"{uri}\")(options \"\")(descr \"\"))\n"
+                    ));
+                }
+                None if nick.is_empty() => eprintln!(
+                    "trailcam-gen: {count} part(s) have a Footprint field with no \
+                     \"Library:\" prefix, so ERC's footprint_link_issues will report \
+                     them with an empty library name. Use \"<nick>:<footprint>\" and \
+                     register the library with `load_fp_lib`."
+                ),
+                None => eprintln!(
+                    "trailcam-gen: footprint library {nick:?} ({count} part(s)) is not \
+                     registered and no {nick}.pretty was found in the project or the \
+                     stock footprint directory — NO fp-lib-table row was written for \
+                     it (a row pointing nowhere would only change which \
+                     footprint_link_issues message ERC prints, and would shadow a \
+                     working global table row). Call \
+                     `load_fp_lib({nick:?}, \"/path/to/{nick}.pretty\")`."
+                ),
+            }
+        }
+        table.push_str(")\n");
+        std::fs::write(dir.join("fp-lib-table"), table)
     }
 
     fn collect_libs(
@@ -1413,13 +2967,21 @@ impl Builder {
     fn materialise(&mut self) {
         self.check_sheet_pins();
 
+        // R7-11: a Reference field edited after placement must reach the
+        // instance paths. Do it BEFORE `hier_pass`, which overwrites the field
+        // from the first instance it attaches.
+        self.adopt_live_refs();
+
         let root_uuid = self.file.uuid;
+        let mut reserved = HashSet::new();
+        collect_instance_refs(self, &mut reserved);
         let mut ctx = HierCtx {
             page: 1,
-            used: HashSet::new(),
+            used: reserved.clone(),
+            reserved,
             project: self.project.clone(),
         };
-        hier_pass(self, &[root_uuid], &mut ctx);
+        hier_pass(self, &[root_uuid], &mut ctx, None);
 
         self.file.sheet_instances.push(SchSheetInstance {
             path: KiidPath::from_string("/"),
@@ -1434,6 +2996,20 @@ impl Builder {
         });
 
         flush_sheets(self);
+
+        // R7-03: split every wire at every junction and every point that needs
+        // one, so the written sheet nets the same way in every KiCad version and
+        // does not depend on the order `tee()` was called in. Opt out with
+        // `set_cleanup(false)` when pinning raw geometry.
+        //
+        // Deliberately AFTER `flush_sheets`: the `(sheet …)` items are in
+        // `file.items` by then, so a wire ending on a sheet pin is seen as the
+        // connection it is. Nothing above this reads the wires, so the order is
+        // free.
+        if self.cleanup {
+            let mut warnings = Vec::new();
+            self.cleanup_tree(&mut warnings);
+        }
     }
 
     /// Every sheet pin must have a hierarchical label of the same name inside
@@ -1490,7 +3066,15 @@ impl Builder {
 ///
 /// A screen placed more than once is visited once per placement, which is how
 /// its symbols acquire one `(path … (reference …))` entry per instance.
-fn hier_pass(b: &mut Builder, path: &[Kiid], ctx: &mut HierCtx) {
+fn hier_pass(
+    b: &mut Builder,
+    path: &[Kiid],
+    ctx: &mut HierCtx,
+    overrides: Option<&BTreeMap<String, String>>,
+) {
+    let mut unused: BTreeMap<&str, &str> = overrides
+        .map(|m| m.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect())
+        .unwrap_or_default();
     let mut nth = 0usize;
     for item in &mut b.file.items {
         let SchItem::Symbol(s) = item else { continue };
@@ -1501,13 +3085,40 @@ fn hier_pass(b: &mut Builder, path: &[Kiid], ctx: &mut HierCtx) {
             .unwrap_or_else(|| s.field(FieldT::Reference).map_or(String::new(), |f| f.text.text.clone()));
         nth += 1;
 
+        // R7-10: a pinned per-instance designator wins, and was reserved before
+        // the pass so nothing else can have taken it.
+        let reference = match overrides.and_then(|m| m.get(&authored)) {
+            Some(pinned) => {
+                unused.remove(authored.as_str());
+                pinned.clone()
+            }
+            None => {
+                assert!(
+                    !ctx.reserved.contains(&authored),
+                    "instance annotation: {authored:?} is pinned to another placement by \
+                     set_instance_ref, so this instance would silently be renamed. Pin \
+                     this one too, or choose a designator outside the authored range."
+                );
+                next_free_ref(&mut ctx.used, &authored)
+            }
+        };
+
         let mut inst = SchSymbolInstance::new();
         inst.path = KiidPath(path.to_vec());
-        inst.reference = next_free_ref(&mut ctx.used, &authored);
+        inst.reference = reference;
         inst.unit = 1;
         inst.project_name = ctx.project.clone();
+        inst.dnp = s.symbol.dnp;
+        inst.excluded_from_bom = s.symbol.excluded_from_bom;
+        inst.excluded_from_board = s.symbol.excluded_from_board;
         s.add_hierarchical_reference(inst);
     }
+    assert!(
+        unused.is_empty(),
+        "set_instance_ref: {unused:?} — no symbol with that authored reference is on \
+         the screen this placement points at (the override is applied to the sheet's \
+         OWN screen, not to sheets nested below it)"
+    );
 
     for i in 0..b.sheets.len() {
         ctx.page += 1;
@@ -1529,7 +3140,32 @@ fn hier_pass(b: &mut Builder, path: &[Kiid], ctx: &mut HierCtx) {
 
         let mut child_path = path.to_vec();
         child_path.push(sheet_uuid);
-        hier_pass(&mut b.children[screen].builder, &child_path, ctx);
+        let child_overrides = b.instance_refs.get(&i).cloned();
+        hier_pass(
+            &mut b.children[screen].builder,
+            &child_path,
+            ctx,
+            child_overrides.as_ref(),
+        );
+    }
+}
+
+/// Every designator pinned with [`Builder::set_instance_ref`] anywhere in the
+/// tree, so annotation can reserve them all before it starts. Two placements
+/// asking for the same designator is a duplicate-reference bug; say so here,
+/// where both names are in hand.
+fn collect_instance_refs(b: &Builder, out: &mut HashSet<String>) {
+    for (item, map) in &b.instance_refs {
+        for (authored, refdes) in map {
+            assert!(
+                out.insert(refdes.clone()),
+                "set_instance_ref: {refdes:?} is pinned twice (sheet item {item}, \
+                 authored {authored:?}) — two instances cannot share a designator"
+            );
+        }
+    }
+    for c in &b.children {
+        collect_instance_refs(&c.builder, out);
     }
 }
 
@@ -1571,6 +3207,17 @@ fn next_free_ref(used: &mut HashSet<String>, refdes: &str) -> String {
 /// down the sides, rotated.
 fn autoplace_sheet_fields(sheet: &mut SchSheet) {
     let vertical = sheet.is_vertical_orientation();
+    autoplace_sheet_fields_with(sheet, vertical);
+}
+
+/// [`autoplace_sheet_fields`] with the vertical branch forced OFF — the
+/// override [`Builder::sheet_fields_horizontal`] exposes, for a tall sheet whose
+/// side-mounted rotated fields print through its pin names (R7-13 #65).
+fn autoplace_sheet_fields_horizontal(sheet: &mut SchSheet) {
+    autoplace_sheet_fields_with(sheet, false);
+}
+
+fn autoplace_sheet_fields_with(sheet: &mut SchSheet, vertical: bool) {
     let (pos, size) = (sheet.pos, sheet.size);
     let border = (sheet.border_width as f64 / 2.0).round() as i32 + 4;
 
@@ -1598,6 +3245,121 @@ fn autoplace_sheet_fields(sheet: &mut SchSheet) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Translation (R7-12)
+// ---------------------------------------------------------------------------
+
+fn shift(p: &mut Vector2I, d: Vector2I) {
+    p.x += d.x;
+    p.y += d.y;
+}
+
+fn move_text(t: &mut kicad_eda::EdaText, d: Vector2I) {
+    shift(&mut t.pos, d);
+}
+
+fn move_fields(fields: &mut [SchField], d: Vector2I) {
+    for f in fields {
+        move_text(&mut f.text, d);
+    }
+}
+
+fn move_shape(sh: &mut SchShape, d: Vector2I) {
+    let s = &mut sh.shape;
+    shift(&mut s.start, d);
+    shift(&mut s.end, d);
+    shift(&mut s.arc_center, d);
+    shift(&mut s.arc_mid_data.mid, d);
+    shift(&mut s.arc_mid_data.start, d);
+    shift(&mut s.arc_mid_data.end, d);
+    shift(&mut s.arc_mid_data.center, d);
+    for p in &mut s.bezier_points {
+        shift(p, d);
+    }
+    // `ShapePolySet::move_by` walks every outline AND hole (and the cached
+    // triangulation), which is the bit a hand-written shifter got wrong.
+    s.poly.move_by(d);
+}
+
+fn move_label(l: &mut kicad_sch::SchLabelBase, d: Vector2I) {
+    move_text(&mut l.text.text, d);
+    move_fields(&mut l.fields, d);
+}
+
+fn move_sheet(sh: &mut SchSheet, d: Vector2I) {
+    shift(&mut sh.pos, d);
+    move_fields(&mut sh.fields, d);
+    for p in &mut sh.pins {
+        move_label(&mut p.label, d);
+    }
+}
+
+/// Shift one screen item. Panics on the kinds whose geometry is not a plain
+/// offset — see [`Builder::translate`] for the enumeration.
+fn move_item(it: &mut SchItem, d: Vector2I) {
+    match it {
+        SchItem::Symbol(s) => {
+            shift(&mut s.pos, d);
+            move_fields(&mut s.fields, d);
+        }
+        SchItem::Line(l) => {
+            shift(&mut l.start, d);
+            shift(&mut l.end, d);
+        }
+        SchItem::Junction(j) => shift(&mut j.pos, d),
+        SchItem::NoConnect(n) => shift(&mut n.pos, d),
+        SchItem::BusEntry(b) => shift(&mut b.pos, d),
+        SchItem::Text(t) => move_text(&mut t.text, d),
+        SchItem::Label(l) => move_label(&mut l.label, d),
+        SchItem::GlobalLabel(l) => move_label(&mut l.label, d),
+        SchItem::HierLabel(l) => move_label(&mut l.label, d),
+        SchItem::DirectiveLabel(l) => move_label(&mut l.label, d),
+        SchItem::TextBox(tb) => {
+            move_shape(&mut tb.shape, d);
+            move_text(&mut tb.text, d);
+        }
+        SchItem::RuleArea(ra) => move_shape(&mut ra.shape, d),
+        SchItem::Shape(sh) => move_shape(sh, d),
+        SchItem::Bitmap(b) => shift(&mut b.reference_image.pos, d),
+        SchItem::Sheet(sh) => move_sheet(sh, d),
+        SchItem::Table(_) => panic!(
+            "translate: this screen holds a (table …), whose per-cell geometry this \
+             call does not move — shifting the rest would silently break the sheet. \
+             Author the table after translating, or file the gap."
+        ),
+        SchItem::Group(_) => panic!(
+            "translate: this screen holds a (group …); group membership is by uuid \
+             and its own bookkeeping is not modelled here. Author the group after \
+             translating, or file the gap."
+        ),
+    }
+}
+
+/// The pin NUMBER of a symbol's first pin — the terminal of a single-pin power
+/// symbol, whatever the library chose to number it.
+fn first_pin_number(ls: &LibSymbol) -> Option<String> {
+    ls.drawings.iter().find_map(|d| match d {
+        LibSymbolDrawing::Pin(p) => Some(p.number.clone()),
+        _ => None,
+    })
+}
+
+/// A library pin's LOCAL connection point, matched by pin NUMBER first and pin
+/// NAME second (a real part's numbers are package-specific, its names carry the
+/// function).
+fn lib_pin_local(ls: &LibSymbol, pin: &str) -> Option<Vector2I> {
+    let pins = || {
+        ls.drawings.iter().filter_map(|d| match d {
+            LibSymbolDrawing::Pin(p) => Some(p),
+            _ => None,
+        })
+    };
+    pins()
+        .find(|p| p.number == pin)
+        .or_else(|| pins().find(|p| p.name == pin))
+        .map(|p| p.position)
+}
+
 fn make_lib_pin(p: &Pin) -> SchPin {
     let mut pin = SchPin::new_lib_pin();
     pin.set_number(&p.num);
@@ -1614,6 +3376,282 @@ fn set_field(s: &mut SchSymbol, id: FieldT, text: &str, pos: Vector2I, visible: 
         f.set_text(text);
         f.text.pos = pos;
         f.text.visible = visible;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Geometry / screen inspection, shared by the cleanup pass and `lint`
+// ---------------------------------------------------------------------------
+
+/// Every wire segment on a screen as `(item index, start, end)`, zero-length
+/// ones dropped (`AnalyzePoint` skips them: `junction_helpers.cpp:146`).
+pub(crate) fn wire_segments(file: &SchematicFile) -> Vec<(usize, Vector2I, Vector2I)> {
+    file.items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, it)| match it {
+            SchItem::Line(w) if w.common.layer == SchLayerId::Wire && w.start != w.end => {
+                Some((i, w.start, w.end))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Absolute connection points of one placed symbol's pins, as
+/// `(pin number, point)`.
+///
+/// NOTE(kicad parity): `SCH_SYMBOL::GetPinPhysicalPosition` /
+/// `kicad-sch-conn`'s `symbol_pin_position` — `pos + transform · lib_pin.pos`.
+pub(crate) fn symbol_pin_points(s: &SchSymbol) -> Vec<(String, Vector2I)> {
+    let Some(ls) = s.lib_symbol.as_ref() else {
+        return Vec::new();
+    };
+    ls.drawings
+        .iter()
+        .filter_map(|d| match d {
+            LibSymbolDrawing::Pin(p) => {
+                let t = s.symbol.transform.transform_coordinate(p.position);
+                Some((p.number.clone(), Vector2I::new(s.pos.x + t.x, s.pos.y + t.y)))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every connection point a label kind contributes, with a flag for whether it
+/// is a label (labels set `breakLines` but contribute no exit angle —
+/// `junction_helpers.cpp:196-215`) rather than a sheet pin (which does).
+pub(crate) fn label_points(file: &SchematicFile) -> Vec<Vector2I> {
+    file.items
+        .iter()
+        .filter_map(|it| match it {
+            SchItem::GlobalLabel(l) => Some(l.label.text.text.pos),
+            SchItem::HierLabel(l) => Some(l.label.text.text.pos),
+            SchItem::Label(l) => Some(l.label.text.text.pos),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every sheet pin's connection point, as `(sheet item index, point)`.
+pub(crate) fn sheet_pin_points(file: &SchematicFile) -> Vec<(usize, Vector2I)> {
+    let mut out = Vec::new();
+    for (i, it) in file.items.iter().enumerate() {
+        if let SchItem::Sheet(sh) = it {
+            for p in &sh.pins {
+                out.push((i, p.label.text.text.pos));
+            }
+        }
+    }
+    out
+}
+
+/// Is `p` on segment `a..b`, endpoints INCLUDED? (`IsPointOnSegment`.)
+pub(crate) fn point_on_segment(a: Vector2I, b: Vector2I, p: Vector2I) -> bool {
+    if p == a || p == b {
+        return true;
+    }
+    strictly_inside_segment(a, b, p)
+}
+
+/// The reduced (primitive) direction from `a` to `b` — the key that stands in
+/// for `SCH_LINE::GetAngleFrom`'s integer degrees in the exit-angle set.
+pub(crate) fn reduced_dir(a: Vector2I, b: Vector2I) -> (i32, i32) {
+    let (mut dx, mut dy) = (b.x - a.x, b.y - a.y);
+    let g = gcd(dx.unsigned_abs(), dy.unsigned_abs()) as i32;
+    if g > 1 {
+        dx /= g;
+        dy /= g;
+    }
+    (dx, dy)
+}
+
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 {
+        a.max(1)
+    } else {
+        gcd(b, a % b)
+    }
+}
+
+/// A point in mm, for messages.
+pub(crate) fn fmt_mm(p: Vector2I) -> String {
+    format!("({:.2}, {:.2})", p.x as f64 / 10000.0, p.y as f64 / 10000.0)
+}
+
+/// Length of the shared span of two COLLINEAR segments, or 0 when they are not
+/// collinear or touch in at most a point.
+pub(crate) fn collinear_overlap_len(a1: Vector2I, b1: Vector2I, a2: Vector2I, b2: Vector2I) -> i64 {
+    let d = ((b1.x - a1.x) as i64, (b1.y - a1.y) as i64);
+    // Both endpoints of the second segment must lie on the first's infinite line.
+    for q in [a2, b2] {
+        let v = ((q.x - a1.x) as i64, (q.y - a1.y) as i64);
+        if d.0 * v.1 - d.1 * v.0 != 0 {
+            return 0;
+        }
+    }
+    let len2 = d.0 * d.0 + d.1 * d.1;
+    if len2 == 0 {
+        return 0;
+    }
+    // Project onto the first segment's parameter, scaled by len2.
+    let t = |q: Vector2I| ((q.x - a1.x) as i64) * d.0 + ((q.y - a1.y) as i64) * d.1;
+    let (lo1, hi1) = (0, len2);
+    let (mut lo2, mut hi2) = (t(a2), t(b2));
+    if lo2 > hi2 {
+        std::mem::swap(&mut lo2, &mut hi2);
+    }
+    (hi1.min(hi2) - lo1.max(lo2)).max(0)
+}
+
+/// **Is an explicit junction dot needed at `p`?** — the port of
+/// `SCH_SCREEN::IsExplicitJunctionNeeded` (`eeschema/sch_screen.cpp:538`) over
+/// `JUNCTION_HELPERS::AnalyzePoint` (`eeschema/junction_helpers.cpp:32`), read
+/// at `87de73b20bb971b71dcf7f67d54867249acbeb98`. Buses and bus entries are out
+/// of scope (this authoring layer never emits them).
+///
+/// The rule, faithfully: build a set of **exit angles** at `p`, and
+/// `isJunction = exitAngles.size() >= 3`.
+///
+///  * collinear wires through `p` are MERGED first, unless there is already a
+///    dot there (the C++ `do { … } while( merged )` loop is skipped when
+///    `hasExplicitJunctionDot`). So a straight continuation drawn as two
+///    abutting segments counts as one line;
+///  * a (merged) wire with an ENDPOINT at `p` contributes 1 exit angle and sets
+///    `breakLines`;
+///  * a (merged) wire passing STRICTLY THROUGH `p` contributes 2 exit angles
+///    (both directions) — but only if `breakLines` was set by something else.
+///    That deferral (`junction_helpers.cpp:221-231`) is what stops two crossing
+///    wires from being read as a junction;
+///  * a symbol or sheet connected at `p` contributes one *unique* angle each
+///    (`uniqueAngle++`, `:180-192`), so a pin never cancels a wire's angle;
+///  * a label connected at `p` sets `breakLines` and contributes NO angle
+///    (`:194-215`).
+///
+/// Worked consequences, both reachable from ordinary authoring order:
+///  * an L-corner — two wire ends, not collinear — is 2 angles: no dot;
+///  * a branch END landing mid-trunk is 1 (the branch) + 2 (the trunk, now
+///    un-deferred) = 3: **a dot, and the trunk gets split**. That is why the
+///    cleanup pass makes the sloppy geometry mean what eeschema means by it.
+///
+/// `extra_pins` are connection points that behave like a symbol pin but are not
+/// in `file.items` yet — see [`Builder::pending_sheet_pins`].
+pub(crate) fn needs_junction_at(
+    file: &SchematicFile,
+    p: Vector2I,
+    has_dot: bool,
+    extra_pins: &[Vector2I],
+) -> bool {
+    // Every wire whose segment contains `p` (endpoints included).
+    let at: Vec<(Vector2I, Vector2I)> = wire_segments(file)
+        .into_iter()
+        .filter(|&(_, a, b)| point_on_segment(a, b, p))
+        .map(|(_, a, b)| (a, b))
+        .collect();
+
+    let mut break_lines = false;
+    // Exit angles contributed immediately, and the deferred mid-point ones.
+    let mut angles: HashSet<(i32, i32)> = HashSet::new();
+    let mut deferred: HashSet<(i32, i32)> = HashSet::new();
+    let mut unique = 0usize;
+
+    if has_dot {
+        // No collinear merge: every segment is analysed on its own.
+        for (a, b) in &at {
+            if *a == p || *b == p {
+                break_lines = true;
+                let other = if *a == p { *b } else { *a };
+                angles.insert(reduced_dir(p, other));
+            } else {
+                deferred.insert(reduced_dir(p, *a));
+                deferred.insert(reduced_dir(p, *b));
+            }
+        }
+    } else {
+        // Merge collinear wires: all of these pass through `p`, so "collinear
+        // and touching" is just "same undirected direction through `p`".
+        // Per direction, note which of the two rays from `p` is covered.
+        let mut rays: HashMap<(i32, i32), (bool, bool)> = HashMap::new();
+        for &(a, b) in &at {
+            let d = undirected_dir(a, b);
+            let e = rays.entry(d).or_insert((false, false));
+            for q in [a, b] {
+                if q == p {
+                    continue;
+                }
+                // Which ray does `q` sit on, measured against `d`?
+                let v = ((q.x - p.x) as i64, (q.y - p.y) as i64);
+                if v.0 * d.0 as i64 + v.1 * d.1 as i64 > 0 {
+                    e.0 = true;
+                } else {
+                    e.1 = true;
+                }
+            }
+        }
+        for (d, (fwd, bwd)) in rays {
+            match (fwd, bwd) {
+                // The merged line straddles `p`: a mid-point, deferred.
+                (true, true) => {
+                    deferred.insert(d);
+                    deferred.insert((-d.0, -d.1));
+                }
+                // The merged line ENDS at `p`.
+                (true, false) => {
+                    break_lines = true;
+                    angles.insert(d);
+                }
+                (false, true) => {
+                    break_lines = true;
+                    angles.insert((-d.0, -d.1));
+                }
+                (false, false) => {}
+            }
+        }
+    }
+
+    for it in &file.items {
+        match it {
+            SchItem::Symbol(s) => {
+                if symbol_pin_points(s).iter().any(|(_, q)| *q == p) {
+                    break_lines = true;
+                    unique += 1;
+                }
+            }
+            SchItem::Sheet(sh) => {
+                if sh.pins.iter().any(|q| q.label.text.text.pos == p) {
+                    break_lines = true;
+                    unique += 1;
+                }
+            }
+            // A label sets `breakLines` and contributes NO exit angle
+            // (`junction_helpers.cpp:194-215`).
+            SchItem::Label(l) if l.label.text.text.pos == p => break_lines = true,
+            SchItem::GlobalLabel(l) if l.label.text.text.pos == p => break_lines = true,
+            SchItem::HierLabel(l) if l.label.text.text.pos == p => break_lines = true,
+            _ => {}
+        }
+    }
+
+    if extra_pins.contains(&p) {
+        break_lines = true;
+        unique += 1;
+    }
+
+    if break_lines {
+        angles.extend(deferred);
+    }
+    angles.len() + unique >= 3
+}
+
+/// A canonical (sign-normalised) reduced direction, so `a→b` and `b→a` give the
+/// same key — what "collinear" needs.
+fn undirected_dir(a: Vector2I, b: Vector2I) -> (i32, i32) {
+    let (dx, dy) = reduced_dir(a, b);
+    if (dx, dy) < (-dx, -dy) {
+        (-dx, -dy)
+    } else {
+        (dx, dy)
     }
 }
 
@@ -1676,20 +3714,138 @@ fn resolved_offset(
     (lib_pos != Vector2I::new(0, 0)).then(|| transform.transform_coordinate(lib_pos))
 }
 
+/// Does the symbol have exactly two pins that sit on the same sheet column,
+/// one above the other, once the placement transform is applied?
+///
+/// That is the geometry whose wire runs vertically through the symbol origin,
+/// so a field parked "below" the body lands ON the wire. A vertical `Device:R`
+/// in a series run is the case; a horizontal one is not.
+fn two_pin_vertical(ls: &LibSymbol, transform: Transform) -> bool {
+    let mut pins = Vec::new();
+    for d in &ls.drawings {
+        if let LibSymbolDrawing::Pin(p) = d {
+            pins.push(transform.transform_coordinate(p.position));
+            if pins.len() > 2 {
+                return false;
+            }
+        }
+    }
+    pins.len() == 2 && pins[0].x == pins[1].x && pins[0].y != pins[1].y
+}
+
+/// The x shift that turns a `Center`-justified field into a `Left`- or
+/// `Right`-anchored one: half the *measured* text width.
+///
+/// Emulating the justification instead of storing it is deliberate — see
+/// [`Anchor`]. It also means the caller gets alignment that is exact for the
+/// string actually being drawn, rather than for a `2.2 + 0.55 × chars`
+/// estimate.
+fn anchor_shift(text: &str, size: i32, anchor: Anchor) -> i32 {
+    match anchor {
+        Anchor::Center => 0,
+        Anchor::Left => text_extents_iu(text, size).x / 2,
+        Anchor::Right => -text_extents_iu(text, size).x / 2,
+    }
+}
+
+/// One field's offset from the symbol origin for [`Place::fields_beside`]:
+/// Reference over Value, clear of the body-and-pins bbox on `side`, with the
+/// two lines sharing a margin (so they read as a block).
+fn beside_offset(
+    ls: &LibSymbol,
+    transform: Transform,
+    id: FieldT,
+    text: &str,
+    size: i32,
+    side: Side,
+) -> Vector2I {
+    let gap = mm(1.27);
+    let sep = mm(1.27); // half the 2.54 mm stack pitch
+    let (x0, y0, x1, y1) = outline_bbox(ls, transform, true).unwrap_or((0, 0, 0, 0));
+    let first = id == FieldT::Reference;
+    match side {
+        Side::Right => Vector2I::new(
+            x1 + gap + anchor_shift(text, size, Anchor::Left),
+            (y0 + y1) / 2 + if first { -sep } else { sep },
+        ),
+        Side::Left => Vector2I::new(
+            x0 - gap + anchor_shift(text, size, Anchor::Right),
+            (y0 + y1) / 2 + if first { -sep } else { sep },
+        ),
+        Side::Top => Vector2I::new(0, y0 - gap - if first { 2 * sep } else { 0 }),
+        Side::Bottom => Vector2I::new(0, y1 + gap + if first { 0 } else { 2 * sep }),
+    }
+}
+
+/// The offset the bbox fallback uses for a **vertical 2-pin** part, where
+/// "below" is the wire.
+///
+/// If the partner mandatory field already resolves to an offset that is beside
+/// the body (`|dx| > |dy|`, which is exactly what `Device:R`'s library
+/// Reference offset `(2.032, 0)` gives), stack under/over it at the SAME x, so
+/// the pair reads as one block. Otherwise left-align just clear of the
+/// body-and-pins bbox on the right.
+fn fallback_beside_offset(
+    ls: &LibSymbol,
+    transform: Transform,
+    id: FieldT,
+    text: &str,
+    size: i32,
+    partner: Option<Vector2I>,
+) -> Vector2I {
+    let sep = mm(1.27);
+    let first = id == FieldT::Reference;
+    match partner {
+        Some(o) if o.x.abs() > o.y.abs() => {
+            Vector2I::new(o.x, o.y + if first { -2 * sep } else { 2 * sep })
+        }
+        _ => {
+            let side = if partner.map(|o| o.x).unwrap_or(0) < 0 {
+                Side::Left
+            } else {
+                Side::Right
+            };
+            beside_offset(ls, transform, id, text, size, side)
+        }
+    }
+}
+
+/// Store a field at `p` with the one orientation-independent justification
+/// (`Center`/`Center`) and the angle that renders horizontally.
+fn set_centred_field(
+    s: &mut SchSymbol,
+    id: FieldT,
+    text: &str,
+    p: Vector2I,
+    visible: bool,
+    transform: Transform,
+) {
+    set_field(s, id, text, p, visible);
+    if let Some(f) = s.field_mut(id) {
+        f.text.attrs.angle = horizontal_angle(transform);
+        f.text.attrs.halign = GrTextHAlign::Center;
+        f.text.attrs.valign = GrTextVAlign::Center;
+    }
+}
+
 /// Position one mandatory field of a freshly-placed symbol.
 ///
 /// Order of preference:
 ///  1. an explicit `.ref_at()` / `.value_at()` — sheet-frame offset from the
-///     symbol origin, centred, forced to read horizontally;
-///  2. the LIBRARY's own field offset, mapped through the placement transform
+///     symbol origin, [`Anchor`]-adjusted, forced to read horizontally;
+///  2. [`Place::fields_beside`] — the pair stacked clear of the bbox on one
+///     side;
+///  3. the LIBRARY's own field offset, mapped through the placement transform
 ///     (what eeschema does when you drop a symbol: the C++ keeps the field
 ///     position in the symbol's *unrotated* frame and applies the transform on
 ///     read, so the fields rotate with the body and keep the library's
 ///     justification / text angle);
-///  3. if the library gives no offset for that field (both coordinates 0 —
+///  4. if the library gives no offset for that field (both coordinates 0 —
 ///     true for every `Builder::define`d symbol, and for `Device:R`'s Value),
 ///     just clear of the body bounding box: Reference above, Value below, in
-///     SHEET coordinates and reading horizontally.
+///     SHEET coordinates and reading horizontally — EXCEPT for a 2-pin part
+///     whose pins are top/bottom, where "below" is the wire and the pair goes
+///     BESIDE the body instead ([`fallback_beside_offset`]).
 ///
 /// Rendering notes that are easy to get wrong (see
 /// `kicad-sch-plot/src/text.rs`, `SCH_FIELD::Plot`):
@@ -1712,14 +3868,27 @@ fn place_field(
     transform: Transform,
 ) {
     let pos = spec.pos;
+    // The field's own text height, as `SchSymbol::new` defaulted it (50 mil);
+    // the anchor emulation needs it to measure the string.
+    let size = s
+        .field(id)
+        .map(|f| f.text.attrs.size.y)
+        .unwrap_or_else(|| mm(DEFAULT_TEXT_MM));
 
     if let Some(off) = spec.explicit(id) {
-        set_field(s, id, text, Vector2I::new(pos.x + off.x, pos.y + off.y), visible);
-        if let Some(f) = s.field_mut(id) {
-            f.text.attrs.angle = horizontal_angle(transform);
-            f.text.attrs.halign = GrTextHAlign::Center;
-            f.text.attrs.valign = GrTextVAlign::Center;
-        }
+        let anchor = if id == FieldT::Reference {
+            spec.ref_anchor
+        } else {
+            spec.value_anchor
+        };
+        let dx = off.x + anchor_shift(text, size, anchor);
+        set_centred_field(s, id, text, Vector2I::new(pos.x + dx, pos.y + off.y), visible, transform);
+        return;
+    }
+
+    if let Some(side) = spec.beside {
+        let off = beside_offset(ls, transform, id, text, size, side);
+        set_centred_field(s, id, text, Vector2I::new(pos.x + off.x, pos.y + off.y), visible, transform);
         return;
     }
 
@@ -1751,7 +3920,20 @@ fn place_field(
     } else {
         FieldT::Reference
     };
-    let partner_dy = resolved_offset(ls, spec, partner, transform).map(|o| o.y);
+    let partner_off = resolved_offset(ls, spec, partner, transform);
+
+    // A 2-pin part whose pins are TOP and BOTTOM after the transform — a
+    // vertical `Device:R` in a series run, the single most common part on a
+    // schematic — has its wire running straight through the "below" slot, so
+    // "below" is exactly where the Value must NOT go. Put the pair BESIDE the
+    // body instead, which is what eeschema's own autoplace does.
+    if two_pin_vertical(ls, transform) {
+        let off = fallback_beside_offset(ls, transform, id, text, size, partner_off);
+        set_centred_field(s, id, text, Vector2I::new(pos.x + off.x, pos.y + off.y), visible, transform);
+        return;
+    }
+
+    let partner_dy = partner_off.map(|o| o.y);
     let above = match pin_free_side(ls, transform) {
         // Every pin is on one side of the body (a power symbol's single pin at
         // the origin, say): the text goes on the other side, so it never lands

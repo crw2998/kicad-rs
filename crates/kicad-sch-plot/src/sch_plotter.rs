@@ -58,6 +58,10 @@ pub enum SchPlotError {
 pub struct SchPlotter {
     schematic: Schematic,
     last_output_file_path: Option<PathBuf>,
+    /// Non-fatal messages raised while rendering (currently: drawing-sheet
+    /// content that could not be plotted).  The C++ passes a `REPORTER*`
+    /// around for this; collecting them lets the CLI print them to stderr.
+    warnings: Vec<String>,
     /// `(sheet KIID path, item uuid)` pairs whose `SCH_CONNECTION` is a bus
     /// (`SCH_LABEL_BASE::Plot`: `layer = connection->IsBus() ? LAYER_BUS :
     /// m_layer`).  Computed once per `plot()` from the connection graph.
@@ -68,17 +72,29 @@ impl SchPlotter {
     /// Load a schematic from its root `.kicad_sch` file.
     pub fn load(root: &Path) -> Result<SchPlotter, SchPlotError> {
         let schematic = Schematic::load(root)?;
-        Ok(SchPlotter { schematic, last_output_file_path: None, bus_items: Default::default() })
+        Ok(SchPlotter::new(schematic))
     }
 
     /// Construct from an already-loaded [`Schematic`].
     pub fn new(schematic: Schematic) -> SchPlotter {
-        SchPlotter { schematic, last_output_file_path: None, bus_items: Default::default() }
+        SchPlotter {
+            schematic,
+            last_output_file_path: None,
+            warnings: Vec::new(),
+            bus_items: Default::default(),
+        }
     }
 
     /// `SCH_PLOTTER::GetLastOutputFilePath()`.
     pub fn last_output_file_path(&self) -> Option<&Path> {
         self.last_output_file_path.as_deref()
+    }
+
+    /// Non-fatal messages raised by the last [`SchPlotter::plot`] call (the
+    /// C++ `REPORTER` stream).  Each is worth printing to stderr: they name
+    /// drawing-sheet content that was requested but not drawn.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     /// `SCH_PLOTTER::Plot` — render every requested sheet for the given
@@ -92,6 +108,7 @@ impl SchPlotter {
         opts: &SchPlotOpts,
     ) -> Result<Vec<PlotOutput>, SchPlotError> {
         self.bus_items = compute_bus_items(&self.schematic);
+        self.warnings.clear();
         match format {
             PlotFormat::Svg => self.create_per_sheet(opts, PlotFormat::Svg),
             PlotFormat::Post => self.create_per_sheet(opts, PlotFormat::Post),
@@ -197,42 +214,49 @@ impl SchPlotter {
             .filter_map(|p| self.screen_of(p).map(|s| (s, self.sheet_filename(p), p.clone())))
             .collect();
 
+        let mut warnings: Vec<String> = Vec::new();
+
         for (screen_idx, fname, path) in jobs {
-            let bytes = self.render_one_sheet(format, screen_idx, &path, opts);
+            let (bytes, mut warns) = self.render_one_sheet(format, screen_idx, &path, opts);
+            warnings.append(&mut warns);
             let out_path = self.output_path(opts, &fname, ext);
             self.last_output_file_path = Some(out_path.clone());
             outputs.push(PlotOutput { path: out_path, bytes });
         }
 
+        dedup_warnings(&mut warnings);
+        self.warnings.append(&mut warnings);
+
         Ok(outputs)
     }
 
     /// Render a single sheet to a fresh plotter of the requested format.
+    /// Returns the bytes plus any non-fatal warnings raised while rendering.
     fn render_one_sheet(
         &self,
         format: PlotFormat,
         screen_idx: usize,
         path: &SheetPath,
         opts: &SchPlotOpts,
-    ) -> Vec<u8> {
+    ) -> (Vec<u8>, Vec<String>) {
         match format {
             PlotFormat::Svg => {
                 let mut p = SvgPlotter::new();
                 p.state_mut().creator = "Eeschema-SVG".to_owned();
-                self.run_one_sheet(&mut p, screen_idx, path, opts);
-                p.into_output()
+                let warns = self.run_one_sheet(&mut p, screen_idx, path, opts);
+                (p.into_output(), warns)
             }
             PlotFormat::Post => {
                 let mut p = PsPlotter::new();
                 p.state_mut().creator = "Eeschema-PS".to_owned();
-                self.run_one_sheet(&mut p, screen_idx, path, opts);
-                p.into_output()
+                let warns = self.run_one_sheet(&mut p, screen_idx, path, opts);
+                (p.into_output(), warns)
             }
             PlotFormat::Dxf => {
                 let mut p = DxfPlotter::new();
                 p.state_mut().creator = "Eeschema-DXF".to_owned();
-                self.run_one_sheet(&mut p, screen_idx, path, opts);
-                p.into_output()
+                let warns = self.run_one_sheet(&mut p, screen_idx, path, opts);
+                (p.into_output(), warns)
             }
             PlotFormat::Png => {
                 // `SCH_PLOTTER::plotOneSheetPNG` (`sch_plotter.cpp:760`):
@@ -252,10 +276,10 @@ impl SchPlotter {
                 p.set_pixel_size(pixel_w, pixel_h);
                 p.set_resolution(dpi);
                 p.set_antialias(opts.png_antialias);
-                self.run_one_sheet(&mut p, screen_idx, path, opts);
-                p.into_output()
+                let warns = self.run_one_sheet(&mut p, screen_idx, path, opts);
+                (p.into_output(), warns)
             }
-            _ => Vec::new(),
+            _ => (Vec::new(), Vec::new()),
         }
     }
 
@@ -266,7 +290,7 @@ impl SchPlotter {
         screen_idx: usize,
         path: &SheetPath,
         opts: &SchPlotOpts,
-    ) {
+    ) -> Vec<String> {
         let screen = &self.schematic.screens[screen_idx];
         let actual = &screen.file.paper;
         let plot_page = self.plot_page(actual, opts.page_size_select);
@@ -290,12 +314,15 @@ impl SchPlotter {
         plotter.open_file("");
         plotter.start_plot(&page_no);
 
-        self.plot_sheet_contents(plotter, screen_idx, path, opts, color_mode);
+        let warnings = self.plot_sheet_contents(plotter, screen_idx, path, opts, color_mode);
 
         plotter.end_plot();
+
+        warnings
     }
 
     /// Shared body: background fill, drawing sheet, then the screen items.
+    /// Returns the drawing-sheet warnings (empty when the sheet is excluded).
     fn plot_sheet_contents(
         &self,
         plotter: &mut dyn Plotter,
@@ -303,7 +330,7 @@ impl SchPlotter {
         path: &SheetPath,
         opts: &SchPlotOpts,
         color_mode: bool,
-    ) {
+    ) -> Vec<String> {
         let screen = &self.schematic.screens[screen_idx];
         let actual = &screen.file.paper;
 
@@ -317,18 +344,51 @@ impl SchPlotter {
         }
 
         // Drawing sheet (title block + frame).
+        let mut warnings = Vec::new();
+
         if opts.plot_drawing_sheet {
+            // `plotter->RenderSettings()->GetLayerColor( LAYER_SCHEMATIC_DRAWINGSHEET )`,
+            // or BLACK in B&W mode (`sch_plotter.cpp:255-258`).
             let color = if color_mode { theme::DRAWINGSHEET } else { Color4D::BLACK };
-            crate::drawing_sheet::plot_drawing_sheet(
-                plotter,
-                actual,
-                &screen.file.title_block,
+
+            // `m_schematic->SetSheetNumberAndCount()` (`schematic.cpp`): the
+            // sheet count is the size of the *whole* hierarchy's sheet list,
+            // not of the trimmed plot selection, and the first page is the one
+            // whose virtual page number is 1.
+            let ctx = crate::drawing_sheet::DrawingSheetCtx {
+                page_info: actual,
+                title_block: &screen.file.title_block,
+                sheet_number: &path.page_number(&self.schematic),
+                sheet_count: self.total_sheet_count(),
+                sheet_name: &path
+                    .last()
+                    .map(|n| self.schematic.sheet_shown_name(n))
+                    .unwrap_or_default(),
+                sheet_path: &path.path_human_readable(&self.schematic, false, false),
+                file_name: &screen.abs_path.to_string_lossy(),
                 color,
-            );
+                is_first_page: path.virtual_page_number == 1,
+                project: Some(kicad_wks::DsProject {
+                    project_name: self.schematic.project_name.clone(),
+                    ..Default::default()
+                }),
+                kicad_version: opts.kicad_version.clone(),
+                drawing_sheet_file: &opts.drawing_sheet_file,
+            };
+
+            warnings = crate::drawing_sheet::plot_drawing_sheet(plotter, &ctx);
         }
 
         // Schematic items: background pass, then foreground, then junctions.
         self.plot_screen(plotter, screen_idx, path, color_mode, opts.plot_dnp_master);
+
+        warnings
+    }
+
+    /// `SCHEMATIC::SetSheetNumberAndCount()`'s sheet count: the number of
+    /// sheets in the full hierarchy (`SCH_SHEET_LIST( Root() ).size()`).
+    fn total_sheet_count(&self) -> i32 {
+        SheetList::build(&self.schematic).paths.len() as i32
     }
 
     /// `SCH_SCREEN::Plot` — ordered passes over the screen items.
@@ -476,6 +536,7 @@ impl SchPlotter {
             .collect();
 
         let color_mode = !opts.black_and_white;
+        let mut warnings: Vec<String> = Vec::new();
         let mut plotter = PdfPlotter::new();
         plotter.state_mut().color_mode = color_mode;
         plotter.state_mut().render_settings.default_pen_width = rs::default_pen_width();
@@ -508,10 +569,15 @@ impl SchPlotter {
                 plotter.start_page(&page_no, "", "", "");
             }
 
-            self.plot_sheet_contents(&mut plotter, *screen_idx, path, opts, color_mode);
+            let mut warns =
+                self.plot_sheet_contents(&mut plotter, *screen_idx, path, opts, color_mode);
+            warnings.append(&mut warns);
         }
 
         plotter.end_plot();
+
+        dedup_warnings(&mut warnings);
+        self.warnings.append(&mut warnings);
 
         let out_path = self.output_path(opts, &fname, "pdf");
         self.last_output_file_path = Some(out_path.clone());
@@ -545,4 +611,12 @@ fn compute_bus_items(
     }
 
     set
+}
+
+
+/// Collapse the per-sheet repetition of an identical drawing-sheet warning
+/// into a single line (a 40-page hierarchy would otherwise repeat it 40×).
+fn dedup_warnings(warnings: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    warnings.retain(|w| seen.insert(w.clone()));
 }
