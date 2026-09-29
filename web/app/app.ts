@@ -14,6 +14,7 @@
 
 import { KicadClient } from "../src/client.js";
 import { SchView, type SchChanged } from "./sch_view.js";
+import { attachNavigation } from "./gestures.js";
 import type { LayerInfo, RenderFrame, ScenarioInputs } from "../pkg/kicad_wasm";
 
 type Renderer = "raster" | "webgl";
@@ -41,28 +42,86 @@ function setStatus(s: string): void {
   statusEl.textContent = s;
 }
 
-// ---- render scheduling: coalesce gestures to one in-flight render at a time.
-let renderInFlight = false;
+// ---- render scheduling ------------------------------------------------------
+//
+// One render in flight at a time. Gestures never wait on the worker: each pan /
+// zoom is folded into a pending screen-space similarity `p' = s·p + t`, shown
+// immediately as a CSS transform of the last frame, and sent to the Rust
+// viewport as (at most) one zoomAt + one pan right before the next render. When
+// that frame lands the preview drops back to whatever is still pending, so a
+// slow frame never makes the view lag behind the fingers.
+
+interface Sim {
+  s: number;
+  tx: number;
+  ty: number;
+}
+const IDENTITY: Sim = { s: 1, tx: 0, ty: 0 };
+const isIdentity = (a: Sim) => a.s === 1 && a.tx === 0 && a.ty === 0;
+/** `a` applied after `b`. */
+const compose = (a: Sim, b: Sim): Sim => ({ s: a.s * b.s, tx: a.s * b.tx + a.tx, ty: a.s * b.ty + a.ty });
+
+let pendingView: Sim = IDENTITY; // gestured, not yet sent to the worker
+let sentView: Sim = IDENTITY; // sent, not yet reflected in a painted frame
 let renderQueued = false;
+let pumping = false;
+
+function updatePreview(): void {
+  const t = compose(pendingView, sentView);
+  canvas.style.transform = isIdentity(t) ? "" : `matrix(${t.s}, 0, 0, ${t.s}, ${t.tx}, ${t.ty})`;
+}
+
+function resetPreview(): void {
+  pendingView = IDENTITY;
+  sentView = IDENTITY;
+  updatePreview();
+}
+
+function gesturePan(dx: number, dy: number): void {
+  if (viewerHandle === null || (dx === 0 && dy === 0)) return;
+  pendingView = compose({ s: 1, tx: dx, ty: dy }, pendingView);
+  updatePreview();
+  void pump();
+}
+
+function gestureZoomAt(factor: number, px: number, py: number): void {
+  if (viewerHandle === null || !(factor > 0) || factor === 1) return;
+  pendingView = compose({ s: factor, tx: px * (1 - factor), ty: py * (1 - factor) }, pendingView);
+  updatePreview();
+  void pump();
+}
 
 async function scheduleRender(): Promise<void> {
-  if (viewerHandle === null) return;
-  if (renderInFlight) {
-    renderQueued = true;
-    return;
-  }
-  renderInFlight = true;
+  renderQueued = true;
+  await pump();
+}
+
+async function pump(): Promise<void> {
+  if (pumping) return;
+  pumping = true;
   try {
-    const frame = await renderFrame(viewerHandle);
-    paint(frame);
+    while (viewerHandle !== null && (renderQueued || !isIdentity(pendingView))) {
+      const vh = viewerHandle;
+      const op = pendingView;
+      if (!isIdentity(op)) {
+        pendingView = IDENTITY;
+        sentView = compose(op, sentView);
+        // s·p + t  ==  zoom by s about pixel (0,0), then pan by t.
+        if (op.s !== 1) await client.call("viewerZoomAt", [vh, op.s, 0, 0]);
+        if (op.tx !== 0 || op.ty !== 0) await client.call("viewerPan", [vh, op.tx, op.ty]);
+      }
+      renderQueued = false;
+      const frame = await renderFrame(vh);
+      sentView = IDENTITY;
+      paint(frame);
+      updatePreview();
+    }
   } catch (e) {
+    sentView = IDENTITY;
+    updatePreview();
     setStatus(`render error: ${e instanceof Error ? e.message : e}`);
   } finally {
-    renderInFlight = false;
-    if (renderQueued) {
-      renderQueued = false;
-      void scheduleRender();
-    }
+    pumping = false;
   }
 }
 
@@ -114,6 +173,7 @@ async function openBoardBytes(bytes: Uint8Array, name: string): Promise<void> {
     await client.call("closeViewer", [viewerHandle]).catch(() => {});
     viewerHandle = null;
   }
+  resetPreview();
   boardHandle = await client.call<number>("parseBoardString", [text, name]);
   const [w, h] = canvasSize();
   viewerHandle = await client.call<number>("createViewer", [boardHandle, w, h]);
@@ -154,55 +214,38 @@ async function refreshLayers(): Promise<void> {
   }
 }
 
-// ---- gestures: wheel-zoom-at-cursor + drag-pan (forwarded to Rust math) ----
+// ---- gestures: trackpad/wheel navigation + drag-pan ----------------------
 
-canvas.addEventListener(
-  "wheel",
-  async (e: WheelEvent) => {
-    e.preventDefault();
-    if (viewerHandle === null) return;
-    const rect = canvas.getBoundingClientRect();
-    const px = e.clientX - rect.left;
-    const py = e.clientY - rect.top;
-    const factor = e.deltaY < 0 ? 1.25 : 1 / 1.25;
-    await client.call("viewerZoomAt", [viewerHandle, factor, px, py]);
-    void scheduleRender();
-  },
-  { passive: false },
-);
+attachNavigation(wrap, { pan: gesturePan, zoomAt: gestureZoomAt });
 
 let panning = false;
 let lastX = 0;
 let lastY = 0;
 
-canvas.addEventListener("pointerdown", (e: PointerEvent) => {
+wrap.addEventListener("pointerdown", (e: PointerEvent) => {
   if (viewerHandle === null) return;
   panning = true;
   lastX = e.clientX;
   lastY = e.clientY;
-  canvas.setPointerCapture(e.pointerId);
-  canvas.classList.add("panning");
+  wrap.setPointerCapture(e.pointerId);
+  wrap.classList.add("panning");
 });
 
-canvas.addEventListener("pointermove", async (e: PointerEvent) => {
-  if (!panning || viewerHandle === null) return;
-  const dx = e.clientX - lastX;
-  const dy = e.clientY - lastY;
+wrap.addEventListener("pointermove", (e: PointerEvent) => {
+  if (!panning) return;
+  gesturePan(e.clientX - lastX, e.clientY - lastY);
   lastX = e.clientX;
   lastY = e.clientY;
-  if (dx === 0 && dy === 0) return;
-  await client.call("viewerPan", [viewerHandle, dx, dy]);
-  void scheduleRender();
 });
 
 function endPan(e: PointerEvent): void {
   if (!panning) return;
   panning = false;
-  canvas.releasePointerCapture(e.pointerId);
-  canvas.classList.remove("panning");
+  wrap.releasePointerCapture(e.pointerId);
+  wrap.classList.remove("panning");
 }
-canvas.addEventListener("pointerup", endPan);
-canvas.addEventListener("pointercancel", endPan);
+wrap.addEventListener("pointerup", endPan);
+wrap.addEventListener("pointercancel", endPan);
 
 // ---- toolbar ----
 
@@ -220,6 +263,7 @@ el<HTMLButtonElement>("fit").addEventListener("click", async () => {
     return;
   }
   if (viewerHandle === null) return;
+  pendingView = IDENTITY;
   await client.call("viewerFit", [viewerHandle]);
   void scheduleRender();
 });
@@ -542,6 +586,7 @@ async function applyFollowBoard(bytes: Uint8Array, name: string): Promise<void> 
     await client.call("closeViewer", [viewerHandle]).catch(() => {});
     viewerHandle = null;
   }
+  resetPreview();
   const text = new TextDecoder().decode(bytes);
   boardHandle = await client.call<number>("parseBoardString", [text, name]);
   const [w, h] = canvasSize();

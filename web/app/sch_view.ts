@@ -12,6 +12,8 @@
  * objects before insertion.
  */
 
+import { attachNavigation } from "./gestures.js";
+
 export interface SchPoint {
   x: number;
   y: number;
@@ -41,15 +43,7 @@ export class SchView {
     private page: HTMLDivElement,
     private overlay: HTMLDivElement,
   ) {
-    wrap.addEventListener(
-      "wheel",
-      (e: WheelEvent) => {
-        e.preventDefault();
-        const r = wrap.getBoundingClientRect();
-        this.zoomAt(e.deltaY < 0 ? 1.25 : 1 / 1.25, e.clientX - r.left, e.clientY - r.top);
-      },
-      { passive: false },
-    );
+    attachNavigation(wrap, this);
     wrap.addEventListener("pointerdown", (e: PointerEvent) => {
       this.panning = true;
       this.lastX = e.clientX;
@@ -59,11 +53,9 @@ export class SchView {
     });
     wrap.addEventListener("pointermove", (e: PointerEvent) => {
       if (!this.panning) return;
-      this.tx += e.clientX - this.lastX;
-      this.ty += e.clientY - this.lastY;
+      this.pan(e.clientX - this.lastX, e.clientY - this.lastY);
       this.lastX = e.clientX;
       this.lastY = e.clientY;
-      this.apply();
     });
     const end = (e: PointerEvent) => {
       if (!this.panning) return;
@@ -151,6 +143,12 @@ export class SchView {
     this.ty = h / 2 - cy * this.scale;
     this.apply();
     if (ring) this.addBox(x0 - 1.5, y0 - 1.5, x1 + 1.5, y1 + 1.5, "focus", 5200);
+  }
+
+  pan(dx: number, dy: number): void {
+    this.tx += dx;
+    this.ty += dy;
+    this.apply();
   }
 
   zoomAt(factor: number, px: number, py: number): void {
