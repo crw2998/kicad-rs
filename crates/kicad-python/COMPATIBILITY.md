@@ -15,9 +15,9 @@ general pcbnew replacement. Anything not listed here is **absent**
 
 | Capability | Status |
 | --- | --- |
-| Headless Fabrication Toolkit CLI (`python -m plugins.cli`) — Gerbers, Excellon drill files, Gerber drill maps, IPC-D-356, BOM, CPL, designators, archive | **Supported.** Byte-identical to official 9.0.2 (after dropping creation-date / generator-version stamps) on the fixture suite, except the documented deviations below. |
+| Headless Fabrication Toolkit CLI (`python -m plugins.cli`) — Gerbers, Excellon drill files, Gerber drill maps, IPC-D-356, BOM, CPL, designators, archive | **Supported.** Byte-identical to official 9.0.2 (after dropping creation-date / generator-version stamps) on every fixture option set and on the phasedarray controller and microphone boards; the only exception is `--autoFill` (below). |
 | `--autoTranslate`, manual offsets, DNP/exclusion options, `--allActiveLayers`, `--additionalLayers`, `--user1VCut`, `--user2AltVCut`, `--archiveName` with title variables | **Supported** (all compared against the oracle). |
-| `--autoFill` (ZONE_FILLER + BuildConnectivity) | **Supported with a documented deviation**: real refill with the kicad-rs filler (9.0.2 single-pass mode); copper area agrees with KiCad to ≲1e-4 relative, vertices differ (see below). |
+| `--autoFill` (ZONE_FILLER + BuildConnectivity) | **Supported with a documented deviation**: real refill with the kicad-rs filler (9.0.2 single-pass mode); copper area agrees with KiCad to ≤ 7e-5 relative on the fixtures, fill vertices differ (see below). |
 | ActionPlugin construction and `register()` | **Supported, headless**: registration records the plugin in `pcbnew.PYTHON_ACTION_PLUGINS`, inspectable via `pcbnew.kicad_rs_host.action_plugins()`. |
 | Plugin GUI (`Plugin.Run()` → wx dialog, `pcbnew.Refresh()`) | **Not supported (deferred)**: there is no editor to integrate with; `pcbnew.Refresh` is absent. |
 | `pcbnew.GetBoard()` | Returns the host-set active board (`kicad_rs_host.set_active_board`), else `None` — like KiCad's standalone interpreter. The setter is not KiCad API. |
@@ -63,23 +63,19 @@ general pcbnew replacement. Anything not listed here is **absent**
 
 ## Documented deviations from KiCad 9.0.2
 
-1. **Polygon vertex order after boolean operations.** KiCad 9.0.2 uses
-   Clipper2; kicad-rs uses i_overlay. When 9.0.2 simplifies/fractures a
-   polygon before plotting (e.g. rotated courtyard or silkscreen polygons,
-   visible with `--allActiveLayers`), the closed outline is traced from a
-   different start vertex. The drawn geometry is identical; the bytes are
-   not.
-2. **Refilled zones (`--autoFill`).** Fills are recomputed by the kicad-rs
-   filler with KiCad 9.0.2's single-pass algorithm, but round joins and
-   arc approximation come from i_overlay, so fill outlines have different
-   vertices (more of them) than KiCad's. On the fixtures the copper area
-   differs by ≤ 7e-5 relative; everything outside the fill regions is
-   byte-identical. Boards whose fills were saved by KiCad and are not
+1. **Refilled zones (`--autoFill`).** Fills are recomputed by the kicad-rs
+   filler with KiCad 9.0.2's single-pass algorithm, but its polygon offsets
+   and booleans come from i_overlay rather than Clipper2, so fill outlines
+   have different (more) vertices than KiCad's. On the fixtures the copper
+   area differs by ≤ 7e-5 relative and everything outside the fill regions
+   is byte-identical. Boards whose fills were saved by KiCad and are not
    refilled plot byte-identically.
-3. **`TITLE_BLOCK::GetCurrentDate`/`${CURRENT_DATE}`** uses the UTC date.
+2. **`${CURRENT_DATE}` / `TITLE_BLOCK::GetCurrentDate`** use the UTC date.
 
-Both 1 and 2 disappear only with a vertex-exact Clipper2 port behind
-`kicad-math`'s boolean operations (see the report for the trade-off).
+Boolean-op output rings are rotated to Clipper2's start vertex (see
+`kicad-math`), which makes fractured outlines and custom-pad macros
+byte-identical; only a vertex-exact Clipper2 port behind `kicad-math` would
+remove deviation 1.
 
 ## Behaviour of the unmodified plugin worth knowing
 
