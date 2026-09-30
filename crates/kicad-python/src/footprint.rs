@@ -40,6 +40,18 @@ fn snapshot(cell: &OwnerCell) -> PyResult<FpOwner> {
     Ok(lock_plain(cell)?.clone())
 }
 
+/// Identity of the footprint item a cell resolves to — the same for every
+/// wrapper of that item (`(board, footprint id)`, or the detached copy's
+/// storage), so footprints, pads and fields compare like SWIG proxies of the
+/// same C++ object. A removed footprint falls back to its wrapper cell.
+fn owner_key(cell: &OwnerCell) -> PyResult<(usize, u64)> {
+    Ok(match snapshot(cell)? {
+        FpOwner::Board { board, id } => (Arc::as_ptr(&board) as usize, id),
+        FpOwner::Detached { fp, .. } => (Arc::as_ptr(&fp) as usize, 0),
+        FpOwner::Removed => (Arc::as_ptr(cell) as usize, u64::MAX),
+    })
+}
+
 /// Read-only access to the footprint a cell resolves to.
 pub fn with_fp<R>(cell: &OwnerCell, f: impl FnOnce(&Footprint, Option<&Board>) -> R) -> PyResult<R> {
     match snapshot(cell)? {
@@ -145,11 +157,7 @@ impl PyFootprint {
 impl PyFootprint {
     /// Identity used for Python `==` / `hash`: `(owner pointer, item id)`.
     fn identity(&self) -> PyResult<(usize, u64)> {
-        Ok(match self.owner_snapshot()? {
-            FpOwner::Board { board, id } => (Arc::as_ptr(&board) as usize, id),
-            FpOwner::Detached { fp, .. } => (Arc::as_ptr(&fp) as usize, 0),
-            FpOwner::Removed => (Arc::as_ptr(&self.cell) as usize, u64::MAX),
-        })
+        owner_key(&self.cell)
     }
 
     fn is_valid(&self) -> PyResult<bool> {
@@ -355,8 +363,9 @@ impl PyPad {
 
 #[pymethods]
 impl PyPad {
-    fn identity(&self) -> PyResult<(usize, String)> {
-        Ok((Arc::as_ptr(&self.cell) as usize, self.uuid.as_string()))
+    /// `(footprint identity, pad KIID)`.
+    fn identity(&self) -> PyResult<((usize, u64), String)> {
+        Ok((owner_key(&self.cell)?, self.uuid.as_string()))
     }
 
     fn parent_footprint(&self) -> PyFootprint {
@@ -444,8 +453,9 @@ impl PyField {
 
 #[pymethods]
 impl PyField {
-    fn identity(&self) -> (usize, String) {
-        (Arc::as_ptr(&self.cell) as usize, self.name.clone())
+    /// `(footprint identity, field name)`.
+    fn identity(&self) -> PyResult<((usize, u64), String)> {
+        Ok((owner_key(&self.cell)?, self.name.clone()))
     }
 
     fn parent_footprint(&self) -> PyFootprint {

@@ -123,6 +123,25 @@ def main(path):
                                    "pads": [[p["pos"], p["orient"], p["bbox"]] for p in pads_info(d2)]}
         fps.append(rec)
     out["footprints"] = fps
+
+    # Wrapper identity: the same items looked up twice compare equal (SWIG
+    # compares the underlying C++ pointers); different items do not.
+    ident = {}
+    for fp in b.GetFootprints():
+        ref = fp.GetReference()
+        again = [f for f in b.GetFootprints() if f.GetReference() == ref and f.GetPosition() == fp.GetPosition()][0]
+        pa, pb = fp.Pads(), again.Pads()
+        ident[ref + "@" + str(fp.GetPosition())] = {
+            "fp": fp == again,
+            "pads_same": [x == y for x, y in zip(pa, pb)],
+            "pads_cross": len(pa) > 1 and pa[0] == pb[1],
+            "field_same": fp.GetFieldByName("Value") == again.GetFieldByName("Value"),
+            "field_cross": fp.GetFieldByName("Value") == again.GetFieldByName("Reference"),
+            "pad_parent": len(pa) > 0 and pa[0].GetParentFootprint() == again,
+        }
+    fps_all = b.GetFootprints()
+    out["identity"] = ident
+    out["identity_distinct_footprints"] = fps_all[0] == fps_all[1]
     out["footprint_count_after"] = len(b.GetFootprints())
 
     zones = []

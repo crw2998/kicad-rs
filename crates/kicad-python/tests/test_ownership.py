@@ -34,6 +34,20 @@ def test_removed_footprint_invalidates_its_wrappers(board):
         board.Remove(keep.Duplicate())
 
 
+def test_wrapper_identity_follows_the_item(board):
+    a = board.FindFootprintByReference("U1")
+    b = board.FindFootprintByReference("U1")
+    assert a == b and hash(a) == hash(b)
+    assert a.Pads()[0] == b.Pads()[0] and hash(a.Pads()[0]) == hash(b.Pads()[0])
+    assert a.Pads()[0] != b.Pads()[1]
+    assert a.GetFieldByName("Value") == b.GetFieldByName("Value")
+    assert a.GetFieldByName("Value") != b.GetFieldByName("Reference")
+    assert a.Pads()[0].GetParentFootprint() == b
+    assert len({p for p in a.Pads() + b.Pads()}) == len(a.Pads())
+    dup = a.Duplicate()
+    assert dup != a and dup.Pads()[0] != a.Pads()[0]
+
+
 def test_duplicate_is_independent(board):
     fp = board.FindFootprintByReference("R5")
     before = (fp.GetPosition(), fp.GetOrientationDegrees(), [p.GetPosition() for p in fp.Pads()])
