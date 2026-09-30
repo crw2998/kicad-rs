@@ -1,0 +1,22 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "kicad-rs-pcbnew"
+description = "KiCad 9 pcbnew Python API subset backed by the kicad-rs Rust engines"
+requires-python = ">=3.10"
+license = { text = "GPL-3.0-or-later" }
+readme = "README.md"
+dynamic = ["version"]
+
+[project.optional-dependencies]
+# The Fabrication Toolkit imports wx even in CLI mode; wxPython is a runtime
+# dependency of that plugin, not of this package.
+test = ["pytest>=7"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "pcbnew._pcbnew_rs"
+features = ["extension-module"]
+manifest-path = "Cargo.toml"

@@ -37,6 +37,7 @@ members = [
     "crates/kicad-gal-glow",
     "crates/kicad-tool",
     "crates/kicad-pcb-tools",
+    "crates/kicad-python",
     "tools/trailcam-gen",
     "tools/pcbr",
     "tools/parity-compare",

@@ -1,0 +1,34 @@
+[package]
+name = "kicad-python"
+description = "pcbnew-compatible Python bindings (KiCad 9 SWIG surface) backed by the kicad-rs board model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+[lib]
+# The native half of the `pcbnew` Python package (`pcbnew._pcbnew_rs`).
+name = "_pcbnew_rs"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# `extension-module` is enabled by maturin for wheel builds only; leaving it
+# off keeps `cargo test`/`cargo clippy` able to link libpython.
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+kicad-core = { workspace = true }
+kicad-math = { workspace = true }
+kicad-eda = { workspace = true }
+kicad-pcb = { workspace = true }
+kicad-pcb-plot = { workspace = true }
+kicad-pcb-painter = { workspace = true }
+kicad-pcb-tools = { workspace = true }
+kicad-fab = { workspace = true }
+kicad-zone-filler = { workspace = true }
+kicad-connectivity = { workspace = true }
+kicad-drc = { workspace = true }
+kicad-plot = { workspace = true }
+serde_json = { workspace = true }
+pyo3 = { version = "0.25", features = ["abi3-py310"] }
