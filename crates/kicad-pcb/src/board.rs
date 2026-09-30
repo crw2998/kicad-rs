@@ -87,6 +87,41 @@ pub fn standard_layer_name(layer: PcbLayerId) -> String {
     }
 }
 
+/// `LayerName( int aLayer )` (`common/layer_id.cpp:31`, 9.0.2) for board
+/// layer numbers: `UNDEFINED_LAYER` reads "undefined", named layers use
+/// their standard names and any other number falls through to the
+/// arithmetic `User.N` (odd) / `InN.Cu` (even) naming, including numbers
+/// that are not declared `PCB_LAYER_ID` values (e.g. 64 → "In31.Cu").
+/// `None` for values outside the board layer range.
+pub fn standard_layer_name_raw(layer: i32) -> Option<String> {
+    if layer == -1 {
+        return Some("undefined".to_owned());
+    }
+    if !(0..PCB_LAYER_ID_COUNT).contains(&layer) {
+        return None;
+    }
+    if let Some(l) = PcbLayerId::from_i32(layer) {
+        return Some(standard_layer_name(l));
+    }
+    if layer > 0 && (layer & 1) == 1 {
+        Some(format!("User.{}", (layer - PcbLayerId::User1 as i32) / 2 + 1))
+    } else {
+        Some(format!("In{}.Cu", (layer - PcbLayerId::In1Cu as i32) / 2 + 1))
+    }
+}
+
+/// The parts of the `PROJECT` a board is associated with (`BOARD::m_project`)
+/// that board-level text resolution consults. The data model does not load
+/// project files itself; hosts that open a board together with its
+/// `.kicad_pro` fill this in (as `LoadBoard` does in KiCad).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoardProject {
+    /// `PROJECT::GetProjectName()` — the project file name without extension.
+    pub name: String,
+    /// `PROJECT::GetTextVars()` — the project's `text_variables`.
+    pub text_vars: BTreeMap<String, String>,
+}
+
 /// `LAYER` (`board.h:201`) — one row of the board layers table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoardLayer {
@@ -207,6 +242,8 @@ pub struct Board {
 
     /// `m_outlinesChainingEpsilon` (ctor 0.01 mm).
     pub outlines_chaining_epsilon: i32,
+    /// `m_project` — `None` when the board is not associated with a project.
+    pub project: Option<BoardProject>,
 }
 
 impl Default for Board {
@@ -263,6 +300,7 @@ impl Default for Board {
             embedded_files: EmbeddedFiles::default(),
             outlines_chaining_epsilon: kicad_core::base_units::PCB_IU_SCALE
                 .mm_to_iu(DEFAULT_CHAINING_EPSILON_MM),
+            project: None,
         }
     }
 }

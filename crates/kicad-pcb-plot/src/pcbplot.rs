@@ -7,7 +7,7 @@ use kicad_pcb::layer_ids::PcbLayerId;
 use kicad_plot::gbr_metadata::gbr_make_project_guid_from_string;
 
 use crate::any_plotter::AnyPlotter;
-use crate::text_resolver::{expand_text_vars, title_block_resolve};
+use crate::text_resolver::{expand_project_text_vars, expand_text_vars};
 
 /// `GetGerberProtelExtension` (`pcbplot.cpp:43`).
 pub fn gerber_protel_extension(layer: PcbLayerId) -> String {
@@ -159,11 +159,11 @@ pub fn add_gerber_x2_header(
     };
     let msg = replace_reserved_chars_field(name_no_ext);
 
-    let mut rev = expand_text_vars(
-        &board.title_block.revision,
-        &|token: &str, _d: i32| title_block_resolve(board, token),
-        0,
-    );
+    // ExpandTextVars( GetTitleBlock().GetRevision(), GetProject() )
+    let mut rev = match board.project.as_ref() {
+        Some(project) => expand_project_text_vars(&board.title_block.revision, project),
+        None => expand_text_vars(&board.title_block.revision, &|_t: &str, _d: i32| None, 0),
+    };
     rev = replace_reserved_chars_field(&rev);
 
     if rev.is_empty() {

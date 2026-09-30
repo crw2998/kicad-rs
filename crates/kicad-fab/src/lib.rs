@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod drill_map;
 pub mod export_d356;
 pub mod export_gencad_writer;
 pub mod gendrill_excellon_writer;

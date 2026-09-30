@@ -11,5 +11,10 @@ kicad-math = { workspace = true }
 kicad-pcb = { workspace = true }
 kicad-plot = { workspace = true }
 kicad-eda = { workspace = true }
+# Drill map plotting (board-item plotter, Gerber X2 header, stroke font).
+kicad-pcb-plot = { workspace = true }
+kicad-font = { workspace = true }
+kicad-zone-filler = { workspace = true }
+thiserror = { workspace = true }
 
 [dev-dependencies]

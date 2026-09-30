@@ -184,12 +184,15 @@ impl<'a> Ipc356dWriter<'a> {
                     rk.y_size = size.y;
                 }
 
+                // NOTE(kicad parity): `rk.rotation = -AsDegrees()` stores the
+                // double into an `int` (truncation toward zero) *before* the
+                // `+= 360` wrap (export_d356.cpp:132, 9.0.2): 12.5 deg → 348.
                 rk.rotation = {
-                    let mut r = -pad.padstack.orientation.as_degrees();
-                    if r < 0.0 {
-                        r += 360.0;
+                    let mut r = (-pad.padstack.orientation.as_degrees()) as i32;
+                    if r < 0 {
+                        r += 360;
                     }
-                    r as i32
+                    r
                 };
 
                 rk.soldermask = 3;

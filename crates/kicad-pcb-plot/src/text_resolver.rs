@@ -4,16 +4,15 @@
 //! `FOOTPRINT::ResolveTextVar` (`pcbnew/footprint.cpp`) and
 //! `TITLE_BLOCK::TextVarResolver` (`common/title_block.cpp`).
 //!
-//! NOTE(kicad parity): the master-only `\${...}` escape markers
-//! (`<<<ESC_DOLLAR:`) and the `@{...}` EXPRESSION_EVALUATOR are not ported;
-//! project-file (`.kicad_pro`) text variables are not available (only board
-//! `(properties ...)` and the title block resolve).
+//! Ported from KiCad 9.0.2. Project text variables resolve through
+//! `Board::project` when the host associated a project with the board.
 
-use kicad_pcb::board::Board;
+use kicad_pcb::board::{Board, BoardProject};
 use kicad_pcb::footprint::Footprint;
+use kicad_pcb::layer_ids::PcbLayerId;
 
-/// Recursion limit (`ADVANCED_CFG m_ResolveTextRecursionDepth` default 10).
-const MAX_DEPTH: i32 = 10;
+/// `ADVANCED_CFG::m_ResolveTextRecursionDepth` (9.0.2 default 3).
+const RESOLVE_TEXT_RECURSION_DEPTH: i32 = 3;
 
 /// `UnescapeString` (`common/string_utils.cpp`).
 pub fn unescape_string(source: &str) -> String {
@@ -97,7 +96,12 @@ pub fn unescape_string(source: &str) -> String {
     newbuf
 }
 
-/// `ExpandTextVars` (`common/common.cpp:74`), the `${...}` core.
+/// `ExpandTextVars` (`common/common.cpp:71`, KiCad 9.0.2), the `${...}`
+/// core: a token runs to the first `}` (no nested braces, no recursive
+/// pre-expansion), unresolved tokens are kept verbatim, and user-defined
+/// `ERC_/DRC_WARNING|ERROR` tokens are dropped outside ERC/DRC (no
+/// `FOR_ERC_DRC` flag is ever passed by the plot paths). `depth` is handed to
+/// the resolver for its own recursion limit.
 pub fn expand_text_vars(
     source: &str,
     resolver: &dyn Fn(&str, i32) -> Option<String>,
@@ -111,25 +115,13 @@ pub fn expand_text_vars(
     while i < source_len {
         if chars[i] == '$' && i + 1 < source_len && chars[i + 1] == '{' {
             let mut token = String::new();
-            let mut brace_depth = 1;
 
             i += 2;
             while i < source_len {
-                if chars[i] == '{' {
-                    brace_depth += 1;
-                    token.push(chars[i]);
-                } else if chars[i] == '}' {
-                    brace_depth -= 1;
-
-                    if brace_depth == 0 {
-                        break;
-                    } else {
-                        token.push(chars[i]);
-                    }
-                } else {
-                    token.push(chars[i]);
+                if chars[i] == '}' {
+                    break;
                 }
-
+                token.push(chars[i]);
                 i += 1;
             }
 
@@ -138,17 +130,17 @@ pub fn expand_text_vars(
                 continue;
             }
 
-            // Recursively expand nested variables BEFORE the resolver.
-            if token.contains("${") && depth < MAX_DEPTH {
-                token = expand_text_vars(&token, resolver, depth + 1);
-            }
-
-            match resolver(&token, depth) {
-                Some(resolved) => newbuf.push_str(&resolved),
-                None => {
-                    newbuf.push_str("${");
-                    newbuf.push_str(&token);
-                    newbuf.push('}');
+            if is_user_defined_warning_error(&token) {
+                // Only show user-defined warnings/errors during ERC/DRC
+            } else {
+                match resolver(&token, depth) {
+                    Some(resolved) => newbuf.push_str(&resolved),
+                    None => {
+                        // Token not resolved: leave the reference unchanged
+                        newbuf.push_str("${");
+                        newbuf.push_str(&token);
+                        newbuf.push('}');
+                    }
                 }
             }
         } else {
@@ -161,66 +153,89 @@ pub fn expand_text_vars(
     newbuf
 }
 
-/// `TITLE_BLOCK::TextVarResolver` (`common/title_block.cpp`); the project
-/// resolver and CURRENT_DATE/TIME tokens are not ported (clock-dependent).
+/// `^(ERC|DRC)_(WARNING|ERROR).*$` (`common.cpp:74`).
+fn is_user_defined_warning_error(token: &str) -> bool {
+    ["ERC_WARNING", "ERC_ERROR", "DRC_WARNING", "DRC_ERROR"]
+        .iter()
+        .any(|p| token.starts_with(p))
+}
+
+/// `TITLE_BLOCK::GetCurrentDate()` — today's date, ISO format.
+///
+/// NOTE(kicad parity): KiCad formats the *local* date; the port uses UTC
+/// (kicad-plot's clock helper).
+fn current_date() -> String {
+    let now = kicad_plot::format::iso8601_datetime('T');
+    now.split('T').next().unwrap_or_default().to_owned()
+}
+
+/// `PROJECT::TextVarResolver` (`common/project.cpp:73`, 9.0.2).
+pub fn project_resolve(project: &BoardProject, token: &str) -> Option<String> {
+    if token == "PROJECTNAME" {
+        Some(project.name.clone())
+    } else if token == "CURRENT_DATE" {
+        Some(current_date())
+    } else {
+        project.text_vars.get(token).cloned()
+    }
+}
+
+/// `ExpandTextVars( text, project )` (`common/common.cpp:59`).
+pub fn expand_project_text_vars(source: &str, project: &BoardProject) -> String {
+    expand_text_vars(source, &|token: &str, _d: i32| project_resolve(project, token), 0)
+}
+
+/// `TITLE_BLOCK::TextVarResolver( token, project )`
+/// (`common/title_block.cpp:109`, 9.0.2): resolved title-block values are
+/// themselves expanded against the board's project.
 pub fn title_block_resolve(board: &Board, token: &str) -> Option<String> {
     let tb = &board.title_block;
 
     let resolved = match token {
         "ISSUE_DATE" => Some(tb.date.clone()),
+        "CURRENT_DATE" => Some(current_date()),
         "REVISION" => Some(tb.revision.clone()),
         "TITLE" => Some(tb.title.clone()),
         "COMPANY" => Some(tb.company.clone()),
         _ => {
-            if let Some(stripped) = token.strip_prefix("COMMENT") {
-                let mut it = stripped.chars();
-                match (it.next(), it.next()) {
-                    (Some(c @ '1'..='9'), None) => {
-                        let idx = (c as usize) - ('1' as usize);
-                        Some(tb.comments.get(idx).cloned().unwrap_or_default())
-                    }
-                    _ => None,
+            // aToken->Left( aToken->Len() - 1 ).IsSameAs( "COMMENT" )
+            let mut chars = token.chars();
+            let last = chars.next_back();
+            match (chars.as_str(), last) {
+                ("COMMENT", Some(c @ '1'..='9')) => {
+                    let idx = (c as usize) - ('1' as usize);
+                    Some(tb.comments.get(idx).cloned().unwrap_or_default())
                 }
-            } else {
-                None
+                _ => None,
             }
         }
     };
 
-    // "This is the default fallback, so don't claim we resolved it"
-    match resolved {
-        Some(r) if r == format!("${{{token}}}") => None,
-        other => other,
-    }
-}
+    let mut resolved = resolved?;
 
-/// `BOARD::ResolveTextVar` (`pcbnew/board.cpp`).
-///
-/// The `KIID:VAR` / `REF:VAR` cross-references resolve through the
-/// footprint list (by reference designator only; KIID lookup falls back to
-/// the same scan).
-pub fn board_resolve_text_var(board: &Board, token: &str, depth: i32) -> Option<String> {
-    if depth > MAX_DEPTH {
+    if resolved == "CURRENT_DATE" {
+        resolved = current_date();
+    } else if let Some(project) = board.project.as_ref() {
+        resolved = expand_project_text_vars(&resolved, project);
+    }
+
+    // "This is the default fallback, so don't claim we resolved it"
+    if resolved == format!("${{{token}}}") {
         return None;
     }
 
-    if let Some(colon) = token.find(':') {
-        let reference = &token[..colon];
-        let remainder = &token[colon + 1..];
+    Some(resolved)
+}
 
-        // Try by footprint UUID, then by reference designator.
-        for footprint in &board.footprints {
-            if footprint.item.uuid.as_string() == reference
-                || footprint.reference().eq_ignore_ascii_case(reference)
-            {
-                return match footprint_resolve_text_var(board, footprint, remainder, depth + 1) {
-                    Some(r) => Some(r),
-                    None => Some(format!("<Unresolved: {}:{}>", footprint.reference(), remainder)),
-                };
+/// `BOARD::ResolveTextVar` (`pcbnew/board.cpp:440`, 9.0.2).
+pub fn board_resolve_text_var(board: &Board, token: &str, depth: i32) -> Option<String> {
+    if let Some((reference, remainder)) = token.split_once(':') {
+        // GetItem( KIID( ref ) ): only a footprint KIID cross-reference.
+        if let Some(fp) = board.footprints.iter().find(|fp| fp.item.uuid.as_string() == reference) {
+            if let Some(r) = footprint_resolve_text_var(board, fp, remainder, depth + 1) {
+                return Some(r);
             }
         }
-
-        return Some(format!("<Unknown reference: {reference}>"));
     }
 
     match token {
@@ -229,8 +244,11 @@ pub fn board_resolve_text_var(board: &Board, token: &str, depth: i32) -> Option<
             return Some(name.to_owned());
         }
         "FILEPATH" => return Some(board.file_name.clone()),
-        "VARIANT" => return Some(String::new()),
-        "VARIANT_DESC" => return Some(String::new()),
+        "PROJECTNAME" => {
+            if let Some(p) = board.project.as_ref() {
+                return Some(p.name.clone());
+            }
+        }
         _ => {}
     }
 
@@ -238,32 +256,35 @@ pub fn board_resolve_text_var(board: &Board, token: &str, depth: i32) -> Option<
         return Some(value.clone());
     }
 
-    title_block_resolve(board, token)
+    if let Some(r) = title_block_resolve(board, token) {
+        return Some(r);
+    }
+
+    board.project.as_ref().and_then(|p| project_resolve(p, token))
 }
 
-/// `FOOTPRINT::ResolveTextVar` (`pcbnew/footprint.cpp`).
+/// `FOOTPRINT::ResolveTextVar` (`pcbnew/footprint.cpp:1047`, 9.0.2).
 pub fn footprint_resolve_text_var(
     board: &Board,
     footprint: &Footprint,
     token: &str,
     depth: i32,
 ) -> Option<String> {
-    if depth > MAX_DEPTH {
-        return None;
-    }
-
     match token {
         "REFERENCE" => {
-            if let Some(field) = footprint.reference_field() {
-                return Some(shown_text_no_extra(board, Some(footprint), &field.text.text.text, depth + 1));
-            }
-            return Some(String::new());
+            // Reference().GetShownText( false, aDepth + 1 )
+            let (raw, layer) = footprint
+                .reference_field()
+                .map(|f| (f.text.text.text.as_str(), Some(f.text.item.layer)))
+                .unwrap_or(("", None));
+            return Some(shown_text_impl(board, Some(footprint), raw, layer, depth + 1));
         }
         "VALUE" => {
-            if let Some(field) = footprint.value_field() {
-                return Some(shown_text_no_extra(board, Some(footprint), &field.text.text.text, depth + 1));
-            }
-            return Some(String::new());
+            let (raw, layer) = footprint
+                .value_field()
+                .map(|f| (f.text.text.text.as_str(), Some(f.text.item.layer)))
+                .unwrap_or(("", None));
+            return Some(shown_text_impl(board, Some(footprint), raw, layer, depth + 1));
         }
         "LAYER" => return Some(board.layer_name(footprint.item.layer)),
         "FOOTPRINT_LIBRARY" => return Some(footprint.fpid.library_name.clone()),
@@ -274,36 +295,34 @@ pub fn footprint_resolve_text_var(
     let net_fns = ["SHORT_NET_NAME(", "NET_NAME(", "NET_CLASS(", "PIN_NAME("];
 
     if net_fns.iter().any(|p| token.starts_with(p)) {
-        let pad_number = token
-            .split_once('(')
-            .map(|(_, rest)| rest.rsplit_once(')').map(|(num, _)| num).unwrap_or(rest))
-            .unwrap_or("");
+        // padNumber = AfterFirst( '(' ).BeforeLast( ')' )
+        let after = token.split_once('(').map(|(_, r)| r).unwrap_or("");
+        let pad_number = after.rsplit_once(')').map(|(n, _)| n).unwrap_or("");
 
         for pad in &footprint.pads {
             if pad.number == pad_number {
                 let net = board.net_info.net_by_code(pad.connected.net_code);
 
-                if token.starts_with("SHORT_NET_NAME") {
-                    return Some(net.map(|n| n.short_netname().to_owned()).unwrap_or_default());
+                return Some(if token.starts_with("SHORT_NET_NAME") {
+                    net.map(|n| n.short_netname().to_owned()).unwrap_or_default()
                 } else if token.starts_with("NET_NAME") {
-                    return Some(net.map(|n| n.net_name.clone()).unwrap_or_default());
+                    net.map(|n| n.net_name.clone()).unwrap_or_default()
                 } else if token.starts_with("NET_CLASS") {
-                    // Netclasses are project-side; not resolvable here.
-                    return Some(String::new());
+                    // NOTE(kicad parity): net classes live in the project's
+                    // net settings, which the board model does not carry.
+                    String::new()
                 } else {
-                    return Some(pad.pin_function.clone());
-                }
+                    pad.pin_function.clone()
+                });
             }
         }
-
-        return None;
-    }
-
-    // Named fields.
-    for field in &footprint.fields {
-        if field_name(field) == token {
-            return Some(shown_text_no_extra(board, Some(footprint), &field.text.text.text, depth + 1));
-        }
+    } else if footprint.fields.iter().any(|f| f.canonical_name() == token) {
+        // HasFieldByName( token ) → GetFieldText( token ): the raw text.
+        return footprint
+            .fields
+            .iter()
+            .find(|f| field_name(f) == token || f.canonical_name() == token)
+            .map(|f| f.text.text.text.clone());
     }
 
     board_resolve_text_var(board, token, depth + 1)
@@ -323,44 +342,51 @@ fn field_name(field: &kicad_pcb::pcb_field::PcbField) -> &str {
     }
 }
 
-fn resolve_with_context(
+/// `PCB_TEXT::GetShownText( aAllowExtraText, aDepth )` (`pcb_text.cpp:140`,
+/// 9.0.2): the unescaped text, expanded once (when it has variables and the
+/// depth is below `m_ResolveTextRecursionDepth`) against the parent
+/// footprint, the text's own `${LAYER}`, then the board.
+fn shown_text_impl(
     board: &Board,
     footprint: Option<&Footprint>,
-    token: &str,
+    raw: &str,
+    layer: Option<PcbLayerId>,
     depth: i32,
-) -> Option<String> {
-    if let Some(fp) = footprint {
-        if let Some(r) = footprint_resolve_text_var(board, fp, token, depth) {
-            return Some(r);
-        }
-    }
-
-    board_resolve_text_var(board, token, depth)
-}
-
-fn shown_text_impl(board: &Board, footprint: Option<&Footprint>, raw: &str, depth: i32) -> String {
+) -> String {
     // EDA_TEXT::SetText caches m_shown_text = UnescapeString(m_text).
     let text = unescape_string(raw);
 
-    if text.contains("${") && depth <= MAX_DEPTH {
-        expand_text_vars(
-            &text,
-            &|token: &str, d: i32| resolve_with_context(board, footprint, token, d),
-            depth,
-        )
+    if text.contains("${") && depth < RESOLVE_TEXT_RECURSION_DEPTH {
+        let resolver = |token: &str, _d: i32| -> Option<String> {
+            if let Some(fp) = footprint {
+                if let Some(r) = footprint_resolve_text_var(board, fp, token, depth + 1) {
+                    return Some(r);
+                }
+            }
+
+            if token == "LAYER" {
+                if let Some(l) = layer {
+                    return Some(board.layer_name(l));
+                }
+            }
+
+            board_resolve_text_var(board, token, depth + 1)
+        };
+        expand_text_vars(&text, &resolver, depth)
     } else {
         text
     }
 }
 
-/// `PCB_TEXT::GetShownText( true )`: the unescaped text with `${...}`
-/// variables resolved against the parent footprint then the board.
+/// `PCB_TEXT::GetShownText( true )` for a text without a known layer.
 pub fn shown_text(board: &Board, footprint: Option<&Footprint>, raw: &str) -> String {
-    shown_text_impl(board, footprint, raw, 0)
+    shown_text_impl(board, footprint, raw, None, 0)
 }
 
-fn shown_text_no_extra(board: &Board, footprint: Option<&Footprint>, raw: &str, depth: i32) -> String {
-    shown_text_impl(board, footprint, raw, depth)
+/// `PCB_TEXT::GetShownText( true )` for a text on `layer` (resolves
+/// `${LAYER}` for board-level texts).
+pub fn shown_text_on_layer(board: &Board, footprint: Option<&Footprint>, raw: &str, layer: PcbLayerId) -> String {
+    shown_text_impl(board, footprint, raw, Some(layer), 0)
 }
 
 #[cfg(test)]

@@ -6,23 +6,23 @@
 //!
 //! * N-1: `%TF.CreationDate` / `TF.GenerationSoftware` version /
 //!   `G04 Created by KiCad (...) date ...` (volatile date + version stamps).
-//! * WL-1: `%TO...%` net-attribute lines emitted before the `Dnn*` aperture
-//!   select. 9.0.2 `GERBER_PLOTTER::ThickSegment/ThickArc` selected the
-//!   aperture first and then emitted the attributes; master (the ported
-//!   source of truth) emits the attribute first — same Gerber semantics.
-//! * WL-2: `%AMFreePolyN*` macro vertex cycles are rotated to a canonical
-//!   start vertex (with duplicate/collinear vertices dropped): the boolean
-//!   engine (i_overlay vs Clipper2) starts the output cycle at a different
-//!   vertex of the *same* polygon.
-//! * WL-3: G36/G37 region vertex cycles, same canonicalization as WL-2.
+//! * (WL-1, retired: the plotter now selects the aperture before emitting
+//!   `%TO...%` net attributes, as 9.0.2 `GERBER_PLOTTER::Thick*` do.)
+//! * (WL-2, retired: `kicad-math` now starts boolean-op output rings where
+//!   Clipper2 does, so `%AMFreePolyN*` macro cycles match 9.0.2 verbatim.)
+//! * WL-3: G36/G37 region vertex cycles rotated to a canonical start (with
+//!   duplicate/collinear vertices dropped). Still needed only for
+//!   `issue10906-F_Mask.gts` (a fractured region with collinear remnants).
 //! * WL-4: closed stroked polylines (D02 + D01… returning to the start):
-//!   canonical cyclic rotation + direction. 9.0.2 stroked the *fractured*
-//!   outline of filled polys, master strokes the unfractured one
-//!   (issue #24143); both draw the identical closed contour.
+//!   canonical cyclic rotation + direction. Both stroke the fractured
+//!   outline (9.0.2 `PlotShape`); with Clipper2's ring start emulated this
+//!   only matters for the knockout-text file on the semantic fallback
+//!   (`issue5990`), whose coverage comparison parses the canonical paths.
 //!
-//! Files whose remaining diffs come from boolean-engine fracture bridges or
-//! the master-only roundrect mask-radius fix (issue #24327) are listed in
-//! `SEMANTIC_FALLBACK` and compared by polygon coverage (XOR area) instead.
+//! Files whose remaining diffs come from boolean-engine fracture bridges are
+//! compared by polygon coverage (XOR area) instead. (The plotter follows
+//! 9.0.2's roundrect mask sizing — radius ratio kept — so the master-only
+//! issue-24327 radius no longer needs a fallback.)
 //!
 //! SVG and PDF are compared structurally (see `svg_structural_eq` /
 //! `pdf_paths_eq`); DXF vs 9.0.2 is a documented whitelisted divergence
@@ -128,50 +128,6 @@ fn parse_xy(line: &str) -> Option<(i64, i64, u8)> {
     Some((x, y, code))
 }
 
-fn is_dselect(line: &str) -> bool {
-    let t = line.trim();
-    t.len() > 2
-        && t.starts_with('D')
-        && t.ends_with('*')
-        && t[1..t.len() - 1].chars().all(|c| c.is_ascii_digit())
-}
-
-/// `4,1,N,x,y,...,$1*%` FreePoly macro body canonicalization (WL-2).
-fn canon_freepoly(line: &str) -> String {
-    let t = line.trim();
-
-    let Some(rest) = t.strip_prefix("4,1,") else { return line.to_owned() };
-    let Some(body) = rest.strip_suffix(",$1*%") else { return line.to_owned() };
-    let Some(comma) = body.find(',') else { return line.to_owned() };
-
-    let coords: Vec<&str> = body[comma + 1..].split(',').collect();
-
-    if !coords.len().is_multiple_of(2) {
-        return line.to_owned();
-    }
-
-    let mut pts: Vec<(i64, i64)> = Vec::new();
-
-    for pair in coords.chunks(2) {
-        let to_i = |s: &str| -> Option<i64> {
-            let v: f64 = s.parse().ok()?;
-            Some((v * 1e6).round() as i64)
-        };
-        match (to_i(pair[0]), to_i(pair[1])) {
-            (Some(x), Some(y)) => pts.push((x, y)),
-            _ => return line.to_owned(),
-        }
-    }
-
-    while pts.len() > 1 && pts.last() == pts.first() {
-        pts.pop();
-    }
-
-    let cyc = canon_cycle(pts);
-    let body: Vec<String> = cyc.iter().map(|(x, y)| format!("{x},{y}")).collect();
-    format!("FREEPOLY:{}", body.join(";"))
-}
-
 /// Normalize one gerber file into comparable lines.
 fn normalize_gerber(content: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
@@ -191,10 +147,6 @@ fn normalize_gerber(content: &str) -> Vec<String> {
             l = "G04 Created by KiCad*".to_owned();
         }
 
-        if l.starts_with("4,1,") {
-            l = canon_freepoly(&l);
-        }
-
         lines.push(l);
     }
 
@@ -202,20 +154,6 @@ fn normalize_gerber(content: &str) -> Vec<String> {
     let mut i = 0usize;
 
     while i < lines.len() {
-        // WL-1: canonicalize "%TO...% then Dnn*" as "Dnn* then %TO...%".
-        if lines[i].starts_with("%TO") {
-            let mut j = i;
-            while j < lines.len() && lines[j].starts_with("%TO") {
-                j += 1;
-            }
-            if j < lines.len() && is_dselect(&lines[j]) {
-                out.push(lines[j].clone());
-                out.extend(lines[i..j].iter().cloned());
-                i = j + 1;
-                continue;
-            }
-        }
-
         // WL-3: G36 region cycle canonicalization.
         if lines[i].trim() == "G36*" {
             let mut j = i + 1;
@@ -368,10 +306,11 @@ const GERBER_CASES: &[GerberCase] = &[
     },
     GerberCase {
         board: "qa/data/pcbnew/notched_zones.kicad_pcb",
-        // issue #24327: master grows the roundrect corner radius by the mask
-        // clearance (Minkowski-correct); 9.0.2 preserved the radius ratio.
-        // The mask openings legitimately differ at the corners by <0.02 mm².
-        semantic_fallback: &[("-F_Mask.gts", 0.02, "issue 24327 roundrect mask radius (master fix)")],
+        // The mask layer is built by polygon merging (mask min width): the
+        // boolean engine (i_overlay vs Clipper2) places arc vertices and
+        // region start points differently. Roundrect sizing itself follows
+        // 9.0.2 (radius ratio kept).
+        semantic_fallback: &[("-F_Mask.gts", 0.02, "boolean-engine mask merge (i_overlay vs Clipper2)")],
     },
     GerberCase { board: "demos/video/video.kicad_pcb", semantic_fallback: &[] },
     GerberCase { board: "demos/interf_u/interf_u.kicad_pcb", semantic_fallback: &[] },

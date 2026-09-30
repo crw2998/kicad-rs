@@ -28,13 +28,13 @@ use crate::item_helpers::{
     pad_flash_layer, pad_solder_mask_expansion, pad_solder_paste_margin, track_is_on_layer,
     track_solder_mask_expansion, via_is_on_layer, via_solder_mask_expansion, FlashItem,
 };
-use crate::text_resolver::shown_text;
+use crate::text_resolver::shown_text_on_layer;
 
 /// Resolve text variables into a cloned `PcbText` so the polygon transforms
 /// render the shown text.
 fn resolved_text(board: &Board, footprint: Option<&Footprint>, text: &PcbText) -> PcbText {
     let mut copy = text.clone();
-    copy.text.text = shown_text(board, footprint, &text.text.text);
+    copy.text.text = shown_text_on_layer(board, footprint, &text.text.text, text.item.layer);
     copy
 }
 

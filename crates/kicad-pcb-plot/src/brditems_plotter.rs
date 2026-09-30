@@ -50,7 +50,7 @@ use crate::dimension_shapes::{
     dim_radial_shapes, DimShape,
 };
 use crate::item_helpers::{pad_shape_pos, via_drill_value, via_layer_set};
-use crate::text_resolver::{shown_text, unescape_string};
+use crate::text_resolver::{shown_text, shown_text_on_layer, unescape_string};
 
 /// `ADVANCED_CFG::m_SmallDrillMarkSize` default (mm) — `advanced_config.cpp`.
 pub const SMALL_DRILL_MARK_SIZE_MM: f64 = 0.35;
@@ -638,7 +638,7 @@ impl<'a> BrdItemsPlotter<'a> {
         layer: PcbLayerId,
         strikeout: bool,
     ) {
-        let shown = shown_text(self.board, Some(footprint), &text.text.text);
+        let shown = shown_text_on_layer(self.board, Some(footprint), &text.text.text, text.item.layer);
         let item = TextItemRef {
             eda: &text.text,
             shown,
@@ -658,7 +658,7 @@ impl<'a> BrdItemsPlotter<'a> {
                 self.plot_shape(shape, None);
             }
             BoardDrawingItem::Text(text) => {
-                let shown = shown_text(self.board, None, &text.text.text);
+                let shown = shown_text_on_layer(self.board, None, &text.text.text, text.item.layer);
                 let item = TextItemRef {
                     eda: &text.text,
                     shown,
@@ -1262,58 +1262,38 @@ impl<'a> BrdItemsPlotter<'a> {
                                 self.plotter.set_current_line_width(thickness, pd.as_ref());
                             }
 
+                            // plot_brditems_plotter.cpp:1000 (9.0.2): simplify +
+                            // fracture a copy, then plot every outline once, as a
+                            // region (Gerber) or polygon carrying both the fill
+                            // and the outline width.
                             let orig_poly = transformed_poly(es, parent_fp);
+                            let mut tmp_poly = orig_poly.clone_drop_triangulation();
+                            tmp_poly.fracture(true);
 
-                            // Stroke the unfractured outline (issue #24143).
-                            if thickness > 0 {
-                                for jj in 0..orig_poly.outline_count() {
-                                    let chain = orig_poly.outline(jj).clone();
-                                    let pd = self.plot_data(&gbr_metadata);
-                                    self.plotter.plot_poly_chain(
-                                        &chain,
-                                        FillType::NoFill,
-                                        thickness,
-                                        pd.as_ref(),
-                                    );
-                                }
+                            if margin < 0 {
+                                tmp_poly.inflate(
+                                    margin / 2,
+                                    CornerStrategy::RoundAllCorners,
+                                    max_error,
+                                    false,
+                                );
                             }
 
-                            if is_solid_fill {
-                                // Fracture before plotting the fill.
-                                let mut tmp_poly = orig_poly.clone_drop_triangulation();
-                                tmp_poly.fracture(true);
+                            let fill = if is_solid_fill { FillType::FilledShape } else { FillType::NoFill };
 
-                                if margin < 0 {
-                                    tmp_poly.inflate(
-                                        margin / 2,
-                                        CornerStrategy::RoundAllCorners,
-                                        max_error,
-                                        false,
-                                    );
-                                }
+                            for jj in 0..tmp_poly.outline_count() {
+                                let mut poly = tmp_poly.outline(jj).clone();
 
-                                for jj in 0..tmp_poly.outline_count() {
-                                    let mut poly = tmp_poly.outline(jj).clone();
-                                    poly.set_closed(true);
+                                // Ensure the polygon is closed:
+                                poly.set_closed(true);
 
-                                    if self.plotter_type_const() == PlotFormat::Gerber {
-                                        if let Some(gerber) = self.plotter.gerber_mut() {
-                                            gerber.plot_poly_as_region(
-                                                &poly,
-                                                FillType::FilledShape,
-                                                0,
-                                                Some(&gbr_metadata),
-                                            );
-                                        }
-                                    } else {
-                                        let pd = self.plot_data(&gbr_metadata);
-                                        self.plotter.plot_poly_chain(
-                                            &poly,
-                                            FillType::FilledShape,
-                                            0,
-                                            pd.as_ref(),
-                                        );
+                                if self.plotter_type_const() == PlotFormat::Gerber {
+                                    if let Some(gerber) = self.plotter.gerber_mut() {
+                                        gerber.plot_poly_as_region(&poly, fill, thickness, Some(&gbr_metadata));
                                     }
+                                } else {
+                                    let pd = self.plot_data(&gbr_metadata);
+                                    self.plotter.plot_poly_chain(&poly, fill, thickness, pd.as_ref());
                                 }
                             }
                         }

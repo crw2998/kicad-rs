@@ -6,7 +6,6 @@
 use kicad_core::kiround;
 use kicad_eda::eda_shape::{FillT, ShapeT};
 use kicad_math::shape_poly_set::{CornerStrategy, ShapePolySet};
-use kicad_math::trigo::rotate_point_about;
 use kicad_math::{Box2I, Vector2I};
 use kicad_pcb::board::{Board, TrackItem};
 use kicad_pcb::layer_ids::PcbLayerId;
@@ -436,8 +435,8 @@ pub fn plot_standard_layer(
                     margin = pad_solder_paste_margin(board, footprint, pad, layer);
                 }
 
+                // Only oval and rect shapes can use different x/y margins.
                 let mask_clearance = margin.x;
-                let same_xy_clearance = margin.x == margin.y;
 
                 let pad_plots_size =
                     pad.padstack.size(layer) + margin * 2 + Vector2I::new(width_adj, width_adj);
@@ -515,34 +514,28 @@ pub fn plot_standard_layer(
                     PadShape::Roundrect => {
                         let mut work_pad = pad.clone();
 
-                        // NOTE(kicad parity): master grows the corner radius
-                        // by the clearance (Minkowski, issue 24327); 9.0.2
-                        // kept the radius ratio — diffs whitelisted.
-                        if same_xy_clearance {
-                            let original_radius =
-                                crate::item_helpers::pad_round_rect_corner_radius(pad, layer);
-                            let new_radius = (original_radius + mask_clearance).max(0);
-                            pad_set_size(&mut work_pad, layer, pad_plots_size);
-                            pad_set_round_rect_corner_radius(&mut work_pad, layer, new_radius);
-                        } else {
-                            let radius_ratio = pad
-                                .padstack
-                                .copper_layer(layer)
-                                .shape
-                                .round_rect_radius_ratio;
-                            pad_set_size(&mut work_pad, layer, pad_plots_size);
-                            let effective = work_pad.padstack.effective_layer_for(layer);
-                            work_pad
-                                .padstack
-                                .copper_layer_mut(effective)
-                                .shape
-                                .round_rect_radius_ratio = radius_ratio;
-                        }
+                        // plot_board_layers.cpp:545 (9.0.2): the rounding is
+                        // stored as a ratio; re-apply it after resizing so the
+                        // corner radius follows the inflated size (master
+                        // instead grows the radius by the clearance).
+                        let radius_ratio = pad
+                            .padstack
+                            .copper_layer(layer)
+                            .shape
+                            .round_rect_radius_ratio;
+                        pad_set_size(&mut work_pad, layer, pad_plots_size);
+                        let effective = work_pad.padstack.effective_layer_for(layer);
+                        work_pad
+                            .padstack
+                            .copper_layer_mut(effective)
+                            .shape
+                            .round_rect_radius_ratio = radius_ratio;
 
                         itemplotter.plot_pad(footprint, &work_pad, layer, color, do_sketch_pads);
                     }
                     PadShape::ChamferedRect => {
-                        if mask_clearance <= 0 {
+                        // plot_board_layers.cpp:558 (9.0.2).
+                        if mask_clearance == 0 {
                             let mut work_pad = pad.clone();
                             pad_set_size(&mut work_pad, layer, pad_plots_size);
                             itemplotter.plot_pad(footprint, &work_pad, layer, color, do_sketch_pads);
@@ -550,11 +543,6 @@ pub fn plot_standard_layer(
                             let mut dummy = pad.clone();
                             dummy.pos = Vector2I::new(0, 0);
                             pad_set_offset(&mut dummy, layer, Vector2I::new(0, 0));
-
-                            if !same_xy_clearance {
-                                pad_set_size(&mut dummy, layer, pad_plots_size);
-                            }
-
                             dummy.padstack.orientation = kicad_math::ANGLE_0;
                             let mut outline = ShapePolySet::new();
                             pad_transform_shape_to_polygon(
@@ -566,13 +554,11 @@ pub fn plot_standard_layer(
                                 ErrorLoc::Inside,
                             );
 
-                            if same_xy_clearance {
-                                outline.inflate_with_linked_holes(
-                                    mask_clearance,
-                                    CornerStrategy::RoundAllCorners,
-                                    max_error,
-                                );
-                            }
+                            outline.inflate_with_linked_holes(
+                                mask_clearance,
+                                CornerStrategy::RoundAllCorners,
+                                max_error,
+                            );
 
                             pad_set_anchor_shape(&mut dummy, layer, PadShape::Circle);
                             pad_set_shape(&mut dummy, layer, PadShape::Custom);
@@ -629,50 +615,18 @@ pub fn plot_standard_layer(
             && ((on_front_fab && footprint.item.layer == PcbLayerId::FCu)
                 || (on_back_fab && footprint.item.layer == PcbLayerId::BCu))
         {
-            let courtyard = footprint_courtyard(board, footprint, footprint.item.layer);
-            let center = footprint.pos;
-            let orient = footprint.orientation;
-
-            let local_rect: Box2I = if courtyard.is_empty() {
-                // NOTE(kicad parity): GetEffectiveShape() fallback is
-                // approximated by the rotated bounding box of the
-                // footprint's items.
-                let mut poly = footprint_outline_poly(board, footprint);
-                poly.rotate(-orient, center);
-                poly.bbox(0)
-            } else {
-                let mut temp = courtyard.clone();
-                temp.rotate(-orient, center);
-                temp.bbox(0)
-            };
-
-            let mut corner1 = Vector2I::new(local_rect.get_left(), local_rect.get_top());
-            let mut corner2 = Vector2I::new(local_rect.get_right(), local_rect.get_top());
-            let mut corner3 = Vector2I::new(local_rect.get_right(), local_rect.get_bottom());
-            let mut corner4 = Vector2I::new(local_rect.get_left(), local_rect.get_bottom());
-
-            rotate_point_about(&mut corner1, center, orient);
-            rotate_point_about(&mut corner2, center, orient);
-            rotate_point_about(&mut corner3, center, orient);
-            rotate_point_about(&mut corner4, center, orient);
-
-            // LAYER_CLASS_FAB line thickness
+            // plot_board_layers.cpp (9.0.2): cross the bounding box of the
+            // footprint hull, in the current plot colour.
+            let rect = footprint_bounding_hull_bbox(footprint);
             let width = board.design_settings.line_thickness[layer_class_fab()];
 
-            let dnp_color = colors.color(gal::LAYER_DNP_MARKER);
-
-            if dnp_color != COLOR4D_UNSPECIFIED {
-                itemplotter.plotter.set_color(dnp_color);
-            } else {
-                itemplotter.plotter.set_color(colors.color_for_layer(if on_front_fab {
-                    PcbLayerId::FFab
-                } else {
-                    PcbLayerId::BFab
-                }));
-            }
-
-            itemplotter.plotter.thick_segment(corner1, corner3, width, None);
-            itemplotter.plotter.thick_segment(corner2, corner4, width, None);
+            itemplotter.plotter.thick_segment(rect.get_origin(), rect.get_end(), width, None);
+            itemplotter.plotter.thick_segment(
+                Vector2I::new(rect.get_left(), rect.get_bottom()),
+                Vector2I::new(rect.get_right(), rect.get_top()),
+                width,
+                None,
+            );
         }
 
         itemplotter.plotter.end_block(None);
@@ -898,48 +852,71 @@ fn legacy_mix(a: Color4D, b: Color4D) -> Color4D {
     }
 }
 
-/// `FOOTPRINT::GetCourtyard` (`footprint.cpp BuildCourtyardCaches`).
-fn footprint_courtyard(board: &Board, footprint: &kicad_pcb::footprint::Footprint, side: PcbLayerId) -> ShapePolySet {
+/// `FOOTPRINT::GetBoundingHull().BBox()` (`footprint.cpp:1614`, 9.0.2). The
+/// bounding box of a convex hull is that of its input points, so the hull
+/// itself is not built: drawings (except fields/reference images and items
+/// on private layers), pad shapes on every unique padstack layer, pad holes
+/// and rule-area fills, all at `ARC_LOW_DEF` with `ERROR_OUTSIDE`; a 2 mm
+/// square around the anchor when there is nothing.
+pub fn footprint_bounding_hull_bbox(footprint: &kicad_pcb::footprint::Footprint) -> Box2I {
+    use kicad_math::ARC_LOW_DEF;
     use kicad_pcb::footprint::FootprintGraphicItem;
-    let layer = if side == PcbLayerId::BCu || side == PcbLayerId::BCrtYd {
-        PcbLayerId::BCrtYd
-    } else {
-        PcbLayerId::FCrtYd
-    };
+    use kicad_zone_filler::item_transforms as xf;
 
-    let shapes: Vec<&PcbShape> = footprint
-        .drawings
-        .iter()
-        .filter_map(|item| match item {
-            FootprintGraphicItem::Shape(s) if s.item.layer == layer => Some(s),
-            _ => None,
-        })
-        .collect();
+    let mut raw = ShapePolySet::new();
+    let err = ErrorLoc::Outside;
 
-    let mut poly = ShapePolySet::new();
-
-    if shapes.is_empty() {
-        return poly;
+    for item in &footprint.drawings {
+        let layer = crate::brditems_plotter::footprint_graphic_layer(item);
+        if footprint.private_layers.test(layer) {
+            continue;
+        }
+        match item {
+            FootprintGraphicItem::Shape(s) => {
+                xf::shape_transform_shape_to_polygon(s, layer, &mut raw, 0, ARC_LOW_DEF, err, false)
+            }
+            FootprintGraphicItem::Text(t) => xf::text_transform_shape_to_polygon(t, &mut raw, 0, ARC_LOW_DEF, err),
+            FootprintGraphicItem::Textbox(t) => {
+                xf::textbox_transform_shape_to_polygon(t, layer, &mut raw, 0, ARC_LOW_DEF, err, false)
+            }
+            FootprintGraphicItem::Table(t) => {
+                xf::table_transform_shape_to_polygon(t, layer, &mut raw, 0, ARC_LOW_DEF, err, false)
+            }
+            // NOTE(kicad parity): footprint dimensions / barcodes / points
+            // are not included in the port's hull.
+            _ => {}
+        }
     }
 
-    let max_error = mm_to_iu(0.005);
-    let chaining_epsilon = mm_to_iu(0.02);
-
-    if kicad_zone_filler::board_outline::convert_outline_to_polygon(
-        &shapes,
-        &mut poly,
-        max_error,
-        chaining_epsilon,
-        true,
-        false,
-    ) {
-        poly.inflate(-max_error, CornerStrategy::ChamferAcuteCorners, max_error, false);
-    } else {
-        poly.remove_all_contours();
+    for pad in &footprint.pads {
+        for layer in pad.padstack.unique_layers() {
+            pad_transform_shape_to_polygon(pad, layer, &mut raw, 0, ARC_LOW_DEF, err);
+        }
+        // In case hole is larger than pad
+        xf::pad_transform_hole_to_polygon(pad, &mut raw, 0, ARC_LOW_DEF, err);
     }
 
-    let _ = board;
-    poly
+    for zone in &footprint.zones {
+        for layer in zone.layer_set.iter() {
+            if let Some(fill) = zone.filled_polys_list.get(&layer) {
+                for ii in 0..fill.outline_count() {
+                    raw.add_outline(fill.outline(ii));
+                }
+            }
+        }
+    }
+
+    if raw.outline_count() == 0 || raw.full_point_count() < 3 {
+        // a small dummy rectangular outline around the anchor
+        let halfsize = mm_to_iu(1.0);
+        let p = footprint.pos;
+        return Box2I::new(
+            Vector2I::new(p.x - halfsize, p.y - halfsize),
+            kicad_math::vector2d::Vector2L::new(2 * halfsize as i64, 2 * halfsize as i64),
+        );
+    }
+
+    raw.bbox(0)
 }
 
 /// Approximate footprint outline polygon (pads + graphics) used for the

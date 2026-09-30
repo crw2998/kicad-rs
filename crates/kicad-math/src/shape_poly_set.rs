@@ -1034,9 +1034,20 @@ impl ShapePolySet {
         for shape in shapes {
             let mut polygon: PolySetPolygon = Vec::with_capacity(shape.len());
 
-            for contour in shape {
-                let path: Vec<(Vector2I, (i32, i32))> = contour
-                    .iter()
+            for (ci, contour) in shape.iter().enumerate() {
+                // NOTE(kicad parity): Clipper2 hands KiCad each output ring
+                // starting at the vertex *after* its top-most vertex (min y,
+                // ties to max x) — `BuildPath` starts at `outrec->pts->next`
+                // and `pts` ends on the local maximum. i_overlay starts rings
+                // elsewhere; rotate outer rings to Clipper2's start so
+                // downstream plotting (Fracture → PlotPoly, custom-pad
+                // macros) emits vertices in KiCad 9.0.2's order. Empirical
+                // rule, verified on the plotted outputs in
+                // `crates/kicad-python/tests` and the kicad-cli Gerber oracle.
+                let start = if ci == 0 { clipper2_ring_start(contour) } else { 0 };
+                let n = contour.len();
+                let path: Vec<(Vector2I, (i32, i32))> = (0..n)
+                    .map(|k| &contour[(start + k) % n.max(1)])
                     .map(|p| {
                         let z = z_map
                             .get(&(p.x, p.y))
@@ -3238,4 +3249,21 @@ impl ShapeLineChain {
 
         true
     }
+}/// Index of the first vertex of `contour` in Clipper2's output order: the
+/// successor of the top-most vertex (minimum y, ties broken by maximum x).
+fn clipper2_ring_start(contour: &[IntPoint]) -> usize {
+    let n = contour.len();
+    if n < 3 {
+        return 0;
+    }
+    let mut top = 0usize;
+    for (i, p) in contour.iter().enumerate() {
+        let t = contour[top];
+        if p.y < t.y || (p.y == t.y && p.x > t.x) {
+            top = i;
+        }
+    }
+    (top + 1) % n
 }
+
+

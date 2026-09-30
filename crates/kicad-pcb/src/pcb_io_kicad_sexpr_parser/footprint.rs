@@ -9,7 +9,7 @@ use kicad_sexpr::Token;
 use crate::board::SEXPR_BOARD_FILE_VERSION;
 use crate::footprint::{
     Footprint, FootprintGraphicItem, FootprintStackup, FootprintVariant, FpUnitInfo,
-    FP_BOARD_ONLY, FP_DNP, FP_EXCLUDE_FROM_BOM, FP_EXCLUDE_FROM_POS_FILES, FP_SMD,
+    FP_ALLOW_MISSING_COURTYARD, FP_ALLOW_SOLDERMASK_BRIDGES, FP_BOARD_ONLY, FP_DNP, FP_EXCLUDE_FROM_BOM, FP_EXCLUDE_FROM_POS_FILES, FP_SMD,
     FP_THROUGH_HOLE,
 };
 use crate::layer_ids::PcbLayerId;
@@ -402,11 +402,11 @@ impl PcbIoKicadSexprParser<'_> {
                                 attributes |= FP_EXCLUDE_FROM_BOM;
                             }
                             Token::Keyword(K::AllowMissingCourtyard) => {
-                                footprint.allow_missing_courtyard = true;
+                                attributes |= FP_ALLOW_MISSING_COURTYARD;
                             }
                             Token::Keyword(K::Dnp) => attributes |= FP_DNP,
                             Token::Keyword(K::AllowSoldermaskBridges) => {
-                                footprint.allow_solder_mask_bridges = true;
+                                attributes |= FP_ALLOW_SOLDERMASK_BRIDGES;
                             }
                             _ => {
                                 return Err(self.expecting(

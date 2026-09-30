@@ -1395,7 +1395,7 @@ impl BoardSnapshot {
                 courtyard_malformed: false,
                 courtyard_malformed_errors: Vec::new(),
                 is_net_tie: !fp.net_tie_pad_groups.is_empty(),
-                allow_solder_mask_bridges: fp.allow_solder_mask_bridges,
+                allow_solder_mask_bridges: fp.allow_solder_mask_bridges(),
                 net_tie_groups,
                 pad_items: Vec::new(),
             });
@@ -3768,7 +3768,7 @@ fn build_courtyard_inputs(board: &Board, snapshot: &BoardSnapshot, out: &mut Tie
     let allow_missing: HashMap<String, bool> = board
         .footprints
         .iter()
-        .map(|fp| (fp.item.uuid.as_string(), fp.allow_missing_courtyard))
+        .map(|fp| (fp.item.uuid.as_string(), fp.allow_missing_courtyard()))
         .collect();
 
     // Build the per-footprint courtyard state, UUID-sorted.

@@ -1760,9 +1760,10 @@ impl Plotter for GerberPlotter {
 
     /// `GERBER_PLOTTER::ThickSegment` (`GERBER_plotter.cpp:1190`).
     fn thick_segment(&mut self, start: Vector2I, end: Vector2I, width: i32, data: Option<&PlotData>) {
-        self.format_net_attribute(data);
-
+        // 9.0.2 order (GERBER_plotter.cpp:1153): select the aperture, then
+        // emit the net attribute.
         self.set_current_line_width(width, data);
+        self.format_net_attribute(data);
 
         // A zero-length segment is plotted as a single flash of the
         // segment's aperture.
@@ -1785,25 +1786,22 @@ impl Plotter for GerberPlotter {
         width: i32,
         data: Option<&PlotData>,
     ) {
-        self.format_net_attribute(data);
-
         self.set_current_line_width(width, data);
+        self.format_net_attribute(data);
         base_thick_arc(self, centre, start_angle, angle, radius, DO_NOT_SET_LINE_WIDTH, data);
     }
 
     /// `GERBER_PLOTTER::ThickRect` (`GERBER_plotter.cpp:1222`).
     fn thick_rect(&mut self, p1: Vector2I, p2: Vector2I, width: i32, data: Option<&PlotData>) {
-        self.format_net_attribute(data);
-
         self.set_current_line_width(width, data);
+        self.format_net_attribute(data);
         crate::plotter::base_thick_rect(self, p1, p2, DO_NOT_SET_LINE_WIDTH, data);
     }
 
     /// `GERBER_PLOTTER::ThickCircle` (`GERBER_plotter.cpp:1232`).
     fn thick_circle(&mut self, pos: Vector2I, diametre: i32, width: i32, data: Option<&PlotData>) {
-        self.format_net_attribute(data);
-
         self.set_current_line_width(width, data);
+        self.format_net_attribute(data);
         crate::plotter::base_thick_circle(self, pos, diametre, DO_NOT_SET_LINE_WIDTH, data);
     }
 

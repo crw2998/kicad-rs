@@ -18,6 +18,9 @@ pub struct ExcellonWriter<'a> {
     minimal_header: bool,
     use_route_mode_for_oval: bool,
     mantissa_length: usize,
+    /// `GetBuildVersion()` override for the header lines (`None` keeps
+    /// [`build_version`]); lets embedding hosts report their own build.
+    generator_version: Option<String>,
 }
 
 /// Output of a single drill file: the destination filename (bare) and its bytes.
@@ -40,6 +43,7 @@ impl<'a> ExcellonWriter<'a> {
             minimal_header: false,
             use_route_mode_for_oval: true,
             mantissa_length: 3,
+            generator_version: None,
         }
     }
 
@@ -81,6 +85,15 @@ impl<'a> ExcellonWriter<'a> {
         self.minimal_header = minimal_header;
         self.base.offset = offset;
         self.base.merge_pth_npth = merge;
+    }
+
+    /// Report `version` instead of [`build_version`] in the file header.
+    pub fn set_generator_version(&mut self, version: impl Into<String>) {
+        self.generator_version = Some(version.into());
+    }
+
+    fn generator_version(&self) -> String {
+        self.generator_version.clone().unwrap_or_else(build_version)
     }
 
     pub fn set_route_mode_for_oval_holes(&mut self, use_route: bool) {
@@ -322,7 +335,7 @@ impl<'a> ExcellonWriter<'a> {
         if !self.minimal_header {
             out.push_str(&format!(
                 "; DRILL file {{KiCad {}}} date {}\n",
-                build_version(),
+                self.generator_version(),
                 kicad_plot::format::iso8601_datetime('T')
             ));
 
@@ -353,7 +366,7 @@ impl<'a> ExcellonWriter<'a> {
 
             out.push_str(&format!(
                 "; #@! TF.GenerationSoftware,Kicad,Pcbnew,{}\n",
-                build_version()
+                self.generator_version()
             ));
 
             out.push_str(&self.base.build_file_function_attribute_string(span, holes_type, true));

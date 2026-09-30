@@ -181,9 +181,13 @@ fn round_rect_gerber_mask_aperture_has_correct_radius() {
     assert!((plotted_w - expected_size).abs() <= tol, "width {plotted_w} vs {expected_size}");
     assert!((plotted_h - expected_size).abs() <= tol, "height {plotted_h} vs {expected_size}");
 
-    // The corner radius must be original_radius + clearance: the straight
-    // top edge therefore spans size - 2 * (orig + clearance).
-    let expected_radius = (original_radius + mask_clearance) as i64;
+    // KiCad 9.0.2 (plot_board_layers.cpp:545) keeps the radius *ratio* when
+    // the mask margin resizes the pad, so the corner radius is
+    // ratio * inflated size. (The upstream QA test this was ported from
+    // asserts master's issue-24327 behaviour, original_radius + clearance;
+    // kicad-rs follows the 9.0.2 oracle.)
+    let _ = original_radius;
+    let expected_radius = kiround((pad_w + 2 * mask_clearance).min(pad_h + 2 * mask_clearance) as f64 * radius_ratio) as i64;
     let mut top_edge_xs: Vec<i64> = Vec::new();
 
     for line in buffer.lines() {
@@ -206,7 +210,7 @@ fn round_rect_gerber_mask_aperture_has_correct_radius() {
 
     assert!(
         (straight - expected_straight).abs() <= tol,
-        "straight edge {straight} vs {expected_straight} (radius check, issue 24327)"
+        "straight edge {straight} vs {expected_straight} (9.0.2 radius-ratio check)"
     );
 }
 

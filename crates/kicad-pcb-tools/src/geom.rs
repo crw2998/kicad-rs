@@ -6,7 +6,7 @@
 //! every child's absolute point + bumps the padstack/footprint orientation —
 //! the same visitor `pcbr::place` uses (validated by its pad-radius test).
 
-use kicad_math::eda_angle::{EdaAngle, ANGLE_180};
+use kicad_math::eda_angle::{EdaAngle, ANGLE_0, ANGLE_180};
 use kicad_math::shape_arc::FlipDirection;
 use kicad_math::trigo::rotate_point_about;
 use kicad_math::vector2d::Vector2I;
@@ -89,61 +89,175 @@ fn visit_graphic_points(
 // Rotate
 // -------------------------------------------------------------------------
 
-/// `PCB_TEXT::KeepUpright` — if the text keeps upright and its normalized angle
-/// is ≥ 180°, add 180° so it stays readable. (The C++ also flips the halign/
-/// valign *signs*; for centre-justified text — the default, and all oracle
-/// cases — that is a no-op, so the justify flip is omitted; documented in
-/// COVERAGE.md.)
+/// `PCB_TEXT::KeepUpright` (`pcb_text.cpp:317`, 9.0.2): if the text keeps
+/// upright and its normalized angle is >= 180 degrees, negate both
+/// justifications and turn it by 180 degrees so it stays readable.
 fn keep_upright(t: &mut kicad_eda::eda_text::EdaText) {
+    use kicad_font::{GrTextHAlign, GrTextVAlign};
+
     if !t.attrs.keep_upright {
         return;
     }
-    if t.attrs.angle.normalize().as_degrees() >= 180.0 {
-        t.attrs.angle = (t.attrs.angle + ANGLE_180).normalize();
+
+    let mut new_angle = t.attrs.angle.normalize();
+
+    if new_angle >= ANGLE_180 {
+        // static_cast<GR_TEXT_H_ALIGN_T>( -GetHorizJustify() )
+        t.attrs.halign = match t.attrs.halign {
+            GrTextHAlign::Left => GrTextHAlign::Right,
+            GrTextHAlign::Right => GrTextHAlign::Left,
+            other => other,
+        };
+        t.attrs.valign = match t.attrs.valign {
+            GrTextVAlign::Top => GrTextVAlign::Bottom,
+            GrTextVAlign::Bottom => GrTextVAlign::Top,
+            other => other,
+        };
+        new_angle = (new_angle + ANGLE_180).normalize();
+        t.attrs.angle = new_angle;
     }
 }
 
-fn rotate_text_angle(t: &mut kicad_eda::eda_text::EdaText, angle: EdaAngle) {
+/// `PCB_TEXT::Rotate` (`pcb_text.cpp:377`, 9.0.2): rotate the text position
+/// about `center` and add the angle, normalized to [0, 360). No keep-upright
+/// here — only `FOOTPRINT::Rotate` applies that afterwards.
+fn rotate_pcb_text(t: &mut kicad_eda::eda_text::EdaText, center: Vector2I, angle: EdaAngle) {
+    rotate_point_about(&mut t.pos, center, angle);
     t.attrs.angle = (t.attrs.angle + angle).normalize();
-    keep_upright(t);
 }
 
-/// `FOOTPRINT::Rotate( centre, angle )` — rotate every absolute point about
-/// `center`, bump each pad orientation ([0,360)) + the footprint orientation
-/// ([-180,180)), and rotate each field/text angle with KeepUpright
-/// (`FOOTPRINT::Rotate` calls `field->KeepUpright()`).
-pub fn rotate_footprint(fp: &mut Footprint, center: Vector2I, angle: EdaAngle) {
-    let mut xf = |p: &mut Vector2I| rotate_point_about(p, center, angle);
-    let mut pf = |poly: &mut kicad_math::shape_poly_set::ShapePolySet| poly.rotate(angle, center);
+/// `EDA_SHAPE::rotate` (`eda_shape.cpp:635`, 9.0.2). A rectangle turned by a
+/// non-cardinal angle becomes a 4-point polygon (a "diamond"); polygons only
+/// rotate their outline.
+pub fn rotate_eda_shape(s: &mut kicad_eda::eda_shape::EdaShape, center: Vector2I, angle: EdaAngle) {
+    use kicad_eda::eda_shape::ShapeT;
+    let rot = |p: &mut Vector2I| rotate_point_about(p, center, angle);
 
-    xf(&mut fp.pos);
-    for pad in fp.pads.iter_mut() {
-        xf(&mut pad.pos);
+    match s.shape {
+        ShapeT::Segment | ShapeT::Circle => {
+            rot(&mut s.start);
+            rot(&mut s.end);
+        }
+        ShapeT::Arc => {
+            rot(&mut s.start);
+            rot(&mut s.end);
+            rot(&mut s.arc_center);
+            rot(&mut s.arc_mid_data.start);
+            rot(&mut s.arc_mid_data.end);
+            rot(&mut s.arc_mid_data.mid);
+            rot(&mut s.arc_mid_data.center);
+        }
+        ShapeT::Rectangle if angle.is_cardinal() => {
+            rot(&mut s.start);
+            rot(&mut s.end);
+        }
+        ShapeT::Rectangle => {
+            // Convert non-cardinally-rotated rect to a diamond
+            s.shape = ShapeT::Poly;
+            s.poly.remove_all_contours();
+            s.poly.new_outline();
+            s.poly.append(s.start);
+            s.poly.append(Vector2I::new(s.end.x, s.start.y));
+            s.poly.append(s.end);
+            s.poly.append(Vector2I::new(s.start.x, s.end.y));
+            s.poly.rotate(angle, center);
+        }
+        ShapeT::Poly => s.poly.rotate(angle, center),
+        ShapeT::Bezier => {
+            rot(&mut s.start);
+            rot(&mut s.end);
+            rot(&mut s.bezier_c1);
+            rot(&mut s.bezier_c2);
+            for p in s.bezier_points.iter_mut() {
+                rot(p);
+            }
+        }
+        // UNIMPLEMENTED_FOR( SHAPE_T_asString() ) in the C++.
+        _ => {}
     }
+}
+
+/// `BOARD_ITEM::Rotate` for a footprint's graphic children.
+///
+/// NOTE(kicad parity): `PCB_TEXTBOX::Rotate`'s re-conversion of a cardinally
+/// rotated polygon back to a rectangle, and table/dimension/barcode/image
+/// rotation, are not ported; those children keep their geometry.
+fn rotate_footprint_graphic(g: &mut FootprintGraphicItem, center: Vector2I, angle: EdaAngle) {
+    match g {
+        FootprintGraphicItem::Shape(s) => rotate_eda_shape(&mut s.shape, center, angle),
+        FootprintGraphicItem::Text(t) => rotate_pcb_text(&mut t.text, center, angle),
+        FootprintGraphicItem::Textbox(tb) => {
+            rotate_eda_shape(&mut tb.shape.shape, center, angle);
+            tb.text.attrs.angle = (tb.text.attrs.angle + angle).normalize();
+        }
+        _ => {}
+    }
+}
+
+/// `FOOTPRINT::SetPosition` (`footprint.cpp:2522`, 9.0.2): translate the
+/// anchor and every child by the same integer delta.
+pub fn set_footprint_position(fp: &mut Footprint, pos: Vector2I) {
+    let delta = pos - fp.pos;
+    move_footprint(fp, delta);
+}
+
+/// `FOOTPRINT::SetOrientation` (`footprint.cpp:2610`, 9.0.2): store the new
+/// angle (normalized to [-180, 180)) and rotate fields, pads, zones and
+/// drawings about the anchor by the change in angle.
+pub fn set_footprint_orientation(fp: &mut Footprint, new_angle: EdaAngle) {
+    let angle_change = new_angle - fp.orientation; // change in rotation
+
+    fp.orientation = new_angle.normalize180();
+
+    let center = fp.pos;
+
+    for field in fp.fields.iter_mut() {
+        rotate_pcb_text(&mut field.text.text, center, angle_change);
+    }
+
+    // PAD::Rotate: RotatePoint( m_pos ) + PADSTACK::SetOrientation (Normalize).
+    for pad in fp.pads.iter_mut() {
+        rotate_point_about(&mut pad.pos, center, angle_change);
+        pad.padstack.orientation = (pad.padstack.orientation + angle_change).normalize();
+    }
+
+    for z in fp.zones.iter_mut() {
+        rotate_zone(z, center, angle_change);
+    }
+
     for g in fp.drawings.iter_mut() {
-        visit_graphic_points(g, &mut xf, &mut pf);
+        rotate_footprint_graphic(g, center, angle_change);
+    }
+}
+
+/// `FOOTPRINT::Rotate( centre, angle )` (`footprint.cpp:2425`, 9.0.2):
+/// move the anchor to its rotated position, re-orient by `angle` about the
+/// new anchor (`SetOrientation`), then keep field and text children upright.
+pub fn rotate_footprint(fp: &mut Footprint, center: Vector2I, angle: EdaAngle) {
+    if angle == ANGLE_0 {
+        return;
+    }
+
+    let new_orientation = fp.orientation + angle;
+    let mut newpos = fp.pos;
+    rotate_point_about(&mut newpos, center, angle);
+    set_footprint_position(fp, newpos);
+    set_footprint_orientation(fp, new_orientation);
+
+    for field in fp.fields.iter_mut() {
+        keep_upright(&mut field.text.text);
+    }
+
+    for g in fp.drawings.iter_mut() {
         if let FootprintGraphicItem::Text(t) = g {
-            rotate_text_angle(&mut t.text, angle);
+            keep_upright(&mut t.text);
         }
     }
-    for field in fp.fields.iter_mut() {
-        xf(&mut field.text.text.pos);
-        rotate_text_angle(&mut field.text.text, angle);
-    }
-    for z in fp.zones.iter_mut() {
-        rotate_zone(z, center, angle);
-    }
-    for pad in fp.pads.iter_mut() {
-        pad.padstack.orientation = (pad.padstack.orientation + angle).normalize();
-    }
-    fp.orientation = (fp.orientation + angle).normalize180();
 }
 
-/// `PCB_SHAPE::Rotate` — rotate the shape's points.
+/// `PCB_SHAPE::Rotate` → `EDA_SHAPE::rotate`.
 pub fn rotate_shape(s: &mut PcbShape, center: Vector2I, angle: EdaAngle) {
-    let mut xf = |p: &mut Vector2I| rotate_point_about(p, center, angle);
-    let mut pf = |poly: &mut kicad_math::shape_poly_set::ShapePolySet| poly.rotate(angle, center);
-    visit_shape_points(&mut s.shape, &mut xf, &mut pf);
+    rotate_eda_shape(&mut s.shape, center, angle);
 }
 
 /// `ZONE::Rotate` — rotate the outline and any stored fills.

@@ -30,7 +30,10 @@ use crate::pcb_textbox::PcbTextbox;
 use crate::zone::Zone;
 use crate::zones::ZoneConnection;
 
-/// `FOOTPRINT_ATTR_T` (`footprint.h:83`) — bits in `FOOTPRINT::m_attributes`.
+/// `FOOTPRINT_ATTR_T` (`footprint.h:77`, KiCad 9.0.2) — bits in
+/// `FOOTPRINT::m_attributes`. KiCad 9 keeps the solder-mask-bridge and
+/// missing-courtyard permissions in this bit set and puts `FP_DNP` at 0x100
+/// (the values the pcbnew Python API reports from `GetAttributes()`).
 pub const FP_THROUGH_HOLE: i32 = 0x0001;
 pub const FP_SMD: i32 = 0x0002;
 pub const FP_EXCLUDE_FROM_POS_FILES: i32 = 0x0004;
@@ -39,7 +42,9 @@ pub const FP_EXCLUDE_FROM_BOM: i32 = 0x0008;
 pub const FP_BOARD_ONLY: i32 = 0x0010;
 /// Footprint just added by netlist update.
 pub const FP_JUST_ADDED: i32 = 0x0020;
-pub const FP_DNP: i32 = 0x0040;
+pub const FP_ALLOW_SOLDERMASK_BRIDGES: i32 = 0x0040;
+pub const FP_ALLOW_MISSING_COURTYARD: i32 = 0x0080;
+pub const FP_DNP: i32 = 0x0100;
 
 /// `m_fpStatus` flags (`footprint.h:616`).
 pub const FP_IS_LOCKED: i32 = 0x01;
@@ -165,10 +170,6 @@ pub struct Footprint {
     pub jumper_pad_groups: Vec<Vec<String>>,
     /// `m_duplicatePadNumbersAreJumpers` (ctor false).
     pub duplicate_pad_numbers_are_jumpers: bool,
-    /// `m_allowMissingCourtyard` (ctor false).
-    pub allow_missing_courtyard: bool,
-    /// `m_allowSolderMaskBridges` (ctor false).
-    pub allow_solder_mask_bridges: bool,
     /// `m_zoneConnection` (ctor INHERITED).
     pub zone_connection: ZoneConnection,
     /// `m_clearance`.
@@ -246,8 +247,6 @@ impl Default for Footprint {
             net_tie_pad_groups: Vec::new(),
             jumper_pad_groups: Vec::new(),
             duplicate_pad_numbers_are_jumpers: false,
-            allow_missing_courtyard: false,
-            allow_solder_mask_bridges: false,
             zone_connection: ZoneConnection::Inherited,
             clearance: None,
             solder_mask_margin: None,
@@ -336,6 +335,32 @@ impl Footprint {
         self.attributes & FP_BOARD_ONLY != 0
     }
 
+    /// `AllowMissingCourtyard` (`FP_ALLOW_MISSING_COURTYARD` bit).
+    pub fn allow_missing_courtyard(&self) -> bool {
+        self.attributes & FP_ALLOW_MISSING_COURTYARD != 0
+    }
+
+    pub fn set_allow_missing_courtyard(&mut self, allow: bool) {
+        self.set_attribute_bit(FP_ALLOW_MISSING_COURTYARD, allow);
+    }
+
+    /// `AllowSolderMaskBridges` (`FP_ALLOW_SOLDERMASK_BRIDGES` bit).
+    pub fn allow_solder_mask_bridges(&self) -> bool {
+        self.attributes & FP_ALLOW_SOLDERMASK_BRIDGES != 0
+    }
+
+    pub fn set_allow_solder_mask_bridges(&mut self, allow: bool) {
+        self.set_attribute_bit(FP_ALLOW_SOLDERMASK_BRIDGES, allow);
+    }
+
+    fn set_attribute_bit(&mut self, bit: i32, on: bool) {
+        if on {
+            self.attributes |= bit;
+        } else {
+            self.attributes &= !bit;
+        }
+    }
+
     /// `FindPadByNumber`-style lookup.
     pub fn find_pad_by_number(&self, number: &str) -> Option<&Pad> {
         self.pads.iter().find(|p| p.number == number)
@@ -363,7 +388,7 @@ mod tests {
             Lset::from_layers(&[PcbLayerId::FCu, PcbLayerId::In1Cu, PcbLayerId::BCu])
         );
         assert!(!fp.duplicate_pad_numbers_are_jumpers);
-        assert!(!fp.allow_missing_courtyard && !fp.allow_solder_mask_bridges);
+        assert!(!fp.allow_missing_courtyard() && !fp.allow_solder_mask_bridges());
         assert!(!fp.embedded_files.embed_fonts);
 
         // four mandatory fields with the C++ layers/visibility

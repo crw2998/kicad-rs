@@ -1321,7 +1321,7 @@ impl<'b> PcbIoKicadSexpr<'b> {
         }
 
         // Attributes
-        if fp.attributes != 0 || fp.allow_missing_courtyard || fp.allow_solder_mask_bridges {
+        if fp.attributes != 0 {
             self.print("(attr");
 
             if (fp.attributes & FP_SMD) != 0 {
@@ -1344,7 +1344,7 @@ impl<'b> PcbIoKicadSexpr<'b> {
                 self.print(" exclude_from_bom");
             }
 
-            if fp.allow_missing_courtyard {
+            if fp.allow_missing_courtyard() {
                 self.print(" allow_missing_courtyard");
             }
 
@@ -1352,7 +1352,7 @@ impl<'b> PcbIoKicadSexpr<'b> {
                 self.print(" dnp");
             }
 
-            if fp.allow_solder_mask_bridges {
+            if fp.allow_solder_mask_bridges() {
                 self.print(" allow_soldermask_bridges");
             }
 

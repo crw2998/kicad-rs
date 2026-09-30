@@ -51,7 +51,7 @@ Notes for the CLI agent:
 | `pad.cpp` `ShapePos`, `GetRoundRectCornerRadius`/`SetRoundRectCornerRadius`, `FlashLayer`, `GetSolderMaskExpansion`, `GetSolderPasteMargin`, `MergePrimitivesAsPolygon`; `pcb_track.cpp` `IsTented`, `GetLayerSet`, `IsOnLayer`, `FlashLayer`, `GetSolderMaskExpansion`, `GetDrillValue`; `pcb_shape.cpp` `GetLayerSet`, `GetSolderMaskExpansion` | `item_helpers.rs`, `brditems_plotter.rs` | Ported. DRC-rule constraint branches (`SOLDER_MASK_EXPANSION_CONSTRAINT` etc. from custom rules files) omitted — project-side data. `GetDrillValue` netclass fallback uses the stock NETCLASS defaults (0.3/0.1 mm) — netclasses live in `.kicad_pro`. |
 | `pcb_dimension.cpp` `updateGeometry` ×5, `CollectKnockedOutSegments`, `segPoly/CircleIntersection`, `drawAnArrow` | `dimension_shapes.rs` | Ported (mirrors the audited kicad-zone-filler implementation, with two fixes vs. that copy: knocked-out segment endpoint order `SEG(*endpointB, aSeg.B)` and the missing `containsB` term — both verified byte-exact against the oracle). |
 | `pcb_textbox.cpp` `GetDrawPos`, `GetShownText` (LinebreakText wrap); `eda_shape.cpp` `GetCornersInSequence` | `brditems_plotter.rs` | Ported (cardinal-angle corners; non-cardinal text boxes use the poly bbox). |
-| `common/string_utils.cpp` `UnescapeString`, `PrintableCharCount`; `common/common.cpp` `ExpandTextVars`; `board.cpp`/`footprint.cpp` `ResolveTextVar`; `title_block.cpp` `TextVarResolver` | `text_resolver.rs`, `brditems_plotter.rs` | Ported. Master-only `\${}` escape markers, `@{}` EXPRESSION_EVALUATOR, project-file text variables, `CURRENT_DATE` (clock) omitted. |
+| `common/string_utils.cpp` `UnescapeString`, `PrintableCharCount`; `common/common.cpp` `ExpandTextVars`; `board.cpp`/`footprint.cpp` `ResolveTextVar`; `title_block.cpp` `TextVarResolver` | `text_resolver.rs`, `brditems_plotter.rs` | Ported from **9.0.2** (first `}` ends a token, one expansion pass, `m_ResolveTextRecursionDepth` 3, KIID-only cross references, footprint fields resolve to raw `GetFieldText`, `${LAYER}` of the text itself). Project `PROJECTNAME`/`CURRENT_DATE`/text variables resolve through `Board::project` when a host associates a project (the title block expands through it like `TITLE_BLOCK::TextVarResolver`); `CURRENT_DATE` uses the UTC date. Master-only `\${}` escape markers and `@{}` EXPRESSION_EVALUATOR are not ported. |
 | `common/stroke_params.cpp` `STROKE_PARAMS::Stroke` | `brditems_plotter.rs::stroke_owned_shape` | Ported for SEGMENT/ARC (+ RECT/POLY/CIRCLE decomposition via `make_effective_shapes`); SH_ELLIPSE arm omitted (master-only shape). |
 | `board.cpp` `ConvertBrdLayerToPolygonalContours`, `ComputeBoundingBox` | `layer_polys.rs`, `plot_board_layers.rs` | Ported / approximated: `ComputeBoundingBox` is an item-bbox union (used only for autoscale/negative/A4/SVG-fit modes). |
 | `builtin_color_themes.h` (board section) | `color_settings.rs` | Ported (KiCad Default theme; DNP marker, background, drawing-sheet colors). |
@@ -79,10 +79,10 @@ byte-compared):
 | ID | Normalization | Justification (9.0.2 vs master) |
 |---|---|---|
 | N-1 | `%TF.CreationDate`, `TF.GenerationSoftware` version, `G04 Created by KiCad (...) date ...` | volatile date / version stamps |
-| WL-1 | a run of `%TO…%` lines directly before a `Dnn*` select is moved after it | 9.0.2 `GERBER_PLOTTER::ThickSegment/Arc` emitted `SetCurrentLineWidth` before `formatNetAttribute`; master emits the attribute first — identical Gerber semantics |
-| WL-2 | `%AMFreePolyN*` vertex list: drop duplicate/collinear vertices, rotate cycle to canonical start | boolean engine (i_overlay vs Clipper2) starts the output cycle of the *same* polygon at a different vertex |
-| WL-3 | G36/G37 region vertex cycles: same canonicalization | same engine-start/collinear-vertex artifacts (e.g. degenerate fracture remnants 9.0.2 leaves on region edges) |
-| WL-4 | closed stroked polylines: canonical cycle rotation + direction | 9.0.2 strokes the *fractured* outline of filled polys, master strokes the unfractured one (issue #24143); a closed pen path draws identically either way |
+| ~~WL-1~~ | retired | the plotter now follows 9.0.2 `GERBER_PLOTTER::Thick*`: `SetCurrentLineWidth` (aperture select) before `formatNetAttribute`. Without WL-1 the baseline (master order) matched 395/491 files; the 9.0.2 order matches 489/491. |
+| ~~WL-2~~ | retired | `kicad-math` rotates boolean-op output rings to Clipper2's start (successor of the top-most vertex), so custom-pad `%AMFreePolyN*` macros match 9.0.2 verbatim on the whole corpus |
+| WL-3 | G36/G37 region vertex cycles: canonical start, duplicate/collinear vertices dropped | now needed only by `issue10906-F_Mask.gts` (degenerate fracture remnants 9.0.2 leaves on a region edge) |
+| WL-4 | closed stroked polylines: canonical cycle rotation + direction | `PlotShape` follows 9.0.2 (simplify + fracture, then one region/outline per polygon), but the boolean engine (i_overlay vs Clipper2) starts the fractured cycle at another vertex; a closed pen path draws identically either way |
 
 Per-file semantic fallback (polygon-coverage XOR area, everything outside
 REGION/PATH lines still byte-compared):
@@ -90,7 +90,7 @@ REGION/PATH lines still byte-compared):
 | Board / file | Tolerance | Justification |
 |---|---|---|
 | `issue5990` `-F_Silkscreen.gto` | 1e-6 mm² | knockout-text fracture bridges are boolean-engine specific; coverage identical |
-| `notched_zones` `-F_Mask.gts` | 0.02 mm² | issue #24327: master grows the roundrect corner radius by the mask clearance (Minkowski-correct); 9.0.2 preserved the radius ratio — geometry legitimately differs at the corners (regression test ported in `tests/qa_ports.rs`) |
+| `notched_zones` `-F_Mask.gts` | 0.02 mm² | mask openings are merged by polygon booleans (mask min width): i_overlay vs Clipper2 place arc vertices / region starts differently. (Roundrect mask sizing follows 9.0.2 — radius ratio kept, not master's issue-24327 radius — and `tests/qa_ports.rs` asserts the 9.0.2 radius.) |
 
 ### SVG (4 boards, `--mode-single -l F.Cu --exclude-drawing-sheet`)
 

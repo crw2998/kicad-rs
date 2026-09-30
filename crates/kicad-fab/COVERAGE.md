@@ -8,7 +8,7 @@ mirrors a C++ source file. Writers return their output as in-memory
 
 | C++ file | Rust module | Status |
 |---|---|---|
-| `gendrill_writer_base.{h,cpp}` | `gendrill_writer_base.rs` | Ported: hole/tool-list build, layer-pair enumeration, `.FileFunction` attribute, file naming, drill report. Drill **map** plotting (`genDrillMapFile`) is **deferred** — see below. Backdrill / IPC-4761 protection / post-machining branches omitted (not represented in the board model / not exercised by the CLI corpus). |
+| `gendrill_writer_base.{h,cpp}` | `gendrill_writer_base.rs` | Ported: hole/tool-list build, layer-pair enumeration, `.FileFunction` attribute, file naming, drill report. Drill **map** plotting (`CreateMapFilesSet` / `genDrillMapFile` / `plotDrillMarks`) is ported for the **Gerber** map format in `drill_map.rs` — see below. Backdrill / IPC-4761 protection / post-machining branches omitted (not represented in the board model / not exercised by the CLI corpus). |
 | `gendrill_excellon_writer.{h,cpp}` | `gendrill_excellon_writer.rs` | Ported: full Excellon NC drill file (header, units/zero-format/origin/mirror/minimal-header/merge options, tool table with `TA.AperFunction` comments, round + oblong holes in route-mode G00/M15/G01/M16 and canned-slot G85 mode). |
 | `gendrill_gerber_writer.{h,cpp}` | `gendrill_gerber_writer.rs` | Ported: Gerber X2 drill files via `kicad-plot`'s `GerberPlotter` (FlashPadCircle for round, routed `ThickSegment` for oblong), X2 header (`AddGerberX2Header` ported locally), per-aperture attributes. IPC-4761 via-protection files (`createProtectionFile`) **omitted** (no such features in the corpus / board model). |
 | `place_file_exporter.{h,cpp}` | `place_file_exporter.rs` | Ported: `GenPositionData` ASCII + CSV (units, front/back/both, smd-only / exclude-TH / exclude-DNP / exclude-BOM, negate-bottom-X, drill/place-file origin, column alignment). `GenReportData` (`.rpt`) not exercised by the CLI pos path → omitted. |
@@ -144,26 +144,32 @@ digits) exactly.
 
 ### Drill MAP files
 
-`kicad-cli pcb export drill --generate-map` (pdf/svg/gerberx2) produces the
-drill map plot. This needs the board-plot pipeline (`BRDITEMS_PLOTTER` for the
-Edge.Cuts outline, drill-symbol markers, legend layout) on top of the PDF/SVG
-plotters, which lives with the sibling `kicad-pcb-plot` board-plot crate and is
-**not yet exposed**. The map is therefore **not** byte-compared here; the
-underlying drill *hit table* (tool sizes, counts, coordinates) is the same data
-the Excellon/Gerber writers emit and is covered by the drill oracle above. See
-the sizing note below — once `kicad-pcb-plot` exposes board-item plotting, the
-map should be built on that path and compared modulo the drawing-sheet painter.
+`drill_map.rs` ports KiCad **9.0.2** `CreateMapFilesSet`
+(`gendrill_file_writer_base.cpp:305`), `genDrillMapFile` and `plotDrillMarks`
+(`gen_drill_report_files.cpp:88`, `:508`) for `PLOT_FORMAT::GERBER` on top of
+`kicad-pcb-plot` (`BrdItemsPlotter::plot_shape` for the Edge.Cuts outline as
+Dwgs.User, `add_gerber_x2_header`, the stroke-font legend) and `kicad-plot`
+(`Marker`). 9.0.2 draws slot outlines with the *sketch* branch of
+`GERBER_PLOTTER::FlashPadOval`, which the master-based plotter no longer has;
+that branch and `PLOTTER::sketchOval` are ported next to their only caller.
+
+Verification: the Fabrication Toolkit differential
+(`crates/kicad-python/tests`) compares the `-PTH-drl_map.gbr` /
+`-NPTH-drl_map.gbr` files byte-for-byte (after dropping the creation-date and
+generator-version lines) with KiCad 9.0.2's output on a board with round
+PTH/NPTH holes, oval slots and vias, and on the phasedarray hardware boards:
+identical.
+
+PDF/PS/SVG/DXF maps (A4 page fitting, multi-column legend) are **not**
+ported: `create_map_files_set` returns `DrillMapError::UnsupportedFormat`
+rather than substituting another format. `kicad-cli pcb export drill
+--generate-map` is still not wired (it would only need the Gerber path).
 
 ## Deferred-work sizing notes
 
-- **Drill map** (`genDrillMapFile`, ~340 lines): needs the board-plot pipeline
-  (`BRDITEMS_PLOTTER` to draw Edge.Cuts outlines, drill-symbol `Marker`s, the
-  legend text layout) on top of the PDF/SVG/PS/DXF/Gerber plotters. The plotter
-  backends exist in `kicad-plot`, but `BRDITEMS_PLOTTER` and the page-fit /
-  legend layout are not yet ported (they belong with the sibling
-  `kicad-pcb-plot` board-plot pipeline). Estimated ~1–1.5 days once
-  `kicad-pcb-plot` exposes board-item plotting. The C++ map drawing matches the
-  board-plot path, so it should be built on that rather than re-implemented.
+- **Drill map, non-Gerber formats**: the Gerber map is ported (above); the
+  PDF/PS/SVG/DXF variants additionally need the A4 page fit, the
+  `bottom_limit` column wrapping of the legend and the page-layout plotters.
 - **Gerber position file** (`PLACEFILE_GERBER_WRITER`, ~400 lines): flashes
   footprint reference apertures on F_Cu/B_Cu via the Gerber plotter with custom
   aperture functions; ~0.5 day, mostly aperture-attribute plumbing.
@@ -182,7 +188,12 @@ map should be built on that path and compared modulo the drawing-sheet painter.
 ## Semantic deviations / parity notes
 
 - `build_version()` is pinned (not read from a build system) so non-volatile
-  header lines byte-match the oracle; override with `KICAD_FAB_VERSION`.
+  header lines byte-match the oracle; override with `KICAD_FAB_VERSION`, or
+  per writer with `ExcellonWriter::set_generator_version` (used by the
+  pcbnew Python bindings to report their own build).
+- IPC-D-356 pad rotation: `rk.rotation = -AsDegrees()` truncates the double
+  into the `int` field *before* the `+ 360` wrap (`export_d356.cpp:132`), so a
+  pad at 12.5 deg is written as `R348`, not `R347`; ported exactly.
 - Decimal-format Excellon trailing-zero trimming, suppress-leading/trailing and
   keep-zeros padding follow the C++ `%0*d` sign-aware zero padding exactly.
 - `D356_RECORD::soldermask` is value-initialized to 0 here; the C++ struct leaves
