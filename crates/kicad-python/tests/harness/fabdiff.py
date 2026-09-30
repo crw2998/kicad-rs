@@ -5,15 +5,28 @@ backend) and compare every produced artifact.
 Comparison policy (per artifact):
 
 * CSV / designators — byte-exact.
-* Gerber (layers and drill maps) — byte-exact after dropping only volatile
-  header lines (creation date, generating-software version). If that fails,
-  the file is parsed into an ordered list of drawing operations (aperture
-  *definition* instead of D-code number, polarity, region state,
-  interpolation, coordinates) and compared in order; attribute (``TO``/
-  ``TA``/``TD``) differences are reported separately.
-* Excellon — byte-exact after dropping volatile header lines; otherwise the
-  tool table and per-tool hits/slots are compared.
+* Gerber (layers and drill maps) — byte-exact after dropping only the
+  creation-date and generating-software stamps. Otherwise both files are
+  parsed; ``geometry-equal`` requires identical units/format declarations
+  (``%MO``/``G70``/``G71``, ``%FS``), identical attributes (same stamp
+  normalization), identical macros and the same *ordered* operations with
+  coordinates converted to exact physical nanometres (zero omission, digits
+  and units applied), polarity, region state, interpolation/quadrant mode
+  and the resolved aperture *definition* — only D-code numbering may differ.
+* Excellon — byte-exact after the same stamp normalization; otherwise
+  ``geometry-equal`` requires identical header state (units, zero format,
+  FMAT, file-function and other comments), identical tool tables (physical
+  diameter + aperture attribute, in definition order) and the same ordered
+  hits/routes/slots with tools resolved to diameters and coordinates in
+  exact nanometres — only tool numbering may differ.
 * IPC-D-356 — record-exact (trailing blanks ignored).
+
+Anything either parser does not understand (unknown or unsupported
+commands such as incremental mode, step-and-repeat, image transforms,
+undefined apertures/tools, implicit decimals without a declared format,
+unterminated commands) raises ``ParseError`` and the file is reported
+``unparseable`` — never equal. ``tests/test_comparators.py`` holds the
+adversarial cases.
 
 The official interpreter is only ever used as an oracle in a subprocess.
 """
@@ -21,6 +34,7 @@ The official interpreter is only ever used as an oracle in a subprocess.
 from __future__ import annotations
 
 import difflib
+from fractions import Fraction
 import hashlib
 import json
 import os
@@ -126,76 +140,165 @@ def _strip_volatile(text):
     return [l.rstrip() for l in text.splitlines() if not VOLATILE.search(l)]
 
 
+class ParseError(ValueError):
+    """A fabrication file uses syntax the comparator does not understand.
+    Such files are never reported as equal: an unknown command could change
+    the image."""
+
+
+_NM_PER_UNIT = {"MM": Fraction(1_000_000), "IN": Fraction(25_400_000)}
+
+
+def _scan_gerber(text):
+    """Split into extended (``%...%``) and word (``...*``) commands; any
+    other content is an error (nothing is skipped silently)."""
+    i, n, out = 0, len(text), []
+    while i < n:
+        c = text[i]
+        if c in " \t\r\n":
+            i += 1
+            continue
+        if c == "%":
+            j = text.find("%", i + 1)
+            if j < 0:
+                raise ParseError(f"unterminated extended command at offset {i}")
+            out.append(("ext", text[i + 1:j]))
+            i = j + 1
+            continue
+        j = text.find("*", i)
+        if j < 0:
+            raise ParseError(f"word command without '*' at offset {i}: {text[i:i + 40]!r}")
+        word = text[i:j]
+        if "%" in word:
+            raise ParseError(f"malformed word command {word!r}")
+        out.append(("word", word.strip()))
+        i = j + 1
+    return out
+
+
+def _gerber_coord(digits, fs, axis):
+    """Physical nanometres of a Gerber coordinate under the FS/MO state."""
+    if fs is None or fs.get("units") is None:
+        raise ParseError("coordinate before %FS / units were declared")
+    ints, decs = fs[axis]
+    sign = -1 if digits.startswith("-") else 1
+    d = digits.lstrip("+-")
+    if not d.isdigit():
+        raise ParseError(f"bad coordinate {digits!r}")
+    if fs["zeros"] == "T":           # trailing zeros omitted
+        d = d.ljust(ints + decs, "0")
+    value = Fraction(int(d), 10 ** decs)
+    return sign * value * _NM_PER_UNIT[fs["units"]]
+
+
 def parse_gerber(text):
-    """Ordered drawing operations with resolved aperture definitions."""
+    """Ordered drawing operations with resolved aperture definitions and
+    coordinates in physical nanometres (exact). Raises ParseError on
+    anything outside the supported command set."""
     ops, attrs = [], []
     apertures, macros = {}, {}
-    cur_ap, interp, polarity, region, quadrant = None, "G01", "D", False, None
-    x = y = 0
-    fs = None
-    # Split into extended (%...%) and word commands.
-    tokens = re.findall(r"%[^%]*%|[^%*\n]+\*", text.replace("\r", ""))
-    for tok in tokens:
-        tok = tok.strip()
-        if tok.startswith("%"):
-            body = tok.strip("%")
-            for cmd in [c for c in body.split("*") if c]:
-                if cmd.startswith("FS"):
-                    fs = cmd
+    cur_ap, interp, polarity, region, quadrant = None, None, "D", False, None
+    x = y = Fraction(0)
+    fs = {"units": None}
+    header = []
+    for kind, body in _scan_gerber(text.replace("\r", "")):
+        if kind == "ext":
+            cmds = [c.strip() for c in body.split("*") if c.strip()]
+            if not cmds:
+                raise ParseError("empty extended command")
+            head = cmds[0]
+            if head.startswith("AM"):
+                macros[head[2:]] = "*".join(cmds)
+                continue
+            for cmd in cmds:
+                m = re.fullmatch(r"FS([LT])([AI])X(\d)(\d)Y(\d)(\d)", cmd)
+                if m:
+                    if m.group(2) != "A":
+                        raise ParseError("incremental coordinates (FS..I) are not supported")
+                    fs.update(zeros=m.group(1), X=(int(m.group(3)), int(m.group(4))),
+                              Y=(int(m.group(5)), int(m.group(6))))
+                    header.append(("FS", cmd))
+                elif cmd in ("MOMM", "MOIN"):
+                    fs["units"] = cmd[2:]
+                    header.append(("MO", fs["units"]))
                 elif cmd.startswith("AD"):
-                    m = re.match(r"ADD(\d+)(.*)", cmd)
-                    apertures[m.group(1)] = m.group(2)
-                elif cmd.startswith("AM"):
-                    name = cmd[2:]
-                    macros[name] = body
-                    break
-                elif cmd.startswith("LP"):
+                    m = re.fullmatch(r"ADD(\d+)([A-Za-z_.$][^,]*)(?:,(.*))?", cmd)
+                    if not m:
+                        raise ParseError(f"bad aperture definition {cmd!r}")
+                    apertures[m.group(1)] = (fs["units"], m.group(2), m.group(3) or "")
+                elif cmd in ("LPD", "LPC"):
                     polarity = cmd[2]
                 elif cmd.startswith(("TO", "TA", "TD", "TF")):
                     attrs.append(cmd)
+                else:
+                    raise ParseError(f"unsupported extended command %{cmd}*%")
             continue
-        w = tok[:-1]
+        w = body
         if w.startswith("G04"):
             if w.startswith("G04 #@! "):
                 attrs.append(w[8:])
             continue
-        if w in ("G36",):
+        if w == "G36":
             region = True
             ops.append(("region_start", polarity))
             continue
-        if w in ("G37",):
+        if w == "G37":
             region = False
             ops.append(("region_end", polarity))
             continue
         if w in ("G74", "G75"):
             quadrant = w
             continue
-        m = re.match(r"^(G0[123])?(?:X(-?\d+))?(?:Y(-?\d+))?(?:I(-?\d+))?(?:J(-?\d+))?(D0?[123])?$", w)
-        if m and (m.group(2) or m.group(3) or m.group(6) or m.group(1)):
+        if w in ("G70", "G71"):
+            fs["units"] = "IN" if w == "G70" else "MM"
+            header.append(("MO", fs["units"]))
+            continue
+        if w == "G90":
+            continue
+        if w == "M02":
+            ops.append(("end",))
+            continue
+        if w in ("G01", "G02", "G03"):
+            interp = w
+            continue
+        m = re.fullmatch(r"(?:G54)?D(\d+)", w)
+        if m and int(m.group(1)) >= 10:
+            if m.group(1) not in apertures:
+                raise ParseError(f"select of undefined aperture D{m.group(1)}")
+            cur_ap = m.group(1)
+            continue
+        m = re.fullmatch(r"(G0[123])?(?:X([+-]?\d+))?(?:Y([+-]?\d+))?(?:I([+-]?\d+))?(?:J([+-]?\d+))?(D0?[123])?", w)
+        if m and any(m.group(k) for k in range(1, 7)):
             if m.group(1):
                 interp = m.group(1)
             if m.group(2) is not None:
-                x = int(m.group(2))
+                x = _gerber_coord(m.group(2), fs, "X")
             if m.group(3) is not None:
-                y = int(m.group(3))
-            i = int(m.group(4)) if m.group(4) else 0
-            j = int(m.group(5)) if m.group(5) else 0
+                y = _gerber_coord(m.group(3), fs, "Y")
+            i = _gerber_coord(m.group(4), fs, "X") if m.group(4) else Fraction(0)
+            j = _gerber_coord(m.group(5), fs, "Y") if m.group(5) else Fraction(0)
             d = m.group(6)
             if d:
                 d = "D0" + d[-1]
-                ap = apertures.get(cur_ap)
+                if d == "D01" and interp is None:
+                    raise ParseError("D01 before an interpolation mode was set")
+                if not region and cur_ap is None and d != "D02":
+                    raise ParseError(f"{d} without a selected aperture")
+                arc = d == "D01" and interp in ("G02", "G03")
+                if arc and quadrant is None:
+                    raise ParseError("circular interpolation without G74/G75")
                 ops.append((d, polarity, region, interp if d == "D01" else None, x, y,
-                            i if interp != "G01" and d == "D01" else 0,
-                            j if interp != "G01" and d == "D01" else 0,
-                            None if region else ap))
+                            i if arc else 0, j if arc else 0,
+                            None if region else apertures.get(cur_ap),
+                            quadrant if arc else None))
             continue
-        m = re.match(r"^(?:G54)?D(\d+)$", w)
-        if m and int(m.group(1)) >= 10:
-            cur_ap = m.group(1)
-            continue
-        if w in ("M02", "G90", "G91", "G71", "G70", "MOMM", "MOIN"):
-            continue
-    return {"fs": fs, "ops": ops, "attrs": attrs, "macros": sorted(macros.values())}
+        raise ParseError(f"unsupported word command {w!r}")
+    if fs["units"] is None or "X" not in fs:
+        raise ParseError("missing %FS or units declaration")
+    # Same (and only) normalization as the byte comparison: drop the
+    # creation-date and generating-software stamps.
+    attrs = [a for a in attrs if not a.startswith(("TF.CreationDate", "TF.GenerationSoftware"))]
+    return {"fs": tuple(header), "ops": ops, "attrs": attrs, "macros": sorted(macros.values())}
 
 
 def _canonical_closed_loops(ops):
@@ -269,7 +372,7 @@ def region_metrics(ops):
                 a = 0.0
                 for (x1, y1), (x2, y2) in zip(cur, cur[1:] + cur[:1]):
                     a += x1 * y2 - x2 * y1
-                area += (abs(a) / 2.0) * (1 if pol == "D" else -1) / 1e12
+                area += float(abs(a) / 2) * (1 if pol == "D" else -1) / 1e12
                 count += 1
             cur = []
         elif o[0] in ("D01", "D02") and o[2]:
@@ -283,9 +386,17 @@ def compare_gerber(ref_bytes, rs_bytes):
     a, b = _strip_volatile(ref_t), _strip_volatile(rs_t)
     if a == b:
         return {"status": "identical", "lines": len(a)}
-    pa, pb = parse_gerber(ref_t), parse_gerber(rs_t)
-    geometry_equal = pa["ops"] == pb["ops"] and pa["fs"] == pb["fs"] and pa["macros"] == pb["macros"]
-    loops_equal = (not geometry_equal and pa["fs"] == pb["fs"]
+    try:
+        pa, pb = parse_gerber(ref_t), parse_gerber(rs_t)
+    except ParseError as e:
+        diff = list(difflib.unified_diff(a, b, "official", "kicad-rs", n=1, lineterm=""))
+        return {"status": "unparseable", "error": str(e), "text_diff_head": diff[:60]}
+    # Units/format header, operations (physical coordinates, polarity,
+    # region state, interpolation, aperture definition), macros and
+    # attributes must all agree; only D-code numbering may differ.
+    geometry_equal = (pa["ops"] == pb["ops"] and pa["fs"] == pb["fs"] and pa["macros"] == pb["macros"]
+                      and pa["attrs"] == pb["attrs"])
+    loops_equal = (not geometry_equal and pa["fs"] == pb["fs"] and pa["attrs"] == pb["attrs"]
                    and _canonical_macros(pa["macros"]) == _canonical_macros(pb["macros"])
                    and _canonical_closed_loops(pa["ops"]) == _canonical_closed_loops(pb["ops"]))
     diff = list(difflib.unified_diff(a, b, "official", "kicad-rs", n=1, lineterm=""))
@@ -297,6 +408,7 @@ def compare_gerber(ref_bytes, rs_bytes):
         "text_diff_head": diff[:60],
         "ops": (len(pa["ops"]), len(pb["ops"])),
         "attrs_equal": pa["attrs"] == pb["attrs"],
+        "header_equal": pa["fs"] == pb["fs"],
     }
     if status == "different":
         # Everything outside G36/G37 regions identical? (zone-fill-only diff)
@@ -318,25 +430,128 @@ def compare_gerber(ref_bytes, rs_bytes):
 # ---------------------------------------------------------------------------
 
 def parse_excellon(text):
-    tools, hits, cur = {}, [], None
-    header = []
-    for line in text.splitlines():
-        line = line.strip()
+    """Excellon (as written by KiCad) into header state, tool table and the
+    ordered drilling/routing operations, with tools resolved to physical
+    diameters and coordinates converted to exact nanometres. Raises
+    ParseError on any unsupported line."""
+    header, tools, ops = [], [], []
+    tool_dia, cur, units, zeros, digits = {}, None, None, "DECIMAL", None
+    pending_attr = None
+    in_header = False
+    x = y = Fraction(0)
+
+    def coord(v):
+        if units is None:
+            raise ParseError("coordinate before METRIC/INCH")
+        sign = -1 if v.startswith("-") else 1
+        v = v.lstrip("+-")
+        if "." in v:
+            val = Fraction(v)
+        else:
+            if digits is None:
+                raise ParseError(f"implicit-decimal coordinate {v!r} without a known format")
+            ints, decs = digits
+            if zeros == "LZ":        # leading zeros kept -> trailing suppressed
+                v = v.ljust(ints + decs, "0")
+            val = Fraction(int(v), 10 ** decs)
+        return sign * val * _NM_PER_UNIT["MM" if units == "METRIC" else "IN"]
+
+    def xy(rest):
+        nonlocal x, y
+        m = re.fullmatch(r"(?:X([+-]?[\d.]+))?(?:Y([+-]?[\d.]+))?", rest)
+        if not m or not (m.group(1) or m.group(2)):
+            raise ParseError(f"bad coordinate {rest!r}")
+        if m.group(1):
+            x = coord(m.group(1))
+        if m.group(2):
+            y = coord(m.group(2))
+        return (x, y)
+
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
         if line.startswith(";"):
-            if not VOLATILE.search(line):
+            if VOLATILE.search(line):
+                continue
+            m = re.search(r"FORMAT=\{(\d):(\d)/", line)
+            if m:
+                digits = (int(m.group(1)), int(m.group(2)))
+            if "TA.AperFunction" in line:
+                pending_attr = line
+            else:
                 header.append(line)
             continue
-        m = re.match(r"^T(\d+)C([\d.]+)$", line)
-        if m:
-            tools[m.group(1)] = m.group(2)
+        if line == "M48":
+            in_header = True
+            header.append(line)
             continue
-        m = re.match(r"^T(\d+)$", line)
+        if line == "%":
+            in_header = False
+            header.append(line)
+            continue
+        m = re.fullmatch(r"(METRIC|INCH)(?:,(LZ|TZ))?(?:,([0.]+))?", line)
         if m:
+            units = m.group(1)
+            if m.group(2):
+                zeros = m.group(2)
+            if m.group(3):
+                i_part, _, d_part = m.group(3).partition(".")
+                digits = (len(i_part), len(d_part))
+            header.append(("units", units, zeros))
+            continue
+        if line in ("M71", "M72"):
+            units = "METRIC" if line == "M71" else "INCH"
+            header.append(("units", units, zeros))
+            continue
+        if line.startswith("FMAT,") or line == "G90":
+            header.append(line)
+            continue
+        if line in ("G05", "M15", "M16"):
+            ops.append((line,))
+            continue
+        if line == "M30":
+            ops.append(("end",))
+            continue
+        if line in ("G91", "ICI,ON", "ICI"):
+            raise ParseError(f"incremental Excellon ({line}) is not supported")
+        m = re.fullmatch(r"T(\d+)C([\d.]+)", line)
+        if m:
+            if not in_header:
+                raise ParseError(f"tool definition outside the header: {line}")
+            dia = Fraction(m.group(2)) * _NM_PER_UNIT["MM" if units == "METRIC" else "IN"] if units else None
+            if dia is None:
+                raise ParseError("tool definition before METRIC/INCH")
+            tool_dia[m.group(1)] = dia
+            tools.append((dia, pending_attr))
+            pending_attr = None
+            continue
+        m = re.fullmatch(r"T(\d+)", line)
+        if m:
+            if m.group(1) not in tool_dia:
+                raise ParseError(f"select of undefined tool T{m.group(1)}")
             cur = m.group(1)
+            ops.append(("tool", tool_dia[cur]))
             continue
-        if line.startswith(("X", "G85", "M15", "M16", "G00", "G01", "M16")) or "G85" in line:
-            hits.append((tools.get(cur), line))
-    return {"header": header, "tools": sorted(tools.values()), "hits": sorted(hits)}
+        m = re.fullmatch(r"G(00|01)(.*)", line)
+        if m:
+            ops.append(("G" + m.group(1), cur and tool_dia[cur]) + xy(m.group(2)))
+            continue
+        m = re.fullmatch(r"(X[^G]*|Y[^G]*)G85(.*)", line)
+        if m:
+            start = xy(m.group(1))
+            end = xy(m.group(2))
+            ops.append(("slot", cur and tool_dia[cur]) + start + end)
+            continue
+        if line.startswith(("X", "Y")):
+            if cur is None:
+                raise ParseError(f"hit before a tool was selected: {line}")
+            ops.append(("hit", tool_dia[cur]) + xy(line))
+            continue
+        raise ParseError(f"unsupported Excellon line {line!r}")
+    if units is None:
+        raise ParseError("no METRIC/INCH declaration")
+    return {"header": header, "tools": tools, "ops": ops}
 
 
 def compare_excellon(ref_bytes, rs_bytes):
@@ -344,10 +559,18 @@ def compare_excellon(ref_bytes, rs_bytes):
     b = _strip_volatile(rs_bytes.decode())
     if a == b:
         return {"status": "identical", "lines": len(a)}
-    pa, pb = parse_excellon(ref_bytes.decode()), parse_excellon(rs_bytes.decode())
-    same = pa == pb
     diff = list(difflib.unified_diff(a, b, "official", "kicad-rs", n=1, lineterm=""))
-    return {"status": "geometry-equal" if same else "different", "text_diff_head": diff[:60]}
+    try:
+        pa, pb = parse_excellon(ref_bytes.decode()), parse_excellon(rs_bytes.decode())
+    except ParseError as e:
+        return {"status": "unparseable", "error": str(e), "text_diff_head": diff[:60]}
+    same = pa == pb
+    res = {"status": "geometry-equal" if same else "different", "text_diff_head": diff[:60]}
+    if not same:
+        res["header_equal"] = pa["header"] == pb["header"]
+        res["tools_equal"] = pa["tools"] == pb["tools"]
+        res["ops_equal"] = pa["ops"] == pb["ops"]
+    return res
 
 
 def compare_text_exact(ref_bytes, rs_bytes, rstrip=False):

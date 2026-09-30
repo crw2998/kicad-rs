@@ -78,7 +78,8 @@ def known_deviation(res):
         if st == "geometry-equal-loop-start":
             notes.append(f"{name}: closed-outline start vertex")
             continue
-        if st == "different" and f.get("non_region_ops_equal") and "--autoFill" in res["args"]:
+        if (st == "different" and f.get("non_region_ops_equal") and f.get("header_equal")
+                and f.get("attrs_equal") and "--autoFill" in res["args"]):
             (ra, rb) = f["region_metrics"]
             if ra["regions"] == rb["regions"] and abs(ra["region_area_mm2"] - rb["region_area_mm2"]) \
                     <= FILL_AREA_REL_TOL * max(abs(ra["region_area_mm2"]), 1e-9):
