@@ -71,12 +71,17 @@ identical):
   (`target/debug/view-shot`, the kicad-wasm view module built native, matches
   pcbui 25/25), so browser == wasm == native.
 
-## Renderer seam: `renderer=raster|webgl`
+## Renderer seam: `renderer=webgl|raster`
 
-`web/app` takes a `renderer=raster|webgl` flag (query param + toolbar). The
-raster path is the M3 deliverable. The WebGL2 path targets `kicad-gal-glow`
-(`crates/kicad-gal-glow/API.md`); the switch point is `renderFrame()` /
-`webglAvailable()` in `web/app/app.ts`. Integration design + status: see
+`web/app` takes a `renderer=webgl|raster` flag (query param + toolbar). The
+WebGL2 path (`kicad-gal-glow`, `crates/kicad-gal-glow/API.md`) is the app's
+default; the raster (CPU) path is the M3 byte-identity deliverable and the
+fallback when WebGL2 is not available — the worker probes for it at boot and
+reports `webgl2` in its `ready` message, and `renderFrame()` in
+`web/app/app.ts` still drops to raster if the GL backend fails to come up. The
+harness is unaffected by the app default: `kicadHarness.createViewer` viewers
+start on raster (the engine default) until `setRenderer(vh, "webgl")`.
+Integration design + status: see
 `../TREE-NOTES.md` ("M3 GL seam"). `View` already holds `Rc<RefCell<dyn Gal>>`,
 so the backend swaps at the View level; the browser-side plumbing (worker-owned
 `OffscreenCanvas` WebGL2 → `GlowGal` → `read_pixels` → RGBA, reusing this exact

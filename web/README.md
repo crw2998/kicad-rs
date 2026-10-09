@@ -10,7 +10,7 @@ browser. **Not a polished app** — the architecture document is
 |---|---|
 | `src/protocol.ts` | main↔worker RPC envelope (ids, errors, events, transferables) + storage data shapes shared with kicad-vfs |
 | `src/client.ts` | main-thread `KicadClient`: spawns the worker, promise-per-request, event subscription |
-| `src/worker.ts` | worker bootstrap: wasm init, storage detection/mount (OPFS → IndexedDB → memory), in-order dispatch loop, write-behind flush + OPFS pool top-up after each call |
+| `src/worker.ts` | worker bootstrap: wasm init, storage detection/mount (OPFS → IndexedDB → memory), WebGL2 probe (`webgl2` in the `ready` message), in-order dispatch loop, write-behind flush + OPFS pool top-up after each call |
 | `src/storage/idb.ts` | IndexedDB store: snapshot-in at mount, atomic write-behind flush |
 | `src/types.d.ts` | ambient OPFS sync-handle declarations (documents the platform surface used) |
 
@@ -83,6 +83,10 @@ no kiapi/IPC; the whole board file is pushed and re-rendered.
   the outgoing `viewerViewport`, builds the new board's viewer, and re-imposes
   `viewerSetViewport`; only the very first board fits). No new wasm methods were
   added — the follow path is pure host glue over the M3 viewer seam.
+- **Renderer:** WebGL2 (`kicad-gal-glow`) by default. The CPU raster path is
+  the fallback only when WebGL2 is not available (the toolbar's `webgl` option
+  is then marked unavailable), or on request: `&renderer=raster` or the
+  toolbar select.
 - **Status bar** (green bar) shows connection state (live / reconnecting /
   paused), board name, state tag, and last-update time, with a **Pause/Resume**
   toggle. Paused buffers the latest push and applies it on resume. The WS
@@ -90,9 +94,9 @@ no kiapi/IPC; the whole board file is pushed and re-rendered.
 - **Byte-exact proof:** the follow loop is verified end-to-end by
   `harness/follow-view/e2e.mjs` — see that dir's README. The browser render of
   the WS-delivered bytes is byte-identical to native `pcbui render` of the file
-  on disk (same M3 `applyScenario` path), for the initial board and after `act`,
-  `pcbr`, and raw-rewrite mutations, plus a viewport-preservation and a
-  torn-write proof.
+  on disk (same M3 `applyScenario` path, on the raster renderer), for the
+  initial board and after `act`, `pcbr`, and raw-rewrite mutations, plus a
+  viewport-preservation and a torn-write proof.
 
 The server side (`pcbui serve`) is **std-only** (no tiny_http / tungstenite /
 notify / tokio): a hand-rolled `TcpListener` HTTP + RFC-6455 WebSocket (a

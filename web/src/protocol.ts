@@ -93,6 +93,9 @@ export interface ReadyMessage {
   protocolVersion: number;
   /** Which storage tier was mounted (after capability detection). */
   storage: StorageTier;
+  /** Whether this worker can get a WebGL2 context on an `OffscreenCanvas` —
+   * what the viewer's `webgl` renderer needs; without it hosts use `raster`. */
+  webgl2: boolean;
   /** Mount-time self-heal/compat warnings, for the host app's console. */
   warnings: string[];
 }

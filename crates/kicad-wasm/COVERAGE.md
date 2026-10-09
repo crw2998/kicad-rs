@@ -36,9 +36,11 @@ directly (the stopgap `VfsBackend` trait is retired), saves go through
 `viewerApplyScenario`, `viewerRender → RenderFrame{width,height,rgba}`,
 `closeViewer`. Viewport math lives in Rust (`kicad-view` `zoom_fit` +
 `set_scale_anchored`/`set_center`); the frame is straight-alpha RGBA8 handed back
-as a transferable `Uint8Array` for `putImageData`. Backend is `RasterGal` (CPU);
-the `renderer=raster|webgl` seam swaps in `kicad-gal-glow` (`View` already holds
-`Rc<RefCell<dyn Gal>>`) — see `harness/gui-parity/TREE-NOTES.md`.
+as a transferable `Uint8Array` for `putImageData`. A new viewer's backend is
+`RasterGal` (CPU); `viewerSetRenderer(vh, "webgl")` swaps in `kicad-gal-glow`
+(`View` already holds `Rc<RefCell<dyn Gal>>`) — see
+`harness/gui-parity/TREE-NOTES.md`. The `web/app` viewer selects webgl by
+default and keeps raster for browsers without WebGL2.
 
 ### Additive overlay API (supervision wave 2)
 

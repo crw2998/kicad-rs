@@ -10,6 +10,10 @@ agent mutates board.kicad_pcb (CLI)
       → browser web/app ?follow=1  (re-parse + re-render, viewport preserved)
 ```
 
+The keystone loads the page with `&renderer=raster`: byte-identity with native
+`pcbui render` is the CPU raster contract, and the viewer's default renderer is
+webgl (raster is otherwise only its no-WebGL2 fallback).
+
 ## What it proves
 
 For the initial board and after three different mutations, the browser's

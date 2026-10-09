@@ -5,11 +5,13 @@
  * paints RGBA frames onto a 2D canvas. All viewport math lives in Rust
  * (`kicad-wasm::view`); JS sends pixel deltas and reads back frames.
  *
- * Renderer seam: a `renderer=raster|webgl` flag (query param + toolbar select)
- * selects the render path. The raster path is the M1/M2-proven CPU pipeline and
- * is byte-identical to native `pcbui render`. The webgl path is wired behind the
- * flag for the concurrent `kicad-gal-glow` backend; until that lands it falls
- * back to raster with a status note (see TREE-NOTES / harness README).
+ * Renderer seam: a `renderer=webgl|raster` flag (query param + toolbar select)
+ * selects the render path. webgl (`kicad-gal-glow` on a worker-owned
+ * `OffscreenCanvas`) is the default. The raster path is the M1/M2-proven CPU
+ * pipeline, byte-identical to native `pcbui render`; it is used when asked for
+ * (`?renderer=raster`), and as the fallback only when WebGL2 is not available
+ * — the worker probes that at boot, and a backend that still fails to come up
+ * falls back at render time (see harness README).
  */
 
 import { KicadClient } from "../src/client.js";
@@ -20,7 +22,7 @@ import type { LayerInfo, RenderFrame, ScenarioInputs } from "../pkg/kicad_wasm";
 type Renderer = "raster" | "webgl";
 
 const qs = new URLSearchParams(location.search);
-let renderer: Renderer = qs.get("renderer") === "webgl" ? "webgl" : "raster";
+let renderer: Renderer = qs.get("renderer") === "raster" ? "raster" : "webgl";
 
 const client = new KicadClient(new URL("../src/worker.js", import.meta.url));
 
@@ -132,7 +134,8 @@ async function applyRenderer(vh: number): Promise<void> {
 }
 
 /** Render one frame through the active renderer path. If the webgl backend
- * fails (no GL context / shader compile), fall back to raster and retry once. */
+ * fails after all (GL context / shader compile — what the boot-time WebGL2
+ * probe cannot foresee), fall back to raster and retry once. */
 async function renderFrame(vh: number): Promise<RenderFrame> {
   try {
     return await client.call<RenderFrame>("viewerRender", [vh]);
@@ -297,7 +300,21 @@ new ResizeObserver(() => {
 
 const ready = (async () => {
   const info = await client.ready;
-  setStatus(`ready — storage: ${info.storage}`);
+  let status = `ready — storage: ${info.storage}`;
+  if (!info.webgl2) {
+    // No WebGL2 in the worker: raster is the only path that can render here.
+    const webglOpt = rendererSel.querySelector<HTMLOptionElement>('option[value="webgl"]');
+    if (webglOpt) {
+      webglOpt.disabled = true;
+      webglOpt.textContent = "webgl (unavailable)";
+    }
+    if (renderer === "webgl") {
+      renderer = "raster";
+      rendererSel.value = "raster";
+      status += " — WebGL2 not available, using raster (CPU)";
+    }
+  }
+  setStatus(status);
 })();
 
 /** Base64 of a byte buffer (chunked to avoid arg-length limits). */
@@ -1192,7 +1209,8 @@ const followHarness = {
   /** Render the CURRENTLY-loaded (WS-delivered) board via the byte-exact
    * scenario path at (w,h) and return its RGBA — for byte-identity vs native
    * `pcbui render`. Reuses the M3-proven applyScenario pipeline on the live
-   * viewer (sizes the surface to the native crop first). */
+   * viewer (sizes the surface to the native crop first). Byte-exact on the
+   * raster renderer only — load the page with `?renderer=raster`. */
   async renderScenario(
     inputs: ScenarioInputs,
     w: number,

@@ -169,7 +169,9 @@ async function main() {
 
   try {
     await waitHttp(port);
-    const url = `http://127.0.0.1:${port}/app/index.html?follow=1`;
+    // renderer=raster: byte-identity with native `pcbui render` is the CPU
+    // raster contract (the viewer's default renderer is webgl).
+    const url = `http://127.0.0.1:${port}/app/index.html?follow=1&renderer=raster`;
     await h.start(url);
 
     // Wait until the follow WS delivered + applied the initial board (seq 1).

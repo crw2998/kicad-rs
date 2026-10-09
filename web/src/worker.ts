@@ -1,6 +1,7 @@
 /**
  * Worker bootstrap: instantiates the kicad-wasm module, mounts storage
- * (OPFS preferred, IndexedDB fallback), and runs the RPC dispatch loop.
+ * (OPFS preferred, IndexedDB fallback), probes for WebGL2 (the viewer's
+ * default renderer), and runs the RPC dispatch loop.
  *
  * Thread topology and the storage decisions are documented in
  * docs/wasm-architecture.md. In short: the engine is synchronous, so it
@@ -111,6 +112,30 @@ async function detectOpfs(): Promise<FileSystemDirectoryHandle | null> {
   }
 }
 
+/**
+ * WebGL2-on-`OffscreenCanvas` capability check (must run inside a worker: this
+ * is where kicad-wasm creates the viewer's GL context). Asks for the same
+ * context as `build_glow` (crates/kicad-wasm/src/view/mod.rs).
+ */
+function detectWebgl2(): boolean {
+  try {
+    if (typeof OffscreenCanvas === "undefined") return false;
+    const gl = new OffscreenCanvas(1, 1).getContext("webgl2", {
+      alpha: false,
+      antialias: false,
+      depth: true,
+      stencil: true,
+      preserveDrawingBuffer: true,
+    });
+    if (!gl || gl.isContextLost()) return false;
+    // Hand the probe context straight back: browsers cap live GL contexts.
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function mountStorage(s: Seam): Promise<{ storage: Storage; tier: StorageTier; warnings: string[] }> {
   const warnings: string[] = [];
 
@@ -188,6 +213,7 @@ async function boot(): Promise<void> {
       kind: "ready",
       protocolVersion: PROTOCOL_VERSION,
       storage: mounted.tier,
+      webgl2: detectWebgl2(),
       warnings: mounted.warnings,
     };
     post(ready);
