@@ -112,7 +112,21 @@ pub fn run(args: &ParsedArgs) -> Output {
 
     let result = match run_all_drc(&board, project.as_ref(), dru.as_deref(), &options) {
         Ok(r) => r,
-        Err(_) => return Output::code(exit_codes::ERR_INVALID_INPUT_FILE),
+        // The engine's only failure is the custom rule file (parse error or a
+        // condition that does not compile); say so, or a bad `.kicad_dru`
+        // looks like an unreadable board.
+        Err(errors) => {
+            let mut msg = match &dru {
+                Some(_) => format!("Design rules file {} has errors:\n", dru_path.display()),
+                None => "DRC engine initialisation failed:\n".to_string(),
+            };
+            for e in errors {
+                msg.push_str("  ");
+                msg.push_str(&e);
+                msg.push('\n');
+            }
+            return Output::code(exit_codes::ERR_INVALID_INPUT_FILE).err(msg);
+        }
     };
 
     let violation_count = result.violations.len();

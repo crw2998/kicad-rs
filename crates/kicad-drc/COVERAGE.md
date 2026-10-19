@@ -52,8 +52,8 @@ conservative `0.0` the C++ returns when the relevant board cache is absent.
 | `intersectsFrontCourtyard` / `insideFrontCourtyard` | ✓ | **Hook** | `side=Some(true)`. |
 | `intersectsBackCourtyard` / `insideBackCourtyard` | ✓ | **Hook** | `side=Some(false)`. |
 | `memberOfGroup('x')` / `memberOf` | | **Hook** | `GeometryProvider::member_of_group`. |
-| `memberOfFootprint('x')` | | **Stub (documented)** | Not registered in the Rust resolver (returns "Unrecognized function"); not used by any production corpus file. Trivial to add when a provider supplies footprint membership. |
-| `memberOfSheet('x')` | | **Stub (documented)** | As above (schematic-sheet membership; no corpus usage). |
+| `memberOfFootprint('x')` | | **Hook** | `GeometryProvider::member_of_footprint`; the snapshot provider ports `testFootprintSelector`: the item's PARENT footprint (`GetParentFootprint`, so a footprint never matches itself) against a case-sensitive `wxString::Matches` reference wildcard, a `lib:fp` FPID when the selector contains `:`, or `${CLASS:name}`. Empty argument reports the C++ "Missing footprint argument" error. |
+| `memberOfSheet('x')` | | **Stub (documented)** | Not registered (returns "Unrecognized function"): schematic-sheet membership; no corpus usage. |
 | `memberOfSheetOrChildren('x')` | | **Stub (documented)** | As above. |
 
 The "Hook" functions are fully wired in the evaluator; a wave-2 provider that
@@ -61,7 +61,8 @@ owns the board geometry installs a `GeometryProvider` to answer them. Every
 function actually exercised by the production `.kicad_dru` corpus
 (`hasNetclass`, `insideArea`/`intersectsArea`, `insideCourtyard`,
 `intersectsArea`, `intersectsBackCourtyard`, `inDiffPair`, `isCoupledDiffPair`,
-`existsOnLayer`, `isPlated`, `memberOf`, `hasComponentClass`, `fromTo`) is
+`existsOnLayer`, `isPlated`, `memberOf`, `memberOfFootprint`, `hasComponentClass`,
+`fromTo`) is
 either fully ported or wired to the hook.
 
 ## Properties exposed on `A`/`B` (vs the C++ property manager)

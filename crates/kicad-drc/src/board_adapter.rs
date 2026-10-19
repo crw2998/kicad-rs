@@ -692,6 +692,9 @@ pub struct ZoneMeta {
 pub struct FootprintMeta {
     pub uuid: String,
     pub reference: String,
+    /// `FOOTPRINT::GetFPIDAsString()` (`lib:footprint`), for footprint
+    /// selectors containing a `:`.
+    pub fpid: String,
     /// `FOOTPRINT::GetPosition()` — `m_pos`, the placement anchor. This is the
     /// coordinate `RC_ITEM::GetJsonViolation` reports for an affected
     /// footprint (`common/rc_item.cpp:200-206`).
@@ -1387,6 +1390,7 @@ impl BoardSnapshot {
             snap.footprints.push(FootprintMeta {
                 uuid: fp.item.uuid.as_string(),
                 reference: fp.reference().to_string(),
+                fpid: fp.fpid.format(),
                 position: fp.pos,
                 layer: fp.item.layer,
                 drc: footprint_drc_item(fp),
@@ -2371,6 +2375,18 @@ impl GeometryProvider for SnapshotGeometry {
         false
     }
 
+    fn member_of_footprint(&self, item: Option<&DrcItem>, arg: &str) -> bool {
+        // `item->GetParentFootprint()`: a footprint's own parent is the board,
+        // so a FOOTPRINT receiver never matches its own reference.
+        let Some(fp_uuid) = item.and_then(|i| i.parent_footprint_uuid.as_deref()) else {
+            return false;
+        };
+        let Some(&fp_idx) = self.snapshot.footprint_by_uuid.get(fp_uuid) else {
+            return false;
+        };
+        test_footprint_selector(&self.snapshot.footprints[fp_idx], arg)
+    }
+
     fn member_of_group(&self, item: Option<&DrcItem>, arg: &str) -> bool {
         let Some(item) = item else { return false };
         let Some(uuid) = item.uuid.as_deref() else { return false };
@@ -2381,6 +2397,31 @@ impl GeometryProvider for SnapshotGeometry {
         }
         false
     }
+}
+
+/// `testFootprintSelector` (`pcbexpr_functions.cpp`): a `${CLASS:name}`
+/// directive matches a footprint whose component class contains `name`;
+/// otherwise the selector is a `wxString::Matches` wildcard (case-sensitive,
+/// `*` / `?`) against the reference, or — when it contains a `:` — against
+/// the `lib:footprint` FPID.
+pub fn test_footprint_selector(fp: &FootprintMeta, selector: &str) -> bool {
+    if selector.is_empty() {
+        return false;
+    }
+    if selector.starts_with('$')
+        && selector.ends_with('}')
+        && selector.to_uppercase().starts_with("${CLASS:")
+    {
+        // `aSelector.Mid( 8, aSelector.Length() - 9 )`.
+        let name = &selector[8..selector.len() - 1];
+        // NOTE(kicad parity): a `${CLASS:…}` selector that does not match is
+        // NOT retried as a reference wildcard (the C++ `if / else if` chain).
+        return fp.drc.component_class_names.iter().any(|c| c == name);
+    }
+    if wildcard_match(selector, &fp.reference) {
+        return true;
+    }
+    selector.contains(':') && wildcard_match(selector, &fp.fpid)
 }
 
 /// Append a single collision shape to a poly set (the
@@ -2686,11 +2727,21 @@ pub fn prepare_drc(
         let mut reporter = crate::drc_rule_parser::Reporter::default();
         match parser.parse(&mut reporter) {
             Ok(rules) => {
+                // NOTE(kicad parity): `DRC_ENGINE::loadRules` parses with the
+                // engine's log reporter, which is null outside the rule editor,
+                // so any `reportError` throws and `InitEngine` aborts the run.
+                // The parser here always records into a reporter; promote its
+                // errors back to a hard failure so a broken rule file is never
+                // silently treated as an empty one.
+                let errors = reporter.error_messages();
+                if !errors.is_empty() {
+                    return Err(errors);
+                }
                 for rule in rules {
                     engine.add_rule(rule);
                 }
             }
-            Err(e) => return Err(vec![format!("{e:?}")]),
+            Err(e) => return Err(vec![format!("rules: {e}")]),
         }
     }
 

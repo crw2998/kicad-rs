@@ -36,6 +36,16 @@ pub struct Reporter {
 }
 
 impl Reporter {
+    /// The `Severity::Error` messages recorded so far (empty when the source
+    /// parsed cleanly; warnings such as deprecations are not included).
+    pub fn error_messages(&self) -> Vec<String> {
+        self.messages
+            .iter()
+            .filter(|(s, _)| *s == Severity::Error)
+            .map(|(_, m)| m.clone())
+            .collect()
+    }
+
     pub fn report(&mut self, severity: Severity, msg: impl Into<String>) {
         self.messages.push((severity, msg.into()));
     }
@@ -110,7 +120,15 @@ impl<'a> DrcRulesParser<'a> {
 
         match reporter {
             Some(r) => {
-                r.report(Severity::Error, format!("ERROR: {message}"));
+                // `reportError` with a reporter: "ERROR: <a href='line:offset'>…".
+                r.report(
+                    Severity::Error,
+                    format!(
+                        "ERROR: line {}, offset {}: {message}",
+                        self.lexer.cur_line_number(),
+                        self.lexer.cur_offset() + offset
+                    ),
+                );
                 Ok(())
             }
             None => Err(self.make_error(first, offset)),
@@ -377,8 +395,9 @@ impl<'a> DrcRulesParser<'a> {
 
             if let Err(msgs) = cond.compile() {
                 if let Some(r) = reporter.as_deref_mut() {
+                    let line = self.lexer.cur_line_number();
                     for m in msgs {
-                        r.report(Severity::Error, format!("ERROR: {m}"));
+                        r.report(Severity::Error, format!("ERROR: line {line}: {m}"));
                     }
                 } else {
                     return Err(self.make_error(

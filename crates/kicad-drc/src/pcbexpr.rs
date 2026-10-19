@@ -59,6 +59,12 @@ pub trait GeometryProvider {
     ) -> bool {
         false
     }
+    /// `memberOfFootprint('x')`: does the item's PARENT footprint match the
+    /// footprint selector (reference wildcard, `lib:fp` FPID, or
+    /// `${CLASS:name}`)? An item with no parent footprint is false.
+    fn member_of_footprint(&self, _item: Option<&DrcItem>, _arg: &str) -> bool {
+        false
+    }
     /// `memberOfGroup` / `memberOf`.
     fn member_of_group(&self, _item: Option<&DrcItem>, _arg: &str) -> bool {
         false
@@ -392,6 +398,7 @@ fn make_func_call(name: &str) -> Option<FuncCallRef> {
             Rc::new(|c, v| intersects_courtyard(c, v, Some(false)))
         }
         "memberof" | "memberofgroup" => Rc::new(member_of_group),
+        "memberoffootprint" => Rc::new(member_of_footprint),
         "getfield" => Rc::new(get_field),
         "fromto" => Rc::new(from_to),
         _ => return None,
@@ -720,6 +727,25 @@ fn member_of_group(ctx: &mut Context, vref: Option<&dyn VarRef>) {
 
     let result = get_pcb_ctx(ctx)
         .and_then(|c| c.geometry.clone().map(|g| g.member_of_group(c.item(idx), &arg)))
+        .unwrap_or(false);
+    push_bool(ctx, result);
+}
+
+/// `memberOfFootprintFunc`.
+fn member_of_footprint(ctx: &mut Context, vref: Option<&dyn VarRef>) {
+    let arg = pop_string(ctx);
+    let idx = receiver_index(vref);
+
+    if arg.is_empty() {
+        ctx.report_error(
+            "Missing footprint argument (reference designator) to memberOfFootprint().",
+        );
+        push_bool(ctx, false);
+        return;
+    }
+
+    let result = get_pcb_ctx(ctx)
+        .and_then(|c| c.geometry.clone().map(|g| g.member_of_footprint(c.item(idx), &arg)))
         .unwrap_or(false);
     push_bool(ctx, result);
 }
