@@ -60,7 +60,7 @@ pub fn refill_zones(
     if zone_idx.is_empty() {
         return 0;
     }
-    let prepared = prepare_drc(board, project, None, true)
+    let prepared = prepare_drc(board, project, crate::netclass::rules_text(project), true)
         .unwrap_or_else(|e| die(&format!("prepare_drc (fill): {e:?}")));
     let snapshot = prepared.snapshot.clone();
     let mut filler = ZoneFiller::new(board, &prepared.engine, snapshot, FillOptions::default());

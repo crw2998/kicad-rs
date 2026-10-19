@@ -808,7 +808,7 @@ pub(crate) fn run_drc_result_with_project(
     // Use `die` for consistency with the rest of the tool (the bare `.expect`
     // panicked with a useless message). The engine reports its errors as a
     // `Vec<String>`. [review metrics .expect]
-    run_all_drc(target, project, None, &options)
+    run_all_drc(target, project, crate::netclass::rules_text(project), &options)
         .unwrap_or_else(|e| die(&format!("DRC failed: {}", e.join("; "))))
 }
 
@@ -841,6 +841,7 @@ fn drc_affected_json(v: &kicad_drc::ResolvedViolation, owners: &OwnerIndex) -> V
                 "what": owners.label(a),
                 "x": (a.pos.0 * 1000.0).round() / 1000.0,
                 "y": (a.pos.1 * 1000.0).round() / 1000.0,
+                "uuid": a.uuid,
             })
         })
         .collect()
@@ -1104,6 +1105,14 @@ pub fn drc(
     for v in &violations {
         *by_type.entry(v.item.settings_key()).or_default() += 1;
     }
+    // Per-governing-rule totals (KiCad's "(<rule> clearance …)" message part),
+    // the comparison key against a KiCad DRC report of the same rule file.
+    let mut by_rule: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for v in &violations {
+        if let Some(rule) = &v.item.violating_rule {
+            *by_rule.entry(format!("{}: {rule}", v.item.settings_key())).or_default() += 1;
+        }
+    }
 
     // §3.3 — annotate the CURRENT (HEAD) tag with the measured DRC breakdown
     // (a check mints no tag); report that tag alongside the result.
@@ -1132,6 +1141,11 @@ pub fn drc(
                     "message": v.item.error_message(),
                     "at": drc_affected_json(v, &owners),
                 });
+                // The rule that set the violated constraint (a `.kicad_dru`
+                // rule name, a netclass, or "board setup constraints").
+                if let Some(rule) = &v.item.violating_rule {
+                    row["rule"] = json!(rule);
+                }
                 if let Some((r, reason)) = accepted(v) {
                     row["declared_offboard"] = json!({ "ref": r, "reason": reason });
                 }
@@ -1154,6 +1168,15 @@ pub fn drc(
             "truncated": truncated,
             "limit": cap,
             "by_type": by_type,
+            "by_rule": by_rule,
+            // §11.1 — the rule sources in effect: the sibling project (net
+            // classes, board-setup overrides) and the sibling `.kicad_dru`.
+            "rules": {
+                "project": Some(crate::netclass::project_path_for(board_path))
+                    .filter(|p| p.exists())
+                    .map(|p| p.to_string_lossy().into_owned()),
+                "rule_file": crate::netclass::rules_file(project),
+            },
             "scope": scope_json("all_violations", None, true, quick, region),
             "violations": arr,
         });
@@ -1191,10 +1214,14 @@ pub fn drc(
         // §11.1 — name the rules source so the answer isn't silently dependent
         // on the sibling project: WARN when no `.kicad_pro` is present (so
         // board-default rules apply), else note the project is in effect.
-        let rules = if project.is_some() {
-            " (rules: sibling .kicad_pro net classes)".to_string()
-        } else {
-            " (no .kicad_pro project — board-default netclass rules in effect)".to_string()
+        let has_pro = crate::netclass::project_path_for(board_path).exists();
+        let rules = match (has_pro, crate::netclass::rules_file(project)) {
+            (true, Some(f)) => format!(" (rules: sibling .kicad_pro net classes + {f})"),
+            (false, Some(f)) => format!(" (rules: {f}; no .kicad_pro — default project)"),
+            (true, None) => " (rules: sibling .kicad_pro net classes)".to_string(),
+            (false, None) => {
+                " (no .kicad_pro project — board-default netclass rules in effect)".to_string()
+            }
         };
         println!("drc{scope}{gate}: {errors} error(s), {warnings} warning(s){rules}");
         // §5.1 — state what the count covers (conflicts counts a subset).

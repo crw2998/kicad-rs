@@ -363,7 +363,7 @@ struct CopperExtent {
 /// the DRC snapshot computes it (the same shapes `copper_edge_clearance` tests).
 fn copper_extents(board: &Board, project: Option<&Value>) -> Vec<CopperExtent> {
     use kicad_drc::board_adapter::prepare_drc;
-    let prepared = prepare_drc(board, project, None, true)
+    let prepared = prepare_drc(board, project, crate::netclass::rules_text(project), true)
         .unwrap_or_else(|e| die(&format!("outline: prepare_drc: {}", e.join("; "))));
     let snap = &prepared.snapshot;
     let idx = crate::netindex::NetIndex::build(board);

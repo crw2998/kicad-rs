@@ -349,7 +349,7 @@ fn prepare_drc_with_project(
     board: &Board,
     project: Option<&Value>,
 ) -> kicad_drc::board_adapter::PreparedDrc {
-    prepare_drc(board, project, None, false)
+    prepare_drc(board, project, crate::netclass::rules_text(project), false)
         .unwrap_or_else(|e| die(&format!("prepare_drc: {e:?}")))
 }
 

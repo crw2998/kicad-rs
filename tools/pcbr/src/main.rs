@@ -354,8 +354,9 @@ const SECTIONS: &[Section] = &[
                   after that ordering, so a warning never displaces an error.
                   JSON: {count, errors, warnings (totals, never capped), by_type
                   {type: n}, shown (rows in violations), truncated (bool), limit,
+                  by_rule {"type: rule": n}, rules {project, rule_file},
                   unrouted, unconnected, complete, scope, violations:[{severity,
-                  comment,type,message,at:[{what,x,y}]}]}; text prints a
+                  comment,type,message,rule,at:[{what,x,y,uuid}]}]}; text prints a
                   "… N more not shown" line when truncated. Every row carries
                   `at` — an unconnected_items row is anchored at the two ratsnest
                   endpoints of its missing connection. `scope` states what
@@ -381,6 +382,16 @@ const SECTIONS: &[Section] = &[
                   --quick runs only the clearance/connectivity subset (skips the
                   track-width/annular/hole/via/text dimensional checks) so a
                   dense routing loop can self-check fast; full set is the default.
+                  CUSTOM RULES: a sibling <board>.kicad_dru (same stem, KiCad's
+                  custom-rules file) is loaded with the .kicad_pro and binds
+                  everywhere the project does — drc/status/conflicts, fill (pours
+                  pull back to rule clearances), and route/autoroute (the router
+                  shoves to rule clearances, not just netclass ones). `rules.
+                  rule_file` names it; each row's `rule` names the rule that set
+                  the violated constraint. A rule file that fails to parse or
+                  compile stops every command with the engine's messages; it is
+                  never silently ignored. Creepage clauses parse but the creepage
+                  check itself is not implemented (pair them with clearance).
 "# },
     Section { topics: &["route"], body: r#"  pcbr route    --board B --from R.1 --to C.2 [--layer F.Cu] [--width W_mm]
                 [--waypoints "x,y;x,y"] [--waypoint-leg from|middle|to]

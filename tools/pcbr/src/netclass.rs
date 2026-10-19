@@ -37,16 +37,99 @@ pub(crate) fn project_path_for(board_path: &str) -> PathBuf {
 /// read net classes / design-rule overrides from. A present-but-unparseable
 /// `.kicad_pro` is a hard error (fail loud — a corrupt project is a bug, not a
 /// "no classes" fallback).
+///
+/// The sibling `.kicad_dru` custom-rules file ([`load_sibling_rules`]) rides
+/// along inside the returned document under [`RULES_KEY`], so every path that
+/// already threads the project (DRC, fill, the router's clearance resolver)
+/// gets the rules without a second parameter; [`rules_text`] reads it back for
+/// `prepare_drc` / `run_all_drc`'s `dru_text` argument. KiCad always has a
+/// project when it loads a rule file (kicad-cli creates a default one for a
+/// bare board), so a `.kicad_dru` with no `.kicad_pro` yields a minimal
+/// default project document carrying the rules.
 pub(crate) fn load_sibling_project(board_path: &str) -> Option<Value> {
     let project_path = project_path_for(board_path);
-    if !project_path.exists() {
+    let rules = load_sibling_rules(board_path);
+    let mut value = if project_path.exists() {
+        let text = std::fs::read_to_string(&project_path)
+            .unwrap_or_else(|e| die(&format!("read {}: {e}", project_path.display())));
+        serde_json::from_str(&text)
+            .unwrap_or_else(|e| die(&format!("parse {}: {e}", project_path.display())))
+    } else if rules.is_some() {
+        serde_json::json!({ "meta": { "version": 3 } })
+    } else {
+        return None;
+    };
+    if let (Some((path, text)), Some(obj)) = (rules, value.as_object_mut()) {
+        obj.insert(
+            RULES_KEY.to_string(),
+            serde_json::json!({ "path": path.to_string_lossy(), "text": text }),
+        );
+    }
+    Some(value)
+}
+
+/// Key under which [`load_sibling_project`] stores the sibling `.kicad_dru`
+/// (`{"path": …, "text": …}`) in the in-memory project document. Never written
+/// to disk: every project writer re-reads the file itself.
+pub(crate) const RULES_KEY: &str = "_pcbr_kicad_dru";
+
+/// The sibling `.kicad_dru` for a board path: same stem, `.kicad_dru`
+/// extension (KiCad's `PROJECT::...` rule path is `<project>.kicad_dru`).
+pub(crate) fn rules_path_for(board_path: &str) -> PathBuf {
+    Path::new(board_path).with_extension("kicad_dru")
+}
+
+/// Read the board's sibling `.kicad_dru` custom design rules, resolved the
+/// same way as the project ([`project_path_for`]). `None` when there is no
+/// rule file. A rule file that does not parse or whose conditions do not
+/// compile is a hard error carrying the engine's diagnostics — never a silent
+/// fall back to "no rules", which would let routing and DRC run at the
+/// netclass clearance while KiCad enforces the file.
+pub(crate) fn load_sibling_rules(board_path: &str) -> Option<(PathBuf, String)> {
+    let path = rules_path_for(board_path);
+    if !path.exists() {
         return None;
     }
-    let text = std::fs::read_to_string(&project_path)
-        .unwrap_or_else(|e| die(&format!("read {}: {e}", project_path.display())));
-    let value = serde_json::from_str(&text)
-        .unwrap_or_else(|e| die(&format!("parse {}: {e}", project_path.display())));
-    Some(value)
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| die(&format!("read {}: {e}", path.display())));
+    if let Err(errors) = validate_rules(&text) {
+        die(&format!(
+            "design rules file {} has errors:\n  {}",
+            path.display(),
+            errors.join("\n  ")
+        ));
+    }
+    Some((path, text))
+}
+
+/// Parse and compile a rule file on its own (no board), so a bad file fails at
+/// load time with the engine's messages even on the paths that only `.ok()`
+/// a `prepare_drc` result.
+pub(crate) fn validate_rules(text: &str) -> Result<(), Vec<String>> {
+    use kicad_drc::drc_rule_parser::{DrcRulesParser, Reporter};
+    let mut parser = DrcRulesParser::new(text, "rules");
+    let mut reporter = Reporter::default();
+    let rules = parser.parse(&mut reporter).map_err(|e| vec![e.to_string()])?;
+    let errors = reporter.error_messages();
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let mut engine = kicad_drc::engine::DrcEngine::new();
+    for rule in rules {
+        engine.add_rule(rule);
+    }
+    engine.compile_rules()
+}
+
+/// The custom rule text [`load_sibling_project`] attached to a project
+/// document, for the `dru_text` argument of `prepare_drc` / `run_all_drc`.
+pub(crate) fn rules_text(project: Option<&Value>) -> Option<&str> {
+    project?.get(RULES_KEY)?.get("text")?.as_str()
+}
+
+/// The path of the rule file attached to a project document, for reports.
+pub(crate) fn rules_file(project: Option<&Value>) -> Option<&str> {
+    project?.get(RULES_KEY)?.get("path")?.as_str()
 }
 
 /// Load the parent `JsonSettings` (the `.kicad_pro`) for a board: read the

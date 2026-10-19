@@ -1278,7 +1278,7 @@ pub(crate) fn build_zone_connections_input(
         return None;
     }
 
-    let prepared = prepare_drc(board, project, None, true).ok()?;
+    let prepared = prepare_drc(board, project, crate::netclass::rules_text(project), true).ok()?;
     // A `ZoneFiller` is required only for its four inheritance-aware read/resolve
     // methods (`pad_flashes_layer` / `eval_zone_connection_for` /
     // `eval_thermal_relief_gap_for` / `drc_item_for_uuid`). We do NOT call
@@ -1767,7 +1767,7 @@ pub(crate) fn starved_thermal_diagnoses(
     let Some(input) = build_zone_connections_input(board, project) else {
         return Vec::new();
     };
-    let Ok(prepared) = prepare_drc(board, project, None, true) else {
+    let Ok(prepared) = prepare_drc(board, project, crate::netclass::rules_text(project), true) else {
         return Vec::new();
     };
     if prepared.state.borrow().resolve_severity(DrcCode::StarvedThermal, Severity::Undefined)

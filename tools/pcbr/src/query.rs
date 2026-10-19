@@ -924,7 +924,7 @@ pub fn locate_grid(board_path: &str, region: crate::geom::Rect, probe: &GridProb
             what = format!("track w={w:.3} on {}", Lset::name(layer));
         }
     }
-    let prepared = prepare_drc(&scratch, project.as_ref(), None, true)
+    let prepared = prepare_drc(&scratch, project.as_ref(), crate::netclass::rules_text(project.as_ref()), true)
         .unwrap_or_else(|e| die(&format!("locate --grid: prepare_drc: {}", e.join("; "))));
     let snap = &prepared.snapshot;
     let engine = &prepared.engine;
