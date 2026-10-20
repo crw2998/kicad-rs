@@ -37,6 +37,7 @@ cargo test -p pcbr --test section_05_drc_conflicts -- --ignored   # one section
 | `partial` | rvC sonnet base, 76/101 — camera + SD nets still open | routing / autoroute |
 | `power_route` | synthetic 4-pad board: net PWR (J1↔J2), SIG (J3↔J4), ~20 mm apart | deterministic route/via |
 | `close_nets` | synthetic 2-pad board: nets N1, N2 1.1 mm apart | clearance / shorts |
+| `custom_rules` | `power_route` with SIG pad S1 moved onto the straight PWR path (110, 100.6); the test writes HV/LV net classes and a `.kicad_dru` | sibling `.kicad_dru` binding in drc / route (§38) |
 | `noconn_short` | net SIG pads J1/J2 44 mm apart with a no-net SOIC-8 (U1, from smoke555) on the route line, + smoke555 `.kicad_pro` (0.2 mm track/clearance) | `route` conflict guard (D1b) |
 | `keepout_probe` | ESP32-C3-WROOM-02 (U1 at 40,35, antenna keepout at (26,16.9)-(54,27.9)) + R1/R2 whose net X crosses the antenna; built by the fixed `init`+`place` from `keepout_probe.net` | footprint keepouts follow their part (E5) |
 | `keepout_stranded` | same netlist/placement built by the PRE-fix pcbr: keepout stranded at library-local (-14,-18.1)-(14,-7.1) | `place-check` stranded-keepout detection (E5) |

@@ -7,13 +7,16 @@
 //! Fixture `custom_rules`: PWR pads P1 (100,100) and P2 (120,100); a SIG pad
 //! S1 sits at (110,100.6), right across the straight P1→P2 path, so the route
 //! must detour around it. Net classes: HV = {PWR}, LV = {SIG}, both 0.2 mm.
-//! The rule file asks 2 mm between HV and LV.
+//! The rule file asks 4 mm between HV and LV — deliberately more than the PNS
+//! node's 0.8 mm default query radius, which the router used to keep (it never
+//! set the world's max clearance), letting the optimizer pull the line in to
+//! ~1 mm from S1.
 
 mod common;
 use common::*;
 
 const RULES: &str = "(version 1)\n\
-(rule \"HV to LV\" (condition \"A.NetClass == 'HV' && B.NetClass == 'LV'\") (constraint clearance (min 2mm)))\n";
+(rule \"HV to LV\" (condition \"A.NetClass == 'HV' && B.NetClass == 'LV'\") (constraint clearance (min 4mm)))\n";
 
 const RULE_FILE: &str = "board.kicad_dru";
 
@@ -82,7 +85,7 @@ fn route_keeps_the_rule_clearance_and_drc_names_the_rule_file() {
     let r = route_pwr(&b);
     assert!(r.ok(), "route with rules: {}", r.out());
     let gap = min_track_gap_to_s1(&b);
-    assert!(gap >= 2.0 - 0.01, "route must keep the 2 mm rule clearance from S1, got {gap:.3} mm");
+    assert!(gap >= 4.0 - 0.01, "route must keep the 4 mm rule clearance from S1, got {gap:.3} mm");
 
     let d = pcbr_board(&b, "drc", &["--quick", "--json"]).json();
     assert_eq!(d["rules"]["rule_file"].as_str(), Some(RULE_FILE), "{d:#}");

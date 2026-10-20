@@ -1181,6 +1181,16 @@ pub fn build_from_board(board: &Board, prepared: PreparedDrc) -> (BoardWorld, Bo
     }
     let netclass_by_code = Rc::new(netclass_by_code);
 
+    // `SyncWorld`'s `worstClearance`: `BOARD::GetMaxClearanceValue()` (the
+    // snapshot's `m_DRCMaxClearance`, which folds in the custom rules) maxed
+    // with every pad/footprint clearance override.
+    let worst_clearance = snapshot
+        .items
+        .iter()
+        .filter_map(|i| i.drc.clearance_override)
+        .fold(snapshot.drc_max_clearance, i32::max);
+    let drc_epsilon = snapshot.drc_epsilon;
+
     let resolver: Rc<dyn RuleResolver> = Rc::new(BoardRuleResolver::new(
         prepared,
         records.clone(),
@@ -1189,7 +1199,16 @@ pub fn build_from_board(board: &Board, prepared: PreparedDrc) -> (BoardWorld, Bo
         ccount,
     ));
 
-    let bw = BoardWorld::sync(board, resolver.clone());
+    let mut bw = BoardWorld::sync(board, resolver.clone());
+    // `aWorld->SetMaxClearance( worstClearance + ClearanceEpsilon() )`. The
+    // node's collision queries only look this far around an item, so leaving
+    // the 0.8 mm constructor default let the optimizer pull a line to just
+    // past 0.8 mm from an obstacle whose rule clearance was larger (a 4 mm
+    // `.kicad_dru` rule routed at 1.04 mm). NOTE(kicad parity): never set
+    // BELOW that default — a wider query only costs time, results are exact.
+    let root = bw.world.root();
+    let max_clearance = (worst_clearance.max(0) + drc_epsilon).max(bw.world.max_clearance(root));
+    bw.world.set_max_clearance(root, max_clearance);
     let iface = BoardIface::new(resolver, net_names, ccount);
     (bw, iface)
 }
