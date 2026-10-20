@@ -1,7 +1,8 @@
 # Status report
 
-_Last updated: 2026-06-12 (Phase 5 — WASM port — complete: 392 wasm-vs-native
-comparisons with 0 unexplained diffs; workspace 185 suites green)_
+_Last updated: 2026-10-19 (pcbr `.kicad_dru` parity + full-DRC memory fix; see the
+2026-10-19 section). Phase 5 — WASM port — complete 2026-06-12: 392 wasm-vs-native
+comparisons with 0 unexplained diffs; workspace 185 suites green._
 
 ## Phase 0 — Infrastructure: DONE
 - kicad-cli 9.0.2 installed (oracle), gcc (C oracle programs), Rust stable 1.96.
@@ -228,6 +229,34 @@ pns+wasm at O1 / plot+fab+cli) — 185 suite results, 0 failures.
   `--test-threads=1` (two big boards in RAM OOMed threads=2).
 - Remote: `colewinstanley@colewinstanley.com:/git/kicad-rs.git` (SSH key auth, works
   non-interactively). Branch `master`. Push after every milestone commit.
+
+## 2026-10-19 — `.kicad_dru` parity in pcbr (powerbank power board)
+
+Brief: `/mnt/agent/scratch/kicad-rs-rule-parity/BRIEF.md`; results and per-rule
+counts: `RESULTS.md` beside it. Branch `fix-pcbr-friction-findings`.
+
+- **pcbr reads the sibling `.kicad_dru`** (finding 1) wherever it reads the
+  `.kicad_pro`: drc/status/conflicts, fill, route/autoroute (router clearance
+  resolver), zone connections, outline, locate. A rule file that fails to parse or
+  compile stops the command with the engine's messages. `drc --json` names
+  `rules.{project,rule_file}`, adds `by_rule` and per-row `rule`/`uuid`.
+- **`memberOfFootprint()`** (finding 2) ported (`testFootprintSelector`); rule-file
+  errors now fail `prepare_drc` and are printed by `kicad-cli-rs pcb drc`.
+- **Full DRC memory** (finding 4): the silk-clearance candidate builder deep-copied
+  a pour fill per silk stroke (6.4 M candidates). Full `kicad-cli-rs pcb drc` on the
+  power board: abort at 2.9 GB after 370 s → 27 s / 0.19 GB (KiCad 9.0.2: 5 s /
+  0.45 GB), report byte-identical. Also append-then-simplify mask/sliver unions,
+  shared rule-condition items, exact bbox pre-filters in kicad-math collisions.
+  Knobs: `KICAD_RS_DRC_TRACE=1`, `KICAD_RS_DRC_NO_ERROR_LIMIT=1`.
+- **Router max clearance**: `build_from_board` now does `SetMaxClearance(worst +
+  epsilon)`; the 0.8 mm default let the optimizer cut under any rule > 0.8 mm.
+- Parity on the power board (KiCad 9.0.2 refilled reference, 499-row capped
+  clearance list): every KiCad clearance row is reported by pcbr with the same item
+  pair, rule and actual distance; unconnected 418 vs 416 (GND 155 vs 153, all other
+  nets equal); track_width split identical net by net.
+- Creepage provider remains the documented stub (brief Task 4, out of scope).
+- Toolchain moved to Rust 1.99: its new clippy lints fixed (mechanical) so
+  `-D warnings` passes for the touched crates and their dependencies.
 
 ## Phase 6 — GUI: canvas parity + action parity (plan: docs/gui-plan.md)
 
