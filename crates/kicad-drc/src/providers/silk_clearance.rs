@@ -15,6 +15,8 @@
 //! candidate pairs already narrowed by the broad phase plus the effective
 //! shapes to collide. See COVERAGE.md.
 
+use std::rc::Rc;
+
 use kicad_math::shape_collisions::{collide_shapes, OwnedShape};
 use kicad_math::vector2d::Vector2I;
 use kicad_pcb::layer_ids::PcbLayerId;
@@ -33,13 +35,20 @@ use super::{format_msg_distance, severity_is_ignore};
 /// silk/target layer used for `EvalRules`, the mask-detection and the marker).
 /// `same_layer` is true for the silk-vs-silk pairs (`.first == .second`), which
 /// get the deterministic UUID swap.
+///
+/// One candidate is one broad-phase ITEM pair; the provider walks its
+/// (silk sub-shape x target sub-shape) pairs itself, in that order. Items,
+/// uuids and shape lists are SHARED with the snapshot (`Rc`), not copied: a
+/// target such as a board-wide pour fill is one huge polygon, and expanding
+/// to per-sub-shape candidates with deep copies exhausted memory on a
+/// 429-footprint board (every silk stroke over a GND pour cloned the fill).
 pub struct SilkCandidate {
-    pub ref_item: DrcItem,
-    pub ref_uuid: String,
-    pub ref_shape: OwnedShape,
-    pub test_item: DrcItem,
-    pub test_uuid: String,
-    pub test_shape: OwnedShape,
+    pub ref_item: Rc<DrcItem>,
+    pub ref_uuid: Rc<str>,
+    pub ref_shapes: Rc<Vec<OwnedShape>>,
+    pub test_item: Rc<DrcItem>,
+    pub test_uuid: Rc<str>,
+    pub test_shapes: Rc<Vec<OwnedShape>>,
     pub layer: PcbLayerId,
     pub same_layer: bool,
 }
@@ -97,11 +106,11 @@ impl DrcTestProvider for SilkClearanceProvider {
 
         for cand in &self.candidates {
             let key = if is_mask_layer(cand.layer) {
-                DedupKey::SilkItem(cand.ref_uuid.clone())
+                DedupKey::SilkItem(cand.ref_uuid.to_string())
             } else if cand.ref_uuid <= cand.test_uuid {
-                DedupKey::Pair(cand.ref_uuid.clone(), cand.test_uuid.clone())
+                DedupKey::Pair(cand.ref_uuid.to_string(), cand.test_uuid.to_string())
             } else {
-                DedupKey::Pair(cand.test_uuid.clone(), cand.ref_uuid.clone())
+                DedupKey::Pair(cand.test_uuid.to_string(), cand.ref_uuid.to_string())
             };
             if seen.contains(&key) {
                 continue;
@@ -115,15 +124,18 @@ impl DrcTestProvider for SilkClearanceProvider {
 }
 
 impl SilkClearanceProvider {
-    /// Returns `true` iff a collision was reported (so the broad-phase de-dup
-    /// can skip the remaining sub-shape pairs of this item pair).
+    /// Test the item pair's sub-shape pairs (silk shape outer, target shape
+    /// inner) until one collides. Returns `true` iff a collision was reported
+    /// (the de-dup key then skips this pair on every other layer pair). The
+    /// rule resolution depends only on the items and layer, so it is
+    /// evaluated once per item pair.
     fn check_pair(&self, ctx: &mut DrcTestContext, cand: &SilkCandidate) -> bool {
         let mut error_code = DrcCode::SilkClearance;
 
         let constraint = ctx.engine.eval_rules(
             DrcConstraintType::SilkClearance,
-            Some(&cand.ref_item),
-            Some(&cand.test_item),
+            Some(cand.ref_item.as_ref()),
+            Some(cand.test_item.as_ref()),
             cand.layer,
         );
 
@@ -152,12 +164,33 @@ impl SilkClearanceProvider {
             return false;
         }
 
+        for silk_shape in cand.ref_shapes.iter() {
+            for target_shape in cand.test_shapes.iter() {
+                if self.check_shapes(ctx, cand, &constraint, error_code, min_clearance, silk_shape, target_shape) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_shapes(
+        &self,
+        ctx: &mut DrcTestContext,
+        cand: &SilkCandidate,
+        constraint: &crate::drc_rule::DrcConstraint,
+        error_code: DrcCode,
+        min_clearance: i32,
+        silk_shape: &OwnedShape,
+        target_shape: &OwnedShape,
+    ) -> bool {
         // Same-layer pairs: order ref/test by UUID for deterministic markers.
         let (ref_uuid, test_uuid, ref_shape, test_shape) =
             if cand.same_layer && cand.ref_uuid > cand.test_uuid {
-                (&cand.test_uuid, &cand.ref_uuid, &cand.test_shape, &cand.ref_shape)
+                (&cand.test_uuid, &cand.ref_uuid, target_shape, silk_shape)
             } else {
-                (&cand.ref_uuid, &cand.test_uuid, &cand.ref_shape, &cand.test_shape)
+                (&cand.ref_uuid, &cand.test_uuid, silk_shape, target_shape)
             };
 
         let mut actual = 0;
@@ -187,8 +220,8 @@ impl SilkClearanceProvider {
             );
         }
 
-        drc.set_items(vec![ref_uuid.clone(), test_uuid.clone()]);
-        super::set_violating_rule(&mut drc, &constraint);
+        drc.set_items(vec![ref_uuid.to_string(), test_uuid.to_string()]);
+        super::set_violating_rule(&mut drc, constraint);
         ctx.report_violation(drc);
         true
     }

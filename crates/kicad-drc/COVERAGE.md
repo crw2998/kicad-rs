@@ -780,3 +780,31 @@ connectivity provider is verified-exact only on its own whitelisted board set
 outside it. Filtering-out (not whitelisted) on both sides: `track_width`,
 `connection_width`, `silk_*`, `courtyards_*`, `starved_thermal`, etc. — the
 not-yet-wired providers above.
+
+## Performance work and diagnostics (2026-10-19, finding 4 of the rule-parity brief)
+
+Full `kicad-cli-rs pcb drc` on the 429-footprint powerbank power board (152-rule
+`.kicad_dru`) aborted at a 2.9 GB address-space limit after ~370 s. It now
+finishes in 27 s at 0.19 GB peak RSS with a byte-identical report. Changes
+(all result-preserving; verified by diffing the full JSON report before/after):
+
+| Where | Change |
+|---|---|
+| `build_silk_candidates` / `providers/silk_clearance.rs` | **The memory blow-up.** Candidates were materialised per (silk sub-shape × target sub-shape) with deep copies of both `DrcItem`s and both shapes: 6.4 M candidates, each silk stroke over a GND pour cloning the whole fill. A candidate is now one broad-phase item pair holding `Rc`-shared items, uuids and shape lists; the provider walks the sub-shape pairs itself in the same order and evaluates the rules once per pair (9 651 candidates). |
+| `providers/solder_mask.rs`, `providers/sliver_checker.rs` | Item shapes are appended (`append_shape_outlines`, `TransformShapeToPolygon` semantics) and unioned by the one `Simplify()` the C++ also does, instead of `boolean_add` per item into a growing polygon (quadratic). |
+| `drc_rule_condition.rs` / `engine.rs` | `SharedItems`: one `EvalRules` call copies its two items once (`Rc`) for every rule condition instead of once per condition (×2 for the commutative retry). `PcbExprContext::items` holds `Rc<DrcItem>`. |
+| kicad-math `shape_collisions.rs` | Exact bbox pre-filters (see kicad-math COVERAGE). |
+
+Diagnostic environment knobs (not in KiCad; off by default):
+
+- `KICAD_RS_DRC_TRACE=1` — after each `run_all_drc` phase / provider, print elapsed
+  seconds and current / peak RSS to stderr (`run_all::trace`; pcbr adds the
+  zone-connections input build).
+- `KICAD_RS_DRC_NO_ERROR_LIMIT=1` — lift the per-code report caps
+  (`ERROR_LIMIT` 199 / `EXTENDED_ERROR_LIMIT` 499) so every violation is listed;
+  for parity analysis, since a capped list's composition depends on discovery order.
+
+Rule-file errors: `prepare_drc` now returns the parser's reporter errors as `Err`
+(KiCad's null log reporter makes `reportError` throw, aborting `InitEngine`), and
+`kicad-cli-rs pcb drc` prints them before exiting 3.
+

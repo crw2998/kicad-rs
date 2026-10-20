@@ -138,11 +138,19 @@ impl RunState {
     /// `DRC_ENGINE::RunTests` limit setup.
     pub fn new(severities: HashMap<DrcCode, Severity>, report_all_track_errors: bool) -> Self {
         let mut error_limits = HashMap::new();
+        // Diagnostic knob (not in KiCad): `KICAD_RS_DRC_NO_ERROR_LIMIT=1` lifts
+        // the per-code report caps so every violation is listed — for parity
+        // analysis, where a capped list's composition depends on the order
+        // the providers happen to find violations in.
+        let unlimited = std::env::var_os("KICAD_RS_DRC_NO_ERROR_LIMIT")
+            .is_some_and(|v| !v.is_empty() && v != "0");
 
         for (code, _, _) in DRCE_TABLE {
             let severity = severities.get(code).copied().unwrap_or(Severity::Error);
             let limit = if severity == Severity::Ignore {
                 0
+            } else if unlimited {
+                i32::MAX
             } else if *code == DrcCode::Clearance || *code == DrcCode::UnconnectedItems {
                 EXTENDED_ERROR_LIMIT
             } else {
@@ -2425,8 +2433,21 @@ pub fn test_footprint_selector(fp: &FootprintMeta, selector: &str) -> bool {
 }
 
 /// Append a single collision shape to a poly set (the
-/// `TransformShapeToPolygon` analogue used by sliver / mask accumulation).
+/// `TransformShapeToPolygon` analogue used by sliver / mask accumulation),
+/// unioning it in immediately.
 pub fn append_shape_to_polyset(poly: &mut ShapePolySet, shape: &OwnedShape, clearance: i32) {
+    shape_to_polysets(shape, clearance, &mut |p| poly.boolean_add(p));
+}
+
+/// `TransformShapeToPolygon` proper: append the shape's outline(s) WITHOUT a
+/// boolean, leaving overlaps for one `Simplify()` at the end (what the C++
+/// accumulation loops do). Unioning item by item into a growing polygon is
+/// quadratic on a large board.
+pub fn append_shape_outlines(poly: &mut ShapePolySet, shape: &OwnedShape, clearance: i32) {
+    shape_to_polysets(shape, clearance, &mut |p| poly.append_set(p));
+}
+
+fn shape_to_polysets(shape: &OwnedShape, clearance: i32, sink: &mut dyn FnMut(&ShapePolySet)) {
     match shape {
         OwnedShape::Circle(c) => {
             let r = c.get_radius() + clearance;
@@ -2441,19 +2462,19 @@ pub fn append_shape_to_polyset(poly: &mut ShapePolySet, shape: &OwnedShape, clea
                 ));
             }
             let chain = ShapeLineChain::from_points(&pts, true);
-            poly.boolean_add(&polyset_from_chain(&chain));
+            sink(&polyset_from_chain(&chain));
         }
         OwnedShape::Segment(s) => {
             let seg = s.get_seg();
             let w = s.get_width() / 2 + clearance;
-            poly.boolean_add(&segment_hull(seg.a, seg.b, w));
+            sink(&segment_hull(seg.a, seg.b, w));
         }
         OwnedShape::Arc(a) => {
             // Approximate the arc with its polyline and hull each segment.
             let pts = a.convert_to_polyline(ARC_LOW_DEF, None);
             let w = a.get_width() / 2 + clearance;
             for pair in pts.windows(2) {
-                poly.boolean_add(&segment_hull(pair[0], pair[1], w));
+                sink(&segment_hull(pair[0], pair[1], w));
             }
         }
         OwnedShape::Simple(s) => {
@@ -2461,15 +2482,15 @@ pub fn append_shape_to_polyset(poly: &mut ShapePolySet, shape: &OwnedShape, clea
             if clearance > 0 {
                 p.inflate(clearance, CornerStrategy::RoundAllCorners, ARC_LOW_DEF, false);
             }
-            poly.boolean_add(&p);
+            sink(&p);
         }
         OwnedShape::LineChain(c) => {
             if c.is_closed() {
-                poly.boolean_add(&polyset_from_chain(c));
+                sink(&polyset_from_chain(c));
             } else {
                 for i in 0..c.segment_count() {
                     let seg = c.segment(i);
-                    poly.boolean_add(&segment_hull(seg.a, seg.b, clearance.max(1)));
+                    sink(&segment_hull(seg.a, seg.b, clearance.max(1)));
                 }
             }
         }
@@ -2482,7 +2503,7 @@ pub fn append_shape_to_polyset(poly: &mut ShapePolySet, shape: &OwnedShape, clea
                 Vector2I::new(bb.get_left(), bb.get_bottom()),
             ];
             let chain = ShapeLineChain::from_points(&pts, true);
-            poly.boolean_add(&polyset_from_chain(&chain));
+            sink(&polyset_from_chain(&chain));
         }
     }
 }
@@ -4381,6 +4402,18 @@ fn build_silk_candidates(snapshot: &BoardSnapshot, out: &mut TierCInputs) {
         }
     }
 
+    // One shared copy of each participating item's rule-engine view and uuid.
+    let mut shared_items: HashMap<usize, (Rc<DrcItem>, Rc<str>)> = HashMap::new();
+    let mut shared = |id: usize| -> (Rc<DrcItem>, Rc<str>) {
+        shared_items
+            .entry(id)
+            .or_insert_with(|| {
+                let it = &snapshot.items[id];
+                (Rc::new(it.drc.clone()), Rc::from(it.uuid.as_str()))
+            })
+            .clone()
+    };
+
     // Per layer pair, query target candidates for each silk item bbox.
     for (silk_layer, target_layer) in SILK_LAYER_PAIRS {
         let same_layer = silk_layer == target_layer;
@@ -4420,40 +4453,38 @@ fn build_silk_candidates(snapshot: &BoardSnapshot, out: &mut TierCInputs) {
                 }
 
                 // Effective silk shape(s) on the silk layer.
-                let silk_shapes = silk_item.shape(silk_layer);
+                let silk_shapes = silk_item.shape(silk_layer).clone();
 
                 // Tented target (pad/via): substitute the hole shape, or skip
                 // when the target is tented with no hole. `aLayers.first` is the
                 // silk layer.
-                let mut hole_shape: Option<OwnedShape> = None;
-                if target_is_tented(target_item, silk_layer) {
-                    match &target_item.hole {
-                        Some(h) => hole_shape = Some(OwnedShape::Segment(h.clone())),
-                        None => continue,
-                    }
-                }
-
                 // Effective target shape(s) on the target layer (or the
                 // substituted hole).
-                let target_shapes: Vec<OwnedShape> = match &hole_shape {
-                    Some(h) => vec![h.clone()],
-                    None => target_item.shape(target_layer).as_ref().clone(),
-                };
+                let target_shapes: Rc<Vec<OwnedShape>> =
+                    if target_is_tented(target_item, silk_layer) {
+                        match &target_item.hole {
+                            Some(h) => Rc::new(vec![OwnedShape::Segment(h.clone())]),
+                            None => continue,
+                        }
+                    } else {
+                        target_item.shape(target_layer).clone()
+                    };
 
-                for silk_shape in silk_shapes.iter() {
-                    for target_shape in &target_shapes {
-                        out.silk_candidates.push(SilkCandidate {
-                            ref_item: silk_item.drc.clone(),
-                            ref_uuid: silk_item.uuid.clone(),
-                            ref_shape: silk_shape.clone(),
-                            test_item: target_item.drc.clone(),
-                            test_uuid: target_item.uuid.clone(),
-                            test_shape: target_shape.clone(),
-                            layer: target_layer,
-                            same_layer,
-                        });
-                    }
+                if silk_shapes.is_empty() || target_shapes.is_empty() {
+                    continue;
                 }
+                let (silk_drc, silk_uuid) = shared(silk_id);
+                let (target_drc, target_uuid) = shared(target_id);
+                out.silk_candidates.push(SilkCandidate {
+                    ref_item: silk_drc,
+                    ref_uuid: silk_uuid,
+                    ref_shapes: silk_shapes,
+                    test_item: target_drc,
+                    test_uuid: target_uuid,
+                    test_shapes: target_shapes,
+                    layer: target_layer,
+                    same_layer,
+                });
             }
         }
     }

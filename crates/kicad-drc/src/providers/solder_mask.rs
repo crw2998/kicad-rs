@@ -23,7 +23,7 @@ use kicad_pcb::lset::Lset;
 use kicad_pcb::padstack::PadAttrib;
 
 use crate::board_adapter::{
-    append_shape_to_polyset, collide_shape_lists, collide_shapes_with_polyset, BoardSnapshot,
+    append_shape_outlines, collide_shape_lists, collide_shapes_with_polyset, BoardSnapshot,
     RunState,
 };
 use crate::drc_item::{DrcCode, DrcItem as DrcViolation};
@@ -214,13 +214,15 @@ impl DrcTestProvider for SolderMaskProvider {
                     if let Some(fill) =
                         snap.zone_of(item.id).and_then(|z| z.fills.get(&layer))
                     {
-                        state.mask_fill.get_mut(&layer).unwrap().boolean_add(fill);
+                        state.mask_fill.get_mut(&layer).unwrap().append_set(fill);
                     }
                 } else {
                     let clearance = web_width / 2 + mask_expansion(&snap, item.id, layer);
                     let poly = state.mask_fill.get_mut(&layer).unwrap();
+                    // `TransformShapeToPolygon` appends; the single
+                    // `Simplify()` below unions the whole layer at once.
                     for s in item.shape(layer).iter() {
-                        append_shape_to_polyset(poly, s, clearance);
+                        append_shape_outlines(poly, s, clearance);
                     }
                     state.mask_items.get_mut(&layer).unwrap().push(item.id);
                 }

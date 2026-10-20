@@ -20,7 +20,7 @@ use kicad_math::vector2d::Vector2I;
 use kicad_pcb::layer_ids::PcbLayerId;
 
 use crate::board_adapter::{
-    append_shape_to_polyset, BoardSnapshot, RunState, SLIVER_ANGLE_TOLERANCE,
+    append_shape_outlines, BoardSnapshot, RunState, SLIVER_ANGLE_TOLERANCE,
     SLIVER_MINIMUM_LENGTH, SLIVER_WIDTH_TOLERANCE,
 };
 use crate::drc_item::DrcCode;
@@ -79,7 +79,7 @@ impl DrcTestProvider for SliverCheckerProvider {
                         continue;
                     }
                     if let Some(fill) = zone.fills.get(&layer) {
-                        poly.boolean_add(fill);
+                        poly.append_set(fill);
                     }
                 } else {
                     // Pads/vias contribute their flashed copper only.
@@ -87,8 +87,10 @@ impl DrcTestProvider for SliverCheckerProvider {
                     {
                         continue;
                     }
+                    // `TransformShapeToPolygon` appends; the `Simplify()`
+                    // below unions the layer once (not item by item).
                     for s in item.shape(layer).iter() {
-                        append_shape_to_polyset(&mut poly, s, 0);
+                        append_shape_outlines(&mut poly, s, 0);
                     }
                 }
             }

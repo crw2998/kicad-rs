@@ -83,8 +83,8 @@ pub trait GeometryProvider {
 /// The per-evaluation context state stashed in the libeval [`Context`]'s
 /// `user_data`. Equivalent to `PCBEXPR_CONTEXT`'s item/layer/constraint fields.
 pub struct PcbExprContext {
-    /// `m_items[0]`, `m_items[1]`. Owned [`DrcItem`] snapshots, or `None`.
-    pub items: [Option<DrcItem>; 2],
+    /// `m_items[0]`, `m_items[1]`. Shared [`DrcItem`] snapshots, or `None`.
+    pub items: [Option<Rc<DrcItem>>; 2],
     pub layer: PcbLayerId,
     pub constraint: DrcConstraintType,
     pub geometry: Option<Rc<dyn GeometryProvider>>,
@@ -96,7 +96,7 @@ impl PcbExprContext {
     }
 
     pub fn item(&self, index: usize) -> Option<&DrcItem> {
-        self.items.get(index).and_then(|i| i.as_ref())
+        self.items.get(index).and_then(|i| i.as_deref())
     }
 }
 

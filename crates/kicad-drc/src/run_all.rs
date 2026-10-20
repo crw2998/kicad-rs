@@ -170,6 +170,38 @@ fn is_parity_code(code: DrcCode) -> bool {
     )
 }
 
+/// Opt-in phase trace for performance work: with `KICAD_RS_DRC_TRACE=1`,
+/// print elapsed time and resident memory (current / peak, from
+/// `/proc/self/status`) after each DRC phase to stderr.
+pub fn trace(label: &str) {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static START: OnceLock<Instant> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        std::env::var_os("KICAD_RS_DRC_TRACE").is_some_and(|v| !v.is_empty() && v != "0")
+    }) {
+        return;
+    }
+    let start = START.get_or_init(Instant::now);
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |key: &str| -> u64 {
+        status
+            .lines()
+            .find(|l| l.starts_with(key))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+            / 1024
+    };
+    eprintln!(
+        "[drc-trace] {:>8.2}s rss {:>5} MB peak {:>5} MB  {label}",
+        start.elapsed().as_secs_f64(),
+        field("VmRSS:"),
+        field("VmHWM:"),
+    );
+}
+
 /// Build and run the Tier A dimensional / text providers, appending their bare
 /// `DrcItem`s to `sink`. Mirrors the `DRC_ENGINE::RunTests` provider loop for
 /// the manufacturing dimensional checks: each provider gets its host-built
@@ -190,6 +222,7 @@ fn run_tier_a(
     use crate::providers::via_diameter::ViaDiameterProvider;
 
     let inputs = build_tier_a_inputs(board, &prepared.snapshot);
+    trace("tier A inputs built");
 
     // `track_angle`'s `pad_at` predicate (`board->GetPad(p, {layer})`): is there
     // a flashing pad at this point on this layer? Resolve over the snapshot's
@@ -223,6 +256,7 @@ fn run_tier_a(
     for provider in &providers {
         let mut ctx = DrcTestContext::new(&prepared.engine, sink);
         provider.run(&mut ctx);
+        trace(provider.name());
     }
 }
 
@@ -245,6 +279,7 @@ fn run_tier_b(
     use crate::providers::zone_connections::ZoneConnectionsProvider;
 
     let inputs = build_tier_b_inputs(board, &prepared.snapshot, &prepared.engine);
+    trace("tier B inputs built");
 
     let mut providers: Vec<Box<dyn DrcTestProvider>> = vec![
         Box::new(FootprintChecksProvider::new(inputs.footprint_findings)),
@@ -263,6 +298,7 @@ fn run_tier_b(
     for provider in &providers {
         let mut ctx = DrcTestContext::new(&prepared.engine, sink);
         provider.run(&mut ctx);
+        trace(provider.name());
     }
 
     // matched_length / diff_pair_coupling: rule-driven. Run each per resolved
@@ -291,6 +327,11 @@ fn run_tier_c(
     use crate::providers::silk_clearance::SilkClearanceProvider;
 
     let inputs = build_tier_c_inputs(board, &prepared.snapshot, &prepared.engine);
+    trace(&format!(
+        "tier C inputs built ({} silk candidates, {} connection-width datasets)",
+        inputs.silk_candidates.len(),
+        inputs.conn_datasets.len()
+    ));
 
     // --- silk_clearance --------------------------------------------------
     {
@@ -300,6 +341,7 @@ fn run_tier_c(
         );
         let mut ctx = DrcTestContext::new(&prepared.engine, sink);
         provider.run(&mut ctx);
+        trace("silk_clearance");
     }
 
     // --- connection_width ------------------------------------------------
@@ -326,6 +368,7 @@ fn run_tier_c(
         let mut ctx = DrcTestContext::new(&prepared.engine, sink);
         provider.run(&mut ctx);
     }
+    trace("connection_width");
 }
 
 /// The connection-width midpoint hit-test + `EvalRules` confirmation
@@ -497,8 +540,10 @@ pub fn run_all_drc(
     dru_text: Option<&str>,
     options: &DrcRunOptions,
 ) -> Result<DrcRunResult, Vec<String>> {
+    trace("run_all_drc start");
     let prepared: PreparedDrc =
         prepare_drc(board, project_json, dru_text, options.report_all_track_errors)?;
+    trace("prepare_drc (snapshot + rules)");
 
     // --- run the snapshot-constructible clearance family ------------------
     // Each provider reports into the shared error-limited `RunState`.
@@ -517,6 +562,7 @@ pub fn run_all_drc(
     for provider in &providers {
         let mut ctx = DrcTestContext::new(&prepared.engine, &mut sink);
         provider.run(&mut ctx);
+        trace(provider.name());
     }
 
     // --- connectivity + parity report into the bare `ctx` sink -----------
@@ -549,6 +595,7 @@ pub fn run_all_drc(
             crate::providers::connectivity::ConnectivityProvider::new(board);
         let mut ctx = DrcTestContext::new(&prepared.engine, &mut bare_sink);
         connectivity.run(&mut ctx);
+        trace("connectivity");
     }
 
     let mut parity_run = false;

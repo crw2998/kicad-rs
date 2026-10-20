@@ -794,7 +794,10 @@ pub(crate) fn run_drc_result_with_project(
     let zone_connections = if quick {
         None
     } else {
-        crate::zone::build_zone_connections_input(target, project)
+        kicad_drc::run_all::trace("zone_connections input: start");
+        let zc = crate::zone::build_zone_connections_input(target, project);
+        kicad_drc::run_all::trace("zone_connections input built");
+        zc
     };
     let options = DrcRunOptions {
         units: DrcUnits::Mm,

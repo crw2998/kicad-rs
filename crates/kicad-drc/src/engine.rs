@@ -22,7 +22,7 @@ use crate::drc_rule::{
     DrcConstraint, DrcConstraintType, DrcImplicitSource, DrcRule, DRC_DISALLOW_FOOTPRINTS,
     DRC_DISALLOW_PADS, DRC_DISALLOW_TRACKS, DRC_DISALLOW_VIAS, DRC_DISALLOW_ZONES,
 };
-use crate::drc_rule_condition::DrcRuleCondition;
+use crate::drc_rule_condition::{DrcRuleCondition, SharedItems};
 use crate::item::DrcItem;
 use crate::pcbexpr::GeometryProvider;
 
@@ -600,12 +600,13 @@ impl DrcEngine {
             return constraint;
         };
 
+        // Copied for the rule conditions on first use, then shared by all.
+        let shared = std::cell::OnceCell::new();
         for entry in entries {
             self.process_constraint(
                 entry,
                 &mut constraint,
-                a,
-                b,
+                (a, b, &shared),
                 layer,
                 a_is_non_copper,
                 b_is_non_copper,
@@ -663,8 +664,11 @@ impl DrcEngine {
         &self,
         entry: &EngineConstraint,
         out: &mut DrcConstraint,
-        a: Option<&DrcItem>,
-        b: Option<&DrcItem>,
+        (a, b, shared): (
+            Option<&DrcItem>,
+            Option<&DrcItem>,
+            &std::cell::OnceCell<SharedItems>,
+        ),
         layer: PcbLayerId,
         a_is_non_copper: bool,
         b_is_non_copper: bool,
@@ -716,9 +720,8 @@ impl DrcEngine {
         let cond_satisfied = match &rule.condition {
             None => true,
             Some(cond) if cond.expression().is_empty() => true,
-            Some(cond) => cond.evaluate_for(
-                a,
-                b,
+            Some(cond) => cond.evaluate_for_shared(
+                shared.get_or_init(|| SharedItems::new(a, b)),
                 c.constraint_type,
                 layer,
                 self.geometry.clone(),

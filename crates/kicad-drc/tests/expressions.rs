@@ -42,8 +42,8 @@ fn eval_num_on_layer(
 
     let mut ctx = Context::new();
     let mut pcb_ctx = PcbExprContext::new(DrcConstraintType::Null, layer);
-    pcb_ctx.items[0] = a.cloned();
-    pcb_ctx.items[1] = b.cloned();
+    pcb_ctx.items[0] = a.cloned().map(std::rc::Rc::new);
+    pcb_ctx.items[1] = b.cloned().map(std::rc::Rc::new);
     ctx.set_user_data(Box::new(pcb_ctx));
 
     ucode.run(&mut ctx).as_double()
@@ -62,8 +62,8 @@ fn eval_str(expr: &str, a: Option<&DrcItem>, b: Option<&DrcItem>) -> String {
 
     let mut ctx = Context::new();
     let mut pcb_ctx = PcbExprContext::new(DrcConstraintType::Null, PcbLayerId::FCu);
-    pcb_ctx.items[0] = a.cloned();
-    pcb_ctx.items[1] = b.cloned();
+    pcb_ctx.items[0] = a.cloned().map(std::rc::Rc::new);
+    pcb_ctx.items[1] = b.cloned().map(std::rc::Rc::new);
     ctx.set_user_data(Box::new(pcb_ctx));
 
     ucode.run(&mut ctx).as_string()

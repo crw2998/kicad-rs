@@ -132,18 +132,34 @@ impl DrcRuleCondition {
         if self.expression.is_empty() {
             return true;
         }
+        self.evaluate_for_shared(&SharedItems::new(a, b), constraint, layer, geometry)
+    }
+
+    /// [`Self::evaluate_for`] on items already prepared by [`SharedItems`], so
+    /// one `EvalRules` call copies its two items once for all the rule
+    /// conditions it evaluates, not once per condition.
+    pub fn evaluate_for_shared(
+        &self,
+        items: &SharedItems,
+        constraint: DrcConstraintType,
+        layer: PcbLayerId,
+        geometry: Option<Rc<dyn GeometryProvider>>,
+    ) -> bool {
+        if self.expression.is_empty() {
+            return true;
+        }
 
         let Some(ucode) = &self.ucode else {
             return false;
         };
 
-        if self.run(ucode, a, b, constraint, layer, geometry.clone()) {
+        if self.run(ucode, items.a.clone(), items.b.clone(), constraint, layer, geometry.clone()) {
             return true;
         }
 
-        if b.is_some() {
+        if items.b.is_some() {
             // Commutative retry with the items swapped.
-            return self.run(ucode, b, a, constraint, layer, geometry);
+            return self.run(ucode, items.b.clone(), items.a.clone(), constraint, layer, geometry);
         }
 
         false
@@ -152,8 +168,8 @@ impl DrcRuleCondition {
     fn run(
         &self,
         ucode: &Ucode,
-        a: Option<&DrcItem>,
-        b: Option<&DrcItem>,
+        a: Option<Rc<DrcItem>>,
+        b: Option<Rc<DrcItem>>,
         constraint: DrcConstraintType,
         layer: PcbLayerId,
         geometry: Option<Rc<dyn GeometryProvider>>,
@@ -161,14 +177,31 @@ impl DrcRuleCondition {
         let mut ctx = Context::new();
         let mut pcb_ctx = PcbExprContext::new(constraint, layer);
 
-        // Teardrop-area zones are treated as tracks for rule matching.
-        pcb_ctx.items[0] = a.cloned().map(with_teardrop_override);
-        pcb_ctx.items[1] = b.cloned().map(with_teardrop_override);
+        pcb_ctx.items[0] = a;
+        pcb_ctx.items[1] = b;
         pcb_ctx.geometry = geometry;
 
         ctx.set_user_data(Box::new(pcb_ctx));
 
         ucode.run(&mut ctx).as_double() != 0.0
+    }
+}
+
+/// The item pair a condition is evaluated against, copied once (the
+/// expression context owns its items) with the teardrop-zone-as-track type
+/// override already applied.
+pub struct SharedItems {
+    a: Option<Rc<DrcItem>>,
+    b: Option<Rc<DrcItem>>,
+}
+
+impl SharedItems {
+    pub fn new(a: Option<&DrcItem>, b: Option<&DrcItem>) -> Self {
+        // Teardrop-area zones are treated as tracks for rule matching.
+        SharedItems {
+            a: a.cloned().map(with_teardrop_override).map(Rc::new),
+            b: b.cloned().map(with_teardrop_override).map(Rc::new),
+        }
     }
 }
 

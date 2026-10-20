@@ -458,6 +458,39 @@ fn collide_circle_segment(
 }
 
 /// `Collide( SHAPE_LINE_CHAIN_BASE, SHAPE_LINE_CHAIN_BASE, ... )`
+/// Vertex bbox of a shape whose collision geometry is exactly its vertices'
+/// segments (simple polygons, line chains, rectangles); `None` for anything
+/// else, which disables the triangle pre-filter for it.
+fn polygonal_bbox(shape: &ShapeRef) -> Option<(i64, i64, i64, i64)> {
+    match shape {
+        ShapeRef::Simple(s) => chain_point_bbox(*s),
+        ShapeRef::LineChain(c) => chain_point_bbox(*c),
+        ShapeRef::Rect(r) => {
+            let b = r.bbox(0);
+            Some((b.get_left() as i64, b.get_top() as i64, b.get_right() as i64, b.get_bottom() as i64))
+        }
+        _ => None,
+    }
+}
+
+/// `(min_x, min_y, max_x, max_y)` over a chain's vertices, `None` if empty.
+fn chain_point_bbox(c: &dyn LineChainBase) -> Option<(i64, i64, i64, i64)> {
+    let n = c.get_point_count();
+    if n == 0 {
+        return None;
+    }
+    let p0 = c.get_point(0);
+    let mut bb = (p0.x as i64, p0.y as i64, p0.x as i64, p0.y as i64);
+    for i in 1..n {
+        let p = c.get_point(i as i32);
+        bb.0 = bb.0.min(p.x as i64);
+        bb.1 = bb.1.min(p.y as i64);
+        bb.2 = bb.2.max(p.x as i64);
+        bb.3 = bb.3.max(p.y as i64);
+    }
+    Some(bb)
+}
+
 fn collide_chain_base_chain_base(
     a: &dyn LineChainBase,
     b: &dyn LineChainBase,
@@ -466,6 +499,23 @@ fn collide_chain_base_chain_base(
     location: Option<&mut Vector2I>,
     _mtv: Option<&mut Vector2I>,
 ) -> bool {
+    // Exact early-out (perf only, not in the C++): every segment and every
+    // vertex lies inside its chain's point bbox, so if the two boxes are at
+    // least `clearance` apart along an axis (and not touching), no segment pair
+    // can collide and neither chain can contain the other's first point —
+    // the C++ result would be `false` with nothing written. DRC candidates
+    // come from an R-tree query at the board's WORST-case clearance, so most
+    // pairs fail this test at their own (smaller) clearance; skipping the
+    // O(n·m) segment loop for them is what keeps rule-heavy boards tractable.
+    if let (Some(ba), Some(bb)) = (chain_point_bbox(a), chain_point_bbox(b)) {
+        let gap_x = (bb.0 - ba.2).max(ba.0 - bb.2);
+        let gap_y = (bb.1 - ba.3).max(ba.1 - bb.3);
+        let gap = gap_x.max(gap_y);
+        if gap > 0 && gap >= clearance as i64 {
+            return false;
+        }
+    }
+
     let mut closest_dist = i32::MAX;
     let mut nearest = Vector2I::default();
 
@@ -1215,7 +1265,26 @@ pub fn collide_polyset_shape(
 
     let want_detail = actual.is_some() || location.is_some();
 
+    // Exact triangle pre-filter (perf only): a triangle whose bbox is at least
+    // `clearance` away from the shape's bbox along an axis cannot collide.
+    // KiCad's DRC reaches the same triangles through the zone R-tree
+    // (`m_CopperZoneRTreeCache`); without it every pad tested against a pour
+    // walked the whole fill's triangulation.
+    let shape_bbox = polygonal_bbox(shape);
+    let out_of_reach = |tri: &TriRef| -> bool {
+        let Some((x0, y0, x1, y1)) = shape_bbox else { return false };
+        let tx0 = tri.a.x.min(tri.b.x).min(tri.c.x) as i64;
+        let ty0 = tri.a.y.min(tri.b.y).min(tri.c.y) as i64;
+        let tx1 = tri.a.x.max(tri.b.x).max(tri.c.x) as i64;
+        let ty1 = tri.a.y.max(tri.b.y).max(tri.c.y) as i64;
+        let gap = (tx0 - x1).max(x0 - tx1).max(ty0 - y1).max(y0 - ty1);
+        gap > 0 && gap >= clearance as i64
+    };
+
     let mut check_tri = |tri: TriRef| -> Option<bool> {
+        if out_of_reach(&tri) {
+            return None;
+        }
         if want_detail {
             let mut tri_actual = 0;
             let mut tri_location = Vector2I::default();
