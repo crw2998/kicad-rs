@@ -90,9 +90,7 @@ impl<'b> ConnectivityAlgo<'b> {
     }
 
     pub fn clear_dirty_flags(&mut self) {
-        for d in &mut self.dirty_nets {
-            *d = false;
-        }
+        self.dirty_nets.fill(false);
     }
 
     fn new_item(

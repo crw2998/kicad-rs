@@ -230,7 +230,7 @@ impl RnNet {
 
 fn to_points(coords: &[f64]) -> Vec<delaunator::Point> {
     coords
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|c| delaunator::Point { x: c[0], y: c[1] })
         .collect()
 }

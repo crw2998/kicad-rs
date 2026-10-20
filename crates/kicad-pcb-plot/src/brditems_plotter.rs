@@ -1816,25 +1816,24 @@ pub fn stroke_owned_shape(
     let gap_len = (gap_ratio + 1.0).max(1.0) * width as f64;
 
     let mut strokes = [width as f64; 6];
-    let wrap_around;
 
-    match line_style {
+    let wrap_around = match line_style {
         PcbLineStyle::Dash => {
             strokes[0] = dash_len;
             strokes[1] = gap_len;
-            wrap_around = 2;
+            2
         }
         PcbLineStyle::Dot => {
             strokes[0] = dot_len;
             strokes[1] = gap_len;
-            wrap_around = 2;
+            2
         }
         PcbLineStyle::DashDot => {
             strokes[0] = dash_len;
             strokes[1] = gap_len;
             strokes[2] = dot_len;
             strokes[3] = gap_len;
-            wrap_around = 4;
+            4
         }
         PcbLineStyle::DashDotDot => {
             strokes[0] = dash_len;
@@ -1843,10 +1842,10 @@ pub fn stroke_owned_shape(
             strokes[3] = gap_len;
             strokes[4] = dot_len;
             strokes[5] = gap_len;
-            wrap_around = 6;
+            6
         }
         _ => return,
-    }
+    };
 
     match shape {
         OwnedShape::Segment(line) => {

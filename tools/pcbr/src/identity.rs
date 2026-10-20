@@ -259,9 +259,9 @@ mod tests {
     /// same netlist produce the same ids.
     #[test]
     fn derivation_is_reproducible_and_v4_shaped() {
-        assert_eq!(derive("pcbr/v1\0SW1\0pad\01"), derive("pcbr/v1\0SW1\0pad\01"));
-        assert_ne!(derive("pcbr/v1\0SW1\0pad\01"), derive("pcbr/v1\0SW2\0pad\01"));
-        let s = derive("pcbr/v1\0SW1\0pad\01").as_string();
+        assert_eq!(derive("pcbr/v1\0SW1\0pad\x001"), derive("pcbr/v1\0SW1\0pad\x001"));
+        assert_ne!(derive("pcbr/v1\0SW1\0pad\x001"), derive("pcbr/v1\0SW2\0pad\x001"));
+        let s = derive("pcbr/v1\0SW1\0pad\x001").as_string();
         assert_eq!(s.len(), 36, "hyphenated uuid: {s}");
         assert_eq!(&s[14..15], "4", "version nibble is 4: {s}");
         assert!(

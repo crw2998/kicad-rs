@@ -314,25 +314,22 @@ impl<T: VecCoord> Vector2<T> {
             return Vector2::default();
         }
 
-        let new_x;
-        let new_y;
+        
 
-        if self.x.abs() == self.y.abs() {
+        let (new_x, new_y) = if self.x.abs() == self.y.abs() {
             let v = new_length.abs().to_f64() * std::f64::consts::FRAC_1_SQRT_2;
-            new_x = v;
-            new_y = v;
+            (v, v)
         } else {
             let x_sq = self.x.to_ext().wmul(self.x.to_ext());
             let y_sq = self.y.to_ext().wmul(self.y.to_ext());
             let l_sq = x_sq.wadd(y_sq);
             let new_length_sq = new_length.to_ext().wmul(new_length.to_ext());
-            new_x = <T::Ext as VecCoord>::rescale(new_length_sq, x_sq, l_sq)
+            (<T::Ext as VecCoord>::rescale(new_length_sq, x_sq, l_sq)
                 .to_f64()
-                .sqrt();
-            new_y = <T::Ext as VecCoord>::rescale(new_length_sq, y_sq, l_sq)
+                .sqrt(), <T::Ext as VecCoord>::rescale(new_length_sq, y_sq, l_sq)
                 .to_f64()
-                .sqrt();
-        }
+                .sqrt())
+        };
 
         let zero = T::default();
         let rx = if self.x < zero {

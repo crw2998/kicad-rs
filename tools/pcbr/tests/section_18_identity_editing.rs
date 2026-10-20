@@ -260,9 +260,8 @@ fn place_keep_copper_moves_but_warns() {
         "the move must warn on stderr, got: {:?}",
         r.stderr
     );
-    assert_eq!(
+    assert!(
         r.json()["copper_left"].as_i64().unwrap_or(0) > 0,
-        true,
         "the report counts the copper left behind: {}",
         r.stdout
     );

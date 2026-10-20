@@ -163,29 +163,27 @@ pub fn calc_arc_mid(
 pub fn rotate_point(point: &mut Vector2I, angle: EdaAngle) {
     let angle = angle.normalize();
 
-    let pt;
-
     // Cheap and dirty optimizations for 0, 90, 180, and 270 degrees.
-    if angle == ANGLE_0 {
-        pt = *point;
+    let pt = if angle == ANGLE_0 {
+        *point
     } else if angle == ANGLE_90 {
         /* sin = 1, cos = 0 */
-        pt = Vector2I::new(point.y, point.x.wrapping_neg());
+        Vector2I::new(point.y, point.x.wrapping_neg())
     } else if angle == ANGLE_180 {
         /* sin = 0, cos = -1 */
-        pt = Vector2I::new(point.x.wrapping_neg(), point.y.wrapping_neg());
+        Vector2I::new(point.x.wrapping_neg(), point.y.wrapping_neg())
     } else if angle == ANGLE_270 {
         /* sin = -1, cos = 0 */
-        pt = Vector2I::new(point.y.wrapping_neg(), point.x);
+        Vector2I::new(point.y.wrapping_neg(), point.x)
     } else {
         let sinus = angle.sin();
         let cosinus = angle.cos();
 
-        pt = Vector2I::new(
+        Vector2I::new(
             kiround_i32(point.y as f64 * sinus + point.x as f64 * cosinus),
             kiround_i32(point.y as f64 * cosinus - point.x as f64 * sinus),
-        );
-    }
+        )
+    };
 
     *point = pt;
 }
@@ -221,29 +219,27 @@ pub fn get_rotated_about(vector: Vector2I, centre: Vector2I, angle: EdaAngle) ->
 pub fn rotate_point_d(point: &mut Vector2D, angle: EdaAngle) {
     let angle = angle.normalize();
 
-    let pt;
-
     // Cheap and dirty optimizations for 0, 90, 180, and 270 degrees.
-    if angle == ANGLE_0 {
-        pt = *point;
+    let pt = if angle == ANGLE_0 {
+        *point
     } else if angle == ANGLE_90 {
         /* sin = 1, cos = 0 */
-        pt = Vector2D::new(point.y, -point.x);
+        Vector2D::new(point.y, -point.x)
     } else if angle == ANGLE_180 {
         /* sin = 0, cos = -1 */
-        pt = Vector2D::new(-point.x, -point.y);
+        Vector2D::new(-point.x, -point.y)
     } else if angle == ANGLE_270 {
         /* sin = -1, cos = 0 */
-        pt = Vector2D::new(-point.y, point.x);
+        Vector2D::new(-point.y, point.x)
     } else {
         let sinus = angle.sin();
         let cosinus = angle.cos();
 
-        pt = Vector2D::new(
+        Vector2D::new(
             point.y * sinus + point.x * cosinus,
             point.y * cosinus - point.x * sinus,
-        );
-    }
+        )
+    };
 
     *point = pt;
 }

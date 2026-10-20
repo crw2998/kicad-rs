@@ -180,8 +180,9 @@ fn place_moves_and_rotates_footprint_keepout_with_its_part() {
     assert_eq!(zones1.len(), 1);
 
     // Which 90° rotation carried the pads?
-    let maps: [fn((f64, f64)) -> (f64, f64); 2] = [|(x, y)| (y, -x), |(x, y)| (-y, x)];
-    let apply = |m: fn((f64, f64)) -> (f64, f64), p: (f64, f64)| {
+    type Rot = fn((f64, f64)) -> (f64, f64);
+    let maps: [Rot; 2] = [|(x, y)| (y, -x), |(x, y)| (-y, x)];
+    let apply = |m: Rot, p: (f64, f64)| {
         let (dx, dy) = m((p.0 - o.0, p.1 - o.1));
         (dx + o2.0, dy + o2.1)
     };

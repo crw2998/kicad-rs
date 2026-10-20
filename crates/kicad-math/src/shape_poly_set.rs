@@ -2246,7 +2246,7 @@ impl ShapePolySet {
 
             let indices: Vec<usize> = triangulation.triangle_indices();
 
-            for tri in indices.chunks_exact(3) {
+            for tri in indices.as_chunks::<3>().0 {
                 tpoly.add_triangle(tri[0] as u32, tri[1] as u32, tri[2] as u32);
             }
 

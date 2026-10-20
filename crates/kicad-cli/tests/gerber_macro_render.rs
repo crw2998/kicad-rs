@@ -216,7 +216,7 @@ D13*\nX5000000Y-12000000D03*\nD14*\nX12000000Y-12000000D03*\nD15*\nX19000000Y-12
     // Thermal: ring 3/2 mm with 45-deg gaps; centre hole empty; ring copper on axis.
     assert!(!r.copper(12.0, -12.0), "thermal centre must be a hole");
     assert!(r.copper(13.25, -12.0) && r.copper(12.0, -10.75), "thermal ring on the axes");
-    assert!(!r.copper(12.0 + 1.25 * 0.7071, -12.0 + 1.25 * 0.7071), "thermal gap on the 45-deg diagonal");
+    assert!(!r.copper(12.0 + 1.25 * std::f64::consts::FRAC_1_SQRT_2, -12.0 + 1.25 * std::f64::consts::FRAC_1_SQRT_2), "thermal gap on the 45-deg diagonal");
     // Regular hexagon, diameter 2.5: vertex on +x at 1.25.
     assert!(r.copper(20.1, -12.0) && !r.copper(19.0, -10.85), "hexagon vertex on +x, flat top");
 }
