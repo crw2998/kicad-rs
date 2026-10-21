@@ -1,7 +1,7 @@
 # Status report
 
-_Last updated: 2026-10-19 (pcbr `.kicad_dru` parity + full-DRC memory fix; see the
-2026-10-19 section). Phase 5 — WASM port — complete 2026-06-12: 392 wasm-vs-native
+_Last updated: 2026-10-21 (pcbr routing-friction fixes from the powerbank attempt C;
+see the 2026-10-21 section). 2026-10-19: pcbr `.kicad_dru` parity + full-DRC memory fix. Phase 5 — WASM port — complete 2026-06-12: 392 wasm-vs-native
 comparisons with 0 unexplained diffs; workspace 185 suites green._
 
 ## Phase 0 — Infrastructure: DONE
@@ -257,6 +257,41 @@ counts: `RESULTS.md` beside it. Branch `fix-pcbr-friction-findings`.
 - Creepage provider remains the documented stub (brief Task 4, out of scope).
 - Toolchain moved to Rust 1.99: its new clippy lints fixed (mechanical) so
   `-D warnings` passes for the touched crates and their dependencies.
+
+## 2026-10-21 — pcbr friction from the powerbank routing attempt C
+
+Brief: `/mnt/agent/scratch/kicad-rs-friction-attemptC/BRIEF.md` (fixtures beside
+it). Branch `fix-pcbr-friction-findings`.
+
+- **`fill` panic** (finding 1): a stored zone fill that is a zero-area sliver
+  unfractures to a polygon with no outline, and `split_collinear_outlines` indexed
+  it (the C++ reads the same empty vector — undefined behaviour). Skipped there; the
+  following union drops it. `fill --region` on the power board fills again. Tests in
+  kicad-math and kicad-zone-filler carry the sliver.
+- **Route refusals** (finding 2): blockers are measured per layer the attempt used
+  at each pad (plus, for a dip, the inner layer beside the pad, marked
+  `via_landing`), so an F.Cu pad is no longer "blocked" by B.Cu/In1/In2 pours at
+  0.000 mm. Each blocker carries the rule it is held to (`required_mm`, `rule`).
+  New JSON `attempted`, `escape` (track-start points per endpoint pad: is the
+  failure AT a pad or between them) and `floor` (see below), mirrored in the prose.
+- **`autoroute --timeout S`** (finding 3) stops before its next router call and
+  keeps/writes what it committed (`timed_out`, `not_attempted_connections`);
+  `--budget-per-connection S` stops a connection's alternatives; `--rip-up-any`
+  lets rip-up rip and re-route unlocked nets outside the pass under the same
+  strict-gain rule. Measured on the six-net batch with `--timeout 240`: stopped at
+  259 s, 7 connections kept and written, 5 listed as not attempted.
+- **Clearance overrides** (finding 4a): `drc` warns (`clearance_overrides`) when a
+  pad/footprint `(clearance …)` is smaller than a rule it replaces. U103 with its
+  stock `(clearance 0.2)` restored: "footprint clearance 0.200 mm overrides rule
+  'HV-internal to low-voltage creepage (outer surface)' (4.000 mm)".
+- **Package floor** (finding 4b): `drc --floor [--floor-width W]` lists pads no
+  track can leave under the rules (every point of the pad too close to an other-net
+  pad of its own footprint). Power board, tiered rules, 0.127 mm: 32 pads in 8
+  parts (the brief's `package_floor.py`: 54 pad pairs in 8 parts). `route` names a
+  floored endpoint and tells a PACKAGE floor (no width fits) from a WIDTH floor
+  (names the widest track that does fit).
+- New pcbr module `rule_probe.rs` (probe tracks in a scratch DRC snapshot) backs the
+  last three. Tests: pcbr §39 (rule diagnostics), §40 (autoroute budgets).
 
 ## Phase 6 — GUI: canvas parity + action parity (plan: docs/gui-plan.md)
 

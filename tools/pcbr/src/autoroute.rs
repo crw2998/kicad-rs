@@ -41,6 +41,7 @@ use kicad_connectivity::{BoardItemRef, ConnectivityData};
 use kicad_pcb::board::{Board, TrackItem};
 
 use serde_json::{json, Value};
+use std::time::{Duration, Instant};
 
 use crate::connect::{ratsnest, RatEdge};
 use crate::geom::Rect;
@@ -268,6 +269,19 @@ pub(crate) struct Policy {
     /// R3-39 — `--progress`: one stderr line per connection as it is committed or
     /// given up (and per rip-up / sweep decision).
     pub(crate) progress: bool,
+    /// `--timeout SECONDS`: the pass's wall-clock deadline. Checked before every
+    /// router call, so the pass stops at most one router call after it; what is
+    /// already committed is KEPT and written (every kept connection passed the
+    /// same guards it always does). `None` = no limit.
+    pub(crate) deadline: Option<Instant>,
+    /// `--budget-per-connection SECONDS`: once a connection has spent this long,
+    /// no further alternative (dip layer, pad pair, rip-up escalation) is
+    /// started for it. A router call already running is not interrupted.
+    pub(crate) conn_budget: Option<Duration>,
+    /// `--rip-up-any`: the rip-up pass may also rip copper of nets OUTSIDE this
+    /// pass (not locked) when that is what blocks a stuck connection, provided
+    /// every ripped net comes back at least as connected as it was.
+    pub(crate) rip_up_any: bool,
 }
 
 impl Default for Policy {
@@ -280,6 +294,9 @@ impl Default for Policy {
             lock: true,
             alt_pairs: DEFAULT_ALT_PAIRS,
             progress: false,
+            deadline: None,
+            conn_budget: None,
+            rip_up_any: false,
         }
     }
 }
@@ -420,6 +437,22 @@ pub(crate) const DEFAULT_RIP_UP: usize = 3;
 const BLOCK_CORRIDOR_MM: f64 = 2.5;
 
 impl Policy {
+    /// Has the pass's `--timeout` deadline passed?
+    fn timed_out(&self) -> bool {
+        self.deadline.map(|d| Instant::now() >= d).unwrap_or(false)
+    }
+
+    /// The instant after which no new router call is started for a connection
+    /// whose attempts began at `started`: the earlier of its
+    /// `--budget-per-connection` and the pass deadline.
+    fn conn_until(&self, started: Instant) -> Option<Instant> {
+        let budget = self.conn_budget.map(|b| started + b);
+        match (budget, self.deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     /// Is this kept route's detour over the caller's budget? `None` (the default)
     /// never rejects — the pre-H4 behaviour, where a detour is only REPORTED.
     fn over_detour(&self, length_mm: f64, straight_mm: f64) -> bool {
@@ -468,6 +501,9 @@ struct MissDetail {
     blockers: Vec<Value>,
     /// The board-edge spots a `refused_edge` route would have violated.
     edge_violations: Vec<Value>,
+    /// Endpoint pads no routing can connect under the rules (`route`'s
+    /// `floor`, see `drc --floor`).
+    floor: Vec<Value>,
     /// The (x, y) mm points of every item above — the rip-up pass's evidence of
     /// WHICH committed copper is actually in the way (R3-03).
     hot: Vec<(f64, f64)>,
@@ -477,19 +513,10 @@ impl MissDetail {
     fn from_result(r: &crate::route::RouteResult) -> MissDetail {
         let mut d = MissDetail::default();
         for b in &r.blockers {
-            d.blockers.push(json!({
-                "pad": b.pad,
-                "net": b.net,
-                "layer": b.layer,
-                "kind": b.kind,
-                "ref": b.reference,
-                "x": b.x,
-                "y": b.y,
-                "gap_mm": b.gap_mm,
-                "side": b.side,
-            }));
+            d.blockers.push(b.to_json());
             d.hot.push((b.x, b.y));
         }
+        d.floor = r.floor.iter().map(|f| f.to_json()).collect();
         for h in &r.edge_hits {
             d.edge_violations.push(json!({
                 "net": h.net,
@@ -535,6 +562,26 @@ impl MissDetail {
         if !self.edge_violations.is_empty() {
             row["edge_violations"] = take(&self.edge_violations);
             row["edge_violations_count"] = json!(self.edge_violations.len());
+        }
+        if !self.floor.is_empty() {
+            // `--summary`: one compact line per floored pad (the reason already
+            // says which pads block it and under which rule).
+            row["floor"] = match cap {
+                None => Value::Array(self.floor.clone()),
+                Some(_) => Value::Array(
+                    self.floor
+                        .iter()
+                        .map(|f| {
+                            json!({
+                                "pad": f["pad"],
+                                "net": f["net"],
+                                "kind": f["kind"],
+                                "max_width_mm": f["max_width_mm"],
+                            })
+                        })
+                        .collect(),
+                ),
+            };
         }
     }
 }
@@ -867,7 +914,8 @@ fn route_edge(
     width_iu: Option<i32>,
     project: Option<&Value>,
     policy: Policy,
-) -> Attempt {
+    until: Option<Instant>,
+) -> (Attempt, bool) {
     let home = attempt_edge(board, before_board, base, e, layer_name, width_iu, project, policy);
     // Good enough on the home layer: take it and pay for nothing more.
     // R4-02 — "good enough" is now [`wants_dip`] (1.35x and >= 3 mm of wasted
@@ -876,7 +924,7 @@ fn route_edge(
     // it is accepted, and the better of the two is kept — which is what makes a
     // 4-layer board use its inner copper at all.
     if home.connected() && !wants_dip(home.length_mm, e.len_mm) {
-        return home;
+        return (home, false);
     }
     // A connection whose pads sit on DIFFERENT copper layers already routes
     // through a via (`RouteShape::CrossLayer`, reported as `A->B`); `--layer`
@@ -884,7 +932,7 @@ fn route_edge(
     // identical route. A STRUCTURAL miss (a pad on no enabled copper layer) is
     // not about layers either. Report what the one attempt found.
     if home.layer.matches("->").count() == 1 || home.status == RouteStatus::Unroutable {
-        return home;
+        return (home, false);
     }
 
     let (mut best, mut miss) = if home.connected() {
@@ -892,7 +940,12 @@ fn route_edge(
     } else {
         (None, Some(home))
     };
+    let mut cut = false;
     for lay in dip_candidates(before_board, layer_name, policy.dip_layers) {
+        if until.map(|u| Instant::now() >= u).unwrap_or(false) {
+            cut = true;
+            break;
+        }
         let a = attempt_edge(board, before_board, base, e, &lay, width_iu, project, policy);
         if a.connected() {
             // R4-02 — CHEAPEST wins, where a dip's two vias are charged at
@@ -919,12 +972,12 @@ fn route_edge(
     match best {
         Some(b) => {
             board.tracks = b.tracks.clone();
-            b
+            (b, cut)
         }
         None => {
             let m = miss.expect("the home attempt is recorded as a miss");
             board.tracks = base.to_vec();
-            m
+            (m, cut)
         }
     }
 }
@@ -1029,20 +1082,48 @@ fn route_conn(
     project: Option<&Value>,
     policy: Policy,
 ) -> ConnOutcome {
-    let first = route_edge(board, before_board, base, e, layer_name, width_iu, project, policy);
+    let until = policy.conn_until(Instant::now());
+    let expired = || until.map(|u| Instant::now() >= u).unwrap_or(false);
+    let (mut first, mut cut) =
+        route_edge(board, before_board, base, e, layer_name, width_iu, project, policy, until);
     if first.connected() || policy.alt_pairs == 0 {
+        if cut && !first.connected() {
+            note_cut_short(&mut first, policy);
+        }
         return ConnOutcome { attempt: first, used: clone_edge(e), alt_rank: 0, tried: Vec::new() };
     }
     let mut tried = Vec::new();
     for (k, alt) in alt_pairs(before_board, e, policy.alt_pairs).into_iter().enumerate() {
-        let a = route_edge(board, before_board, base, &alt, layer_name, width_iu, project, policy);
+        if expired() {
+            cut = true;
+            break;
+        }
+        let (a, c) =
+            route_edge(board, before_board, base, &alt, layer_name, width_iu, project, policy, until);
+        cut |= c;
         tried.push((pair_label(&alt), a.status));
         if a.connected() {
             return ConnOutcome { attempt: a, used: alt, alt_rank: k + 1, tried };
         }
     }
     board.tracks = base.to_vec();
+    if cut {
+        note_cut_short(&mut first, policy);
+    }
     ConnOutcome { attempt: first, used: clone_edge(e), alt_rank: 0, tried }
+}
+
+/// Say on a miss that not every alternative was tried, and why.
+fn note_cut_short(a: &mut Attempt, policy: Policy) {
+    let why = if policy.timed_out() {
+        "the pass --timeout passed".to_string()
+    } else {
+        format!(
+            "its --budget-per-connection {:.0}s was spent",
+            policy.conn_budget.map(|d| d.as_secs_f64()).unwrap_or(0.0)
+        )
+    };
+    a.reason = format!("{} (not every dip layer / alternative pad pair was tried: {why})", a.reason);
 }
 
 /// R3-02 — the stage a connection is committed in. Stages run in this order;
@@ -1111,6 +1192,11 @@ struct RipStats {
     no_gain: usize,
     /// …kept: the board strictly gained.
     recovered: usize,
+    /// `--timeout` — stuck connections the pass deadline left unexamined.
+    timed_out: usize,
+    /// `--rip-up-any` — stuck connections recovered by ripping (and re-routing)
+    /// copper of nets outside the pass; one row each.
+    recovered_outside: Vec<Value>,
 }
 
 impl RipStats {
@@ -1126,6 +1212,8 @@ impl RipStats {
             "conflict": self.conflict,
             "no_gain": self.no_gain,
             "recovered": self.recovered,
+            "timed_out": self.timed_out,
+            "recovered_outside": self.recovered_outside,
         })
     }
 }
@@ -1159,7 +1247,7 @@ fn run_pass(
     width_iu: Option<i32>,
     project: Option<&Value>,
     policy: Policy,
-) -> (Vec<Record>, RipStats, usize) {
+) -> PassResult {
     let total = edges.len();
     // R4-08 — the copper the board already carried, so the report can say
     // exactly how much of the pass's OWN copper it locked (the file format has
@@ -1168,7 +1256,31 @@ fn run_pass(
     let stage_of = |i: usize| stages.get(i).copied().unwrap_or(Stage::Signal);
     let mut records: Vec<Record> = Vec::with_capacity(total);
     let mut current: Option<Stage> = None;
+    let mut not_attempted: Vec<String> = Vec::new();
+    // Test knob (not a CLI flag): `PCBR_TIMEOUT_AFTER_CONNECTIONS=N` makes the
+    // `--timeout` deadline pass once N connections have been attempted, so the
+    // timeout path can be tested without depending on wall-clock speed.
+    let cutoff: Option<usize> =
+        std::env::var("PCBR_TIMEOUT_AFTER_CONNECTIONS").ok().and_then(|v| v.parse().ok());
+    let mut policy = policy;
     for (ix, e) in edges.iter().enumerate() {
+        if cutoff == Some(ix) {
+            policy.deadline = Some(Instant::now());
+        }
+        // `--timeout`: stop before starting another connection; everything
+        // committed so far stays.
+        if policy.timed_out() {
+            not_attempted = edges[ix..].iter().map(pair_label).collect();
+            progress_line(
+                policy,
+                &format!(
+                    "timeout: the pass deadline passed after {ix}/{total} connection(s); {} not \
+                     attempted, committed copper is kept",
+                    total - ix
+                ),
+            );
+            break;
+        }
         let stage = stage_of(ix);
         if current != Some(stage) {
             current = Some(stage);
@@ -1246,7 +1358,20 @@ fn run_pass(
         .iter()
         .filter(|t| is_locked(t) && !pre_uuids.contains(&track_uuid(t)))
         .count();
-    (records, rip, locked)
+    PassResult { records, rip, locked, not_attempted, timed_out: policy.timed_out() }
+}
+
+/// What [`run_pass`] hands back besides the board.
+pub(crate) struct PassResult {
+    records: Vec<Record>,
+    rip: RipStats,
+    /// R4-08 — how many pieces of copper THIS pass committed and locked.
+    locked: usize,
+    /// `--timeout` — the connections (pad pairs) the pass never started.
+    not_attempted: Vec<String>,
+    /// `--timeout` — the deadline passed before the pass finished (some
+    /// connection, rip-up or sweep step was skipped).
+    timed_out: bool,
 }
 
 /// [`run_pass`] without stages or rip-up statistics (the unit tests' entry).
@@ -1259,7 +1384,7 @@ fn run_edges(
     project: Option<&Value>,
     policy: Policy,
 ) -> Vec<Record> {
-    run_pass(board, edges, &[], layer_name, width_iu, project, policy).0
+    run_pass(board, edges, &[], layer_name, width_iu, project, policy).records
 }
 
 /// Freeze-as-you-go: lock the copper at and after `from` so a LATER route in the
@@ -1351,6 +1476,11 @@ fn rip_up_retry(
             continue;
         }
         stats.stuck += 1;
+        if policy.timed_out() {
+            stats.timed_out += 1;
+            continue;
+        }
+        let started = Instant::now();
         let tag = format!(
             "rip-up {}/{stuck_total} net {} pair {}",
             stats.stuck, records[i].net_name, records[i].planned
@@ -1377,13 +1507,46 @@ fn rip_up_retry(
             if outside.is_empty() {
                 progress_line(policy, &format!("{tag}: no copper of another net is in its way to rip"));
             } else {
+                // `--rip-up-any`: rip those nets too, under the same strict-gain
+                // rule as an in-scope victim.
+                let mut tried = Value::Null;
+                let mut locked_nets: Vec<String> = Vec::new();
+                if policy.rip_up_any {
+                    let o = rip_outside(
+                        board, edges, records, &mut connected, i, layer_name, width_iu, project,
+                        policy, &tag, started,
+                    );
+                    locked_nets = o.locked;
+                    if o.outcome == Some("recovered") {
+                        stats.recovered += 1;
+                        stats.recovered_outside.push(json!({
+                            "connection": records[i].planned,
+                            "net_name": records[i].net_name,
+                            "ripped_nets": o.ripped,
+                        }));
+                        continue;
+                    }
+                    tried = json!(o.outcome.unwrap_or("no_rippable_net"));
+                }
                 stats.no_victims_in_scope += 1;
                 let cmds: Vec<String> =
                     outside.iter().map(|n| format!("pcbr rip --net {n}")).collect();
+                let hint = if !policy.rip_up_any {
+                    " — or pass --rip-up-any to let rip-up try it".to_string()
+                } else if !locked_nets.is_empty() {
+                    format!(
+                        " — --rip-up-any left {} alone because that copper is locked (`pcbr freeze \
+                         --thaw --nets {}` releases it)",
+                        locked_nets.join(", "),
+                        locked_nets.join(",")
+                    )
+                } else {
+                    format!(" — --rip-up-any tried and restored the board ({})", tried.as_str().unwrap_or(""))
+                };
                 let note = format!(
                     "blocked by copper of {} that THIS pass did not commit ({}) — rip-up can only \
                      rip connections it committed itself, so widen the pass (drop --nets/--except, \
-                     or add {}) or free them first: {}",
+                     or add {}) or free them first: {}{hint}",
                     if outside.len() == 1 { "another net" } else { "other nets" },
                     outside.join(", "),
                     outside.join(","),
@@ -1396,6 +1559,8 @@ fn rip_up_retry(
                     "blocking_nets": outside,
                     "commands": cmds,
                     "why": note,
+                    "rip_up_any": tried,
+                    "locked_nets": locked_nets,
                 }));
             }
             continue;
@@ -1417,6 +1582,10 @@ fn rip_up_retry(
             (1..=ranked.len()).collect()
         };
         for n in steps {
+            if n > 1 && policy.conn_until(started).map(|u| Instant::now() >= u).unwrap_or(false) {
+                progress_line(policy, &format!("{tag}: budget spent before ripping {n}; stopped"));
+                break;
+            }
             let blockers = &ranked[..n];
             let snapshot = board.clone();
             let doomed: HashSet<String> =
@@ -1559,6 +1728,20 @@ fn track_net(t: &TrackItem) -> i32 {
 /// pad-to-pad line. Names are returned sorted and de-duplicated so the row is
 /// deterministic.
 fn out_of_scope_blockers(board: &Board, records: &[Record], i: usize) -> Vec<String> {
+    let index = crate::netindex::NetIndex::build(board);
+    let mut names: Vec<String> = out_of_scope_tracks(board, records, i)
+        .into_iter()
+        .map(|k| index.code_name(track_net(&board.tracks[k])))
+        .filter(|n| !n.is_empty())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The indices (into `board.tracks`) of the copper [`out_of_scope_blockers`]
+/// names.
+fn out_of_scope_tracks(board: &Board, records: &[Record], i: usize) -> Vec<usize> {
     let mine: HashSet<&String> = records.iter().flat_map(|r| r.added.iter()).collect();
     let a = records[i].pads.from;
     let b = records[i].pads.to;
@@ -1566,22 +1749,189 @@ fn out_of_scope_blockers(board: &Board, records: &[Record], i: usize) -> Vec<Str
     let pb = crate::load::pad_pos(board, b.fp, b.pad);
     let line = ((iu_mm(pa.x), iu_mm(pa.y)), (iu_mm(pb.x), iu_mm(pb.y)));
     let hot = &records[i].detail.hot;
-    let index = crate::netindex::NetIndex::build(board);
-    let mut names: Vec<String> = board
+    board
         .tracks
         .iter()
-        .filter(|t| track_net(t) != records[i].net && !mine.contains(&track_uuid(t)))
-        .filter(|t| {
+        .enumerate()
+        .filter(|(_, t)| {
+            let net = track_net(t);
+            net > 0 && net != records[i].net && !mine.contains(&track_uuid(t))
+        })
+        .filter(|(_, t)| {
             let s = track_span(t);
             hot.iter().any(|&p| point_seg_mm(p, s.0, s.1) <= HOT_RADIUS_MM)
                 || seg_seg_mm(line, s) <= BLOCK_CORRIDOR_MM
         })
-        .map(|t| index.code_name(track_net(t)))
-        .filter(|n| !n.is_empty())
-        .collect();
-    names.sort();
-    names.dedup();
-    names
+        .map(|(k, _)| k)
+        .collect()
+}
+
+/// What [`rip_outside`] did.
+struct OutsideRip {
+    /// `recovered` / `still_blocked` / `victim_lost` / `conflict` / `no_gain`,
+    /// or `None` when no net was eligible.
+    outcome: Option<&'static str>,
+    /// The nets ripped and re-routed (when recovered).
+    ripped: Vec<String>,
+    /// Blocking nets left alone because some of their copper is locked.
+    locked: Vec<String>,
+}
+
+/// The widest track/arc width (IU) of `net`'s copper, `None` if it has none.
+fn widest_track(board: &Board, net: i32) -> Option<i32> {
+    board
+        .tracks
+        .iter()
+        .filter(|t| track_net(t) == net)
+        .filter_map(|t| match t {
+            TrackItem::Track(x) => Some(x.width),
+            TrackItem::Arc(x) => Some(x.track.width),
+            TrackItem::Via(_) => None,
+        })
+        .max()
+}
+
+/// How many ratsnest connections of each of `nets` are still open.
+fn open_count(board: &Board, nets: &[i32]) -> std::collections::BTreeMap<i32, usize> {
+    let mut out: std::collections::BTreeMap<i32, usize> = nets.iter().map(|&n| (n, 0)).collect();
+    for e in ratsnest(board) {
+        if let Some(c) = out.get_mut(&e.net) {
+            *c += 1;
+        }
+    }
+    out
+}
+
+/// `--rip-up-any` — free stuck connection `i` by ripping copper of nets the
+/// pass did not commit (the ones [`out_of_scope_blockers`] names), escalating
+/// one net, then two, up to `policy.rip_up`. Each chosen net is ripped WHOLE
+/// (what the report's `pcbr rip --net N` suggestion does), the stuck
+/// connection is routed, then each ripped net's open connections are routed
+/// again at the widest width that net had. The transaction is kept only if
+/// every ripped net ends with no more open connections than before, no
+/// conflict was added, and the pass's own connected count strictly rose;
+/// otherwise the board is restored exactly. A net with any locked copper is
+/// never ripped.
+#[allow(clippy::too_many_arguments)]
+fn rip_outside(
+    board: &mut Board,
+    edges: &[RatEdge],
+    records: &mut [Record],
+    connected: &mut Vec<bool>,
+    i: usize,
+    layer_name: &str,
+    width_iu: Option<i32>,
+    project: Option<&Value>,
+    policy: Policy,
+    tag: &str,
+    started: Instant,
+) -> OutsideRip {
+    let index = crate::netindex::NetIndex::build(board);
+    // Blocking pieces per net, most pieces first.
+    let mut count: std::collections::BTreeMap<i32, usize> = std::collections::BTreeMap::new();
+    for k in out_of_scope_tracks(board, records, i) {
+        *count.entry(track_net(&board.tracks[k])).or_default() += 1;
+    }
+    let locked_net = |net: i32| board.tracks.iter().any(|t| track_net(t) == net && is_locked(t));
+    let mut locked: Vec<String> =
+        count.keys().filter(|&&n| locked_net(n)).map(|&n| index.code_name(n)).collect();
+    locked.sort();
+    let mut nets: Vec<(usize, i32)> =
+        count.iter().filter(|(&n, _)| !locked_net(n)).map(|(&n, &c)| (c, n)).collect();
+    nets.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    nets.truncate(policy.rip_up.max(1));
+    let mut out = OutsideRip { outcome: None, ripped: Vec::new(), locked };
+    let expired = || policy.conn_until(started).map(|u| Instant::now() >= u).unwrap_or(false);
+    for n in 1..=nets.len() {
+        if expired() {
+            break;
+        }
+        let chosen: Vec<i32> = nets[..n].iter().map(|&(_, net)| net).collect();
+        let names: Vec<String> = chosen.iter().map(|&c| index.code_name(c)).collect();
+        let widths: Vec<Option<i32>> = chosen.iter().map(|&c| widest_track(board, c)).collect();
+        let snapshot = board.clone();
+        let before = open_count(board, &chosen);
+        board.tracks.retain(|t| !chosen.contains(&track_net(t)));
+
+        // 1. the stuck connection, on the freed board.
+        let base = board.tracks.clone();
+        let before_board = board.clone();
+        let a = route_conn(
+            board,
+            &before_board,
+            &base,
+            &edges[records[i].edge],
+            layer_name,
+            width_iu,
+            project,
+            policy,
+        );
+        if !a.attempt.connected() {
+            *board = snapshot;
+            out.outcome = Some("still_blocked");
+            progress_line(policy, &format!("{tag}: still blocked with {} ripped; restored", names.join(", ")));
+            continue;
+        }
+        lock_from(board, base.len(), policy);
+        // 2. every ripped net back, at its own widest width, unlocked (it is
+        // not this pass's copper).
+        let foreign = Policy { lock: false, ..policy };
+        for (&net, &w) in chosen.iter().zip(&widths) {
+            for e in ratsnest(board).into_iter().filter(|e| e.net == net) {
+                if policy.timed_out() {
+                    break;
+                }
+                let base = board.tracks.clone();
+                let before_board = board.clone();
+                let _ = route_conn(board, &before_board, &base, &e, layer_name, w, project, foreign);
+            }
+        }
+        let after_open = open_count(board, &chosen);
+        let lost: Vec<String> = chosen
+            .iter()
+            .filter(|n| after_open.get(n).copied().unwrap_or(0) > before.get(n).copied().unwrap_or(0))
+            .map(|&n| index.code_name(n))
+            .collect();
+        if !lost.is_empty() {
+            *board = snapshot;
+            out.outcome = Some("victim_lost");
+            progress_line(
+                policy,
+                &format!("{tag}: routed with {} ripped, but {} would not go back; restored", names.join(", "), lost.join(", ")),
+            );
+            continue;
+        }
+        // 3. no new conflict, and a strict gain for the pass.
+        let delta = crate::conflicts::ConflictDelta::measure(&snapshot, board, project);
+        let worse = if policy.clean { delta.shorts_added() > 0 } else { delta.added() > 0 };
+        if worse {
+            *board = snapshot;
+            out.outcome = Some("conflict");
+            progress_line(policy, &format!("{tag}: ripping {} would add {} conflict(s); restored", names.join(", "), delta.added()));
+            continue;
+        }
+        let after = connected_now(board, records);
+        let gained = after.iter().filter(|c| **c).count() as i64
+            - connected.iter().filter(|c| **c).count() as i64;
+        if gained <= 0 {
+            *board = snapshot;
+            out.outcome = Some("no_gain");
+            progress_line(policy, &format!("{tag}: no net gain ({gained}) ripping {}; restored", names.join(", ")));
+            continue;
+        }
+        progress_line(policy, &format!("{tag}: RECOVERED by ripping and re-routing {} (outside this pass)", names.join(", ")));
+        *connected = after;
+        records[i].apply(a, ReasonAsOf::RipUp);
+        records[i].reason = format!(
+            "{} (after ripping and re-routing {} outside this pass)",
+            records[i].reason,
+            names.join(", ")
+        );
+        out.outcome = Some("recovered");
+        out.ripped = names;
+        return out;
+    }
+    out
 }
 
 /// The committed connections whose copper blocks connection `i`, best victim
@@ -1684,21 +2034,25 @@ fn sweep_dead_copper(
             base.iter().filter(|t| !doomed.contains(&track_uuid(t))).cloned().collect();
         let mut freed_board = before_board.clone();
         freed_board.tracks = freed.clone();
-        let a = route_conn(
-            board,
-            &freed_board,
-            &freed,
-            &edges[records[i].edge],
-            layer_name,
-            width_iu,
-            project,
-            policy,
-        );
-        if a.attempt.connected() {
-            lock_from(board, freed.len(), policy);
-            records[i].apply(a, ReasonAsOf::Sweep);
-            progress_line(policy, &format!("{tag}: shoved apart earlier, re-routed"));
-            continue;
+        // After the deadline the re-route is skipped, but the orphan check
+        // below still runs (it routes nothing).
+        if !policy.timed_out() {
+            let a = route_conn(
+                board,
+                &freed_board,
+                &freed,
+                &edges[records[i].edge],
+                layer_name,
+                width_iu,
+                project,
+                policy,
+            );
+            if a.attempt.connected() {
+                lock_from(board, freed.len(), policy);
+                records[i].apply(a, ReasonAsOf::Sweep);
+                progress_line(policy, &format!("{tag}: shoved apart earlier, re-routed"));
+                continue;
+            }
         }
         // It will not route. Drop the orphaned copper, unless some other
         // connection is riding on it.
@@ -2029,7 +2383,7 @@ pub fn autoroute(cmd: AutorouteCmd) {
     });
 
     let policy = Policy { clean, ..policy };
-    let (records, rip, locked) =
+    let PassResult { records, rip, locked, not_attempted, timed_out } =
         run_pass(&mut board, &edges, &stages, layer_name, width_iu, project.as_ref(), policy);
 
     let dest = out.unwrap_or(board_path);
@@ -2041,7 +2395,8 @@ pub fn autoroute(cmd: AutorouteCmd) {
     let args = nets.map(|n| format!("nets={n}")).unwrap_or_else(|| "nets=all".to_string());
     let minted = in_place.then(|| state_tag::mint(board_path, "autoroute", &args));
 
-    let extra = Extra { staging: Some(staging_json), rip, policy, locked };
+    let extra =
+        Extra { staging: Some(staging_json), rip, policy, locked, not_attempted, timed_out };
     report("autoroute", &board, &records, as_json, summary, &extra, minted.as_ref());
 }
 
@@ -2089,7 +2444,7 @@ pub fn route_net(
     sort_edges(&mut edges, Order::Short);
 
     let policy = Policy { progress, lock, ..Policy::default() };
-    let (records, rip, locked) =
+    let PassResult { records, rip, locked, not_attempted, timed_out } =
         run_pass(&mut board, &edges, &[], "F.Cu", width_iu, project.as_ref(), policy);
 
     let dest = out.unwrap_or(board_path);
@@ -2100,7 +2455,7 @@ pub fn route_net(
     write_board(&board, dest);
     let minted = in_place.then(|| state_tag::mint(board_path, "route-net", &format!("net={net_name}")));
 
-    let extra = Extra { staging: None, rip, policy, locked };
+    let extra = Extra { staging: None, rip, policy, locked, not_attempted, timed_out };
     report("route-net", &board, &records, as_json, summary, &extra, minted.as_ref());
 }
 
@@ -2114,6 +2469,9 @@ struct Extra {
     policy: Policy,
     /// R4-08 — how many pieces of copper THIS pass committed and locked.
     locked: usize,
+    /// `--timeout` — connections never started, and whether the deadline hit.
+    not_attempted: Vec<String>,
+    timed_out: bool,
 }
 
 /// Report the pass. The HEADLINE `connected` count is the honest one: a single
@@ -2265,6 +2623,13 @@ fn report(
         if let Some(st) = &extra.staging {
             doc["staging"] = st.clone();
         }
+        // `--timeout`: whether the deadline cut the pass short, and which
+        // connections were never started (they are not in `attempted`).
+        doc["timed_out"] = json!(extra.timed_out);
+        doc["not_attempted"] = json!(extra.not_attempted.len());
+        if !extra.not_attempted.is_empty() {
+            doc["not_attempted_connections"] = json!(extra.not_attempted);
+        }
         // R3-52 — `--summary` carries only the rows that did not connect, under
         // a different key so a consumer can never mistake it for every row.
         doc[if summary { "failed" } else { "results" }] = Value::Array(results);
@@ -2329,6 +2694,34 @@ fn report(
                  board: `pcbr freeze --thaw --board B` releases every lock (yours and these), \
                  and `--no-lock` skips it. `clean --dangling` will refuse to remove locked scrap.",
                 extra.locked
+            );
+        }
+        if extra.timed_out {
+            println!(
+                "  TIMED OUT (--timeout): the deadline passed; the {connected} connected \
+                 connection(s) were kept and written. {} connection(s) were never started{}{}",
+                extra.not_attempted.len(),
+                if extra.rip.timed_out > 0 {
+                    format!(", {} stuck one(s) skipped by rip-up", extra.rip.timed_out)
+                } else {
+                    String::new()
+                },
+                if extra.not_attempted.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (re-run the same command to continue: {})", extra.not_attempted.join(" "))
+                }
+            );
+        }
+        for row in &extra.rip.recovered_outside {
+            println!(
+                "  rip-up OUTSIDE {} [{}]: recovered by ripping and re-routing {}",
+                row["connection"].as_str().unwrap_or(""),
+                row["net_name"].as_str().unwrap_or(""),
+                row["ripped_nets"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", "))
+                    .unwrap_or_default()
             );
         }
         // R4-10 — a stuck connection the rip-up pass could not help because the

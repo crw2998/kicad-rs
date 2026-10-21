@@ -1037,9 +1037,24 @@ pub fn drc(
     limit: Option<usize>,
     as_json: bool,
     quick: bool,
+    // `Some(width)` = `--floor` (with `--floor-width` when the inner is Some).
+    floor: Option<Option<i32>>,
 ) {
     use kicad_drc::drc_rule::Severity;
     let mut result = run_drc_result_with_project(board, fab, project, quick);
+    // Footprint/pad clearance overrides that silently replace a larger rule.
+    let overrides = crate::rule_probe::override_warnings(board, project);
+    // `--floor`: pads no routing can connect under the rules.
+    let floor_rows = floor.map(|w| {
+        let width = w.unwrap_or_else(|| {
+            let mut bds = board.design_settings.clone();
+            if let Some(doc) = project {
+                kicad_drc::board_adapter::apply_project_design_settings(&mut bds, doc);
+            }
+            bds.track_min_width
+        });
+        (width, crate::rule_probe::package_floor(board, project, None, width))
+    });
     // §5.3 — give each `unconnected_items` row its two ratsnest endpoints (the
     // engine emits them unlocated), BEFORE the region filter so `--region` can
     // select them too.
@@ -1207,6 +1222,17 @@ pub fn drc(
             doc["degenerate_vias"] = json!(degenerate.iter().map(|d| d.to_json()).collect::<Vec<_>>());
             doc["degenerate_vias_warning"] = json!(crate::vias::DEGENERATE_MASKING_NOTE);
         }
+        doc["clearance_overrides"] =
+            json!(overrides.iter().map(|o| o.to_json()).collect::<Vec<_>>());
+        if let Some((width, rows)) = &floor_rows {
+            let pads: std::collections::BTreeSet<&str> =
+                rows.iter().map(|r| r.pad.as_str()).collect();
+            doc["floor"] = json!({
+                "width_mm": iu_mm(*width),
+                "pads": pads.len(),
+                "rows": rows.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
+            });
+        }
         if let Some(t) = &current {
             doc["tag"] = json!(t);
         }
@@ -1248,6 +1274,26 @@ pub fn drc(
             );
         }
         crate::vias::print_degenerate_warning(&degenerate);
+        for o in &overrides {
+            println!("  WARNING clearance override: {}", o.one_line());
+        }
+        if let Some((width, rows)) = &floor_rows {
+            let parts: std::collections::BTreeSet<&str> =
+                rows.iter().map(|r| r.pad.split('.').next().unwrap_or("")).collect();
+            println!(
+                "  package floor ({:.3} mm track): {} pad(s) in {} part(s) cannot be connected \
+                 by any routing under these rules{}",
+                iu_mm(*width),
+                rows.len(),
+                parts.len(),
+                if rows.is_empty() { "" } else { ":" }
+            );
+            for r in rows {
+                let value =
+                    if r.part_value.is_empty() { String::new() } else { format!(" ({})", r.part_value) };
+                println!("    {}{value}: {}", r.pad, r.one_line());
+            }
+        }
         if !declared.is_empty() {
             let list: Vec<String> = declared
                 .iter()

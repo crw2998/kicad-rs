@@ -422,7 +422,7 @@ fn effective_class_for_net(
     )
 }
 
-fn class_sizes_for_net(board: &Board, project: Option<&Value>, net_code: i32) -> ClassSizes {
+pub(crate) fn class_sizes_for_net(board: &Board, project: Option<&Value>, net_code: i32) -> ClassSizes {
     let Some(resolved) = resolve_board_netclasses(board, project) else {
         return ClassSizes::default();
     };
@@ -693,6 +693,17 @@ pub(crate) struct RouteResult {
     /// signature of a placement error (the part faces the wrong way), so each
     /// row carries `same_part_as`. Empty for every other status.
     pub(crate) corridor_pads: Vec<Value>,
+    /// For a miss: the layers the attempt used at each pad (`{shape, from:
+    /// {pad, layer}, to: {pad, layer}, via_layer}`). `None` for every other
+    /// status.
+    pub(crate) attempted: Option<Value>,
+    /// For a miss: whether each endpoint pad has ANY legal track start on the
+    /// layer the attempt left it on (the "failed at a pad or in between?"
+    /// answer). Empty for every other status.
+    pub(crate) escape: Vec<crate::rule_probe::PadEscape>,
+    /// For a miss: endpoint pads no routing can connect under the rules (the
+    /// package floor, see `drc --floor`). Empty for every other status.
+    pub(crate) floor: Vec<crate::rule_probe::FloorRow>,
 }
 
 impl RouteResult {
@@ -724,6 +735,9 @@ impl RouteResult {
             trimmed: Default::default(),
             unjoined: None,
             corridor_pads: Vec::new(),
+            attempted: None,
+            escape: Vec::new(),
+            floor: Vec::new(),
         }
     }
 
@@ -754,6 +768,9 @@ impl RouteResult {
             trimmed: Default::default(),
             unjoined: None,
             corridor_pads: Vec::new(),
+            attempted: None,
+            escape: Vec::new(),
+            floor: Vec::new(),
         }
     }
 }
@@ -1003,6 +1020,8 @@ pub(crate) struct Blocker {
     /// Net name of the blocking copper (`<no net>` for net 0, `<board edge>`
     /// for the outline).
     pub(crate) net: String,
+    /// The copper layer it blocks on (for a via: the layer of the pad it was
+    /// measured against).
     pub(crate) layer: String,
     /// `track` / `arc` / `via` / `pad` / `zone` / `board_edge`.
     pub(crate) kind: &'static str,
@@ -1017,11 +1036,20 @@ pub(crate) struct Blocker {
     /// Which side of the pad centre the blocker lies on (`north`/`northeast`/…).
     /// North is toward smaller y — up in `render`.
     pub(crate) side: &'static str,
+    /// TRUE when the blocker is on a layer the pad is NOT on, but where the
+    /// route planted an escape via next to the pad (the inner layer of a dip).
+    pub(crate) via_landing: bool,
+    /// The clearance a track of the routed net needs from this item, and the
+    /// rule that sets it (filled in by `annotate_blockers`; `None` elsewhere).
+    pub(crate) required_mm: Option<f64>,
+    pub(crate) rule: Option<String>,
+    /// The blocker's board uuid (for the rule lookup; not reported).
+    uuid: String,
 }
 
 impl Blocker {
-    fn to_json(&self) -> Value {
-        json!({
+    pub(crate) fn to_json(&self) -> Value {
+        let mut v = json!({
             "pad": self.pad,
             "net": self.net,
             "layer": self.layer,
@@ -1031,7 +1059,15 @@ impl Blocker {
             "y": self.y,
             "gap_mm": self.gap_mm,
             "side": self.side,
-        })
+            "via_landing": self.via_landing,
+        });
+        if let Some(r) = self.required_mm {
+            v["required_mm"] = json!(r);
+        }
+        if let Some(r) = &self.rule {
+            v["rule"] = json!(r);
+        }
+        v
     }
 
     fn one_line(&self) -> String {
@@ -1040,9 +1076,14 @@ impl Blocker {
         } else {
             format!("{} {} {} [{}]", self.layer, self.kind, self.reference, self.net)
         };
+        let landing = if self.via_landing { " (where its escape via lands)" } else { "" };
+        let rule = match (self.required_mm, &self.rule) {
+            (Some(req), Some(rule)) => format!(", {rule} needs {req:.3} mm"),
+            _ => String::new(),
+        };
         format!(
-            "{} on the {} side, {:.3} mm away at ({:.3}, {:.3})",
-            what, self.side, self.gap_mm, self.x, self.y
+            "{what}{landing} on the {} side, {:.3} mm away at ({:.3}, {:.3}){rule}",
+            self.side, self.gap_mm, self.x, self.y
         )
     }
 }
@@ -1118,16 +1159,78 @@ fn pad_shapes_all_layers(pad: &kicad_pcb::pad::Pad) -> Vec<kicad_math::OwnedShap
     out
 }
 
+/// Is track item `t` copper on `layer`? (A via: anywhere in its drill span.)
+fn track_on_layer(board: &Board, t: &TrackItem, layer: PcbLayerId) -> bool {
+    match t {
+        TrackItem::Track(x) => x.item.layer == layer,
+        TrackItem::Arc(x) => x.track.item.layer == layer,
+        TrackItem::Via(v) => {
+            let stack = board.enabled_layers().cu_stack();
+            let pos = |l: Option<PcbLayerId>| l.and_then(|l| stack.iter().position(|&s| s == l));
+            let (a, b) = v.layer_pair();
+            match (pos(a), pos(b), stack.iter().position(|&s| s == layer)) {
+                (Some(a), Some(b), Some(l)) => a.min(b) <= l && l <= a.max(b),
+                // An unresolvable span: treat it as a through via.
+                _ => true,
+            }
+        }
+    }
+}
+
+/// Which copper a blocker sweep compares the pad against.
+#[derive(Clone, Copy)]
+pub(crate) enum BlockerScope<'a> {
+    /// Every layer at once, the pad's copper on all its layers against copper
+    /// on any layer. What the escape-spot ranking uses: an escape via spans
+    /// the stack.
+    AnyLayer,
+    /// The pad's copper on each of `pad` against copper on that same layer,
+    /// plus, for each of `via`, the pad's outline against that layer's copper
+    /// (where an escape via next to the pad lands; reported `via_landing`).
+    Layers { pad: &'a [PcbLayerId], via: &'a [PcbLayerId] },
+}
+
 /// Name whatever is boxing `pad_ix` in: the nearest foreign-net copper (tracks,
 /// arcs, vias, other pads, poured zones) and the board outline, within
 /// [`BLOCKER_PROBE_MM`] of the pad's own copper.
-fn blockers_around(board: &Board, pad_ix: PadIdx, pad_label: &str) -> Vec<Blocker> {
+///
+/// With [`BlockerScope::Layers`] only copper on a layer the route actually
+/// used at this pad counts. An F.Cu pad is not blocked by a B.Cu pour under
+/// it; listing that (at 0.000 mm, since it overlaps the pad in plan view) sent
+/// agents to rip inner planes that could not be what stopped an F.Cu track.
+fn blockers_around(
+    board: &Board,
+    pad_ix: PadIdx,
+    pad_label: &str,
+    scope: BlockerScope,
+) -> Vec<Blocker> {
     let pad = &board.footprints[pad_ix.fp].pads[pad_ix.pad];
     let net = pad.connected.net_code;
     let centre = pad.pos;
     let probe = mm_to_iu(BLOCKER_PROBE_MM);
-    let pad_shapes = pad_shapes_all_layers(pad);
-    if pad_shapes.is_empty() {
+    let pad_on = |l: PcbLayerId| pad.padstack.layer_set.test(l) && board.enabled_layers().test(l);
+    let shapes_on = |l: PcbLayerId| -> Vec<kicad_math::OwnedShape> {
+        kicad_connectivity::effective_shape::pad_effective_shape(pad, l).shapes().to_vec()
+    };
+    // (layer filter, the pad copper to measure from, via landing?)
+    let mut sweeps: Vec<(Option<PcbLayerId>, Vec<kicad_math::OwnedShape>, bool)> = Vec::new();
+    match scope {
+        BlockerScope::AnyLayer => sweeps.push((None, pad_shapes_all_layers(pad), false)),
+        BlockerScope::Layers { pad: pad_layers, via } => {
+            for &l in pad_layers.iter().filter(|&&l| pad_on(l)) {
+                sweeps.push((Some(l), shapes_on(l), false));
+            }
+            // The via lands beside the pad; measure from the pad's outline on
+            // the layer it was routed on.
+            if let Some(&home) = pad_layers.iter().find(|&&l| pad_on(l)) {
+                for &l in via.iter().filter(|l| !pad_layers.contains(l)) {
+                    sweeps.push((Some(l), shapes_on(home), true));
+                }
+            }
+        }
+    }
+    sweeps.retain(|s| !s.1.is_empty());
+    if sweeps.is_empty() {
         return Vec::new();
     }
     let names = crate::netindex::NetIndex::build(board);
@@ -1141,111 +1244,143 @@ fn blockers_around(board: &Board, pad_ix: PadIdx, pad_label: &str) -> Vec<Blocke
     };
 
     let mut out: Vec<Blocker> = Vec::new();
-    // `shapes` is the blocker's own geometry (for the nearest-point anchor);
-    // `hit` is the measured (gap, contact) from the collision query.
-    let push = |kind: &'static str,
-                net_code: i32,
-                layer: String,
-                reference: String,
-                shapes: &[kicad_math::OwnedShape],
-                hit: Option<(i32, Vector2I)>,
-                out: &mut Vec<Blocker>| {
-        let Some((actual, contact)) = hit else { return };
-        let at = nearest_point_on(shapes, centre).unwrap_or(contact);
-        out.push(Blocker {
-            pad: pad_label.to_string(),
-            net: if kind == "board_edge" { "<board edge>".to_string() } else { net_label(net_code) },
-            layer,
-            kind,
-            reference,
-            x: iu_mm(at.x),
-            y: iu_mm(at.y),
-            gap_mm: iu_mm(actual),
-            side: compass(centre, at),
-        });
-    };
+    for (only, pad_shapes, via_landing) in &sweeps {
+        let (only, via_landing) = (*only, *via_landing);
+        let layer_label = |fallback: String| only.map(kicad_pcb::lset::Lset::name).unwrap_or(fallback);
+        // `shapes` is the blocker's own geometry (for the nearest-point anchor);
+        // `hit` is the measured (gap, contact) from the collision query.
+        let mut push = |kind: &'static str,
+                        net_code: i32,
+                        layer: String,
+                        reference: String,
+                        uuid: String,
+                        shapes: &[kicad_math::OwnedShape],
+                        hit: Option<(i32, Vector2I)>| {
+            let Some((actual, contact)) = hit else { return };
+            let at = nearest_point_on(shapes, centre).unwrap_or(contact);
+            out.push(Blocker {
+                pad: pad_label.to_string(),
+                net: if kind == "board_edge" { "<board edge>".to_string() } else { net_label(net_code) },
+                layer,
+                kind,
+                reference,
+                x: iu_mm(at.x),
+                y: iu_mm(at.y),
+                gap_mm: iu_mm(actual),
+                side: compass(centre, at),
+                via_landing: via_landing && kind != "board_edge",
+                required_mm: None,
+                rule: None,
+                uuid,
+            });
+        };
 
-    // Tracks / arcs / vias on another net.
-    for t in &board.tracks {
-        if track_net(t) == net {
-            continue;
-        }
-        let shapes = kicad_pns::pns_board_edges::track_item_shapes(t);
-        let hit = kicad_drc::board_adapter::collide_shape_lists(&pad_shapes, &shapes, probe);
-        push(
-            track_kind_str(t),
-            track_net(t),
-            track_layer_name(board, t),
-            String::new(),
-            &shapes,
-            hit,
-            &mut out,
-        );
-    }
-
-    // Other pads on another net (a neighbouring part's pad is just as much a
-    // wall as a track, and `locate --at` was how agents found them by hand).
-    for (fi, fp) in board.footprints.iter().enumerate() {
-        for (pi, other) in fp.pads.iter().enumerate() {
-            if fi == pad_ix.fp && pi == pad_ix.pad {
+        // Tracks / arcs / vias on another net.
+        for t in &board.tracks {
+            if track_net(t) == net {
                 continue;
             }
-            if other.connected.net_code == net {
-                continue;
+            if let Some(l) = only {
+                if !track_on_layer(board, t, l) {
+                    continue;
+                }
             }
-            let shapes = pad_shapes_all_layers(other);
-            if shapes.is_empty() {
-                continue;
-            }
-            let hit = kicad_drc::board_adapter::collide_shape_lists(&pad_shapes, &shapes, probe);
+            let shapes = kicad_pns::pns_board_edges::track_item_shapes(t);
+            let hit = kicad_drc::board_adapter::collide_shape_lists(pad_shapes, &shapes, probe);
             push(
-                "pad",
-                other.connected.net_code,
-                board.layer_name(other.item.layer),
-                format!("{}.{}", fp.reference(), other.number),
-                // Anchor a pad blocker at the pad's own centre — what `locate`
-                // reports for it — rather than on its outline.
-                &[kicad_math::OwnedShape::Circle(kicad_math::shape_circle::ShapeCircle::new(
-                    other.pos, 0,
-                ))],
-                hit,
-                &mut out,
-            );
-        }
-    }
-
-    // Poured copper zones on another net — the classic "the GND pour closed
-    // around this pad" case.
-    for zone in &board.zones {
-        if zone.is_rule_area || zone.connected.net_code == net {
-            continue;
-        }
-        for (layer, fill) in zone.filled_polys_list.iter() {
-            let hit = kicad_drc::board_adapter::collide_shapes_with_polyset(&pad_shapes, fill, probe);
-            push(
-                "zone",
-                zone.connected.net_code,
-                board.layer_name(*layer),
+                track_kind_str(t),
+                track_net(t),
+                layer_label(track_layer_name(board, t)),
                 String::new(),
-                &[],
+                track_uuid(t),
+                &shapes,
                 hit,
-                &mut out,
             );
         }
-    }
 
-    // The board outline (R3-24 made this a real obstacle, so it is a real
-    // answer to "what is boxing this pad in?").
-    for item in &kicad_pns::board_edge_model(board).items {
-        let hit = kicad_drc::board_adapter::collide_shape_lists(&pad_shapes, &item.shapes, probe);
-        push("board_edge", 0, "Edge.Cuts".to_string(), String::new(), &item.shapes, hit, &mut out);
+        // Other pads on another net (a neighbouring part's pad is just as much
+        // a wall as a track, and `locate --at` was how agents found them by
+        // hand).
+        for (fi, fp) in board.footprints.iter().enumerate() {
+            for (pi, other) in fp.pads.iter().enumerate() {
+                if fi == pad_ix.fp && pi == pad_ix.pad {
+                    continue;
+                }
+                if other.connected.net_code == net {
+                    continue;
+                }
+                let shapes = match only {
+                    Some(l) if !other.padstack.layer_set.test(l) => continue,
+                    Some(l) => kicad_connectivity::effective_shape::pad_effective_shape(other, l)
+                        .shapes()
+                        .to_vec(),
+                    None => pad_shapes_all_layers(other),
+                };
+                if shapes.is_empty() {
+                    continue;
+                }
+                let hit = kicad_drc::board_adapter::collide_shape_lists(pad_shapes, &shapes, probe);
+                push(
+                    "pad",
+                    other.connected.net_code,
+                    layer_label(board.layer_name(other.item.layer)),
+                    format!("{}.{}", fp.reference(), other.number),
+                    other.item.uuid.as_string(),
+                    // Anchor a pad blocker at the pad's own centre — what
+                    // `locate` reports for it — rather than on its outline.
+                    &[kicad_math::OwnedShape::Circle(
+                        kicad_math::shape_circle::ShapeCircle::new(other.pos, 0),
+                    )],
+                    hit,
+                );
+            }
+        }
+
+        // Poured copper zones on another net — the classic "the GND pour
+        // closed around this pad" case.
+        for zone in &board.zones {
+            if zone.is_rule_area || zone.connected.net_code == net {
+                continue;
+            }
+            for (layer, fill) in zone.filled_polys_list.iter() {
+                if only.map(|l| l != *layer).unwrap_or(false) {
+                    continue;
+                }
+                let hit = kicad_drc::board_adapter::collide_shapes_with_polyset(pad_shapes, fill, probe);
+                push(
+                    "zone",
+                    zone.connected.net_code,
+                    board.layer_name(*layer),
+                    String::new(),
+                    zone.item.uuid.as_string(),
+                    &[],
+                    hit,
+                );
+            }
+        }
+
+        // The board outline (R3-24 made this a real obstacle, so it is a real
+        // answer to "what is boxing this pad in?").
+        for item in &kicad_pns::board_edge_model(board).items {
+            let hit = kicad_drc::board_adapter::collide_shape_lists(pad_shapes, &item.shapes, probe);
+            push(
+                "board_edge",
+                0,
+                "Edge.Cuts".to_string(),
+                String::new(),
+                String::new(),
+                &item.shapes,
+                hit,
+            );
+        }
     }
 
     out.sort_by(|a, b| a.gap_mm.partial_cmp(&b.gap_mm).unwrap_or(std::cmp::Ordering::Equal));
-    // One entry per (kind, net, side): a 12-segment GND fan-out otherwise fills
-    // the whole list with the same wall.
-    let mut seen: std::collections::HashSet<(&str, String, &str)> = std::collections::HashSet::new();
-    out.retain(|b| seen.insert((b.kind, b.net.clone(), b.side)));
+    // One entry per (kind, net, layer, side): a 12-segment GND fan-out
+    // otherwise fills the whole list with the same wall.
+    let mut seen: std::collections::HashSet<(&str, String, String, &str)> =
+        std::collections::HashSet::new();
+    out.retain(|b| seen.insert((b.kind, b.net.clone(), b.layer.clone(), b.side)));
     out.truncate(BLOCKER_MAX);
     out
 }
@@ -1394,7 +1529,7 @@ fn corridor_pads(board: &Board, from: PadIdx, to: PadIdx) -> Vec<Value> {
 /// (R4-12) `laid_not_connected` — which laid metal, stopped short, and used to
 /// name no obstacle at all while `no_copper` named net, side, gap and the next
 /// three commands.
-fn annotate_blockers(board: &Board, req: &RouteRequest, r: &mut RouteResult) {
+fn annotate_blockers(board: &Board, req: &RouteRequest, shape: &RouteShape, r: &mut RouteResult) {
     if !matches!(
         r.status,
         RouteStatus::NoCopper | RouteStatus::NoPath | RouteStatus::CommittedNotConnected
@@ -1480,16 +1615,168 @@ fn annotate_blockers(board: &Board, req: &RouteRequest, r: &mut RouteResult) {
         );
     }
 
+    // Which layers the attempt used at each pad, from the route's shape.
+    let pad_layer = |name: &str| kicad_pcb::lset::Lset::name_to_layer(name).filter(|l| l.is_copper());
+    let (from_layer, to_layer, via_layer) = match shape {
+        RouteShape::SameLayer { layer } => (pad_layer(layer), pad_layer(layer), None),
+        RouteShape::CrossLayer { from, to } => (pad_layer(from), pad_layer(to), None),
+        RouteShape::Dip { outer, inner } => (pad_layer(outer), pad_layer(outer), pad_layer(inner)),
+    };
+    let from_ix = find_pad(board, req.from.refdes, req.from.pin).map(|(f, p)| PadIdx::new(f, p));
+    let to_ix = find_pad(board, req.to.refdes, req.to.pin).map(|(f, p)| PadIdx::new(f, p));
+    let lname = |l: Option<PcbLayerId>| l.map(kicad_pcb::lset::Lset::name).unwrap_or_default();
+    r.attempted = Some(json!({
+        "shape": shape.report_layer(),
+        "from": { "pad": req.from.to_string(), "layer": lname(from_layer) },
+        "to": { "pad": req.to.to_string(), "layer": lname(to_layer) },
+        "via_layer": via_layer.map(kicad_pcb::lset::Lset::name),
+    }));
+    let attempt_prose = match shape {
+        RouteShape::SameLayer { layer } => format!(" Attempted on {layer} only (no via)."),
+        RouteShape::CrossLayer { from, to } => format!(
+            " Attempted {} on {from}, one through via, then {} on {to}.",
+            req.from, req.to
+        ),
+        RouteShape::Dip { outer, inner } => format!(
+            " Attempted {outer} -> via -> {inner} -> via -> {outer}; blockers marked (where its \
+             escape via lands) are {inner} copper beside a pad."
+        ),
+    };
+
     let mut all = Vec::new();
-    for (spec, refpin) in [(req.from.to_string(), req.from), (req.to.to_string(), req.to)] {
-        let Some((f, p)) = find_pad(board, refpin.refdes, refpin.pin) else { continue };
-        all.extend(blockers_around(board, PadIdx::new(f, p), &spec));
+    for (spec, ix, layer) in
+        [(req.from.to_string(), from_ix, from_layer), (req.to.to_string(), to_ix, to_layer)]
+    {
+        let (Some(ix), Some(layer)) = (ix, layer) else { continue };
+        let via: Vec<PcbLayerId> = via_layer.into_iter().collect();
+        all.extend(blockers_around(
+            board,
+            ix,
+            &spec,
+            BlockerScope::Layers { pad: &[layer], via: &via },
+        ));
     }
+
+    // The rule each blocker is held to, whether each pad can be left at all
+    // on its layer, and whether the rules make that impossible (the package
+    // floor) — all from the same DRC engine the router uses.
+    let net = from_pad_net(board, req.from);
+    let width = req
+        .width_iu
+        .or_else(|| class_sizes_for_net(board, req.project, net).track_width)
+        .unwrap_or(DEFAULT_WIDTH_IU);
+    let names = crate::netindex::NetIndex::build(board);
+    let at = from_ix.map(|ix| board.footprints[ix.fp].pads[ix.pad].pos).unwrap_or_default();
+    let probes: Vec<(i32, PcbLayerId, Vector2I)> =
+        board.enabled_layers().cu_stack().into_iter().map(|l| (net, l, at)).collect();
+    let mut where_prose = String::new();
+    let mut floored = false;
+    if let Some(probe) = crate::rule_probe::RuleProbe::build(board, req.project, &probes, width) {
+        for b in all.iter_mut() {
+            // A board-edge blocker reports `Edge.Cuts`; judge it on the pad's layer.
+            let home = if b.pad == req.from.to_string() { from_layer } else { to_layer };
+            let Some(l) = pad_layer(&b.layer).or(home) else { continue };
+            let rule = if b.kind == "board_edge" {
+                probe.edge_clearance(net, l)
+            } else {
+                probe.item_id(&b.uuid).and_then(|id| probe.clearance(net, l, id))
+            };
+            if let Some(rule) = rule {
+                b.required_mm = Some(iu_mm(rule.min_iu));
+                b.rule = Some(rule.name);
+            }
+        }
+        // The narrowest track the board allows, for telling a PACKAGE floor
+        // (no width can leave the pad) from a WIDTH floor (this width cannot).
+        let min_width = {
+            let mut bds = board.design_settings.clone();
+            if let Some(doc) = req.project {
+                kicad_drc::board_adapter::apply_project_design_settings(&mut bds, doc);
+            }
+            bds.track_min_width.clamp(0, width)
+        };
+        for (ix, layer) in [(from_ix, from_layer), (to_ix, to_layer)] {
+            let (Some(ix), Some(layer)) = (ix, layer) else { continue };
+            if let Some(mut row) = crate::rule_probe::floor_for_pad(board, &probe, &names, ix, width) {
+                if min_width < width
+                    && crate::rule_probe::floor_for_pad(board, &probe, &names, ix, min_width).is_none()
+                {
+                    let w = crate::rule_probe::widest_exit(board, &probe, &names, ix, min_width, width);
+                    row.max_width_mm = Some(iu_mm(w));
+                }
+                r.floor.push(row);
+            }
+            if let Some(e) = crate::rule_probe::pad_escape(board, &probe, &names, ix, layer, width) {
+                r.escape.push(e);
+            }
+        }
+        if !r.floor.is_empty() {
+            floored = true;
+            let rows: Vec<String> = r
+                .floor
+                .iter()
+                .map(|f| match f.max_width_mm {
+                    Some(w) => format!(
+                        "WIDTH FLOOR: {}; a track of at most {w:.3} mm can leave it — re-run with \
+                         --width {w:.3}",
+                        f.one_line()
+                    ),
+                    None => format!(
+                        "PACKAGE FLOOR: {}. No track of any width can leave it: the clearance is to \
+                         a pad of its own part, so ripping other nets will not help — change the \
+                         footprint, the rule or the net (`pcbr drc --floor` lists every such pad)",
+                        f.one_line()
+                    ),
+                })
+                .collect();
+            where_prose = format!(" {}.", rows.join(". "));
+        } else if let Some(e) = r.escape.iter().find(|e| e.free == 0 && e.samples > 0) {
+            let tight = e
+                .blocked_by
+                .first()
+                .map(|b| {
+                    format!(
+                        "; worst: {} [{}], {:.3} mm from the pad, where {} needs {:.3} mm",
+                        b.what, b.net, b.gap_mm, b.rule, b.required_mm
+                    )
+                })
+                .unwrap_or_default();
+            let role = if e.pad == req.from.to_string() { "the start pad" } else { "the end pad" };
+            where_prose = format!(
+                " The failure is AT {} ({role}): none of its {} sample points on {} can start a \
+                 {:.3} mm track without breaking clearance{tight}.",
+                e.pad,
+                e.samples,
+                e.layer,
+                iu_mm(width)
+            );
+        } else if r.escape.len() == 2 && r.escape.iter().all(|e| e.free > 0) {
+            where_prose = format!(
+                " Both pads can be left on their layer ({} has {} of {} track-start points free \
+                 on {}, {} has {} of {} on {}), so the obstruction is BETWEEN them, not at a pad.",
+                r.escape[0].pad,
+                r.escape[0].free,
+                r.escape[0].samples,
+                r.escape[0].layer,
+                r.escape[1].pad,
+                r.escape[1].free,
+                r.escape[1].samples,
+                r.escape[1].layer,
+            );
+        }
+        if r.escape.iter().any(|e| e.blocked_by.iter().any(|b| b.what.ends_with("zone"))) {
+            where_prose.push_str(
+                " (Pours block like the router sees them; `locate --grid` ignores pours.)",
+            );
+        }
+    }
+    gap_prose = format!("{attempt_prose}{where_prose}{gap_prose}");
+
     if all.is_empty() {
         r.reason = format!(
-            "{}{gap_prose} Nothing within {BLOCKER_PROBE_MM:.1} mm of either pad blocks it, so \
-             the obstruction is further out along the corridor — try --suggest, or route a \
-             different pad pair on the same net.",
+            "{}{gap_prose} Nothing within {BLOCKER_PROBE_MM:.1} mm of either pad blocks it on the \
+             layers the attempt used, so the obstruction is further out along the corridor — \
+             try --suggest, or route a different pad pair on the same net.",
             r.reason
         );
         return;
@@ -1552,7 +1839,9 @@ fn annotate_blockers(board: &Board, req: &RouteRequest, r: &mut RouteResult) {
 
     // The next move depends on WHAT is in the way: copper can be ripped, the
     // board outline cannot.
-    let advice = if rippable.is_empty() {
+    let advice = if floored {
+        String::new()
+    } else if rippable.is_empty() {
         "The board OUTLINE is what is in the way here — copper must stay \
          copper_edge_clearance inside Edge.Cuts. Move the part inboard, enlarge the outline, \
          or route a different pad pair on the same net."
@@ -1573,10 +1862,11 @@ fn annotate_blockers(board: &Board, req: &RouteRequest, r: &mut RouteResult) {
         _ => String::new(),
     };
     r.reason = format!(
-        "{}{gap_prose} Blocked by: {}{} (north = smaller y, i.e. up in `render`). {advice}{grid_hint}",
+        "{}{gap_prose} Blocked by: {}{} (north = smaller y, i.e. up in `render`).{}{grid_hint}",
         r.reason,
         named.join("; "),
-        if more > 0 { format!("; … {more} more in --json `blockers`") } else { String::new() }
+        if more > 0 { format!("; … {more} more in --json `blockers`") } else { String::new() },
+        if advice.is_empty() { String::new() } else { format!(" {advice}") }
     );
     r.blockers = all;
 }
@@ -3260,7 +3550,7 @@ pub(crate) fn route_one(board: &mut Board, req: &RouteRequest) -> (RouteResult, 
 
     // R3-15 — the ONE choke point every routing path funnels through, so a miss
     // is named here once instead of at each of the three `run_route*` tails.
-    annotate_blockers(board, req, &mut result);
+    annotate_blockers(board, req, &shape, &mut result);
 
     (result, shape.report_layer())
 }
@@ -4868,7 +5158,7 @@ fn escape_candidates(
         let (cx, cy) = (iu_mm(pad.pos.x), iu_mm(pad.pos.y));
         let props = pad.padstack.copper_layer(kicad_pcb::padstack::ALL_LAYERS);
         let reach = (iu_mm(props.shape.size.x).max(iu_mm(props.shape.size.y))) / 2.0;
-        let blockers = blockers_around(board, pad_ix, &label);
+        let blockers = blockers_around(board, pad_ix, &label, BlockerScope::AnyLayer);
         // How boxed in is this pad? (The tightest gap any blocker leaves.)
         let tightest = blockers.iter().map(|b| b.gap_mm).fold(f64::INFINITY, f64::min);
         let mut mine: Vec<EscapeCandidate> = Vec::new();
@@ -5134,6 +5424,15 @@ fn report_route(
         // on it without re-parsing the prose reason.
         if !r.blockers.is_empty() {
             doc["blockers"] = Value::Array(r.blockers.iter().map(Blocker::to_json).collect());
+        }
+        if let Some(a) = &r.attempted {
+            doc["attempted"] = a.clone();
+        }
+        if !r.escape.is_empty() {
+            doc["escape"] = Value::Array(r.escape.iter().map(|e| e.to_json()).collect());
+        }
+        if !r.floor.is_empty() {
+            doc["floor"] = Value::Array(r.floor.iter().map(|f| f.to_json()).collect());
         }
         // R4-12 — a `laid_not_connected` miss: where the two halves stopped and
         // what sits on the straight line between the pads.

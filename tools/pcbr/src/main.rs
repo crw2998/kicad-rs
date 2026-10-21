@@ -40,6 +40,7 @@ mod relayer;
 mod render;
 mod route;
 mod route_path;
+mod rule_probe;
 mod score;
 mod state_tag;
 mod suggest;
@@ -346,7 +347,7 @@ const SECTIONS: &[Section] = &[
                   context.
 "# },
     Section { topics: &["drc"], body: r#"  pcbr drc      --board B [--region x0,y0,x1,y1] [--fab PROFILE] [--quick]
-                [--limit N] [--json]
+                [--limit N] [--floor [--floor-width W_mm]] [--json]
                   Run DRC and report the violations: every rule type (errors AND
                   warnings) plus one unconnected_items error per missing
                   connection. Rows are listed ERRORS FIRST (stable within a
@@ -392,6 +393,27 @@ const SECTIONS: &[Section] = &[
                   compile stops every command with the engine's messages; it is
                   never silently ignored. Creepage clauses parse but the creepage
                   check itself is not implemented (pair them with clearance).
+                  CLEARANCE OVERRIDES: a pad's own (clearance …), else its
+                  footprint's, wins over every custom rule (KiCad semantics;
+                  only the board minimum clamps it). drc prints one WARNING per
+                  footprint (or pad) whose override is smaller than a rule it
+                  replaces, e.g. "U103: footprint clearance 0.200 mm overrides
+                  rule 'HV-GND outer' (2.500 mm, e.g. against GND) for 7
+                  pad(s)" (--json `clearance_overrides`). The violation counts
+                  still use the override; remove it from the footprint to get
+                  the rule.
+                  --floor lists PACKAGE-FLOOR pads: pads whose net must leave
+                  the part but where every point of the pad is closer to an
+                  other-net pad of the SAME footprint than the rule allows for
+                  the track/via that connects it (the footprint's own pads are
+                  exempt from each other; the connecting copper is not). No
+                  routing can connect such a pad; `route` names them in its
+                  refusal. Judged for a track of the board's minimum width
+                  (--floor-width W to change), on every copper layer the pad is
+                  flashed on, from the rules and footprints alone (no other
+                  copper). --json `floor: {width_mm, pads, rows:[{pad, net,
+                  value, width_mm, layers:[{layer, blocked_by:[{pad, net, rule,
+                  required_mm, farthest_mm}]}]}]}`.
 "# },
     Section { topics: &["route"], body: r#"  pcbr route    --board B --from R.1 --to C.2 [--layer F.Cu] [--width W_mm]
                 [--waypoints "x,y;x,y"] [--waypoint-leg from|middle|to]
@@ -581,7 +603,8 @@ const SECTIONS: &[Section] = &[
                 [--order short|long]
                 [--first N1,N2] [--last N1,N2] [--no-power-last] [--alt-pairs K]
                 [--progress] [--progress-file FILE] [--summary] [--out FILE]
-                [--json]
+                [--timeout SECONDS] [--budget-per-connection SECONDS]
+                [--rip-up-any] [--json]
                   Greedily route the board's still-needed connections with no
                   agent in the loop: take the ratsnest, keep the ones passing
                   --nets (comma-separated net NAMES) and --max-len (mm), route
@@ -654,6 +677,31 @@ const SECTIONS: &[Section] = &[
                   naming the blocking nets and the exact `pcbr rip --net N`
                   commands. The fix is to widen the pass (drop --nets, or name
                   the blocking nets in it) or free that copper first.
+                  --rip-up-any lifts that limit: when the copper in a stuck
+                  connection's way belongs to nets OUTSIDE the pass, rip-up may
+                  rip those pieces (up to K nets, escalating 1, 2, ...), route
+                  the stuck connection, and re-route each ripped net at the
+                  widest width it had. Kept only if every ripped net ends at
+                  least as connected as it was, the pass strictly gained, and no
+                  conflict was added. Locked copper (freeze, or an earlier
+                  autoroute) is never ripped: the report names it and the
+                  `pcbr freeze --thaw --nets N` that releases it. Re-routed
+                  copper of a foreign net is left unlocked. Each recovery is a
+                  `rip_up.recovered_outside` row naming the ripped nets.
+                  --timeout SECONDS bounds the whole pass. At the deadline it
+                  stops before its next router call (a call already running
+                  finishes, so it can overrun by one call: seconds, up to about
+                  a minute on a large board), keeps and WRITES every connection
+                  already committed, and reports `timed_out: true` with the
+                  `not_attempted_connections` it never started; re-running the
+                  same command continues from there. Prefer it to an external
+                  `timeout(1)`: killing the process loses the whole pass, since
+                  the board is written once, at the end.
+                  --budget-per-connection SECONDS stops one pathological pair
+                  from eating the pass: once a connection has spent that long,
+                  no further dip layer, alternative pad pair or rip-up step is
+                  started for it (its row says so). Also checked between router
+                  calls, not during one.
                   --max-detour R refuses to KEEP a connection routed longer than
                   R x its straight-line pad distance (and >= 3 mm longer) on every
                   layer tried: status skipped_detour, no copper, so a gross
@@ -2555,13 +2603,26 @@ fn cmd_locate(rest: &[String]) {
 }
 
 fn cmd_drc(rest: &[String]) {
-    let args = Args::parse(rest, &["board", "region", "fab", "limit"], &["json", "quick"]);
+    let args = Args::parse(
+        rest,
+        &["board", "region", "fab", "limit", "floor-width"],
+        &["json", "quick", "floor"],
+    );
     let board_path = args.req("board");
     let board = load(board_path);
     let region = args.get("region").map(parse_area);
     let limit = args.get("limit").map(|l| {
         l.parse::<usize>().unwrap_or_else(|_| die("bad --limit number"))
     });
+    // `--floor-width W` implies `--floor`.
+    let floor_width = args.get("floor-width").map(|w| {
+        let w = w.parse::<f64>().unwrap_or_else(|_| die("bad --floor-width number (mm)"));
+        if !w.is_finite() || w < 0.0 {
+            die("--floor-width wants a track width >= 0 in mm");
+        }
+        route::mm_to_iu(w)
+    });
+    let floor = args.has("floor") || floor_width.is_some();
     // Per-net-class clearances bind from the sibling `.kicad_pro` (project-
     // scoped). With no sibling project this is the board-default DRC (today's
     // behavior); the output names which rules are in effect (§11.1).
@@ -2577,6 +2638,7 @@ fn cmd_drc(rest: &[String]) {
         limit,
         args.has("json"),
         args.has("quick"),
+        floor.then_some(floor_width),
     );
 }
 
@@ -2661,10 +2723,23 @@ fn cmd_autoroute(rest: &[String]) {
             "alt-pairs", "first", "last",
             // R6-03 — where --progress lines go (default stderr).
             "progress-file",
+            // Attempt-C finding 3.
+            "timeout", "budget-per-connection",
         ],
         // R3-02 / R3-52 / R4-08 (--no-lock)
-        &["json", "clean", "progress", "no-power-last", "summary", "no-lock"],
+        &["json", "clean", "progress", "no-power-last", "summary", "no-lock", "rip-up-any"],
     );
+    let seconds_arg = |name: &str| {
+        args.get(name).map(|v| {
+            v.parse::<f64>()
+                .ok()
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .map(std::time::Duration::from_secs_f64)
+                .unwrap_or_else(|| die(&format!("bad --{name} (want a positive number of SECONDS)")))
+        })
+    };
+    let deadline = seconds_arg("timeout").map(|d| std::time::Instant::now() + d);
+    let conn_budget = seconds_arg("budget-per-connection");
     let max_len = args
         .get("max-len")
         .map(|m| m.parse::<f64>().unwrap_or_else(|_| die("bad --max-len number")));
@@ -2710,6 +2785,9 @@ fn cmd_autoroute(rest: &[String]) {
         alt_pairs: usize_arg("alt-pairs", autoroute::DEFAULT_ALT_PAIRS),
         // R6-03 — --progress-file implies --progress.
         progress: args.has("progress") || args.get("progress-file").is_some(),
+        deadline,
+        conn_budget,
+        rip_up_any: args.has("rip-up-any"),
     };
     let order = args.get("order").map(autoroute::Order::parse).unwrap_or(autoroute::Order::Short);
     // §9.1 — `--progress` is an opt-in observability flag: a backgrounded run's
