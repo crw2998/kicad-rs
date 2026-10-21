@@ -1,0 +1,81 @@
+(kicad_pcb
+	(version 20260603)
+	(generator "pcbnew")
+	(generator_version "10.99")
+	(general
+		(thickness 1.6)
+		(legacy_teardrops no)
+	)
+	(paper "A4")
+	(layers
+		(0 "F.Cu" signal)
+		(2 "B.Cu" signal)
+		(25 "Edge.Cuts" user)
+	)
+	(setup
+		(pad_to_mask_clearance 0)
+	)
+	(net 0 "")
+	(net 1 "GND")
+	(net 2 "VBAT")
+	(gr_rect
+		(start 80 75)
+		(end 95 85)
+		(stroke
+			(width 0.05)
+			(type default)
+		)
+		(fill no)
+		(layer "Edge.Cuts")
+		(uuid "00000000-0000-4000-8000-000000000001")
+	)
+	(zone
+		(net "GND")
+		(layer "F.Cu")
+		(uuid "00000000-0000-4000-8000-000000000002")
+		(name "plane GND")
+		(hatch edge 0.5)
+		(connect_pads
+			(clearance 0.2)
+		)
+		(min_thickness 0.2)
+		(fill yes
+			(thermal_gap 0.5)
+			(thermal_bridge_width 0.5)
+		)
+		(polygon
+			(pts
+				(xy 80.5 75.5) (xy 94.5 75.5) (xy 94.5 84.5) (xy 80.5 84.5)
+			)
+		)
+	)
+	(zone
+		(net "VBAT")
+		(layer "F.Cu")
+		(uuid "00000000-0000-4000-8000-000000000003")
+		(name "sk VBAT")
+		(hatch edge 0.5)
+		(priority 5)
+		(connect_pads yes
+			(clearance 0.127)
+		)
+		(min_thickness 0.2)
+		(fill yes
+			(thermal_gap 0.5)
+			(thermal_bridge_width 0.5)
+			(island_removal_mode 0)
+		)
+		(polygon
+			(pts
+				(xy 91 81.5) (xy 86.4 81.5) (xy 86.4 78.9) (xy 91 78.9)
+			)
+		)
+		(filled_polygon
+			(layer "F.Cu")
+			(pts
+				(xy 86.437682 81.38931) (xy 86.426247 81.374972) (xy 86.426243 81.374966)
+			)
+		)
+	)
+	(embedded_fonts no)
+)

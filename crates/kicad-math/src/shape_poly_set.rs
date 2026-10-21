@@ -1507,6 +1507,18 @@ impl ShapePolySet {
         let mut poly_idx = 0usize;
 
         while poly_idx < self.polys.len() {
+            // NOTE(kicad parity): `unfractureSingle` leaves a polygon with NO
+            // outline when every edge of a zero-area sliver cancels against its
+            // own reverse (e.g. a stored zone fill of three near-collinear
+            // points). The C++ then reads `m_polys[polyIdx][0]` of an empty
+            // vector, which is undefined behaviour; here it was an index panic
+            // that aborted `pcbr fill`. Such a polygon has no area, and the
+            // union `Simplify` runs next drops it, so skip it.
+            if self.polys[poly_idx].is_empty() {
+                poly_idx += 1;
+                continue;
+            }
+
             loop {
                 let count = self.polys[poly_idx][0].point_count();
 

@@ -237,3 +237,43 @@ fn iterator_remove_null_segments() {
         assert_eq!(polygon_set.vertex_global(2), f.null_points[2]);
     }
 }
+
+/// A fractured outline of three near-collinear points (a zero-area sliver,
+/// stored as a zone fill on the powerbank power board) unfractures to a
+/// polygon with no outline at all. `Simplify` used to index that polygon's
+/// first outline and panic; it must instead drop it.
+#[test]
+fn unfracture_zero_area_sliver_does_not_panic() {
+    let sliver = || {
+        let mut set = ShapePolySet::new();
+        set.new_outline();
+        set.append_xy(86_437_682, 81_389_310, -1, -1, true);
+        set.append_xy(86_426_247, 81_374_972, -1, -1, true);
+        set.append_xy(86_426_243, 81_374_966, -1, -1, true);
+        set
+    };
+
+    let mut set = sliver();
+    set.unfracture();
+    assert_eq!(set.outline_count(), 0);
+
+    // The zone filler reaches it through the knockout inflate.
+    let mut set = sliver();
+    set.inflate_with_linked_holes(
+        2_500_500,
+        kicad_math::shape_poly_set::CornerStrategy::RoundAllCorners,
+        5_000,
+    );
+    assert_eq!(set.outline_count(), 0);
+
+    // A sliver next to a real polygon leaves the real one untouched.
+    let mut set = sliver();
+    set.new_outline();
+    set.append_xy(0, 0, -1, -1, true);
+    set.append_xy(1_000_000, 0, -1, -1, true);
+    set.append_xy(1_000_000, 1_000_000, -1, -1, true);
+    set.append_xy(0, 1_000_000, -1, -1, true);
+    set.unfracture();
+    assert_eq!(set.outline_count(), 1);
+    assert_eq!(set.full_point_count(), 4);
+}
