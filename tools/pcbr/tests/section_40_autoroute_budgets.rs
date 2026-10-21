@@ -160,3 +160,31 @@ fn rip_up_any_never_rips_locked_copper() {
     // B's copper is untouched.
     assert!(b.text().contains("(start 110 91.2)"), "locked copper must not move");
 }
+
+/// The same wall, but B2 now sits BELOW A's line, so once B is ripped and A
+/// routed straight across, B cannot come back on F.Cu: the transaction must be
+/// restored exactly (`victim_lost`) and nothing about B may change.
+#[test]
+fn rip_up_any_restores_the_board_when_a_ripped_net_cannot_come_back() {
+    let b = Board::fixture("rip_any");
+    let path = b.dir().join("board.kicad_pcb");
+    let text = b.text().replace("(at 111 96)", "(at 110 118.8)");
+    std::fs::write(&path, text).expect("rewrite fixture");
+    let before = b.text();
+    let v = pcbr_board(
+        &b,
+        "autoroute",
+        &["--nets", "A", "--dip-layers", "0", "--alt-pairs", "0", "--rip-up-any", "--json"],
+    )
+    .json();
+    assert_eq!(v["connected"].as_i64(), Some(0), "{v:#}");
+    let row = &v["rip_up"]["out_of_scope"][0];
+    assert_eq!(row["rip_up_any"], "victim_lost", "{v:#}");
+    assert!(v["rip_up"]["recovered_outside"].as_array().unwrap().is_empty(), "{v:#}");
+    // B's copper is exactly as it was.
+    let after = b.text();
+    assert_eq!(after.matches("(segment").count(), before.matches("(segment").count(), "{after}");
+    assert!(after.contains("(start 110 91.2)") && after.contains("(end 110 119.3)"), "{after}");
+    let s = pcbr_board(&b, "status", &["--json"]).json();
+    assert_eq!(s["by_net"]["B"]["unconnected"].as_i64().unwrap_or(0), 0, "B stays connected: {s:#}");
+}

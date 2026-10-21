@@ -1511,12 +1511,14 @@ fn rip_up_retry(
                 // rule as an in-scope victim.
                 let mut tried = Value::Null;
                 let mut locked_nets: Vec<String> = Vec::new();
+                let mut big_nets: Vec<String> = Vec::new();
                 if policy.rip_up_any {
                     let o = rip_outside(
                         board, edges, records, &mut connected, i, layer_name, width_iu, project,
                         policy, &tag, started,
                     );
                     locked_nets = o.locked;
+                    big_nets = o.too_big;
                     if o.outcome == Some("recovered") {
                         stats.recovered += 1;
                         stats.recovered_outside.push(json!({
@@ -1533,13 +1535,24 @@ fn rip_up_retry(
                     outside.iter().map(|n| format!("pcbr rip --net {n}")).collect();
                 let hint = if !policy.rip_up_any {
                     " — or pass --rip-up-any to let rip-up try it".to_string()
-                } else if !locked_nets.is_empty() {
-                    format!(
-                        " — --rip-up-any left {} alone because that copper is locked (`pcbr freeze \
-                         --thaw --nets {}` releases it)",
-                        locked_nets.join(", "),
-                        locked_nets.join(",")
-                    )
+                } else if !locked_nets.is_empty() || !big_nets.is_empty() {
+                    let mut why = Vec::new();
+                    if !locked_nets.is_empty() {
+                        why.push(format!(
+                            "{} because that copper is locked (`pcbr freeze --thaw --nets {}` \
+                             releases it)",
+                            locked_nets.join(", "),
+                            locked_nets.join(",")
+                        ));
+                    }
+                    if !big_nets.is_empty() {
+                        why.push(format!(
+                            "{} because it owns a pour or has over {RIP_ANY_MAX_PIECES} pieces of \
+                             copper (rip it yourself if you mean to)",
+                            big_nets.join(", ")
+                        ));
+                    }
+                    format!(" — --rip-up-any left {}", why.join(", and "))
                 } else {
                     format!(" — --rip-up-any tried and restored the board ({})", tried.as_str().unwrap_or(""))
                 };
@@ -1561,6 +1574,7 @@ fn rip_up_retry(
                     "why": note,
                     "rip_up_any": tried,
                     "locked_nets": locked_nets,
+                    "too_big_nets": big_nets,
                 }));
             }
             continue;
@@ -1775,7 +1789,15 @@ struct OutsideRip {
     ripped: Vec<String>,
     /// Blocking nets left alone because some of their copper is locked.
     locked: Vec<String>,
+    /// Blocking nets left alone because they own a copper pour or have more
+    /// than [`RIP_ANY_MAX_PIECES`] pieces of copper (ripping them whole would
+    /// strand pour islands or cost a whole re-route of the net).
+    too_big: Vec<String>,
 }
+
+/// `--rip-up-any` rips a foreign net whole; above this many pieces of copper
+/// that is a re-route of a whole bus or rail, not a local repair.
+const RIP_ANY_MAX_PIECES: usize = 40;
 
 /// The widest track/arc width (IU) of `net`'s copper, `None` if it has none.
 fn widest_track(board: &Board, net: i32) -> Option<i32> {
@@ -1833,14 +1855,27 @@ fn rip_outside(
         *count.entry(track_net(&board.tracks[k])).or_default() += 1;
     }
     let locked_net = |net: i32| board.tracks.iter().any(|t| track_net(t) == net && is_locked(t));
+    let big_net = |net: i32| {
+        board.zones.iter().any(|z| !z.is_rule_area && z.connected.net_code == net)
+            || board.tracks.iter().filter(|t| track_net(t) == net).count() > RIP_ANY_MAX_PIECES
+    };
     let mut locked: Vec<String> =
         count.keys().filter(|&&n| locked_net(n)).map(|&n| index.code_name(n)).collect();
     locked.sort();
-    let mut nets: Vec<(usize, i32)> =
-        count.iter().filter(|(&n, _)| !locked_net(n)).map(|(&n, &c)| (c, n)).collect();
+    let mut too_big: Vec<String> = count
+        .keys()
+        .filter(|&&n| !locked_net(n) && big_net(n))
+        .map(|&n| index.code_name(n))
+        .collect();
+    too_big.sort();
+    let mut nets: Vec<(usize, i32)> = count
+        .iter()
+        .filter(|(&n, _)| !locked_net(n) && !big_net(n))
+        .map(|(&n, &c)| (c, n))
+        .collect();
     nets.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     nets.truncate(policy.rip_up.max(1));
-    let mut out = OutsideRip { outcome: None, ripped: Vec::new(), locked };
+    let mut out = OutsideRip { outcome: None, ripped: Vec::new(), locked, too_big };
     let expired = || policy.conn_until(started).map(|u| Instant::now() >= u).unwrap_or(false);
     for n in 1..=nets.len() {
         if expired() {
@@ -1878,7 +1913,9 @@ fn rip_outside(
         let foreign = Policy { lock: false, ..policy };
         for (&net, &w) in chosen.iter().zip(&widths) {
             for e in ratsnest(board).into_iter().filter(|e| e.net == net) {
-                if policy.timed_out() {
+                // Out of time or budget: what is left open makes this a
+                // `victim_lost` below, and the board is restored.
+                if policy.timed_out() || expired() {
                     break;
                 }
                 let base = board.tracks.clone();

@@ -541,7 +541,8 @@ pub(crate) struct EscapeBlock {
     pub(crate) blocked: usize,
 }
 
-/// Can a track of the probe width start anywhere on this pad, on this layer?
+/// Can a track of the probe width start on this pad, and get away from it, on
+/// this layer?
 #[derive(Clone, Debug)]
 pub(crate) struct PadEscape {
     pub(crate) pad: String,
@@ -550,6 +551,14 @@ pub(crate) struct PadEscape {
     pub(crate) free: usize,
     /// The items that block the most sample points, worst first (at most 3).
     pub(crate) blocked_by: Vec<EscapeBlock>,
+    /// How far (mm, beyond the pad's bounding box) the escape search looks.
+    pub(crate) reach_mm: f64,
+    /// Whether a legal track centreline leads from the pad to `reach_mm` away.
+    /// `None` when no track can even start on the pad (`free == 0`).
+    pub(crate) escapes: Option<bool>,
+    /// When it does not escape: the copper bordering the region a track can
+    /// reach, most cells walled first (at most 3) — what boxes the pad in.
+    pub(crate) walls: Vec<EscapeBlock>,
 }
 
 impl PadEscape {
@@ -559,22 +568,44 @@ impl PadEscape {
             "layer": self.layer,
             "samples": self.samples,
             "free": self.free,
-            "blocked_by": self.blocked_by.iter().map(|b| json!({
-                "what": b.what,
-                "net": b.net,
-                "rule": b.rule,
-                "required_mm": b.required_mm,
-                "gap_mm": b.gap_mm,
-                "samples_blocked": b.blocked,
-            })).collect::<Vec<_>>(),
+            "blocked_by": self.blocked_by.iter().map(EscapeBlock::to_json).collect::<Vec<_>>(),
+            "reach_mm": self.reach_mm,
+            "escapes": self.escapes,
+            "walls": self.walls.iter().map(EscapeBlock::to_json).collect::<Vec<_>>(),
         })
+    }
+}
+
+impl EscapeBlock {
+    fn to_json(&self) -> Value {
+        json!({
+            "what": self.what,
+            "net": self.net,
+            "rule": self.rule,
+            "required_mm": self.required_mm,
+            "gap_mm": self.gap_mm,
+            "samples_blocked": self.blocked,
+        })
+    }
+
+    /// `F.Cu track [GND] (rule 'X' 0.200 mm, 1.000 mm from the pad)`.
+    pub(crate) fn one_line(&self) -> String {
+        format!(
+            "{} [{}] ({} {:.3} mm, {:.3} mm from the pad)",
+            self.what, self.net, self.rule, self.required_mm, self.gap_mm
+        )
     }
 }
 
 /// Test every sample point of pad `ix` on `layer` for a legal track start of
 /// `width` IU: clearance to every other-net track, via, pad, zone fill and the
 /// board edge, under the rules `probe` was built with (it must carry a probe
-/// for the pad's net on `layer`). `None` when the pad or the probe is missing.
+/// for the pad's net on `layer`). Then flood-fill the legal track-centre
+/// positions outward from the pad (a grid at half the track width) to see
+/// whether a track can get [`escape_reach`] away from it at all: a pad inside
+/// a ring of foreign copper has legal start points but no way out. Reaching
+/// the `toward` pad (the other end of the route, if it is on `layer`) counts as
+/// getting out. `None` when the pad or the probe is missing.
 pub(crate) fn pad_escape(
     board: &Board,
     probe: &RuleProbe,
@@ -582,6 +613,7 @@ pub(crate) fn pad_escape(
     ix: PadIdx,
     layer: PcbLayerId,
     width: i32,
+    toward: Option<PadIdx>,
 ) -> Option<PadEscape> {
     let pad = &board.footprints[ix.fp].pads[ix.pad];
     let net = pad.connected.net_code;
@@ -593,6 +625,7 @@ pub(crate) fn pad_escape(
     let half = width / 2;
     let eps = snap.drc_epsilon;
     let reach = snap.drc_max_clearance.max(0) + width;
+    let radius = escape_reach(snap.drc_max_clearance.max(0), width);
 
     // Every obstacle near the pad, with the clearance it needs.
     struct Obstacle {
@@ -601,8 +634,10 @@ pub(crate) fn pad_escape(
         fill: Option<ShapePolySet>,
         rule: Rule,
     }
+    let mut search = item.bbox;
+    search.inflate(radius);
     let mut obstacles: Vec<Obstacle> = Vec::new();
-    for oid in snap.copper_tree.query(layer, &item.bbox, reach) {
+    for oid in snap.copper_tree.query(layer, &search, reach) {
         if oid == pid || probe.is_probe(oid) {
             continue;
         }
@@ -619,7 +654,7 @@ pub(crate) fn pad_escape(
     // Zone fills of other nets (the router treats them as obstacles too). Only
     // fills that reach the pad's neighbourhood: a plane's fill polygon is large,
     // and colliding every sample point with every fill was most of the cost.
-    let mut near = item.bbox;
+    let mut near = search;
     near.inflate(reach);
     let window = {
         let mut w = ShapePolySet::new();
@@ -694,64 +729,234 @@ pub(crate) fn pad_escape(
     }
 
     let pad_shapes = item.shape(layer);
-    let mut free = 0usize;
-    let mut tally: Vec<usize> = vec![0; obstacles.len()];
-    for &s in &samples {
-        let body = [OwnedShape::Circle(ShapeCircle::new(s, half))];
-        let mut ok = true;
+    // Each obstacle's box grown by what it can block, for a cheap prefilter.
+    let reach_box: Vec<kicad_math::box2::Box2I> = obstacles
+        .iter()
+        .map(|o| {
+            let mut b = match &o.fill {
+                Some(f) => f.bbox(0),
+                None => snap.items[o.id].bbox,
+            };
+            if o.fill.is_none() && snap.items[o.id].kind == KicadT::Shape {
+                // Edge primitives: the bbox of the zero-width copies.
+                b = shapes_box(&o.shapes).unwrap_or(b);
+            }
+            b.inflate(o.rule.min_iu + half);
+            b
+        })
+        .collect();
+    // Which obstacles a track end centred at `p` collides with.
+    let hits = |p: Vector2I, out: &mut Vec<usize>| {
+        out.clear();
+        let body = [OwnedShape::Circle(ShapeCircle::new(p, half))];
         for (k, o) in obstacles.iter().enumerate() {
+            if !reach_box[k].contains(p) {
+                continue;
+            }
             let hit = match &o.fill {
                 Some(fill) => {
                     collide_shapes_with_polyset(&body, fill, (o.rule.min_iu - eps).max(0)).is_some()
                 }
-                None => track_end_blocked(&o.shapes, s, half, o.rule.min_iu, eps),
+                None => track_end_blocked(&o.shapes, p, half, o.rule.min_iu, eps),
             };
             if hit {
-                tally[k] += 1;
-                ok = false;
+                out.push(k);
             }
         }
-        if ok {
+    };
+
+    let mut free = 0usize;
+    let mut tally: Vec<usize> = vec![0; obstacles.len()];
+    let mut buf: Vec<usize> = Vec::new();
+    for &p in &samples {
+        hits(p, &mut buf);
+        if buf.is_empty() {
             free += 1;
         }
+        for &k in &buf {
+            tally[k] += 1;
+        }
     }
-    let mut order: Vec<usize> = (0..obstacles.len()).filter(|&k| tally[k] > 0).collect();
-    order.sort_by(|&a, &b| tally[b].cmp(&tally[a]));
-    order.truncate(3);
-    let blocked_by = order
-        .into_iter()
-        .map(|k| {
-            let o = &obstacles[k];
-            let other = &snap.items[o.id];
-            let gap = match &o.fill {
-                Some(fill) => collide_shapes_with_polyset(pad_shapes, fill, i32::MAX / 4)
-                    .map(|(d, _)| d)
-                    .unwrap_or(0),
-                None => collide_shape_lists(pad_shapes, &o.shapes, i32::MAX / 4)
-                    .map(|(d, _)| d)
-                    .unwrap_or(0),
-            };
-            EscapeBlock {
-                what: describe_item(snap, other, layer),
-                net: if other.kind == KicadT::Shape {
-                    "<board edge>".to_string()
-                } else {
-                    net_label(names, other.net_code)
-                },
-                rule: o.rule.name.clone(),
-                required_mm: iu_mm(o.rule.min_iu),
-                gap_mm: iu_mm(gap),
-                blocked: tally[k],
+
+    // The flood fill: legal centreline positions on a grid over the search
+    // window, seeded at the legal cells on (or within a cell of) the pad.
+    let mut escapes = None;
+    let mut wall_tally: Vec<usize> = vec![0; obstacles.len()];
+    if free > 0 {
+        let span = (search.get_right() as i64 - search.get_left() as i64)
+            .max(search.get_bottom() as i64 - search.get_top() as i64);
+        let pitch = (half.max(MIN_STEP_IU) as i64).max(span / ESCAPE_GRID_MAX).max(1) as i32;
+        let cols = ((search.get_right() as i64 - search.get_left() as i64) / pitch as i64 + 1) as usize;
+        let rows = ((search.get_bottom() as i64 - search.get_top() as i64) / pitch as i64 + 1) as usize;
+        let at = |c: usize, r: usize| {
+            Vector2I::new(search.get_left() + c as i32 * pitch, search.get_top() + r as i32 * pitch)
+        };
+        // 0 = unknown, 1 = legal, 2 = blocked.
+        let mut state = vec![0u8; cols * rows];
+        let mut b = Vec::new();
+        let mut legal = |i: usize| -> bool {
+            if state[i] == 0 {
+                hits(at(i % cols, i / cols), &mut b);
+                state[i] = if b.is_empty() { 1 } else { 2 };
             }
-        })
-        .collect();
+            state[i] == 1
+        };
+        // The other end of the route, when it is on this layer.
+        let target: Option<std::rc::Rc<Vec<OwnedShape>>> = toward
+            .filter(|t| *t != ix)
+            .and_then(|t| probe.item_id(&board.footprints[t.fp].pads[t.pad].item.uuid.as_string()))
+            .map(|id| &snap.items[id])
+            .filter(|it| it.layer_set.test(layer) && it.flash_layer(layer))
+            .map(|it| it.shape(layer).clone());
+        let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+        let mut seen = vec![false; cols * rows];
+        for r in 0..rows {
+            for c in 0..cols {
+                let i = r * cols + c;
+                if shapes_collide_point(pad_shapes, at(c, r), pitch) && legal(i) {
+                    seen[i] = true;
+                    queue.push_back(i);
+                }
+            }
+        }
+        // No grid cell on the pad is legal although a sample was (a pad
+        // smaller than the grid): say nothing rather than guess.
+        let unseeded = queue.is_empty();
+        let mut esc = false;
+        while let Some(i) = queue.pop_front() {
+            let (c, r) = (i % cols, i / cols);
+            if c == 0
+                || r == 0
+                || c + 1 == cols
+                || r + 1 == rows
+                || target.as_ref().map(|t| shapes_collide_point(t, at(c, r), pitch)).unwrap_or(false)
+            {
+                esc = true;
+                break;
+            }
+            for j in [i - 1, i + 1, i - cols, i + cols] {
+                if seen[j] {
+                    continue;
+                }
+                seen[j] = true;
+                if legal(j) {
+                    queue.push_back(j);
+                }
+            }
+        }
+        // Boxed in: tally what blocks the cells bordering the region reached.
+        if !esc {
+            let mut b = Vec::new();
+            for i in 0..cols * rows {
+                if state[i] != 2 {
+                    continue;
+                }
+                let (c, r) = (i % cols, i / cols);
+                let touches = [(c > 0, i.wrapping_sub(1)), (c + 1 < cols, i + 1),
+                    (r > 0, i.wrapping_sub(cols)), (r + 1 < rows, i + cols)]
+                    .iter()
+                    .any(|&(ok, j)| ok && state[j] == 1 && seen[j]);
+                if touches {
+                    hits(at(c, r), &mut b);
+                    for &k in &b {
+                        wall_tally[k] += 1;
+                    }
+                }
+            }
+        }
+        if !unseeded {
+            escapes = Some(esc);
+        }
+    }
+
+    let describe = |k: usize, count: usize| {
+        let o = &obstacles[k];
+        let other = &snap.items[o.id];
+        let gap = match &o.fill {
+            Some(fill) => collide_shapes_with_polyset(pad_shapes, fill, i32::MAX / 4)
+                .map(|(d, _)| d)
+                .unwrap_or(0),
+            None => collide_shape_lists(pad_shapes, &o.shapes, i32::MAX / 4)
+                .map(|(d, _)| d)
+                .unwrap_or(0),
+        };
+        EscapeBlock {
+            what: describe_item(snap, other, layer),
+            net: if other.kind == KicadT::Shape {
+                "<board edge>".to_string()
+            } else {
+                net_label(names, other.net_code)
+            },
+            rule: o.rule.name.clone(),
+            required_mm: iu_mm(o.rule.min_iu),
+            gap_mm: iu_mm(gap),
+            blocked: count,
+        }
+    };
+    let top = |t: &[usize]| -> Vec<EscapeBlock> {
+        let mut order: Vec<usize> = (0..t.len()).filter(|&k| t[k] > 0).collect();
+        order.sort_by_key(|&k| std::cmp::Reverse(t[k]));
+        // Several pieces of one net's copper read the same: name each once,
+        // with their counts summed.
+        let mut out: Vec<EscapeBlock> = Vec::new();
+        for k in order {
+            let b = describe(k, t[k]);
+            match out.iter_mut().find(|o| o.what == b.what && o.net == b.net) {
+                Some(o) => {
+                    o.blocked += b.blocked;
+                    o.gap_mm = o.gap_mm.min(b.gap_mm);
+                }
+                None => out.push(b),
+            }
+        }
+        out.truncate(3);
+        out
+    };
+    let blocked_by = top(&tally);
+    let walls = if escapes == Some(false) { top(&wall_tally) } else { Vec::new() };
     Some(PadEscape {
         pad: pad_label(board, ix),
         layer: Lset::name(layer),
         samples: samples.len(),
         free,
         blocked_by,
+        reach_mm: iu_mm(radius),
+        escapes,
+        walls,
     })
+}
+
+/// How far beyond a pad's bounding box the escape search looks: the blocker
+/// probe distance `route` reports within, or far enough to clear the largest
+/// clearance plus two track widths if that is more.
+pub(crate) fn escape_reach(max_clearance: i32, width: i32) -> i32 {
+    (2_000_000).max(max_clearance.saturating_add(width.saturating_mul(2)))
+}
+
+/// The grid of the escape search is at most this many cells a side.
+const ESCAPE_GRID_MAX: i64 = 160;
+
+/// Bounding box of a list of segment/arc/circle shapes.
+fn shapes_box(shapes: &[OwnedShape]) -> Option<kicad_math::box2::Box2I> {
+    let mut pts: Vec<Vector2I> = Vec::new();
+    for s in shapes {
+        match s {
+            OwnedShape::Segment(seg) => {
+                pts.push(seg.get_seg().a);
+                pts.push(seg.get_seg().b);
+            }
+            OwnedShape::Circle(c) => {
+                let r = c.get_radius();
+                let p = c.get_center();
+                pts.push(Vector2I::new(p.x - r, p.y - r));
+                pts.push(Vector2I::new(p.x + r, p.y + r));
+            }
+            _ => return None,
+        }
+    }
+    let (x0, y0) = (pts.iter().map(|p| p.x).min()?, pts.iter().map(|p| p.y).min()?);
+    let (x1, y1) = (pts.iter().map(|p| p.x).max()?, pts.iter().map(|p| p.y).max()?);
+    Some(kicad_math::box2::Box2I::by_corners(Vector2I::new(x0, y0), Vector2I::new(x1, y1)))
 }
 
 /// `F.Cu zone`, `F.Cu pad C412.2`, `F.Cu track`, `via`, `board edge`.
@@ -786,8 +991,10 @@ pub(crate) struct OverrideWarning {
     /// The largest rule value the override replaces, and that rule.
     pub(crate) rule: String,
     pub(crate) rule_mm: f64,
-    /// The other net (and its pad count) that rule would apply to.
+    /// The other net that rule would apply to, preferring one with copper
+    /// near the pad (`against_nearby`).
     pub(crate) against_net: String,
+    pub(crate) against_nearby: bool,
     /// Pad numbers (deduplicated: an exposed pad is often several pads with one
     /// number) and how many pads that is.
     pub(crate) pads: Vec<String>,
@@ -803,6 +1010,7 @@ impl OverrideWarning {
             "rule": self.rule,
             "rule_mm": self.rule_mm,
             "against_net": self.against_net,
+            "against_nearby": self.against_nearby,
             "pads": self.pads,
             "pad_count": self.pad_count,
         })
@@ -822,6 +1030,28 @@ impl OverrideWarning {
             self.reference, self.source, self.override_mm, self.rule, self.rule_mm, self.against_net
         )
     }
+}
+
+/// How far past the rule distance another net's copper still counts as "near"
+/// a pad for the override warning (2 mm).
+const NEAR_MARGIN_IU: i32 = 2_000_000;
+
+/// Does `net` have a pad centre or track within `dist` IU of `p`?
+fn net_near(board: &Board, net: i32, p: Vector2I, dist: i32) -> bool {
+    let d = dist as f64;
+    let close = |q: Vector2I| ((q.x - p.x) as f64).hypot((q.y - p.y) as f64) <= d;
+    board.footprints.iter().flat_map(|f| &f.pads).any(|q| q.connected.net_code == net && close(q.pos))
+        || board.tracks.iter().any(|t| {
+            if crate::route::track_net(t) != net {
+                return false;
+            }
+            let (a, b) = match t {
+                TrackItem::Track(x) => (x.start, x.end),
+                TrackItem::Arc(x) => (x.track.start, x.track.end),
+                TrackItem::Via(x) => (x.track.start, x.track.start),
+            };
+            kicad_math::seg::Seg::new(a, b).distance(p) as f64 <= d
+        })
 }
 
 /// (footprint, pad net, layer, other net) — what an override check's rule
@@ -881,6 +1111,15 @@ pub(crate) fn override_warnings(board: &Board, project: Option<&Value>) -> Vec<O
     };
     let names = crate::netindex::NetIndex::build(board);
     let snap = probe.snapshot();
+    // The board minimum that clamps an override, with the project's design
+    // settings applied as the DRC applies them.
+    let min_clearance = {
+        let mut bds = board.design_settings.clone();
+        if let Some(doc) = project {
+            kicad_drc::board_adapter::apply_project_design_settings(&mut bds, doc);
+        }
+        bds.min_clearance
+    };
 
     // The rule outcome only depends on the pad's net, layers and footprint for
     // the usual conditions, so cache by (footprint, pad net, layer, other net).
@@ -894,9 +1133,11 @@ pub(crate) fn override_warnings(board: &Board, project: Option<&Value>) -> Vec<O
         let item = &snap.items[pid];
         let mut without = item.drc.clone();
         without.clearance_override = None;
-        let effective = value.max(board.design_settings.min_clearance);
+        let effective = value.max(min_clearance);
         let pad_net = pad.connected.net_code;
-        let mut worst: Option<(i32, String, i32)> = None;
+        // (has copper near this pad, rule value, rule name, other net): a net
+        // that is actually next to the pad is the one worth naming.
+        let mut worst: Option<(bool, i32, String, i32)> = None;
         for layer in flashed_layers(board, item) {
             for &other in nets.keys() {
                 if other == pad_net && pad_net > 0 {
@@ -920,13 +1161,16 @@ pub(crate) fn override_warnings(board: &Board, project: Option<&Value>) -> Vec<O
                     })
                     .clone();
                 if let Some((v, name)) = hit {
-                    if v > effective && worst.as_ref().map(|w| v > w.0).unwrap_or(true) {
-                        worst = Some((v, name, other));
+                    if v > effective {
+                        let near = net_near(board, other, pad.pos, v.saturating_add(NEAR_MARGIN_IU));
+                        if worst.as_ref().map(|w| (near, v) > (w.0, w.1)).unwrap_or(true) {
+                            worst = Some((near, v, name, other));
+                        }
                     }
                 }
             }
         }
-        let Some((v, name, other)) = worst else { continue };
+        let Some((near, v, name, other)) = worst else { continue };
         // Group pad-level overrides per pad, footprint-level ones per footprint.
         let key_extra = if source == "pad" { pad.number.clone() } else { String::new() };
         let w = by_fp.entry((ix.fp, source, key_extra)).or_insert_with(|| OverrideWarning {
@@ -936,13 +1180,15 @@ pub(crate) fn override_warnings(board: &Board, project: Option<&Value>) -> Vec<O
             rule: name.clone(),
             rule_mm: iu_mm(v),
             against_net: net_label(&names, other),
+            against_nearby: near,
             pads: Vec::new(),
             pad_count: 0,
         });
-        if iu_mm(v) > w.rule_mm {
+        if (near, iu_mm(v)) > (w.against_nearby, w.rule_mm) {
             w.rule = name;
             w.rule_mm = iu_mm(v);
             w.against_net = net_label(&names, other);
+            w.against_nearby = near;
         }
         if !w.pads.contains(&pad.number) {
             w.pads.push(pad.number.clone());

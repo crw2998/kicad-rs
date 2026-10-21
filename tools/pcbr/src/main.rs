@@ -485,8 +485,24 @@ const SECTIONS: &[Section] = &[
                   pads are exempt, as in `drc`.)
                   BLOCKERS: a no_copper / no_path miss names what is in the way
                   of each pad — reason text plus JSON blockers [{pad,net,layer,
-                  kind,ref,x,y,gap_mm,side}], nearest first, side = compass
-                  direction from the pad (north = smaller y = up in `render`).
+                  kind,ref,x,y,gap_mm,side,via_landing,required_mm,rule,
+                  binding}], side = compass direction from the pad (north =
+                  smaller y = up in `render`). Only copper on the layer the
+                  attempt used at that pad counts (a dip adds its inner layer
+                  beside the pad, via_landing:true). required_mm/rule = the
+                  clearance a track of this net needs from it; binding = a
+                  track of the routed width cannot pass between it and the pad.
+                  Binding blockers come first, then by room left under the rule.
+                  Also on a miss: attempted {shape, from:{pad,layer}, to:{pad,
+                  layer}, via_layer}; escape [{pad, layer, samples, free,
+                  blocked_by, reach_mm, escapes, walls}] — whether a track can
+                  start on each pad (free of samples) and get reach_mm away
+                  (escapes); walls = the copper boxing it in. The reason says
+                  whether the failure is AT a pad or BETWEEN them. floor
+                  [{pad, net, kind, max_width_mm, width_mm, layers}] names an
+                  endpoint no track can leave under the rules: kind "package"
+                  (no width can; see `drc --floor`) or "width" (this width
+                  cannot; max_width_mm can).
                   AFTER A no_copper / no_path, ASK WHERE COPPER FITS instead of
                   nudging: `pcbr locate --board B --region x0,y0,x1,y1 --grid
                   0.25 --net NAME [--width W --layer L]` prints a legality map
@@ -683,20 +699,29 @@ const SECTIONS: &[Section] = &[
                   the stuck connection, and re-route each ripped net at the
                   widest width it had. Kept only if every ripped net ends at
                   least as connected as it was, the pass strictly gained, and no
-                  conflict was added. Locked copper (freeze, or an earlier
-                  autoroute) is never ripped: the report names it and the
-                  `pcbr freeze --thaw --nets N` that releases it. Re-routed
-                  copper of a foreign net is left unlocked. Each recovery is a
-                  `rip_up.recovered_outside` row naming the ripped nets.
+                  conflict was added. Locked copper is never ripped, and NOTE
+                  that autoroute locks what it commits by default, so on a
+                  board built in earlier autoroute batches most nets are locked:
+                  the report names them and the `pcbr freeze --thaw --nets N`
+                  that releases them (or run those batches with --no-lock).
+                  Nets that own a pour (GND, a plane) or have over 40 pieces of
+                  copper are not ripped either (`too_big_nets`): ripping them
+                  whole strands pour islands or re-routes a whole rail. The
+                  re-route of ripped nets honours --timeout and
+                  --budget-per-connection (running out restores the board).
+                  Re-routed copper of a foreign net is left unlocked. Each
+                  recovery is a `rip_up.recovered_outside` row naming the
+                  ripped nets.
                   --timeout SECONDS bounds the whole pass. At the deadline it
                   stops before its next router call (a call already running
                   finishes, so it can overrun by one call: seconds, up to about
                   a minute on a large board), keeps and WRITES every connection
                   already committed, and reports `timed_out: true` with the
                   `not_attempted_connections` it never started; re-running the
-                  same command continues from there. Prefer it to an external
-                  `timeout(1)`: killing the process loses the whole pass, since
-                  the board is written once, at the end.
+                  same command continues from there. The exit status stays 0
+                  (the board was written); check `timed_out`. Prefer it to an
+                  external `timeout(1)`: killing the process loses the whole
+                  pass, since the board is written once, at the end.
                   --budget-per-connection SECONDS stops one pathological pair
                   from eating the pass: once a connection has spent that long,
                   no further dip layer, alternative pad pair or rip-up step is

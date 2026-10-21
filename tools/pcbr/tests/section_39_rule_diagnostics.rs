@@ -93,7 +93,7 @@ fn route_refusal_names_the_floor_and_only_blockers_on_the_routed_layer() {
     let reason = d["reason"].as_str().unwrap_or("");
     assert!(reason.contains("PACKAGE FLOOR"), "{reason}");
     assert!(reason.contains("U1.1 [HV]") && reason.contains("U1.2 [GND]"), "{reason}");
-    assert!(reason.contains("Attempted on F.Cu only"), "{reason}");
+    assert!(reason.contains("This attempt ran on F.Cu only"), "{reason}");
     assert_eq!(d["floor"][0]["pad"], "U1.1", "{d:#}");
     assert_eq!(d["attempted"]["from"]["layer"], "F.Cu", "{d:#}");
 
@@ -136,4 +136,28 @@ fn route_tells_a_width_floor_from_a_package_floor() {
     let w = row["max_width_mm"].as_f64().expect("max_width_mm");
     assert!(w > 0.0 && w < row["width_mm"].as_f64().unwrap(), "{d:#}");
     assert!(reason.contains(&format!("--width {w:.3}")), "{reason}");
+}
+
+/// `boxed_pad`: U1.1 sits inside a closed ring of GND track on F.Cu (and
+/// B.Cu). A track can START on the pad, but cannot get out — the refusal must
+/// put the failure AT U1.1 and name the ring, not send the agent down the
+/// corridor between the pads.
+#[test]
+fn a_pad_inside_a_ring_is_reported_boxed_in_not_between() {
+    let b = Board::fixture("boxed_pad");
+    let r = pcbr_board(&b, "route", &["--from", "U1.1", "--to", "U2.1", "--layer", "F.Cu", "--no-retry", "--json"]);
+    assert!(!r.ok(), "{}", r.out());
+    let d = r.json();
+    let reason = d["reason"].as_str().unwrap_or("");
+    assert!(!reason.contains("BETWEEN"), "{reason}");
+    assert!(reason.contains("The failure is AT U1.1"), "{reason}");
+    let e = d["escape"].as_array().unwrap().iter().find(|e| e["pad"] == "U1.1").expect("U1.1 escape");
+    assert!(e["free"].as_u64().unwrap() > 0, "{d:#}");
+    assert_eq!(e["escapes"], false, "{d:#}");
+    assert!(
+        e["walls"].as_array().unwrap().iter().any(|w| w["net"] == "GND" && w["what"] == "F.Cu track"),
+        "the GND ring must be named as the wall: {d:#}"
+    );
+    let e2 = d["escape"].as_array().unwrap().iter().find(|e| e["pad"] == "U2.1").expect("U2.1 escape");
+    assert_eq!(e2["escapes"], true, "{d:#}");
 }

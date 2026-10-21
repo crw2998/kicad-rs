@@ -1043,6 +1043,9 @@ pub(crate) struct Blocker {
     /// rule that sets it (filled in by `annotate_blockers`; `None` elsewhere).
     pub(crate) required_mm: Option<f64>,
     pub(crate) rule: Option<String>,
+    /// Whether a track of the routed width cannot pass between it and the
+    /// pad under that rule (`None` when the rule is unknown).
+    pub(crate) binding: Option<bool>,
     /// The blocker's board uuid (for the rule lookup; not reported).
     uuid: String,
 }
@@ -1066,6 +1069,9 @@ impl Blocker {
         }
         if let Some(r) = &self.rule {
             v["rule"] = json!(r);
+        }
+        if let Some(b) = self.binding {
+            v["binding"] = json!(b);
         }
         v
     }
@@ -1271,6 +1277,7 @@ fn blockers_around(
                 via_landing: via_landing && kind != "board_edge",
                 required_mm: None,
                 rule: None,
+                binding: None,
                 uuid,
             });
         };
@@ -1632,14 +1639,16 @@ fn annotate_blockers(board: &Board, req: &RouteRequest, shape: &RouteShape, r: &
         "via_layer": via_layer.map(kicad_pcb::lset::Lset::name),
     }));
     let attempt_prose = match shape {
-        RouteShape::SameLayer { layer } => format!(" Attempted on {layer} only (no via)."),
+        RouteShape::SameLayer { layer } => {
+            format!(" This attempt ran on {layer} only (no via).")
+        }
         RouteShape::CrossLayer { from, to } => format!(
-            " Attempted {} on {from}, one through via, then {} on {to}.",
+            " This attempt ran {} on {from}, one through via, then {} on {to}.",
             req.from, req.to
         ),
         RouteShape::Dip { outer, inner } => format!(
-            " Attempted {outer} -> via -> {inner} -> via -> {outer}; blockers marked (where its \
-             escape via lands) are {inner} copper beside a pad."
+            " This attempt ran {outer} -> via -> {inner} -> via -> {outer}; blockers marked \
+             (where its escape via lands) are {inner} copper beside a pad."
         ),
     };
 
@@ -1695,7 +1704,7 @@ fn annotate_blockers(board: &Board, req: &RouteRequest, shape: &RouteShape, r: &
             }
             bds.track_min_width.clamp(0, width)
         };
-        for (ix, layer) in [(from_ix, from_layer), (to_ix, to_layer)] {
+        for (ix, layer, other) in [(from_ix, from_layer, to_ix), (to_ix, to_layer, from_ix)] {
             let (Some(ix), Some(layer)) = (ix, layer) else { continue };
             if let Some(mut row) = crate::rule_probe::floor_for_pad(board, &probe, &names, ix, width) {
                 if min_width < width
@@ -1706,7 +1715,7 @@ fn annotate_blockers(board: &Board, req: &RouteRequest, shape: &RouteShape, r: &
                 }
                 r.floor.push(row);
             }
-            if let Some(e) = crate::rule_probe::pad_escape(board, &probe, &names, ix, layer, width) {
+            if let Some(e) = crate::rule_probe::pad_escape(board, &probe, &names, ix, layer, width, other) {
                 r.escape.push(e);
             }
         }
@@ -1741,36 +1750,63 @@ fn annotate_blockers(board: &Board, req: &RouteRequest, shape: &RouteShape, r: &
                     )
                 })
                 .unwrap_or_default();
-            let role = if e.pad == req.from.to_string() { "the start pad" } else { "the end pad" };
             where_prose = format!(
-                " The failure is AT {} ({role}): none of its {} sample points on {} can start a \
+                " The failure is AT {}: none of its {} sample points on {} can start a \
                  {:.3} mm track without breaking clearance{tight}.",
                 e.pad,
                 e.samples,
                 e.layer,
                 iu_mm(width)
             );
-        } else if r.escape.len() == 2 && r.escape.iter().all(|e| e.free > 0) {
+        } else if let Some(e) = r.escape.iter().find(|e| e.escapes == Some(false)) {
+            // Track starts exist, but every legal centreline from them is
+            // fenced in: the classic boxed-in pad.
+            let walls: Vec<String> = e.walls.iter().map(|b| b.one_line()).collect();
             where_prose = format!(
-                " Both pads can be left on their layer ({} has {} of {} track-start points free \
-                 on {}, {} has {} of {} on {}), so the obstruction is BETWEEN them, not at a pad.",
+                " The failure is AT {}: a {:.3} mm track can start on it ({} of {} points) \
+                 but cannot get {:.1} mm away on {} — it is walled in by {}.",
+                e.pad,
+                iu_mm(width),
+                e.free,
+                e.samples,
+                e.reach_mm,
+                e.layer,
+                if walls.is_empty() { "copper".to_string() } else { walls.join("; ") }
+            );
+        } else if r.escape.len() == 2 && r.escape.iter().all(|e| e.escapes == Some(true)) {
+            where_prose = format!(
+                " Both pads can be left: a {:.3} mm track gets {:.1} mm clear of {} on {} and of \
+                 {} on {}, so the obstruction is BETWEEN them, not at a pad.",
+                iu_mm(width),
+                r.escape[0].reach_mm.min(r.escape[1].reach_mm),
                 r.escape[0].pad,
-                r.escape[0].free,
-                r.escape[0].samples,
                 r.escape[0].layer,
                 r.escape[1].pad,
-                r.escape[1].free,
-                r.escape[1].samples,
                 r.escape[1].layer,
             );
         }
-        if r.escape.iter().any(|e| e.blocked_by.iter().any(|b| b.what.ends_with("zone"))) {
+        if r.escape.iter().any(|e| {
+            e.blocked_by.iter().chain(&e.walls).any(|b| b.what.ends_with("zone"))
+        }) {
             where_prose.push_str(
                 " (Pours block like the router sees them; `locate --grid` ignores pours.)",
             );
         }
     }
     gap_prose = format!("{attempt_prose}{where_prose}{gap_prose}");
+
+    // Rank by how much room each blocker leaves under its rule, not by raw
+    // gap: copper 1.8 mm away under a 2.5 mm rule matters more than copper
+    // 0.13 mm away under a 0.127 mm one. A blocker is BINDING when a track of
+    // this width cannot pass between it and the pad.
+    for b in all.iter_mut() {
+        b.binding = b.required_mm.map(|req| b.gap_mm < req + iu_mm(width));
+    }
+    let slack = |b: &Blocker| b.gap_mm - b.required_mm.unwrap_or(0.0);
+    all.sort_by(|a, b| {
+        let key = |x: &Blocker| u8::from(x.binding != Some(true));
+        key(a).cmp(&key(b)).then(slack(a).total_cmp(&slack(b)))
+    });
 
     if all.is_empty() {
         r.reason = format!(
@@ -1785,16 +1821,32 @@ fn annotate_blockers(board: &Board, req: &RouteRequest, shape: &RouteShape, r: &
     let named: Vec<String> =
         all.iter().take(3).map(|b| format!("{} blocked by {}", b.pad, b.one_line())).collect();
     let more = all.len().saturating_sub(named.len());
+    // Only copper `rip` can remove (tracks, arcs, vias, pours), and only
+    // blockers that actually leave no room, are worth ripping. A blocker whose
+    // rule is unknown keeps the old benefit of the doubt.
     let rippable: Vec<String> = {
-        let mut nets: Vec<String> = all
-            .iter()
-            .filter(|b| b.kind != "board_edge" && !b.net.starts_with('<'))
-            .map(|b| b.net.clone())
-            .collect();
-        nets.dedup();
+        let mut nets: Vec<String> = Vec::new();
+        for b in all.iter().filter(|b| {
+            !matches!(b.kind, "board_edge" | "pad")
+                && !b.net.starts_with('<')
+                && b.binding != Some(false)
+        }) {
+            if !nets.contains(&b.net) {
+                nets.push(b.net.clone());
+            }
+        }
+        // The copper that walls a pad in is worth ripping even when a track
+        // fits between it and the pad: there is no way past it.
+        for w in r.escape.iter().flat_map(|e| &e.walls) {
+            let rippable_kind = !w.what.contains(" pad ") && w.what != "board edge";
+            if rippable_kind && !w.net.starts_with('<') && !nets.contains(&w.net) {
+                nets.push(w.net.clone());
+            }
+        }
         nets.truncate(3);
         nets
     };
+    let edge_binding = all.iter().any(|b| b.kind == "board_edge" && b.binding != Some(false));
     // R4-06 — WHERE DOES COPPER ACTUALLY FIT? `locate --grid` answers exactly
     // that (a cell-by-cell legality map judged by this same DRC engine), and it
     // was the most-praised command in the round-4 field reports — but nothing
@@ -1841,6 +1893,13 @@ fn annotate_blockers(board: &Board, req: &RouteRequest, shape: &RouteShape, r: &
     // board outline cannot.
     let advice = if floored {
         String::new()
+    } else if rippable.is_empty() && !edge_binding {
+        format!(
+            "None of the rippable copper near the pads leaves less room than a {:.3} mm track \
+             needs, so ripping a neighbour is unlikely to help — steer with --waypoints, try \
+             another --layer, or move a part.",
+            iu_mm(width)
+        )
     } else if rippable.is_empty() {
         "The board OUTLINE is what is in the way here — copper must stay \
          copper_edge_clearance inside Edge.Cuts. Move the part inboard, enlarge the outline, \
@@ -4590,6 +4649,17 @@ pub fn route(cmd: RouteCmd) {
             // Nothing better: put back exactly what the normal path selected (for
             // a miss that is the pristine board, since a miss persists nothing).
             board = selected;
+            // The reason describes the normal attempt; say the retries failed too.
+            if !escape_attempts.is_empty() && !result.completed {
+                let dips = escape_attempts.iter().filter(|a| a["kind"] == "via_dip").count();
+                result.reason = format!(
+                    "{} The {} escape retr{} after it ({dips} via dip(s)) also failed — see \
+                     escape_attempts.",
+                    result.reason,
+                    escape_attempts.len(),
+                    if escape_attempts.len() == 1 { "y" } else { "ies" }
+                );
+            }
         }
     }
 
