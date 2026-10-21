@@ -161,3 +161,41 @@ fn a_pad_inside_a_ring_is_reported_boxed_in_not_between() {
     let e2 = d["escape"].as_array().unwrap().iter().find(|e| e["pad"] == "U2.1").expect("U2.1 escape");
     assert_eq!(e2["escapes"], true, "{d:#}");
 }
+
+/// `boxed_pad` plus a filled F.Cu GND POUR around U1 (islands kept: it touches
+/// no GND pad). The router does not treat pours as obstacles, so the refusal
+/// must blame the F.Cu GND ring only, never the pour — naming a pour sent
+/// agents to rip planes that were not in the way.
+#[test]
+fn pours_are_never_named_as_what_blocks_a_route() {
+    let b = Board::fixture("boxed_pad");
+    let path = b.dir().join("board.kicad_pcb");
+    let text = b.text();
+    let zone = r#"  (zone (net 2) (net_name "GND") (layer "F.Cu") (uuid 55555555-0000-0000-0000-000000000001) (hatch edge 0.5)
+    (connect_pads (clearance 0.3))
+    (min_thickness 0.2)
+    (fill yes (thermal_gap 0.5) (thermal_bridge_width 0.5) (island_removal_mode 1))
+    (polygon (pts (xy 6.5 6.5) (xy 13.5 6.5) (xy 13.5 13.5) (xy 6.5 13.5)))
+  )
+)"#;
+    let i = text.rfind(')').expect("closing paren");
+    std::fs::write(&path, format!("{}{zone}\n", &text[..i])).expect("rewrite fixture");
+    assert!(pcbr_board(&b, "fill", &[]).ok());
+    assert!(b.text().contains("filled_polygon"), "setup: the pour must be filled");
+
+    let r = pcbr_board(&b, "route", &["--from", "U1.1", "--to", "U2.1", "--layer", "F.Cu", "--no-retry", "--json"]);
+    assert!(!r.ok(), "{}", r.out());
+    let d = r.json();
+    let reason = d["reason"].as_str().unwrap_or("");
+    assert!(reason.contains("The failure is AT U1.1"), "{reason}");
+    assert!(!reason.contains("zone"), "a pour must not be named: {reason}");
+    assert!(reason.contains("pcbr rip --net GND"), "the ring is rippable: {reason}");
+    for bl in d["blockers"].as_array().unwrap() {
+        assert_ne!(bl["kind"], "zone", "{d:#}");
+    }
+    for e in d["escape"].as_array().unwrap() {
+        for w in e["walls"].as_array().unwrap().iter().chain(e["blocked_by"].as_array().unwrap()) {
+            assert!(!w["what"].as_str().unwrap_or("").ends_with("zone"), "{d:#}");
+        }
+    }
+}

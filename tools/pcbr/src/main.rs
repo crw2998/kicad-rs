@@ -498,7 +498,13 @@ const SECTIONS: &[Section] = &[
                   blocked_by, reach_mm, escapes, walls}] — whether a track can
                   start on each pad (free of samples) and get reach_mm away
                   (escapes); walls = the copper boxing it in. The reason says
-                  whether the failure is AT a pad or BETWEEN them. floor
+                  whether the failure is AT a pad or BETWEEN them — an
+                  estimate: a grid at half the track width (a corridor
+                  narrower than that can be missed) and nothing beyond
+                  reach_mm is seen. Copper POURS are not obstacles to the
+                  router (as in KiCad, it lays copper over them and `fill`
+                  knocks the pour back), so they are never named as blockers
+                  or walls — `locate --grid` agrees. floor
                   [{pad, net, kind, max_width_mm, width_mm, layers}] names an
                   endpoint no track can leave under the rules: kind "package"
                   (no width can; see `drc --floor`) or "width" (this width

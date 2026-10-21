@@ -1344,9 +1344,13 @@ fn blockers_around(
         }
 
         // Poured copper zones on another net — the classic "the GND pour
-        // closed around this pad" case.
+        // closed around this pad" case. Only for the escape-spot ranking
+        // (`AnyLayer`): the router does not treat pours as obstacles (PNS syncs
+        // only rule-area keepouts, as KiCad does — `fill` knocks a pour back
+        // around new copper), so in a refusal a pour is never what stopped the
+        // route, and naming one sent agents to rip planes.
         for zone in &board.zones {
-            if zone.is_rule_area || zone.connected.net_code == net {
+            if zone.is_rule_area || zone.connected.net_code == net || only.is_some() {
                 continue;
             }
             for (layer, fill) in zone.filled_polys_list.iter() {
@@ -1785,13 +1789,7 @@ fn annotate_blockers(board: &Board, req: &RouteRequest, shape: &RouteShape, r: &
                 r.escape[1].layer,
             );
         }
-        if r.escape.iter().any(|e| {
-            e.blocked_by.iter().chain(&e.walls).any(|b| b.what.ends_with("zone"))
-        }) {
-            where_prose.push_str(
-                " (Pours block like the router sees them; `locate --grid` ignores pours.)",
-            );
-        }
+
     }
     gap_prose = format!("{attempt_prose}{where_prose}{gap_prose}");
 
@@ -1827,7 +1825,7 @@ fn annotate_blockers(board: &Board, req: &RouteRequest, shape: &RouteShape, r: &
     let rippable: Vec<String> = {
         let mut nets: Vec<String> = Vec::new();
         for b in all.iter().filter(|b| {
-            !matches!(b.kind, "board_edge" | "pad")
+            !matches!(b.kind, "board_edge" | "pad" | "zone")
                 && !b.net.starts_with('<')
                 && b.binding != Some(false)
         }) {
@@ -1838,7 +1836,8 @@ fn annotate_blockers(board: &Board, req: &RouteRequest, shape: &RouteShape, r: &
         // The copper that walls a pad in is worth ripping even when a track
         // fits between it and the pad: there is no way past it.
         for w in r.escape.iter().flat_map(|e| &e.walls) {
-            let rippable_kind = !w.what.contains(" pad ") && w.what != "board edge";
+            let rippable_kind =
+                !w.what.contains(" pad ") && w.what != "board edge" && !w.what.ends_with("zone");
             if rippable_kind && !w.net.starts_with('<') && !nets.contains(&w.net) {
                 nets.push(w.net.clone());
             }
@@ -1853,7 +1852,13 @@ fn annotate_blockers(board: &Board, req: &RouteRequest, shape: &RouteShape, r: &
     // pointed at it from the moment an agent most needs it, which is this
     // message. Aim it at a ~4 mm box around the pad whose blocker is tightest.
     let grid_hint = {
-        let tight = all[0].pad.clone();
+        // The pad the verdict blames, else the one with the tightest blocker.
+        let tight = r
+            .escape
+            .iter()
+            .find(|e| e.free == 0 || e.escapes == Some(false))
+            .map(|e| e.pad.clone())
+            .unwrap_or_else(|| all[0].pad.clone());
         let anchor = [req.from, req.to]
             .into_iter()
             .find(|p| p.to_string() == tight)
@@ -1927,6 +1932,7 @@ fn annotate_blockers(board: &Board, req: &RouteRequest, shape: &RouteShape, r: &
         if more > 0 { format!("; … {more} more in --json `blockers`") } else { String::new() },
         if advice.is_empty() { String::new() } else { format!(" {advice}") }
     );
+
     r.blockers = all;
 }
 

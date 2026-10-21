@@ -12,9 +12,9 @@
 //!   via that connects a pad is not. `drc --floor` lists them up front and a
 //!   failed `route` names them.
 //! * [`pad_escape`] — can ANY point of a pad start a track of width W on layer
-//!   L without breaking clearance to the copper already on the board (zone
-//!   fills included, as the router sees them)? This is what tells a failed
-//!   route "the problem is at this pad" from "the problem is between them".
+//!   L, and get away from it, without breaking clearance to the copper already
+//!   on the board (pours excluded: the router ignores them)? This is what tells
+//!   a failed route "the problem is at this pad" from "between them".
 //! * [`override_warnings`] — pads whose local or footprint-level clearance
 //!   override is smaller than what the rules would otherwise require. KiCad
 //!   lets such an override win over custom rules; nothing says so.
@@ -598,8 +598,8 @@ impl EscapeBlock {
 }
 
 /// Test every sample point of pad `ix` on `layer` for a legal track start of
-/// `width` IU: clearance to every other-net track, via, pad, zone fill and the
-/// board edge, under the rules `probe` was built with (it must carry a probe
+/// `width` IU: clearance to every other-net track, via, pad and the board edge
+/// (not pours, which the router ignores), under the rules `probe` was built with (it must carry a probe
 /// for the pad's net on `layer`). Then flood-fill the legal track-centre
 /// positions outward from the pad (a grid at half the track width) to see
 /// whether a track can get [`escape_reach`] away from it at all: a pad inside
@@ -651,50 +651,11 @@ pub(crate) fn pad_escape(
         let Some(rule) = probe.clearance(net, layer, oid) else { continue };
         obstacles.push(Obstacle { id: oid, shapes: other.shape(layer).to_vec(), fill: None, rule });
     }
-    // Zone fills of other nets (the router treats them as obstacles too). Only
-    // fills that reach the pad's neighbourhood: a plane's fill polygon is large,
-    // and colliding every sample point with every fill was most of the cost.
+    // Pours are NOT obstacles: the router ignores copper zones (PNS syncs
+    // only rule-area keepouts, as KiCad does) and `fill` knocks a pour back
+    // around new copper, so a track may be laid over one.
     let mut near = search;
     near.inflate(reach);
-    let window = {
-        let mut w = ShapePolySet::new();
-        w.new_outline();
-        for (x, y) in [
-            (near.get_left(), near.get_top()),
-            (near.get_right(), near.get_top()),
-            (near.get_right(), near.get_bottom()),
-            (near.get_left(), near.get_bottom()),
-        ] {
-            w.append_xy(x, y, -1, -1, true);
-        }
-        w
-    };
-    for other in &snap.items {
-        if other.kind != KicadT::Zone {
-            continue;
-        }
-        let Some(zi) = other.zone_idx else { continue };
-        let zone = &snap.zones[zi];
-        if zone.is_rule_area || (zone.net_code == net && net > 0) {
-            continue;
-        }
-        let Some(fill) = zone.fills.get(&layer) else { continue };
-        if fill.outline_count() == 0
-            || !zone.fill_bboxes.get(&layer).map(|bb| bb.intersects(&near)).unwrap_or(true)
-        {
-            continue;
-        }
-        let Some(rule) = probe.clearance(net, layer, other.id) else { continue };
-        // Clip the fill to the neighbourhood once. Everything a sample can
-        // collide with lies inside it, and the new edges along the box sit
-        // `reach` from the pad, beyond any clearance in play.
-        let mut local = fill.clone_drop_triangulation();
-        local.boolean_intersection(&window);
-        if local.outline_count() == 0 {
-            continue;
-        }
-        obstacles.push(Obstacle { id: other.id, shapes: Vec::new(), fill: Some(local), rule });
-    }
     // The board edge, stroke forced to zero like the edge-clearance test.
     for other in &snap.items {
         if other.kind != KicadT::Shape

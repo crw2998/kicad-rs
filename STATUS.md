@@ -272,8 +272,12 @@ it). Branch `fix-pcbr-friction-findings`.
   at each pad (plus, for a dip, the inner layer beside the pad, marked
   `via_landing`), so an F.Cu pad is no longer "blocked" by B.Cu/In1/In2 pours at
   0.000 mm. Each blocker carries the rule it is held to (`required_mm`, `rule`).
-  New JSON `attempted`, `escape` (track-start points per endpoint pad: is the
-  failure AT a pad or between them) and `floor` (see below), mirrored in the prose.
+  New JSON `attempted`, `escape` (can a track start on each endpoint pad and
+  flood-fill its way out: is the failure AT a pad or between them) and `floor`
+  (see below), mirrored in the prose. Copper pours are not obstacles to the router
+  (PNS syncs only rule-area keepouts, as KiCad does; `fill` knocks a pour back), so
+  refusals no longer name pours at all — the brief's premise that `route` treats
+  pours as obstacles was wrong, and `locate --grid` and `route` now agree.
 - **`autoroute --timeout S`** (finding 3) stops before its next router call and
   keeps/writes what it committed (`timed_out`, `not_attempted_connections`);
   `--budget-per-connection S` stops a connection's alternatives; `--rip-up-any`
