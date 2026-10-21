@@ -813,9 +813,9 @@ fn reason_for(status: RouteStatus, length_mm: f64) -> String {
         RouteStatus::NoPath => "PNS found no route (target unreachable / too congested) — \
              try --suggest, rip a neighbouring net, or a different layer."
             .to_string(),
-        RouteStatus::NoCopper => "PNS reached the target but laid 0 mm — the source/target pad is \
-             boxed in by existing copper. Route from the less-congested pad, rip an adjacent net, \
-             or open a corridor."
+        RouteStatus::NoCopper => "PNS reached the target but laid 0 mm — existing copper is in \
+             the way, at a pad or along the corridor (the verdict below says which). Route from \
+             the less-congested pad, rip an adjacent net, or open a corridor."
             .to_string(),
         // R3-29 — this reason used to say "laid 6.809 mm" in the same JSON object
         // whose `length_mm` was 0.0, because the copper is ROLLED BACK when the
@@ -1819,7 +1819,7 @@ fn annotate_blockers(board: &Board, req: &RouteRequest, shape: &RouteShape, r: &
     let named: Vec<String> =
         all.iter().take(3).map(|b| format!("{} blocked by {}", b.pad, b.one_line())).collect();
     let more = all.len().saturating_sub(named.len());
-    // Only copper `rip` can remove (tracks, arcs, vias, pours), and only
+    // Only copper `rip` can remove (tracks, arcs, vias), and only
     // blockers that actually leave no room, are worth ripping. A blocker whose
     // rule is unknown keeps the old benefit of the doubt.
     let rippable: Vec<String> = {
