@@ -123,6 +123,7 @@ fn annular_fires_full_skips_quick() {
         severity_mask: mask,
         quick: false,
         zone_connections: None,
+        providers: kicad_drc::run_all::DrcProviderSet::ALL,
     };
     let full = run_all_drc(&board, None, None, &full_opts).expect("run_all_drc full");
     let full_annular = count_annular(&full.violations);
@@ -154,6 +155,7 @@ fn annular_fires_full_skips_quick() {
         severity_mask: mask,
         quick: true,
         zone_connections: None,
+        providers: kicad_drc::run_all::DrcProviderSet::ALL,
     };
     let quick = run_all_drc(&board, None, None, &quick_opts).expect("run_all_drc quick");
     assert_eq!(

@@ -108,6 +108,7 @@ pub fn run(args: &ParsedArgs) -> Output {
         severity_mask: mask,
         quick: false,
         zone_connections: None,
+        providers: kicad_drc::run_all::DrcProviderSet::ALL,
     };
 
     let result = match run_all_drc(&board, project.as_ref(), dru.as_deref(), &options) {

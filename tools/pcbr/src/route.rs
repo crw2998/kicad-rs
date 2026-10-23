@@ -1423,7 +1423,7 @@ fn item_points(board: &Board, item: kicad_connectivity::BoardItemRef) -> Vec<(f6
 /// need to go, and in which direction" an agent had to find with `dump` by hand.
 fn unjoined_gap(board: &Board, from: PadIdx, to: PadIdx) -> Option<Value> {
     use kicad_connectivity::{BoardItemRef, ConnectivityData};
-    let mut data = ConnectivityData::build(board);
+    let mut data = ConnectivityData::build_without_ratsnest(board);
     let a: Vec<(f64, f64)> = data
         .connected_items(BoardItemRef::Pad(from.fp, from.pad), 0)
         .into_iter()
@@ -1953,7 +1953,7 @@ fn classify_committed(copper_added: bool, pads_connected: bool) -> RouteStatus {
 /// `to` is reachable from `from`. This is the SAME API the route tests use.
 fn pads_connected(board: &Board, from: PadIdx, to: PadIdx) -> bool {
     use kicad_connectivity::{BoardItemRef, ConnectivityData};
-    let mut data = ConnectivityData::build(board);
+    let mut data = ConnectivityData::build_without_ratsnest(board);
     data.connected_items(BoardItemRef::Pad(from.fp, from.pad), 0)
         .contains(&BoardItemRef::Pad(to.fp, to.pad))
 }
@@ -2420,10 +2420,10 @@ fn finalize_added_vias(
 /// `(length_mm, segments, vias)`. Summed with [`track_len_mm`], the per-item
 /// length `dump --net` prints, so a report built from this and a `dump` sum can
 /// never disagree.
-pub(crate) fn copper_by_net(board: &Board) -> std::collections::HashMap<i32, (f64, usize, usize)> {
+pub(crate) fn copper_by_net(tracks: &[TrackItem]) -> std::collections::HashMap<i32, (f64, usize, usize)> {
     let mut out: std::collections::HashMap<i32, (f64, usize, usize)> =
         std::collections::HashMap::new();
-    for t in &board.tracks {
+    for t in tracks {
         let e = out.entry(track_net(t)).or_insert((0.0, 0, 0));
         match t {
             TrackItem::Via(_) => e.2 += 1,
@@ -2436,10 +2436,10 @@ pub(crate) fn copper_by_net(board: &Board) -> std::collections::HashMap<i32, (f6
     out
 }
 
-/// R4-09 — the routed net's TOTAL copper on `board` (not just what this
-/// connection added): `(length_mm, segments, vias)`.
-pub(crate) fn net_total(board: &Board, net: i32) -> (f64, usize, usize) {
-    copper_by_net(board).remove(&net).unwrap_or((0.0, 0, 0))
+/// R4-09 — the routed net's TOTAL copper in a board's track list (not just
+/// what this connection added): `(length_mm, segments, vias)`.
+pub(crate) fn net_total(tracks: &[TrackItem], net: i32) -> (f64, usize, usize) {
+    copper_by_net(tracks).remove(&net).unwrap_or((0.0, 0, 0))
 }
 
 /// R4-09 — the nets OTHER than `routed` whose copper this edit MOVED, measured
@@ -2451,10 +2451,12 @@ pub(crate) fn net_total(board: &Board, net: i32) -> (f64, usize, usize) {
 /// is the board-side truth: for every other net whose length or item count
 /// changed, what it was and what it now is. A route that disturbs nothing
 /// returns an empty list, so the ordinary case stays silent.
-fn shoved_nets(before: &Board, after: &Board, routed: i32) -> Vec<Value> {
+/// `before` is the track list of the pre-edit board (which differs from
+/// `after` only in its tracks).
+fn shoved_nets(before: &[TrackItem], after: &Board, routed: i32) -> Vec<Value> {
     // A length difference below this (1 nm-ish) is float residue, not a shove.
     const EPS_MM: f64 = 1e-6;
-    let (a, b) = (copper_by_net(before), copper_by_net(after));
+    let (a, b) = (copper_by_net(before), copper_by_net(&after.tracks));
     let names = crate::netindex::NetIndex::build(after);
     let mut codes: Vec<i32> = a.keys().chain(b.keys()).copied().collect();
     codes.sort_unstable();
@@ -2489,10 +2491,12 @@ fn shoved_nets(before: &Board, after: &Board, routed: i32) -> Vec<Value> {
     out
 }
 
-/// R4-09 — `(net name, total length_mm, segments, vias)` for `net` on `board`.
-fn net_facts(board: &Board, net: i32) -> (String, f64, usize, usize) {
+/// R4-09 — `(net name, total length_mm, segments, vias)` for `net` on the
+/// board state `board` with track list `tracks` (the name comes from the
+/// board's net list, which no routing edit changes).
+fn net_facts(board: &Board, tracks: &[TrackItem], net: i32) -> (String, f64, usize, usize) {
     let name = crate::netindex::NetIndex::build(board).code_name(net);
-    let (l, s, v) = net_total(board, net);
+    let (l, s, v) = net_total(tracks, net);
     (name, l, s, v)
 }
 
@@ -2579,6 +2583,7 @@ fn run_route_cross_layer(
         // beside the crossing pad — at the nearest point that does not short.
         None => clear_via_point(
             board,
+            &board.tracks,
             req.project,
             from_pad_net(board, req.from),
             via_beside,
@@ -2675,6 +2680,7 @@ fn run_route_via_inner(
         // beside `from`, toward `to` — at the nearest point that does not short.
         None => clear_via_point(
             board,
+            &board.tracks,
             req.project,
             net_for_vias,
             ctx.from_anchor,
@@ -2692,8 +2698,8 @@ fn run_route_via_inner(
         // beside `to`, toward `from` — tested against a board that ALREADY holds
         // via1, so the two dip vias never land on top of each other.
         None => {
-            let mut with_via1 = board.clone();
-            with_via1.tracks.push(TrackItem::Via(Box::new(through_via(
+            let mut with_via1 = board.tracks.clone();
+            with_via1.push(TrackItem::Via(Box::new(through_via(
                 net_for_vias,
                 iu_mm(via1_pt.x),
                 iu_mm(via1_pt.y),
@@ -2701,6 +2707,7 @@ fn run_route_via_inner(
                 ctx.via_drill,
             ))));
             clear_via_point(
+                board,
                 &with_via1,
                 req.project,
                 net_for_vias,
@@ -2856,8 +2863,13 @@ fn run_route_via_inner(
 /// so a caller that tolerates conflicts behaves exactly as before. Candidates
 /// past half the pad-to-pad span are skipped so the via never lands beyond the
 /// midpoint.
+// `board` + `tracks` are one board state (its non-track fields + its track
+// list), split so a caller probing a hypothetical track list need not clone the
+// board; the rest are the search inputs.
+#[allow(clippy::too_many_arguments)]
 fn clear_via_point(
     board: &Board,
+    tracks: &[TrackItem],
     project: Option<&Value>,
     net_code: i32,
     anchor: Vector2I,
@@ -2874,14 +2886,15 @@ fn clear_via_point(
     }
     let (ux, uy) = (dx / span, dy / span);
     let (nx, ny) = (-uy, ux);
-    // ONE probe board, reused: the candidate via is the last track item and only
-    // its position moves between candidates. Cloning the whole board per
-    // candidate is the kind of cost that turns a retry into a runtime problem.
-    let mut probe = board.clone();
-    probe.tracks.push(TrackItem::Via(Box::new(through_via(
+    // ONE probe track list, reused: the candidate via is the last track item and
+    // only its position moves between candidates. Cloning the whole board (zone
+    // fills included) per candidate is the kind of cost that turns a retry into
+    // a runtime problem; only the tracks differ, so only they are copied.
+    let mut probe = tracks.to_vec();
+    probe.push(TrackItem::Via(Box::new(through_via(
         net_code, 0.0, 0.0, diameter, drill,
     ))));
-    let via_ix = probe.tracks.len() - 1;
+    let via_ix = probe.len() - 1;
     for hop_mm in [1.0_f64, 1.75, 2.5] {
         let hop = mm_to_iu(hop_mm) as f64;
         if hop > span * 0.5 {
@@ -2893,11 +2906,13 @@ fn clear_via_point(
                 anchor.x + (ux * hop + nx * perp) as i32,
                 anchor.y + (uy * hop + ny * perp) as i32,
             );
-            if let TrackItem::Via(v) = &mut probe.tracks[via_ix] {
+            if let TrackItem::Via(v) = &mut probe[via_ix] {
                 v.track.start = p;
                 v.track.end = p;
             }
-            if !crate::conflicts::ConflictDelta::measure(board, &probe, project).increased() {
+            if !crate::conflicts::ConflictDelta::measure_tracks(board, tracks, &probe, project)
+                .increased()
+            {
                 return p;
             }
         }
@@ -2975,10 +2990,17 @@ pub fn place_via(
 
     let via = through_via(code, x, y, diameter, drill);
 
-    let before = board.clone();
+    // Only the track list changes, so snapshot just that (not the whole board,
+    // zone fills included) as the conflict-delta baseline.
+    let before_tracks = board.tracks.clone();
     board.tracks.push(TrackItem::Via(Box::new(via)));
-    let delta = crate::conflicts::ConflictDelta::measure(&before, &board, project.as_ref());
-    drop(before);
+    let delta = crate::conflicts::ConflictDelta::measure_tracks(
+        &board,
+        &before_tracks,
+        &board.tracks,
+        project.as_ref(),
+    );
+    drop(before_tracks);
     if delta.increased() && !allow_conflicts {
         let reason = format!(
             "a via on net '{net}' at ({x:.3}, {y:.3}) would add {} inter-net conflict(s) \
@@ -4369,7 +4391,12 @@ pub fn route(cmd: RouteCmd) {
     // still routed against the real board.) The copper it lays is a genuine
     // second path: `route_one` classifies it on the board WITHOUT the old copper,
     // so `connected` means this conductor joins the pads by itself.
-    let original = board.clone();
+    //
+    // Every board state this command compares or restores differs from the
+    // loaded board ONLY in its track list (`route_one` and the `--parallel` hide
+    // touch nothing else), so those states are kept as track-list snapshots, not
+    // whole-board clones: on a filled board a clone copies every zone fill.
+    let original_tracks: Vec<TrackItem> = board.tracks.clone();
     let hidden: Vec<TrackItem> = if pre_connected && parallel {
         let (mine, rest): (Vec<TrackItem>, Vec<TrackItem>) = std::mem::take(&mut board.tracks)
             .into_iter()
@@ -4442,8 +4469,9 @@ pub fn route(cmd: RouteCmd) {
     };
     // `route_one` mutates `board` in place (it commits the computed copper even on a
     // not-connected result), so keep a pristine copy to fall back to before the
-    // reverse retry / before reporting a non-persisted miss.
-    let pristine = board.clone();
+    // reverse retry / before reporting a non-persisted miss. (`route_one` changes
+    // only `board.tracks`, so the pristine copy is that list.)
+    let pristine_tracks: Vec<TrackItem> = board.tracks.clone();
     say(&format!("attempt forward ({}) …", shape_name(&shape)));
     let (fwd_result, fwd_layer) = route_one(&mut board, &req);
     say(&format!(
@@ -4464,7 +4492,7 @@ pub fn route(cmd: RouteCmd) {
     // Skip the reverse only when the forward order already CONNECTED (best possible).
     let (mut result, mut report_layer) = (fwd_result, fwd_layer);
     if !result.completed {
-        let fwd_board = std::mem::replace(&mut board, pristine.clone());
+        let fwd_tracks = std::mem::replace(&mut board.tracks, pristine_tracks.clone());
         // The reversed attempt swaps the two ends, so a waypoint's leg mirrors
         // with them (`from`↔`to`, `middle` stays put) and the order reverses —
         // the hint keeps meaning the same thing. [H3.2]
@@ -4500,12 +4528,12 @@ pub fn route(cmd: RouteCmd) {
             report_layer = rev_layer;
             // `board` already holds the reverse attempt's state.
         } else {
-            board = fwd_board;
+            board.tracks = fwd_tracks;
         }
         // Whichever we picked, if it did not complete nothing should persist — drop
         // back to the pristine board so a non-persisted miss leaves the file untouched.
         if !result.completed {
-            board = pristine.clone();
+            board.tracks = pristine_tracks.clone();
         }
     }
 
@@ -4545,18 +4573,35 @@ pub fn route(cmd: RouteCmd) {
     // below is still the authority — this is only the decision to look further.
     let mut escape_attempts: Vec<Value> = Vec::new();
     let mut escape_used: Option<Value> = None;
-    let conflicted = result.completed
-        && !allow_conflicts
-        && crate::conflicts::ConflictDelta::measure(&pristine, &board, project.as_ref())
-            .increased();
+    // The conflict delta between `pristine_tracks` and the track list `board`
+    // will carry into the final guard below, when one has already been measured
+    // (the guard is a pure function of the two lists; the rest of the board is
+    // fixed for the whole command). Set here for the routed state and by a
+    // successful escape for its state; the final guard reuses it instead of
+    // re-running both local DRCs on the identical pair.
+    let mut guard_delta: Option<crate::conflicts::ConflictDelta> = None;
+    let conflicted = result.completed && !allow_conflicts && {
+        let d = crate::conflicts::ConflictDelta::measure_tracks(
+            &board,
+            &pristine_tracks,
+            &board.tracks,
+            project.as_ref(),
+        );
+        let increased = d.increased();
+        guard_delta = Some(d);
+        increased
+    };
     if (!result.completed || conflicted)
         && !no_retry
         && result.status != RouteStatus::Unroutable
         && !steered
     {
         // What the normal path selected, to fall back to if no retry is better.
-        let selected = board.clone();
-        let cands = escape_candidates(&pristine, &req, &shape, project.as_ref());
+        // From here `board` holds the pristine state: the candidates are ranked
+        // on it and every retry starts from it.
+        let selected_tracks = std::mem::replace(&mut board.tracks, pristine_tracks.clone());
+        let selected_delta = guard_delta.take();
+        let cands = escape_candidates(&board, &req, &shape, project.as_ref());
         say(&format!(
             "escape retry: {} candidate(s) to try (R3-14; --no-retry skips this)",
             cands.len()
@@ -4573,7 +4618,9 @@ pub fn route(cmd: RouteCmd) {
                 c.at.1,
                 c.layer
             ));
-            let mut probe = pristine.clone();
+            // This retry's probe state: the pristine board (only its tracks
+            // can differ from it, after an earlier failed retry).
+            board.tracks = pristine_tracks.clone();
             let wps2: Vec<Waypoint> = if c.kind == "waypoint" {
                 let leg = if c.on_from { RouteLeg::From } else { RouteLeg::To };
                 let leg = if shape.leg_layer(leg).is_some() { leg } else { RouteLeg::From };
@@ -4601,18 +4648,26 @@ pub fn route(cmd: RouteCmd) {
                 project: project.as_ref(),
                 verify_connectivity: true,
             };
-            let (r2, layer2) = route_one(&mut probe, &req2);
+            let (r2, layer2) = route_one(&mut board, &req2);
             // A retry must clear EVERY guard a normal route clears: the board-edge
             // guard (inside `route_one`), the inter-net conflict guard, and the
             // detour budget. `--allow-conflicts` deliberately does NOT relax the
             // retry: an escape the agent did not ask for may not add conflicts.
             let mut verdict = r2.status.as_str().to_string();
             let mut ok = r2.status == RouteStatus::Connected;
+            let mut retry_delta = None;
             if ok {
-                let d = crate::conflicts::ConflictDelta::measure(&pristine, &probe, project.as_ref());
+                let d = crate::conflicts::ConflictDelta::measure_tracks(
+                    &board,
+                    &pristine_tracks,
+                    &board.tracks,
+                    project.as_ref(),
+                );
                 if d.increased() {
                     ok = false;
                     verdict = "refused_conflict".to_string();
+                } else {
+                    retry_delta = Some(d);
                 }
             }
             if ok {
@@ -4644,7 +4699,9 @@ pub fn route(cmd: RouteCmd) {
                 if ok { r2.vias } else { 0 }
             ));
             if ok {
-                board = probe;
+                // `board` already holds this retry's state, and `retry_delta` is
+                // its guard delta.
+                guard_delta = retry_delta;
                 result = r2;
                 report_layer = layer2;
                 escape_used = Some(row);
@@ -4653,8 +4710,10 @@ pub fn route(cmd: RouteCmd) {
         }
         if escape_used.is_none() {
             // Nothing better: put back exactly what the normal path selected (for
-            // a miss that is the pristine board, since a miss persists nothing).
-            board = selected;
+            // a miss that is the pristine board, since a miss persists nothing),
+            // and with it the guard delta measured for that state.
+            board.tracks = selected_tracks;
+            guard_delta = selected_delta;
             // The reason describes the normal attempt; say the retries failed too.
             if !escape_attempts.is_empty() && !result.completed {
                 let dips = escape_attempts.iter().filter(|a| a["kind"] == "via_dip").count();
@@ -4682,7 +4741,7 @@ pub fn route(cmd: RouteCmd) {
             parallel: parallel && pre_connected,
             parallel_overlap_mm: 0.0,
             // R4-09 — nothing was written, so the net's total is what it was.
-            net_total: net_facts(&original, net_code),
+            net_total: net_facts(&board, &original_tracks, net_code),
             shoved_nets: Vec::new(),
         };
         report_route(&result, &report_layer, dry_run, as_json, suggest, &suggested, None, None, &path, &extras);
@@ -4695,7 +4754,7 @@ pub fn route(cmd: RouteCmd) {
     // silently behind a plain `connected`.
     let path = {
         let before_uuids: std::collections::HashSet<String> =
-            pristine.tracks.iter().map(track_uuid).collect();
+            pristine_tracks.iter().map(track_uuid).collect();
         let waypoints = if wps.is_empty() {
             Vec::new()
         } else {
@@ -4727,7 +4786,7 @@ pub fn route(cmd: RouteCmd) {
     let mut parallel_overlap = 0.0;
     if parallel_used {
         let before_uuids: std::collections::HashSet<String> =
-            pristine.tracks.iter().map(track_uuid).collect();
+            pristine_tracks.iter().map(track_uuid).collect();
         parallel_overlap = parallel_overlap_mm(&board, &before_uuids, net_code, &hidden);
         board.tracks.extend(hidden.iter().cloned());
         // H3.4 still holds across the merge: the conductor we put back may
@@ -4735,16 +4794,16 @@ pub fn route(cmd: RouteCmd) {
         // via-point search is deterministic, so the second conductor tends to
         // pick the same spot). Reuse it instead of stacking two drills.
         let orig_uuids: std::collections::HashSet<String> =
-            original.tracks.iter().map(track_uuid).collect();
+            original_tracks.iter().map(track_uuid).collect();
         let reused = drop_stacked_vias(&mut board, &orig_uuids);
         result.vias_reused += reused;
         result.vias = result.vias.saturating_sub(reused);
     }
-    drop(pristine);
+    drop(pristine_tracks);
     // The conflict guard measures against the ORIGINAL board — for a --parallel
     // route that is the board including the copper we hid, so the new conductor
     // is checked against everything that is really there.
-    let baseline = &original;
+    let baseline = &original_tracks;
 
     // R3-11 — the detour guard: a route that CONNECTS but wanders is refused
     // before it is written, the same way `autoroute --max-detour` refuses one.
@@ -4779,7 +4838,7 @@ pub fn route(cmd: RouteCmd) {
                 parallel: parallel_used,
                 parallel_overlap_mm: parallel_overlap,
                 // R4-09 — refused, so nothing was written: the net is as it was.
-                net_total: net_facts(&original, net_code),
+                net_total: net_facts(&board, &original_tracks, net_code),
                 shoved_nets: Vec::new(),
             };
             report_route(&result, &report_layer, dry_run, as_json, suggest, &suggested, None, None, &path, &extras);
@@ -4787,7 +4846,20 @@ pub fn route(cmd: RouteCmd) {
         }
     }
 
-    let delta = crate::conflicts::ConflictDelta::measure(baseline, &board, project.as_ref());
+    // Reuse the delta already measured for exactly this pair of track lists:
+    // without `--parallel` the baseline IS the pristine list, and `board.tracks`
+    // has not changed since `guard_delta` was measured against it (the escape
+    // block keeps the two in step). `--parallel` put copper back since, so it
+    // measures afresh.
+    let delta = match guard_delta.take() {
+        Some(d) if !parallel_used => d,
+        _ => crate::conflicts::ConflictDelta::measure_tracks(
+            &board,
+            baseline,
+            &board.tracks,
+            project.as_ref(),
+        ),
+    };
     if delta.increased() && !allow_conflicts {
         result.status = RouteStatus::RefusedConflict;
         result.completed = false;
@@ -4810,7 +4882,7 @@ pub fn route(cmd: RouteCmd) {
             parallel: parallel_used,
             parallel_overlap_mm: parallel_overlap,
             // R4-09 — refused, so nothing was written: the net is as it was.
-            net_total: net_facts(&original, net_code),
+            net_total: net_facts(&board, &original_tracks, net_code),
             shoved_nets: Vec::new(),
         };
         report_route(&result, &report_layer, dry_run, as_json, suggest, &suggested, None, Some(&delta), &path, &extras);
@@ -4870,8 +4942,8 @@ pub fn route(cmd: RouteCmd) {
         escape_used: escape_used.as_ref(),
         parallel: parallel_used,
         parallel_overlap_mm: parallel_overlap,
-        net_total: net_facts(&board, net_code),
-        shoved_nets: shoved_nets(&original, &board, net_code),
+        net_total: net_facts(&board, &board.tracks, net_code),
+        shoved_nets: shoved_nets(&original_tracks, &board, net_code),
     };
     report_route(
         &result,
@@ -5265,20 +5337,24 @@ fn escape_candidates(
             },
         };
 
-        // One probe board, reused: only the candidate via's position changes.
-        let mut probe = board.clone();
-        probe.tracks.push(TrackItem::Via(Box::new(through_via(net, 0.0, 0.0, via_d, via_dr))));
-        let via_ix = probe.tracks.len() - 1;
+        // One probe track list, reused: only the candidate via's position
+        // changes (and only the tracks differ from `board`, so the zone fills
+        // are never copied).
+        let mut probe = board.tracks.clone();
+        probe.push(TrackItem::Via(Box::new(through_via(net, 0.0, 0.0, via_d, via_dr))));
+        let via_ix = probe.len() - 1;
 
         for ring in ESCAPE_RINGS_MM {
             for (side, ux, uy) in compass8 {
                 let d = reach + via_r_mm + ring;
                 let (x, y) = (cx + ux * d, cy + uy * d);
-                if let TrackItem::Via(v) = &mut probe.tracks[via_ix] {
+                if let TrackItem::Via(v) = &mut probe[via_ix] {
                     v.track.start = Vector2I::new(mm_to_iu(x), mm_to_iu(y));
                     v.track.end = v.track.start;
                 }
-                if crate::conflicts::ConflictDelta::measure(board, &probe, project).increased() {
+                if crate::conflicts::ConflictDelta::measure_tracks(board, &board.tracks, &probe, project)
+                    .increased()
+                {
                     continue; // a via cannot even sit here
                 }
                 // Prefer sides nothing is blocking, then spots that head toward
@@ -6074,7 +6150,7 @@ fn stranded_pads(before: &Board, after: &Board, net: i32, skip: &[String]) -> Ve
         return Vec::new();
     }
     let count = |b: &Board, fi: usize, pi: usize| {
-        let mut data = ConnectivityData::build(b);
+        let mut data = ConnectivityData::build_without_ratsnest(b);
         data.connected_items(BoardItemRef::Pad(fi, pi), 0)
             .iter()
             .filter(|r| matches!(r, BoardItemRef::Pad(..)))
@@ -6113,7 +6189,7 @@ fn stranded_pads(before: &Board, after: &Board, net: i32, skip: &[String]) -> Ve
 fn floating_vias(board: &Board, before: &Board, net: i32) -> Vec<Value> {
     use kicad_connectivity::{BoardItemRef, ConnectivityData};
     let dangling_at = |b: &Board| -> Vec<(f64, f64)> {
-        let mut conn = ConnectivityData::build(b);
+        let mut conn = ConnectivityData::build_without_ratsnest(b);
         b.tracks
             .iter()
             .enumerate()
@@ -6204,7 +6280,7 @@ pub fn rip_connection(
                 v
             }
             None => {
-                let mut conn = ConnectivityData::build(&board);
+                let mut conn = ConnectivityData::build_without_ratsnest(&board);
                 let mut cache = FromToCache::new();
                 cache.rebuild(&board);
                 (0..board.tracks.len())

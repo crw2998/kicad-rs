@@ -47,6 +47,10 @@ use crate::shape_line_chain::{LineChainBase, ShapeLineChain, SHAPE_IS_PT};
 use crate::util::{kiround_i32, rescale_i32};
 use crate::vector2d::{Vector2D, Vector2I};
 
+/// Outlines with more points than this search for collinear waists through an
+/// R-tree instead of the all-pairs scan (`find_collinear_waist`; same result).
+const COLLINEAR_WAIST_INDEX_MIN_POINTS: i32 = 32;
+
 /// `SHAPE_POLY_SET::POLYGON`: a single polygon: `[0]` is the outline, the rest
 /// are holes.
 pub type PolySetPolygon = Vec<ShapeLineChain>;
@@ -1502,6 +1506,108 @@ impl ShapePolySet {
         false
     }
 
+    /// The pair search of `splitCollinearOutlines`: the first `(i, j)`, in
+    /// `i`-major then `j` order, such that outline segments `i` and `j` of
+    /// polygon `poly_idx` have touching bounding boxes, are neither adjacent
+    /// nor the same / reversed segment, are approximately collinear and form
+    /// an exterior waist.
+    ///
+    /// `use_index` only changes how the bbox-touching candidates `j` are
+    /// enumerated — a full scan, or an R-tree query whose hits are sorted
+    /// back into ascending `j` — so both modes return the same pair (the
+    /// predicate is pure). The scan is O(n²) per outline, which dominated
+    /// `Simplify()` of large zone-fill unions (DRC sliver checker); the
+    /// R-tree makes it O(n log n + candidates).
+    fn find_collinear_waist(&self, poly_idx: usize, use_index: bool) -> Option<(i32, i32)> {
+        let outline = &self.polys[poly_idx][0];
+        let count = outline.point_count();
+        let seg_at = |k: i32| (outline.cpoint(k), outline.cpoint((k + 1) % count));
+
+        // NOTE(kicad parity): the C++ finds candidate pairs with an R-tree
+        // query on the segment bounding boxes, so segments whose bboxes don't
+        // intersect (touching counts as intersecting) are never considered.
+        let bboxes_disjoint = |a: Vector2I, b: Vector2I, oa: Vector2I, ob: Vector2I| {
+            a.x.min(b.x) > oa.x.max(ob.x)
+                || a.x.max(b.x) < oa.x.min(ob.x)
+                || a.y.min(b.y) > oa.y.max(ob.y)
+                || a.y.max(b.y) < oa.y.min(ob.y)
+        };
+
+        // The rest of the pair test, for a candidate `j`.
+        let is_waist = |i: i32, a: Vector2I, b: Vector2I, j: i32| -> bool {
+            if j == i || j == (i + 1) % count || j == (i + count - 1) % count {
+                return false;
+            }
+
+            let (oa, ob) = seg_at(j);
+
+            // Skip segments that share start/end points.  This is the case
+            // for fractured segments
+            if (oa == a && ob == b) || (oa == b && ob == a) {
+                return false;
+            }
+
+            let seg = Seg::new(a, b);
+            let other = Seg::new(oa, ob);
+            seg.approx_collinear(&other, 10) && self.is_exterior_waist(&seg, &other)
+        };
+
+        if !use_index {
+            for i in 0..count {
+                let (a, b) = seg_at(i);
+
+                for j in 0..count {
+                    let (oa, ob) = seg_at(j);
+
+                    if !bboxes_disjoint(a, b, oa, ob) && is_waist(i, a, b, j) {
+                        return Some((i, j));
+                    }
+                }
+            }
+
+            return None;
+        }
+
+        // rstar's envelope test is inclusive on both bounds: exactly
+        // `!bboxes_disjoint`.
+        let envelope = |a: Vector2I, b: Vector2I| {
+            rstar::AABB::from_corners(
+                [a.x.min(b.x) as i64, a.y.min(b.y) as i64],
+                [a.x.max(b.x) as i64, a.y.max(b.y) as i64],
+            )
+        };
+        let tree = rstar::RTree::bulk_load(
+            (0..count)
+                .map(|j| {
+                    let (oa, ob) = seg_at(j);
+                    rstar::primitives::GeomWithData::new(
+                        rstar::primitives::Rectangle::from_aabb(envelope(oa, ob)),
+                        j,
+                    )
+                })
+                .collect(),
+        );
+
+        let mut candidates: Vec<i32> = Vec::new();
+
+        for i in 0..count {
+            let (a, b) = seg_at(i);
+
+            candidates.clear();
+            candidates
+                .extend(tree.locate_in_envelope_intersecting(envelope(a, b)).map(|e| e.data));
+            candidates.sort_unstable();
+
+            for &j in &candidates {
+                if is_waist(i, a, b, j) {
+                    return Some((i, j));
+                }
+            }
+        }
+
+        None
+    }
+
     /// `splitCollinearOutlines()`
     fn split_collinear_outlines(&mut self) {
         let mut poly_idx = 0usize;
@@ -1522,58 +1628,11 @@ impl ShapePolySet {
             loop {
                 let count = self.polys[poly_idx][0].point_count();
 
-                let mut found = false;
-                let mut seg_a: i32 = -1;
-                let mut seg_b: i32 = -1;
-
-                'outer: for i in 0..count {
-                    let a = self.polys[poly_idx][0].cpoint(i);
-                    let b = self.polys[poly_idx][0].cpoint((i + 1) % count);
-                    let seg = Seg::new(a, b);
-
-                    for j in 0..count {
-                        if j == i || j == (i + 1) % count || j == (i + count - 1) % count {
-                            continue;
-                        }
-
-                        let oa = self.polys[poly_idx][0].cpoint(j);
-                        let ob = self.polys[poly_idx][0].cpoint((j + 1) % count);
-                        let other = Seg::new(oa, ob);
-
-                        // NOTE(kicad parity): the C++ finds candidate pairs with an
-                        // R-tree query on the segment bounding boxes, so segments
-                        // whose bboxes don't intersect are never considered.
-                        if a.x.min(b.x) > oa.x.max(ob.x)
-                            || a.x.max(b.x) < oa.x.min(ob.x)
-                            || a.y.min(b.y) > oa.y.max(ob.y)
-                            || a.y.max(b.y) < oa.y.min(ob.y)
-                        {
-                            continue;
-                        }
-
-                        // Skip segments that share start/end points.  This is the
-                        // case for fractured segments
-                        if oa == a && ob == b {
-                            continue;
-                        }
-
-                        if oa == b && ob == a {
-                            continue;
-                        }
-
-                        if seg.approx_collinear(&other, 10) && self.is_exterior_waist(&seg, &other)
-                        {
-                            seg_a = i;
-                            seg_b = j;
-                            found = true;
-                            break 'outer;
-                        }
-                    }
-                }
-
-                if !found {
+                let Some((seg_a, seg_b)) = self
+                    .find_collinear_waist(poly_idx, count > COLLINEAR_WAIST_INDEX_MIN_POINTS)
+                else {
                     break;
-                }
+                };
 
                 let outline = &self.polys[poly_idx][0];
                 let pc = outline.point_count();
@@ -3279,3 +3338,113 @@ fn clipper2_ring_start(contour: &[IntPoint]) -> usize {
 }
 
 
+
+#[cfg(test)]
+mod collinear_waist_tests {
+    use super::*;
+
+    fn outline_set(pts: &[(i32, i32)]) -> ShapePolySet {
+        let mut chain = ShapeLineChain::new();
+        for &(x, y) in pts {
+            chain.append_xy(x, y);
+        }
+        chain.set_closed(true);
+        let mut set = ShapePolySet::new();
+        set.add_outline(&chain);
+        set
+    }
+
+    /// `split_collinear_outlines`' loop, with the search mode forced.
+    fn split_all(set: &ShapePolySet, use_index: bool) -> ShapePolySet {
+        let mut out = set.clone_drop_triangulation();
+        let mut poly_idx = 0usize;
+        while poly_idx < out.polys.len() {
+            while let Some((i, j)) = out.find_collinear_waist(poly_idx, use_index) {
+                let outline = out.polys[poly_idx][0].clone();
+                let pc = outline.point_count();
+                let ring = |from: i32, to: i32| {
+                    let mut lc = ShapeLineChain::new();
+                    let mut idx = from;
+                    lc.append(outline.cpoint(idx));
+                    while idx != to {
+                        idx = (idx + 1) % pc;
+                        lc.append(outline.cpoint(idx));
+                    }
+                    lc.set_closed(true);
+                    lc
+                };
+                let (lc1, lc2) = (ring((i + 1) % pc, j), ring((j + 1) % pc, i));
+                out.polys[poly_idx][0] = lc1;
+                out.polys.push(vec![lc2]);
+            }
+            poly_idx += 1;
+        }
+        out
+    }
+
+    /// Two squares joined by a zero-width corridor whose two sides overlap
+    /// without being exact reverses: an exterior waist both search modes must
+    /// find, at the same pair.
+    #[test]
+    fn indexed_and_scanned_search_find_the_same_waist() {
+        let set = outline_set(&[
+            (0, 0),
+            (1000, 0),
+            (1000, 1000),
+            (500, 1000),
+            (500, 2100),
+            (1000, 2000),
+            (1000, 3000),
+            (0, 3000),
+            (0, 2000),
+            (500, 1900),
+            (500, 1100),
+            (0, 1000),
+        ]);
+        let scanned = set.find_collinear_waist(0, false);
+        assert!(scanned.is_some(), "fixture has no exterior waist");
+        assert_eq!(set.find_collinear_waist(0, true), scanned);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(2000))]
+
+        /// Random (mostly self-intersecting) outlines on a coarse grid, so
+        /// that collinear overlaps — and exterior waists — are common: the
+        /// R-tree enumeration must pick exactly the pair the all-pairs scan
+        /// picks.
+        #[test]
+        fn find_collinear_waist_index_matches_scan(
+            pts in proptest::collection::vec((0i32..8, 0i32..8), 3..48),
+        ) {
+            let pts: Vec<(i32, i32)> = pts.into_iter().map(|(x, y)| (x * 250, y * 250)).collect();
+            let set = outline_set(&pts);
+            proptest::prop_assert_eq!(
+                set.find_collinear_waist(0, true),
+                set.find_collinear_waist(0, false)
+            );
+        }
+
+        /// The whole split loop of `Simplify()` on two-outline sets (it runs
+        /// per outline and re-searches after every split).
+        #[test]
+        fn split_collinear_outlines_is_search_mode_independent(
+            a in proptest::collection::vec((0i32..6, 0i32..6), 3..40),
+            b in proptest::collection::vec((0i32..6, 0i32..6), 3..40),
+        ) {
+            let scale = |v: Vec<(i32, i32)>| -> Vec<(i32, i32)> {
+                v.into_iter().map(|(x, y)| (x * 300, y * 300)).collect()
+            };
+            let mut set = outline_set(&scale(a));
+            set.add_outline(outline_set(&scale(b)).outline(0));
+
+            let reference = split_all(&set, false);
+            let indexed = split_all(&set, true);
+
+            let dump = |s: &ShapePolySet| -> Vec<Vec<Vector2I>> {
+                s.polys.iter().map(|p| p[0].cpoints().to_vec()).collect()
+            };
+            proptest::prop_assert_eq!(dump(&indexed), dump(&reference));
+        }
+    }
+}

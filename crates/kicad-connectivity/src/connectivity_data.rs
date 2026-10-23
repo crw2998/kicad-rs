@@ -23,20 +23,86 @@ pub struct ConnectivityData<'b> {
     algo: ConnectivityAlgo<'b>,
     nets: Vec<RnNet>,
     netcode_map: HashMap<i32, String>,
+    /// Has the per-net ratsnest (`m_nets`) been computed? Always `true` after
+    /// [`ConnectivityData::build`]; `false` after
+    /// [`ConnectivityData::build_without_ratsnest`] until
+    /// [`ConnectivityData::ensure_ratsnest`].
+    ratsnest_built: bool,
 }
 
 impl<'b> ConnectivityData<'b> {
-    /// `CONNECTIVITY_DATA::Build`.
+    /// `CONNECTIVITY_DATA::Build`: connection search, net propagation and the
+    /// full ratsnest (one `RN_NET` MST per net).
     pub fn build(board: &'b Board) -> Self {
+        let t0 = std::time::Instant::now();
+        let mut data = Self::new_unbuilt(board);
+        let t1 = std::time::Instant::now();
+        data.algo.propagate_nets();
+        let t2 = std::time::Instant::now();
+        data.update_ratsnest();
+        trace_build(&data, "full", [t0, t1, t2]);
+        data
+    }
+
+    /// `Build` without the ratsnest: the connection search and net
+    /// propagation (`PropagateNets`) run exactly as in
+    /// [`ConnectivityData::build`], but the per-net `RN_NET` construction
+    /// (delaunay + Kruskal MST over every net's cluster anchors) is skipped.
+    ///
+    /// Everything that reads the connection graph or the propagated nets —
+    /// [`connected_items`](Self::connected_items),
+    /// [`resolved_net`](Self::resolved_net),
+    /// [`is_connected_on_layer`](Self::is_connected_on_layer),
+    /// [`fill_isolated_islands`](Self::fill_isolated_islands),
+    /// [`test_track_endpoint_dangling`](Self::test_track_endpoint_dangling),
+    /// [`algo`](Self::algo) — answers exactly as after `build`. The ratsnest
+    /// queries ([`ratsnest_for_net`](Self::ratsnest_for_net),
+    /// [`unconnected_count`](Self::unconnected_count),
+    /// [`node_count`](Self::node_count)) panic until
+    /// [`ensure_ratsnest`](Self::ensure_ratsnest) has run; calling it yields
+    /// the same ratsnest `build` would have (the ratsnest is a pure function
+    /// of the propagated graph, which none of the queries above changes —
+    /// only direct [`algo_mut`](Self::algo_mut) edits could).
+    ///
+    /// Not in KiCad (its `CONNECTIVITY_DATA` is long-lived and updated
+    /// incrementally); this port rebuilds per query, so callers that only ask
+    /// "are these connected?" should not pay for every net's MST.
+    pub fn build_without_ratsnest(board: &'b Board) -> Self {
+        let t0 = std::time::Instant::now();
+        let mut data = Self::new_unbuilt(board);
+        let t1 = std::time::Instant::now();
+        data.algo.propagate_nets();
+        let t2 = std::time::Instant::now();
+        trace_build(&data, "no-ratsnest", [t0, t1, t2]);
+        data
+    }
+
+    fn new_unbuilt(board: &'b Board) -> Self {
         let algo = ConnectivityAlgo::build(board);
         let mut data = ConnectivityData {
             algo,
             nets: Vec::new(),
             netcode_map: HashMap::new(),
+            ratsnest_built: false,
         };
         data.refresh_netcode_map(board);
-        data.recalculate_ratsnest();
         data
+    }
+
+    /// Compute the ratsnest if this instance came from
+    /// [`ConnectivityData::build_without_ratsnest`] (no-op otherwise).
+    pub fn ensure_ratsnest(&mut self) {
+        if !self.ratsnest_built {
+            self.update_ratsnest();
+        }
+    }
+
+    fn assert_ratsnest(&self) {
+        assert!(
+            self.ratsnest_built,
+            "ConnectivityData ratsnest queried but not built: use \
+             ConnectivityData::build or call ensure_ratsnest() first"
+        );
     }
 
     fn refresh_netcode_map(&mut self, board: &Board) {
@@ -50,7 +116,12 @@ impl<'b> ConnectivityData<'b> {
     /// `internalRecalculateRatsnest`.
     pub fn recalculate_ratsnest(&mut self) {
         self.algo.propagate_nets();
+        self.update_ratsnest();
+    }
 
+    /// The ratsnest half of `internalRecalculateRatsnest` (everything after
+    /// `PropagateNets`).
+    fn update_ratsnest(&mut self) {
         let last_net = self.algo.net_count();
         if last_net >= self.nets.len() {
             let prev = self.nets.len();
@@ -102,6 +173,7 @@ impl<'b> ConnectivityData<'b> {
                 net.update_net();
             }
         }
+        self.ratsnest_built = true;
     }
 
     fn add_ratsnest_cluster(&mut self, net: usize, cluster: &CnCluster) {
@@ -135,6 +207,7 @@ impl<'b> ConnectivityData<'b> {
 
     /// `GetRatsnestForNet`.
     pub fn ratsnest_for_net(&self, net: i32) -> Option<&RnNet> {
+        self.assert_ratsnest();
         if net < 0 {
             return None;
         }
@@ -143,6 +216,7 @@ impl<'b> ConnectivityData<'b> {
 
     /// `GetUnconnectedCount`.
     pub fn unconnected_count(&self, visible_only: bool) -> usize {
+        self.assert_ratsnest();
         let mut count = 0;
         for net in &self.nets {
             for e in &net.rn_edges {
@@ -156,6 +230,7 @@ impl<'b> ConnectivityData<'b> {
 
     /// `GetNodeCount`.
     pub fn node_count(&self, net: i32) -> usize {
+        self.assert_ratsnest();
         if net < 0 {
             self.nets.iter().map(|n| n.node_count()).sum()
         } else {
@@ -264,4 +339,23 @@ impl<'b> ConnectivityData<'b> {
     pub fn algo_mut(&mut self) -> &mut ConnectivityAlgo<'b> {
         &mut self.algo
     }
+}
+
+/// `KICAD_RS_CONN_TRACE=1`: one stderr line per `ConnectivityData` build —
+/// constructor kind, item count and the time spent creating the items, in the
+/// connection search + net propagation, and in the ratsnest. Diagnostics only
+/// (used to count and time builds per command); never changes a result.
+fn trace_build(data: &ConnectivityData, kind: &str, [t0, t1, t2]: [std::time::Instant; 3]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("KICAD_RS_CONN_TRACE").is_some_and(|v| v != "0")) {
+        return;
+    }
+    let t3 = std::time::Instant::now();
+    eprintln!(
+        "[conn-trace] ConnectivityData::build {kind}: {} items, items {:.3}s, search+propagate {:.3}s, ratsnest {:.3}s",
+        data.algo.list.items.len(),
+        (t1 - t0).as_secs_f64(),
+        (t2 - t1).as_secs_f64(),
+        (t3 - t2).as_secs_f64(),
+    );
 }

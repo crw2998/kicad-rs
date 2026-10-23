@@ -33,7 +33,7 @@ geometry it needs from `pcbnew`/`common`.
 | `knockoutThermalReliefs` (incl. hatch-zone via thermals) | Ported |
 | `addKnockout` (pads/vias incl. custom-pad convex hull, text incl. knockout text, shapes, textboxes, tables, targets, dimensions+text hull) | Ported |
 | `buildThermalSpokes`: templates incl. custom pads, spoke angle/width via `EvalRules`, re-connection test, DRC epsilon | Ported; spoke data exposed via `ZoneFiller::thermal_spokes` |
-| Constraint-resolution accessors for the `kicad-drc` starved-thermal provider | Added (public): `eval_zone_connection_for` (= `DRC_ENGINE::EvalZoneConnection`), `eval_thermal_relief_gap_for` (= `EvalRules(THERMAL_RELIEF_GAP)`), `pad_flashes_layer`, `drc_item_for_uuid` — surface the filler's inheritance-aware resolution to the DRC provider |
+| Constraint-resolution accessors for the `kicad-drc` starved-thermal provider | Added (public): `eval_zone_connection_for` (= `DRC_ENGINE::EvalZoneConnection`), `eval_thermal_relief_gap_for` (= `EvalRules(THERMAL_RELIEF_GAP)`), `pad_flashes_layer`, `drc_item_for_uuid` — surface the filler's inheritance-aware resolution to the DRC provider. They live on `ZoneRuleResolver` (borrows `&Board` + engine + snapshot; `ZoneRuleResolver::new` = the resolution of a filler that has not run `fill`, i.e. no `IsConnectedOnLayer` cache), which the `ZoneFiller` methods delegate to, so a host needs no `&mut Board` copy |
 | Smoothing (chamfer/fillet) | Ported (`smoothed_poly.rs`) |
 | Hatch fill (`addHatchFillTypeOnZone`) | Ported |
 | Copper thieving (dots/squares/hatch stamps, stagger) | Ported |

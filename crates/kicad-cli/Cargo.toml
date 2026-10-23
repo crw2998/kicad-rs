@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Opt-in (default OFF): `--features parallel` turns on kicad-zone-filler's
+# rayon loops. Byte-identical results; not the default for the reasons in
+# tools/pcbr/Cargo.toml [features].
+parallel = ["kicad-zone-filler/parallel"]
+
 [[bin]]
 name = "kicad-cli-rs"
 path = "src/main.rs"
@@ -37,6 +43,11 @@ thiserror = { workspace = true }
 # handler to pack a destination's temp dir into a .zip, mirroring
 # JOBS_OUTPUT_ARCHIVE (wxZipOutputStream). Store/deflate only.
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
+
+# Native-only global allocator for the kicad-cli-rs binary (see `GLOBAL` in
+# src/main.rs and the root Cargo.toml note). The library never uses it.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+mimalloc = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

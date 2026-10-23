@@ -189,6 +189,7 @@ fn run_drc_equals_direct_run_all_drc() {
                 | kicad_drc::drc_rule::Severity::Warning as u32,
             quick: false,
             zone_connections: None,
+            providers: kicad_drc::run_all::DrcProviderSet::ALL,
         };
         let direct = run_all_drc(&board, project.as_ref(), dru_text.as_deref(), &options)
             .unwrap_or_else(|e| panic!("direct DRC {stem}: {e:?}"));

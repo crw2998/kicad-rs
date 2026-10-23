@@ -26,3 +26,4 @@ serde_json = { workspace = true }
 # refills zones with the filler and builds the provider inputs from a real
 # board. Cargo permits dev-dependency cycles (they only affect test targets).
 kicad-zone-filler = { workspace = true }
+proptest = { workspace = true }

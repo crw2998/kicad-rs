@@ -241,6 +241,7 @@ impl DrcTestProvider for SolderMaskProvider {
         test_mask_bridges(&mut state, ctx);
         process_pending_collisions(&mut state, ctx);
 
+        r.release_fill_indexes();
         r.flush_into(ctx, start);
         true
     }
@@ -626,12 +627,13 @@ fn test_mask_item_against_zones(
             continue;
         }
 
-        let Some(fill) = zone.fills.get(&target_layer) else { continue };
+        // Same polygon as `zone.fills[target_layer]`, triangulated once and
+        // indexed (perf only; see `ClearanceRun::indexed_fill`): the same
+        // answer as `collide_shapes_with_polyset( item_shapes, fill, … )`.
+        let Some(fill) = r.indexed_fill(zone_idx, target_layer) else { continue };
         let item_shapes = item.shape(mask_layer);
 
-        if let Some((_actual, pos)) =
-            collide_shapes_with_polyset(item_shapes, fill, clearance)
-        {
+        if let Some((_actual, pos)) = fill.collide_shapes(item_shapes, clearance) {
             let msg = if mask_layer == PcbLayerId::FMask {
                 "Front solder mask aperture bridges items with different nets"
             } else {

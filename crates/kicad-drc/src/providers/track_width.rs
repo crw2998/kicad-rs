@@ -42,10 +42,15 @@ impl DrcTestProvider for TrackWidthProvider {
     }
 
     fn run(&self, ctx: &mut DrcTestContext) -> bool {
-        // HasRulesForConstraintType: if no rule supplies a TRACK_WIDTH
-        // constraint, eval_rules always returns a null constraint (no min/max),
-        // so the loop is a no-op; we keep the loop unconditional to mirror the
-        // resolved-constraint semantics exactly.
+        // NOTE(kicad parity): `DRC_TEST_PROVIDER_TRACK_WIDTH::Run`'s
+        // `HasRulesForConstraintType( TRACK_WIDTH_CONSTRAINT )` early-out. Without
+        // such a rule `EvalRules` returns a null constraint (no min/max), so the
+        // loop could not report anything anyway; the board-setup implicit rule
+        // always carries one, so on real boards the loop runs.
+        if !ctx.engine.has_rules_for_constraint_type(DrcConstraintType::TrackWidth) {
+            return true;
+        }
+
         for track in &self.tracks {
             check_track_width(ctx, track);
         }

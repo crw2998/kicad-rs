@@ -39,6 +39,15 @@ impl DrcTestProvider for TrackSegmentLengthProvider {
     }
 
     fn run(&self, ctx: &mut DrcTestContext) -> bool {
+        // NOTE(kicad parity): `DRC_TEST_PROVIDER_TRACK_SEGMENT_LENGTH::Run`'s
+        // `HasRulesForConstraintType( TRACK_SEGMENT_LENGTH_CONSTRAINT )`
+        // early-out ("No track segment length constraints found. Tests not
+        // run."). Without such a rule `EvalRules` returns a null constraint, so
+        // the loop could not report anything anyway.
+        if !ctx.engine.has_rules_for_constraint_type(DrcConstraintType::TrackSegmentLength) {
+            return true;
+        }
+
         for seg in &self.segments {
             check_segment_length(ctx, seg);
         }

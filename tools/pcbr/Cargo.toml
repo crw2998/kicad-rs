@@ -23,7 +23,24 @@ serde_json = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Native-only global allocator (see `GLOBAL` in src/main.rs and the root
+# Cargo.toml note).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+mimalloc = { workspace = true }
+
 [dev-dependencies]
 # Friction-reproduction integration suite (tests/section_*.rs) copies a fixture
 # board into a fresh temp dir per test before mutating it.
 tempfile = "3"
+
+[features]
+# Opt-in (default OFF): `cargo build --release -p pcbr --features parallel`
+# turns on kicad-zone-filler's rayon loops (fill-DAG dependency scan,
+# conditional via/pad flashing). Byte-identical to the sequential fill
+# (crates/kicad-zone-filler/src/par.rs; scripts/check-parallel-determinism.sh;
+# attemptC fill output compared byte for byte). Not the default because those
+# loops are ~0.1% of an attemptC fill, so no core count gains measurably, and
+# on the 2-vCPU VM with the system allocator the fill got ~9% slower once the
+# pool threads existed (173 s -> 189-191 s); with the mimalloc allocator it
+# was neutral.
+parallel = ["kicad-zone-filler/parallel"]

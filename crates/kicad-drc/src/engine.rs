@@ -494,6 +494,13 @@ impl DrcEngine {
         self.compile_rules()
     }
 
+    /// `HasRulesForConstraintType( constraintID )`: does any compiled rule
+    /// (explicit or implicit) carry a constraint of this type? The providers
+    /// use it to skip a whole test ("No … constraints found. Tests not run.").
+    pub fn has_rules_for_constraint_type(&self, constraint_type: DrcConstraintType) -> bool {
+        self.constraint_map.get(&constraint_type).is_some_and(|entries| !entries.is_empty())
+    }
+
     /// Port of the core of `DRC_ENGINE::EvalRules`: resolve the effective
     /// constraint of `constraint_type` for the item pair `(a, b)` on `layer`.
     ///

@@ -767,8 +767,22 @@ pub(crate) fn run_drc_result_with_project(
     project: Option<&Value>,
     quick: bool,
 ) -> kicad_drc::run_all::DrcRunResult {
+    run_drc_result_selected(board, fab, project, quick, kicad_drc::run_all::DrcProviderSet::ALL)
+}
+
+/// [`run_drc_result_with_project`] running only the `providers` DRC providers
+/// (`DrcRunOptions::providers`), and building only the host inputs they use:
+/// the `zone_connections` input belongs to Tier B. With
+/// `DrcProviderSet::ALL` this IS `run_drc_result_with_project`.
+pub(crate) fn run_drc_result_selected(
+    board: &Board,
+    fab: Option<&str>,
+    project: Option<&Value>,
+    quick: bool,
+    providers: kicad_drc::run_all::DrcProviderSet,
+) -> kicad_drc::run_all::DrcRunResult {
     use kicad_drc::drc_rule::Severity;
-    use kicad_drc::run_all::{run_all_drc, DrcRunOptions, DrcUnits};
+    use kicad_drc::run_all::{run_all_drc, DrcProvider, DrcRunOptions, DrcUnits};
     let mask = Severity::Error as u32 | Severity::Warning as u32 | Severity::Exclusion as u32;
     // Apply a fab profile to a clone so the on-disk board keeps its own mins.
     let storage;
@@ -790,8 +804,8 @@ pub(crate) fn run_drc_result_with_project(
     // Tier B `zone_connections` (STARVED_THERMAL) needs the zone filler's
     // inheritance-aware resolution + fill geometry, which `kicad-drc` cannot
     // depend on (cycle). The host (here) builds the input against the board's
-    // stored fills. Skipped under `quick`.
-    let zone_connections = if quick {
+    // stored fills. Skipped under `quick`, and when Tier B is not selected.
+    let zone_connections = if quick || !providers.contains(DrcProvider::TierB) {
         None
     } else {
         kicad_drc::run_all::trace("zone_connections input: start");
@@ -807,6 +821,7 @@ pub(crate) fn run_drc_result_with_project(
         severity_mask: mask,
         quick,
         zone_connections,
+        providers,
     };
     // Use `die` for consistency with the rest of the tool (the bare `.expect`
     // panicked with a useless message). The engine reports its errors as a

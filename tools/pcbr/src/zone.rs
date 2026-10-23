@@ -1247,12 +1247,15 @@ pub fn zone_edit(cmd: ZoneEdit) {
 // fills (no refill) — `run_all_drc` runs against stored fills (matching
 // `kicad-cli pcb drc` without `--refill-zones`). The four resolver methods
 // (`pad_flashes_layer`, `eval_zone_connection_for`, `eval_thermal_relief_gap_for`,
-// `drc_item_for_uuid`) are read-only and valid without filling.
+// `drc_item_for_uuid`) are read-only and valid without filling, so they come
+// from a `ZoneRuleResolver` borrowing the board (the never-filled filler's
+// resolution) rather than a `ZoneFiller`, which would need a mutable copy.
 
 use kicad_connectivity::board_index::BoardItemRef;
 use kicad_connectivity::{ConnectivityData, EXCLUDE_ZONES};
-use kicad_drc::board_adapter::prepare_drc;
+use kicad_drc::board_adapter::{prepare_drc, PreparedDrc};
 use kicad_drc::drc_rule::{DrcConstraintType, Severity};
+use kicad_drc::engine::DrcEngine;
 use kicad_drc::providers::zone_connections::{
     ShapeSpoke, ThermalCandidate, TrackSpoke, ZoneConnectionsInput, ZoneLayerFill,
 };
@@ -1262,8 +1265,7 @@ use kicad_pcb::padstack::PadShape;
 use kicad_pcb::zones::ZoneConnection;
 use kicad_zone_filler::convert_shapes::ErrorLoc;
 use kicad_zone_filler::item_transforms::pad_transform_shape_to_polygon;
-use kicad_zone_filler::zone_filler::FillOptions;
-use kicad_zone_filler::ZoneFiller;
+use kicad_zone_filler::ZoneRuleResolver;
 
 /// `ARC_LOW_DEF` (0.02 mm) — the pad thermal-relief outline accuracy.
 const ARC_LOW_DEF: i32 = 20_000;
@@ -1279,25 +1281,95 @@ pub(crate) fn build_zone_connections_input(
     }
 
     let prepared = prepare_drc(board, project, crate::netclass::rules_text(project), true).ok()?;
-    // A `ZoneFiller` is required only for its four inheritance-aware read/resolve
-    // methods (`pad_flashes_layer` / `eval_zone_connection_for` /
-    // `eval_thermal_relief_gap_for` / `drc_item_for_uuid`). We do NOT call
-    // `.fill(...)`; the fill geometry comes from the board's stored
-    // `filled_polys_list`. The filler needs `&mut Board`, so it owns a clone;
-    // we iterate the (identically-indexed) original `board` below.
-    let mut board_for_filler = board.clone();
-    let filler = ZoneFiller::new(
-        &mut board_for_filler,
-        &prepared.engine,
-        prepared.snapshot.clone(),
-        FillOptions { iterative_refill: false },
-    );
+    zone_connections_input_prepared(board, &prepared).map(|(input, _)| input)
+}
+
+/// Approximation slack of the thermal prefilter (IU). The pad's copper box and
+/// its thermal outline come from the same `pad_transform_shape_to_polygon`
+/// (`ERROR_OUTSIDE`, `ARC_LOW_DEF` = 0.02 mm), at clearance 0 and mid-gap: the
+/// outline lies within mid-gap + one approximation error of the copper, so
+/// 0.1 mm (five times that error) keeps the box test conservative.
+const THERMAL_PREFILTER_SLACK: i64 = 100_000;
+
+/// The largest `THERMAL_RELIEF_GAP` minimum any rule of `engine` carries —
+/// together with the zone's own gap and the pad's local override it bounds
+/// every gap `ZoneRuleResolver::eval_thermal_relief_gap_for` can resolve (pad
+/// override, else the winning rule's min, else the zone default).
+fn rule_thermal_gap_bound(engine: &DrcEngine) -> i64 {
+    engine
+        .rules()
+        .iter()
+        .flat_map(|rule| rule.constraints.iter())
+        .filter(|c| c.constraint_type == DrcConstraintType::ThermalReliefGap)
+        .map(|c| i64::from(c.value.min()))
+        .max()
+        .unwrap_or(0)
+        .max(0)
+}
+
+/// An inclusive `(x0, y0, x1, y1)` box in IU, widened to i64.
+type IBox = (i64, i64, i64, i64);
+
+/// Inclusive `(x0, y0, x1, y1)` of a normalized box, widened to i64.
+fn box_i64(b: &kicad_math::box2::Box2I) -> IBox {
+    let mut b = *b;
+    b.normalize();
+    let (p, e) = (b.get_position(), b.get_end());
+    (i64::from(p.x), i64::from(p.y), i64::from(e.x), i64::from(e.y))
+}
+
+/// The smallest box holding `a` and `b`.
+fn box_union(a: IBox, b: IBox) -> IBox {
+    (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+}
+
+/// The box of `pad`'s copper over all its copper layers, from the same
+/// `pad_transform_shape_to_polygon` its thermal outline is built with (at
+/// clearance 0). `None` (= do not prefilter the pad) when any layer yields no
+/// polygon.
+fn pad_copper_box(pad: &kicad_pcb::pad::Pad) -> Option<IBox> {
+    let mut out: Option<IBox> = None;
+    for layer in (pad.padstack.layer_set & Lset::all_cu()).iter() {
+        let mut poly = ShapePolySet::new();
+        pad_transform_shape_to_polygon(pad, layer, &mut poly, 0, ARC_LOW_DEF, ErrorLoc::Outside);
+        if poly.outline_count() == 0 {
+            return None;
+        }
+        let b = box_i64(&poly.bbox(0));
+        out = Some(out.map_or(b, |o| box_union(o, b)));
+    }
+    out
+}
+
+/// [`build_zone_connections_input`] against an already-prepared DRC of the
+/// same board and project (`prepare_drc(board, project, rules, true)`), with
+/// the `(board zone index, layer)` each `input.fills` entry was copied from.
+fn zone_connections_input_prepared(
+    board: &Board,
+    prepared: &PreparedDrc,
+) -> Option<(ZoneConnectionsInput, Vec<(usize, PcbLayerId)>)> {
+    if board.zones.is_empty() {
+        return None;
+    }
+
+    // The filler's inheritance-aware read/resolve methods (`pad_flashes_layer` /
+    // `eval_zone_connection_for` / `eval_thermal_relief_gap_for` /
+    // `drc_item_for_uuid`), borrowed: the fill geometry comes from the board's
+    // stored `filled_polys_list`, nothing is refilled.
+    let rules = ZoneRuleResolver::new(board, &prepared.engine, &prepared.snapshot);
+    let rule_gap_bound = rule_thermal_gap_bound(&prepared.engine);
 
     let mut conn = ConnectivityData::build(board);
     let islands = conn.fill_isolated_islands();
+    kicad_drc::run_all::trace("zone_connections input: connectivity + isolated islands");
 
     let mut input = ZoneConnectionsInput::default();
+    let mut fill_sources: Vec<(usize, PcbLayerId)> = Vec::new();
     let mut fill_index: std::collections::HashMap<(usize, i32), usize> =
+        std::collections::HashMap::new();
+    // Per-pad copper boxes for the bbox prefilter, built on first use.
+    let mut prefiltered = 0usize;
+    let mut pad_boxes: std::collections::HashMap<(usize, usize), Option<IBox>> =
         std::collections::HashMap::new();
 
     for (zi, zone) in board.zones.iter().enumerate() {
@@ -1311,6 +1383,17 @@ pub(crate) fn build_zone_connections_input(
 
         let zone_netcode = zone.connected.net_code;
         let zone_uuid = zone.item.uuid.as_string();
+        let zone_gap_bound = rule_gap_bound.max(i64::from(zone.thermal_relief_gap));
+        // The zone's box for the bbox prefilter below: its outline box
+        // (`ZONE::GetBoundingBox`) merged with every layer's fill box, which is
+        // what the spoke count actually intersects. Layer-independent (as is
+        // the pad box), so a pad is kept or dropped for ALL layers of a zone
+        // together and the surviving candidates keep their relative order.
+        let zone_box = zone
+            .filled_polys_list
+            .values()
+            .filter(|fill| fill.outline_count() > 0)
+            .fold(box_i64(&zone.poly.bbox(0)), |acc, fill| box_union(acc, box_i64(&fill.bbox(0))));
 
         let copper_layers: Vec<PcbLayerId> = zone
             .layer_set
@@ -1326,28 +1409,60 @@ pub(crate) fn build_zone_connections_input(
 
             for (f, footprint) in board.footprints.iter().enumerate() {
                 for (p, pad) in footprint.pads.iter().enumerate() {
-                    // Quick "connected" tests (net match + flash layer). The C++
-                    // bbox-overlap pre-filter is a pure optimization (omitted).
+                    // Quick "connected" tests (net match + flash layer + bbox).
                     if pad.connected.net_code != zone_netcode || pad.connected.net_code <= 0 {
                         continue;
                     }
-                    if !filler.pad_flashes_layer(f, p, layer) {
+                    if !rules.pad_flashes_layer(f, p, layer) {
                         continue;
                     }
 
+                    // NOTE(kicad parity): `testZoneLayer` skips a pad whose
+                    // `GetBoundingBox()` misses `aZone->GetBoundingBox()` before
+                    // any rule is evaluated. The port keeps that prefilter in a
+                    // CONSERVATIVE form that only drops pads which can never be
+                    // reported: spokes are counted only where the pad's thermal
+                    // outline (its copper on `layer` grown by mid-gap = gap / 2,
+                    // the polygon built below) crosses a fill outline, and a pad
+                    // with no crossing is never reported. So the pad's copper box
+                    // is grown by half the largest gap any resolution can give
+                    // (pad override / rule / zone default) plus the approximation
+                    // slack, and the pad is skipped only when that misses the
+                    // zone + fill box. Unlike KiCad's bare box test this keeps a
+                    // pad just outside the zone box whose thermal ring still
+                    // reaches the fill, so the reported violations are exactly
+                    // those of the unfiltered scan. (Net match and `FlashLayer`
+                    // run first here: all three are rule-free, so their order
+                    // does not matter.)
+                    if let Some((px0, py0, px1, py1)) =
+                        *pad_boxes.entry((f, p)).or_insert_with(|| pad_copper_box(pad))
+                    {
+                        let (zx0, zy0, zx1, zy1) = zone_box;
+                        let pad_gap = pad
+                            .padstack
+                            .copper_layer(kicad_pcb::padstack::ALL_LAYERS)
+                            .thermal_gap
+                            .map_or(0, i64::from);
+                        let reach = zone_gap_bound.max(pad_gap) / 2 + 1 + THERMAL_PREFILTER_SLACK;
+                        if px0 - reach > zx1 || zx0 > px1 + reach || py0 - reach > zy1 || zy0 > py1 + reach {
+                            prefiltered += 1;
+                            continue;
+                        }
+                    }
+
                     // Resolve ZONE_CONNECTION (must be THERMAL).
-                    if filler.eval_zone_connection_for(zi, f, p, layer) != ZoneConnection::Thermal {
+                    if rules.eval_zone_connection_for(zi, f, p, layer) != ZoneConnection::Thermal {
                         continue;
                     }
 
                     // MIN_RESOLVED_SPOKES (rule-driven; engine resolution).
                     let pad_uuid = pad.item.uuid.as_string();
-                    let pad_item = filler.drc_item_for_uuid(&pad_uuid).cloned();
-                    let zone_item = filler.drc_item_for_uuid(&zone_uuid).cloned();
+                    let pad_item = rules.drc_item_for_uuid(&pad_uuid);
+                    let zone_item = rules.drc_item_for_uuid(&zone_uuid);
                     let min_constraint = prepared.engine.eval_rules(
                         DrcConstraintType::MinResolvedSpokes,
-                        pad_item.as_ref(),
-                        zone_item.as_ref(),
+                        pad_item,
+                        zone_item,
                         layer,
                     );
                     let min_count = min_constraint.value().min();
@@ -1356,7 +1471,7 @@ pub(crate) fn build_zone_connections_input(
                     }
 
                     // THERMAL_RELIEF_GAP / 2 = mid_gap.
-                    let mid_gap = filler.eval_thermal_relief_gap_for(zi, f, p, layer) / 2;
+                    let mid_gap = rules.eval_thermal_relief_gap_for(zi, f, p, layer) / 2;
 
                     // Pad thermal-relief outline.
                     let mut pad_poly = ShapePolySet::new();
@@ -1396,6 +1511,7 @@ pub(crate) fn build_zone_connections_input(
                             fill: fill.clone(),
                             single_connection_outlines: single,
                         });
+                        fill_sources.push((zi, layer));
                         input.fills.len() - 1
                     });
 
@@ -1427,7 +1543,11 @@ pub(crate) fn build_zone_connections_input(
         }
     }
 
-    Some(input)
+    kicad_drc::run_all::trace(&format!(
+        "zone_connections input: {} candidate(s), {prefiltered} same-net pad/layer pair(s) skipped by the bbox prefilter",
+        input.candidates.len()
+    ));
+    Some((input, fill_sources))
 }
 
 /// Manual spokes from connected tracks / copper graphics
@@ -1764,10 +1884,15 @@ pub(crate) fn starved_thermal_diagnoses(
     use kicad_drc::providers::zone_connections::ZoneConnectionsProvider;
     use kicad_drc::test_provider::{DrcTestContext, DrcTestProvider};
 
-    let Some(input) = build_zone_connections_input(board, project) else {
+    // One preparation serves both the input build and the provider run (the
+    // input build only reads the engine / snapshot; the run state is untouched).
+    if board.zones.is_empty() {
+        return Vec::new();
+    }
+    let Ok(prepared) = prepare_drc(board, project, crate::netclass::rules_text(project), true) else {
         return Vec::new();
     };
-    let Ok(prepared) = prepare_drc(board, project, crate::netclass::rules_text(project), true) else {
+    let Some((input, fill_sources)) = zone_connections_input_prepared(board, &prepared) else {
         return Vec::new();
     };
     if prepared.state.borrow().resolve_severity(DrcCode::StarvedThermal, Severity::Undefined)
@@ -1776,7 +1901,10 @@ pub(crate) fn starved_thermal_diagnoses(
         return Vec::new();
     }
     let candidates = input.candidates.clone();
-    let fills: Vec<ShapePolySet> = input.fills.iter().map(|f| f.fill.clone()).collect();
+    // Each input fill is a copy of a board zone's stored fill; borrow those
+    // instead of copying every fill a second time.
+    let fills: Vec<&ShapePolySet> =
+        fill_sources.iter().map(|(zi, layer)| &board.zones[*zi].filled_polys_list[layer]).collect();
     let mut sink = Vec::new();
     {
         let mut ctx = DrcTestContext::new(&prepared.engine, &mut sink);
@@ -1805,7 +1933,7 @@ pub(crate) fn starved_thermal_diagnoses(
             continue;
         };
         let layer = cand.layer;
-        let fill = &fills[*fi];
+        let fill = fills[*fi];
         let pad = &board.footprints[f].pads[p];
         let center = pad.pos;
 

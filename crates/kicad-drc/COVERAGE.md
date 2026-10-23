@@ -48,7 +48,7 @@ conservative `0.0` the C++ returns when the relevant board cache is absent.
 | `fromTo('x','y')` | | **Hook** | Delegated to `GeometryProvider::from_to` (needs the from-to connectivity cache); `false` without a provider. |
 | `intersectsArea('x')` / `insideArea` | ✓ | **Hook** | `GeometryProvider::intersects_area`; `false` without a provider. |
 | `enclosedByArea('x')` | ✓ | **Hook** | `GeometryProvider::enclosed_by_area`. |
-| `intersectsCourtyard('x')` / `insideCourtyard` | ✓ | **Hook** | `GeometryProvider::intersects_courtyard(side=None)`. |
+| `intersectsCourtyard('x')` / `insideCourtyard` | ✓ | **Hook** | `GeometryProvider::intersects_courtyard(side=None)`; the snapshot provider memoizes like `BOARD::m_IntersectsCourtyardCache` (see "Performance work (2026-10-23)"). |
 | `intersectsFrontCourtyard` / `insideFrontCourtyard` | ✓ | **Hook** | `side=Some(true)`. |
 | `intersectsBackCourtyard` / `insideBackCourtyard` | ✓ | **Hook** | `side=Some(false)`. |
 | `memberOfGroup('x')` / `memberOf` | | **Hook** | `GeometryProvider::member_of_group`. |
@@ -268,8 +268,13 @@ Wave-2 connectivity + parity providers (this agent). C++ sources under
   (`pad_transform_shape_to_polygon`, `mid_gap = gap/2`, `ARC_LOW_DEF`,
   `ERROR_OUTSIDE`), and gather single-connection islands + connected
   tracks/shapes from `kicad-connectivity`. The DRC-quick-test pad/zone bbox
-  pre-filter is omitted (pure optimization — non-overlapping pads produce zero
-  spokes and are skipped anyway). The constraint name follows **master**
+  pre-filter is applied by the `pcbr` host in a conservative form (the pad's
+  copper box grown by half the largest resolvable thermal gap + slack, against
+  the zone outline box merged with its fill boxes), so it only skips pads whose
+  thermal outline cannot cross the fill — pads that produce zero spokes and
+  are skipped anyway — before any rule is evaluated. The resolver accessors
+  live on `kicad_zone_filler::ZoneRuleResolver`, which borrows the board
+  read-only (the `ZoneFiller` methods delegate to it). The constraint name follows **master**
   (`"board setup constraints zone fill strategy"`), where 9.0.2 prints
   `"zone"`; this only affects the message string, not the violation set.
 * **diff_pair_coupling** — ports the straight-segment coupling geometry
@@ -653,6 +658,15 @@ mirroring the `tests/zone_connections_provider.rs` `collect_input`. `run_tier_b`
 runs the provider when the input is present. `--quick` (and a `None` input)
 skip it.
 
+**Provider selection** (`DrcRunOptions::providers`, not in KiCad).
+`DrcProviderSet::ALL` is the full run every DRC caller passes. A narrower set
+(`DrcProviderSet::only(&[DrcProvider::…])`) skips the omitted providers — the
+Tier A/B/C families and connectivity together with their input construction —
+for hosts that consume only some codes (`pcbr`'s inter-net conflict guard runs
+copper clearance, physical clearance, hole-to-hole and solder mask). Error
+limits are per code and the selected providers keep their order, so a code
+whose producers are all selected gets exactly the full run's violations.
+
 **Not yet wired (remaining gaps)** — individually ported + verified, but need
 host inputs `board_adapter` does not yet assemble (filtered out of the run-all
 oracle on both sides):
@@ -808,3 +822,68 @@ Rule-file errors: `prepare_drc` now returns the parser's reporter errors as `Err
 (KiCad's null log reporter makes `reportError` throw, aborting `InitEngine`), and
 `kicad-cli-rs pcb drc` prints them before exiting 3.
 
+## Performance work (2026-10-23, rule-evaluation hot path)
+
+Full `pcbr drc --json` on the attempt-C power board (151-rule `.kicad_dru`, 111
+`A.intersectsCourtyard('REF') && B.memberOfFootprint('REF')` "neck" rules, 429
+footprints) went from 493 s to 46 s on the 2-vCPU perf VM (`--quick`: 457 s to
+40 s; video demo 94 s to 36 s); every JSON report is byte-identical to the
+pre-change one (attempt C full and quick, video, cm5_minima, coldfire). All
+changes are caches or exact pre-filters; none changes an answer:
+
+| Where | Change | Why the result cannot change |
+|---|---|---|
+| `board_adapter::wildcard_match` | No allocation: exact `==` when the pattern has no `*` / `?`, else a greedy matcher that backtracks to the last `*` (was a recursive matcher over two freshly collected `Vec<char>`; ~70 % of all CPU). | Same language (case-sensitive, `?` = one char); proptest against the old matcher, non-ASCII included. |
+| `BoardSnapshot::intersects_courtyard_impl` | Selector → footprint list memoized per argument; bbox reject (item shapes vs courtyard vertices, 2 IU slack) before the polygon collide; collide result memoized per (item, shape layer, footprint, side), like KiCad's `BOARD::m_IntersectsCourtyardCache` (`pcbexpr_functions.cpp`). | The selector list is computed by the old scan predicate. The reject only skips pairs that `collide_polyset_shape` provably reports as non-colliding (see the doc comment; arcs are never rejected). The snapshot is immutable once shared (`Rc`), so memoized answers never go stale; the test `intersects_courtyard_cache.rs` compares every query against the old loop on two demo boards. |
+| `BoardSnapshot::zones_named` (`intersectsArea`), `enclosedByArea` | Argument → zone list memoized; KIID sniffing hoisted out of the per-zone loop. | Same predicate, pure inputs. |
+| `BoardSnapshot::collision_fill` (copper-clearance item-vs-zone, solder-mask item-vs-zone) | Zone fills are collided through a copy with a cached triangulation, built once per (zone, layer). The snapshot drops fill triangulations, so `collide_polyset_shape` re-triangulated the whole fill on every rect / polygon collide. | `cache_triangulation( false )` stores exactly the `build_triangulation( false )` triangles the uncached path recomputes; nothing else in a collide reads the triangulation. KiCad fills always carry a cached triangulation. |
+| `DrcRuleCondition::run` / `SharedItems` | One VM `Context` (with its `PcbExprContext`) per evaluated item pair, re-armed for every condition run instead of allocated per run. | Every `PcbExprContext` field is overwritten and the value stack drained before each run; no error callback is ever set. |
+| `run_all::run_tier_a` track-angle `pad_at` (`BOARD::GetPad( p, layer )`) | `PadPointIndex`: R-tree of pad shape boxes (all layers, +1 mm) as broad phase; was a scan of every snapshot item per track junction (15 s on the video demo). | The exact per-pad predicate runs on every candidate; a pad whose shapes cannot contain the point is never a candidate it could have accepted. Test `pad_point_index.rs`. |
+| kicad-math `splitCollinearOutlines` (in `Simplify()`) | R-tree candidate enumeration for outlines over 32 points (was all pairs: the sliver checker's per-layer union `Simplify()` took ~25 s). | Candidates are visited in the same ascending order; proptest that both modes find the same pair and split identically. |
+| `prepare_drc` | The `.kicad_pro` rule minimums are overlaid on a copy of the design settings (`BoardSnapshot::build_with_settings`) instead of on a clone of the whole board, zone fills included. | The clone differed from the board only in `design_settings`, and every settings read of the snapshot build and of `prepare_drc` now goes through the overlaid copy. |
+
+
+## Performance work (2026-10-23, providers round 2)
+
+Measured on the 2-vCPU perf VM against `perf/integration` (`a581ae0`); every
+`pcbr drc --json --limit 100000` report (attempt C full and quick, video,
+cm5_minima, coldfire, attempt D full) is byte-identical to the pre-change
+(`5423700`) reports. All changes are early-outs the C++ has, skips that are
+provably output-neutral, or indexes that return the same answer:
+
+| Where | Change | Why the result cannot change |
+|---|---|---|
+| `DrcEngine::has_rules_for_constraint_type` + `track_angle`, `track_segment_length`, `track_width`, `via_diameter`, `annular_width`, `text_dims` | Ported each C++ `Run()`'s `HasRulesForConstraintType( … )` early-out (text dims: neither height nor thickness). `run_tier_a` no longer builds the track-angle `PadPointIndex` when no TRACK_ANGLE rule exists. | Without such a rule `EvalRules` returns a constraint with neither min nor max, and every one of these providers reports only on a failed min / max. (Board-setup implicit rules always carry track width, via diameter, annular width and silk text height / thickness, so only track angle and segment length are skipped on real boards.) |
+| `build_connection_width_inputs` | The per-(net, layer) copper gather / merge / `Fracture()` is skipped when no distinct connection-width minimum passes `minWidth − epsilon > 0` (attempt C: 610 datasets, 3.1 s). | The C++ builds the polygons, but only `min_checker` reads them and it is submitted only for widths passing that test; the Rust provider applies the same test. |
+| `providers/fill_index.rs` (`IndexedFill`), used by copper-clearance `testItemAgainstZone` (item and hole vs fill) and solder-mask item vs zone fills, built lazily once per (zone, layer) per provider run (`ClearanceRun::indexed_fill`) | R-tree over the fill's edges (in `IterateSegmentsWithHoles` order) and its cached triangles, replacing the whole-fill walks of `collide_shapes_with_polyset`: segment / circle distance (`SquaredDistanceToSeg` / `SquaredDistance`), containment (`containsSingle`) and the triangle loop for other shapes. This is the role of KiCad's `m_CopperZoneRTreeCache` (`DRC_RTREE::QueryColliding( bbox, shape, … )`). | Same `(actual, location)` with the same tie-breaking: per polygon the first edge (iteration order) at the minimum distance, then the first polygon; only edges within `|clearance|` (+256 IU for `SEG::SquaredDistance`'s rounding / f64 projection) can decide a hit, and all of them are candidates. Containment uses `PointInside`'s per-edge crossing test verbatim over the edges straddling the point's row (either half-row: a closed chain has an even number of straddling edges). Triangles are visited in triangulation order with the verbatim out-of-reach filter. Test `tests/fill_index.rs` compares every answer against the unindexed functions on four demo boards (plus probes on / next to fill vertices and edges); a denser `--ignored` variant exists. |
+| `copper_clearance::other_shape_for`, `test_item_against_zone` | The other item's / the item's shape list is borrowed (`Cow`) instead of cloned per pair; only the unflashed-hole substitution allocates. | Same shapes, same order. |
+| `copper_clearance::test_zones_to_zones` | Zone B's oriented fill segments + R-tree (`ZoneSegIndex`) built once per (zone, layer) for the pass, like the C++ `poly_segments` / `seg_rtrees` (attempt C: 348 builds for 145 distinct fills). | Same segment vector in the same order → identical bulk-loaded tree and query order. |
+
+Timings (wall s, `pcbr drc --json --limit 100000`, one run each under the
+shared CPU lock; run-to-run noise is about ±1 s):
+
+| Board | `perf/integration` | guards | + fill index | + borrows, zone-zone cache | final |
+|---|---|---|---|---|---|
+| attempt C full | 46.1 | 44.1 | 34.2 / 36.0 / 35.0 | 35.2 / 33.8 / 34.2 | 34.8 |
+| attempt C `--quick` | 39.5 | — | 30.1 | 30.8 | 29.7 |
+| video | 34.3 | 32.0 | 26.3 | 27.8 | 25.7 |
+| cm5_minima | 39.5 | — | — | 32.8 | 32.4 |
+| coldfire | 11.8 | — | — | 9.1 | 8.8 |
+| attempt D full | 176.6 | — | — | 143.3 | 139.0 |
+
+("final" adds the lazy triangle tree and frees the fill indexes before the
+zone-to-zone pass; the pre-change `5423700` attempt D full took 1294 s.)
+
+Per phase (`KICAD_RS_DRC_TRACE`): attempt C copper clearance 26.5 → 17.4 s,
+solder mask 1.4 → 0.3 s, tier C inputs 3.1 → 0.03 s; attempt D copper clearance
+85.0 → 57.1 s, tier C inputs 10.3 → 0.03 s; video copper clearance 5.8 →
+< 0.3 s. Peak RSS is unchanged within ~20 MB (the fill indexes are freed before
+the zone-to-zone pass, and each `IndexedFill` builds its triangle tree only on
+the first non-segment / non-circle query).
+
+After these changes the attempt C profile is led by rule evaluation
+(`DrcEngine::eval_rules` ≈ 43 % inclusive, mostly from the copper-clearance
+item-vs-item pairs; `Uop::exec`, `intersects_courtyard`, `member_of_footprint`)
+and `kicad-connectivity` (`search_connections`, whose `point_inside_chain` /
+`squared_distance_to_polygon_seg` walks are the remaining unindexed fill
+walks); the indexed fill collide itself is ≈ 2.5 %.

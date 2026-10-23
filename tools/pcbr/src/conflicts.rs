@@ -3,17 +3,21 @@
 //! parallel subagent on its own board copy, and the results merged back; two
 //! clusters can independently lay copper that overlaps or violates clearance
 //! between DIFFERENT nets. This command reuses the SAME DRC the `drc` command
-//! runs — `metrics::run_drc_with_project`, threading the sibling `.kicad_pro`
-//! net classes (without which it misses project-dependent shorts/clearances) —
-//! and FILTERS it to just those inter-net copper collisions, never the
-//! silk/edge/courtyard/unconnected noise, so the orchestrator (and `merge`'s
-//! `new_conflicts`) gets a single honest count.
+//! runs — `metrics::run_drc_result_selected`, threading the sibling
+//! `.kicad_pro` net classes (without which it misses project-dependent
+//! shorts/clearances) — restricted to the providers that can report a counted
+//! type ([`CONFLICT_PROVIDERS`]), and FILTERS it to just those inter-net copper
+//! collisions, never the silk/edge/courtyard/unconnected noise, so the
+//! orchestrator (and `merge`'s `new_conflicts`) gets a single honest count.
 
 use serde_json::{json, Value};
 
 use kicad_pcb::board::Board;
 
+use kicad_drc::run_all::{DrcProvider, DrcProviderSet};
+
 use crate::load::load;
+#[cfg(test)]
 use crate::metrics::run_drc_with_project;
 use crate::netclass::load_sibling_project;
 
@@ -62,6 +66,35 @@ fn is_conflict(v: &kicad_drc::ResolvedViolation) -> bool {
     CONFLICT_KEYS.contains(&v.item.settings_key())
 }
 
+/// The DRC providers that can report a [`CONFLICT_KEYS`] type — `clearance`
+/// (CLEARANCE, SHORTING_ITEMS, TRACKS_CROSSING, HOLE_CLEARANCE),
+/// `physical_clearance` (CLEARANCE, HOLE_CLEARANCE), `hole_to_hole_clearance`
+/// (DRILLED_HOLES_TOO_CLOSE = `hole_to_hole`) and `solder_mask_issues`
+/// (SOLDERMASK_BRIDGE); no other provider reports any of those codes. The
+/// conflict checks run only these: the DRC caps reports per CODE and runs the
+/// selected providers in their usual order, so the counted violations —
+/// type, severity, message, located items, rule, order and error-limit
+/// truncation — are exactly those the full DRC reports
+/// (`conflict_provider_selection_matches_full_drc`), without the rest of the
+/// run (edge / sliver / disallow, the Tier A/B/C families with their inputs
+/// — incl. the thermal-relief input — and connectivity).
+const CONFLICT_PROVIDERS: DrcProviderSet = DrcProviderSet::only(&[
+    DrcProvider::CopperClearance,
+    DrcProvider::PhysicalClearance,
+    DrcProvider::HoleToHole,
+    DrcProvider::SolderMask,
+]);
+
+/// The board's inter-net copper collisions, in DRC report order: the
+/// [`CONFLICT_PROVIDERS`] DRC run filtered to [`CONFLICT_KEYS`].
+fn conflict_violations(board: &Board, project: Option<&Value>) -> Vec<kicad_drc::ResolvedViolation> {
+    crate::metrics::run_drc_result_selected(board, None, project, false, CONFLICT_PROVIDERS)
+        .violations
+        .into_iter()
+        .filter(is_conflict)
+        .collect()
+}
+
 /// The board's inter-net copper-collision count — the metric `merge` reports as
 /// `new_conflicts` and `conflicts` prints. Runs the shared DRC and keeps only
 /// the copper-collision violation types.
@@ -74,10 +107,7 @@ fn is_conflict(v: &kicad_drc::ResolvedViolation) -> bool {
 /// `None`: a fab only tightens design-rule minimums, which `drc` likewise leaves
 /// to an explicit `--fab`; the net-class rules are what `conflicts` was blind to.)
 pub fn count_conflicts(board: &Board, project: Option<&Value>) -> usize {
-    run_drc_with_project(board, None, project, false)
-        .iter()
-        .filter(|v| is_conflict(v))
-        .count()
+    conflict_violations(board, project).len()
 }
 
 /// The board's inter-net conflict count AND its genuine-short subcount, measured
@@ -171,8 +201,39 @@ impl ConflictDelta {
     /// boards and cancel in the delta. Known divergence: the DRC caps each code at
     /// 199 (clearance 499) reports; a whole board past that cap can hide a new
     /// violation from the slow count, the local count cannot.
+    // Every production caller changes only tracks and uses `measure_tracks`;
+    // the two-board form stays as the general entry the tests cross-validate.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn measure(before: &Board, after: &Board, project: Option<&Value>) -> ConflictDelta {
-        let (removed, added) = changed_track_items(before, after);
+        ConflictDelta::measure_parts(
+            (before, before.tracks.as_slice()),
+            (after, after.tracks.as_slice()),
+            project,
+        )
+    }
+
+    /// [`ConflictDelta::measure`] for a mutation of `board`'s TRACKS only:
+    /// `before`/`after` are the track lists of the two states, `board` supplies
+    /// everything else (footprints, drawings, design settings). Identical to
+    /// `measure` on two whole boards that share every non-track field — without
+    /// the caller cloning the whole board (zone fills included) to build them.
+    pub fn measure_tracks(
+        board: &Board,
+        before: &[kicad_pcb::board::TrackItem],
+        after: &[kicad_pcb::board::TrackItem],
+        project: Option<&Value>,
+    ) -> ConflictDelta {
+        ConflictDelta::measure_parts((board, before), (board, after), project)
+    }
+
+    /// The shared body: each state is (board for the non-track fields, its
+    /// track list).
+    fn measure_parts(
+        (before, before_tracks): (&Board, &[kicad_pcb::board::TrackItem]),
+        (after, after_tracks): (&Board, &[kicad_pcb::board::TrackItem]),
+        project: Option<&Value>,
+    ) -> ConflictDelta {
+        let (removed, added) = changed_track_items(before_tracks, after_tracks);
         if removed.is_empty() && added.is_empty() {
             return ConflictDelta {
                 before: 0,
@@ -188,10 +249,30 @@ impl ConflictDelta {
             .chain(added.iter())
             .map(|t| track_item_box(t).inflate(margin))
             .collect();
-        let local_before = local_board(before, &zones);
-        let local_after = local_board(after, &zones);
-        let vb = conflict_violations(&local_before, project);
-        let va = conflict_violations(&local_after, project);
+        let local_before = local_board(before, before_tracks, &zones);
+        let local_after = local_board(after, after_tracks, &zones);
+        // The two local DRC runs are independent (each builds its own engine,
+        // whose `Rc`/`RefCell` state stays on its thread), so run them side by
+        // side. `vb`/`va` keep their roles, so the multiset diff below — and
+        // every count and `new_conflicts` row — is exactly the sequential one.
+        let (vb, va) = std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new()
+                .name("conflicts-before".to_string())
+                .stack_size(DRC_THREAD_STACK)
+                .spawn_scoped(scope, || conflict_violations(&local_before, project));
+            match worker {
+                Ok(handle) => {
+                    let va = conflict_violations(&local_after, project);
+                    let vb = handle.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+                    (vb, va)
+                }
+                // No thread to be had (resource limits): the same two runs, in order.
+                Err(_) => (
+                    conflict_violations(&local_before, project),
+                    conflict_violations(&local_after, project),
+                ),
+            }
+        });
 
         // Multiset difference by signature: what is new after the edit.
         let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -314,17 +395,17 @@ const MM: i64 = 1_000_000;
 /// (added or moved to). Identity is the item's full debug form (uuid AND
 /// geometry), so a shoved track whose uuid survived still counts as changed.
 fn changed_track_items<'a>(
-    before: &'a Board,
-    after: &'a Board,
+    before: &'a [kicad_pcb::board::TrackItem],
+    after: &'a [kicad_pcb::board::TrackItem],
 ) -> (Vec<&'a kicad_pcb::board::TrackItem>, Vec<&'a kicad_pcb::board::TrackItem>) {
     use std::collections::HashMap;
     let key = |t: &kicad_pcb::board::TrackItem| format!("{t:?}");
     let mut counts: HashMap<String, i64> = HashMap::new();
-    for t in &before.tracks {
+    for t in before {
         *counts.entry(key(t)).or_default() += 1;
     }
     let mut added = Vec::new();
-    for t in &after.tracks {
+    for t in after {
         let k = key(t);
         match counts.get_mut(&k) {
             Some(n) if *n > 0 => *n -= 1,
@@ -333,7 +414,7 @@ fn changed_track_items<'a>(
     }
     // Whatever count is left over in `before` was removed/moved.
     let mut removed = Vec::new();
-    for t in &before.tracks {
+    for t in before {
         let k = key(t);
         if let Some(n) = counts.get_mut(&k) {
             if *n > 0 {
@@ -459,24 +540,78 @@ fn footprint_box(fp: &kicad_pcb::footprint::Footprint) -> IBox {
 }
 
 /// A copy of `board` holding only what can interact with the `zones` (inflated
-/// changed-item boxes): the nearby track items and footprints, every drawing, and
-/// NO board zones (see [`ConflictDelta::measure`]).
-fn local_board(board: &Board, zones: &[IBox]) -> Board {
+/// changed-item boxes): the nearby items of `tracks` (the state's track list)
+/// and footprints, every drawing, and NO board zones (see
+/// [`ConflictDelta::measure`]).
+///
+/// Built field by field rather than as `board.clone()` + `zones.clear()`: on a
+/// filled board the zones are most of the board's memory (an 18 MB file is
+/// nearly all fill polygons), and this runs twice per conflict check — up to
+/// ~100 times per `route` with escape retries. The destructuring below names
+/// every `Board` field, so a field added later is a compile error here rather
+/// than silently dropped from the local board.
+fn local_board(board: &Board, tracks: &[kicad_pcb::board::TrackItem], zones: &[IBox]) -> Board {
     let hits = |b: IBox| zones.iter().any(|z| z.intersects(&b));
-    let mut local = board.clone();
-    local.zones.clear();
-    local.tracks.retain(|t| hits(track_item_box(t)));
-    local.footprints.retain(|fp| hits(footprint_box(fp)));
-    local
+    let Board {
+        file_format_version_at_load,
+        generator,
+        file_name,
+        legacy_design_settings_loaded,
+        legacy_copper_edge_clearance_loaded,
+        legacy_netclasses_loaded,
+        legacy_visible_layers,
+        legacy_teardrops,
+        page_settings,
+        title_block,
+        layers,
+        design_settings,
+        properties,
+        variants,
+        net_info,
+        footprints,
+        tracks: _,
+        zones: _,
+        drawings,
+        groups,
+        generators,
+        markers,
+        embedded_files,
+        outlines_chaining_epsilon,
+        project,
+    } = board;
+    Board {
+        file_format_version_at_load: *file_format_version_at_load,
+        generator: generator.clone(),
+        file_name: file_name.clone(),
+        legacy_design_settings_loaded: *legacy_design_settings_loaded,
+        legacy_copper_edge_clearance_loaded: *legacy_copper_edge_clearance_loaded,
+        legacy_netclasses_loaded: *legacy_netclasses_loaded,
+        legacy_visible_layers: *legacy_visible_layers,
+        legacy_teardrops: *legacy_teardrops,
+        page_settings: page_settings.clone(),
+        title_block: title_block.clone(),
+        layers: layers.clone(),
+        design_settings: design_settings.clone(),
+        properties: properties.clone(),
+        variants: variants.clone(),
+        net_info: net_info.clone(),
+        footprints: footprints.iter().filter(|fp| hits(footprint_box(fp))).cloned().collect(),
+        tracks: tracks.iter().filter(|t| hits(track_item_box(t))).cloned().collect(),
+        zones: Vec::new(),
+        drawings: drawings.clone(),
+        groups: groups.clone(),
+        generators: generators.clone(),
+        markers: markers.clone(),
+        embedded_files: embedded_files.clone(),
+        outlines_chaining_epsilon: *outlines_chaining_epsilon,
+        project: project.clone(),
+    }
 }
 
-/// Run the shared DRC and keep only the counted inter-net collisions.
-fn conflict_violations(board: &Board, project: Option<&Value>) -> Vec<kicad_drc::ResolvedViolation> {
-    run_drc_with_project(board, None, project, false)
-        .into_iter()
-        .filter(is_conflict)
-        .collect()
-}
+/// Stack for the worker thread of [`ConflictDelta::measure`]'s paired DRC
+/// runs: the main thread's default (8 MiB), so the DRC has the same headroom
+/// on either thread (a spawned thread otherwise gets 2 MiB).
+const DRC_THREAD_STACK: usize = 8 << 20;
 
 /// A violation's identity for the before/after multiset difference: its type,
 /// message and located affected items.
@@ -517,10 +652,7 @@ pub fn conflicts(board_path: &str, limit: Option<usize>, as_json: bool) {
     // Load the sibling `.kicad_pro` so per-net-class clearances bind — EXACTLY as
     // the `drc` command does (cmd_drc). Without it `conflicts` under-reports.
     let project = load_sibling_project(board_path);
-    let mut items: Vec<kicad_drc::ResolvedViolation> = run_drc_with_project(&board, None, project.as_ref(), false)
-        .into_iter()
-        .filter(is_conflict)
-        .collect();
+    let mut items: Vec<kicad_drc::ResolvedViolation> = conflict_violations(&board, project.as_ref());
     // notes.md E10 — Errors before Warnings BEFORE the `--limit` cap (stable
     // within a severity), exactly as `drc` orders its listing.
     items.sort_by_key(|v| crate::metrics::severity_rank(v.severity));
@@ -830,6 +962,162 @@ mod tests {
             delta.increased(),
             "the fast local guard must also see the crossing as an added conflict: {delta:?}"
         );
+    }
+
+    /// A conflict's full identity for the selection-equivalence check: code,
+    /// message, item uuids, violating rule, severity, located affected items
+    /// (exact positions) and exclusion.
+    fn violation_identity(v: &kicad_drc::ResolvedViolation) -> String {
+        let at: Vec<(&str, &str, u64, u64)> = v
+            .affected
+            .iter()
+            .map(|a| (a.uuid.as_str(), a.description.as_str(), a.pos.0.to_bits(), a.pos.1.to_bits()))
+            .collect();
+        format!(
+            "{}|{}|{:?}|{:?}|{:?}|{at:?}|{}|{}",
+            v.item.settings_key(),
+            v.item.error_message(),
+            v.item.ids,
+            v.item.violating_rule,
+            v.severity,
+            v.excluded,
+            v.comment
+        )
+    }
+
+    /// Assert that the `CONFLICT_PROVIDERS` run of `board` reports exactly the
+    /// conflicts filtered from the full DRC (every field, in order) and that a
+    /// run of only the omitted providers reports no conflict type; returns the
+    /// per-type conflict counts.
+    fn assert_selection_matches_full(
+        label: &str,
+        board: &Board,
+        project: Option<&Value>,
+    ) -> std::collections::BTreeMap<String, usize> {
+        let omitted = DrcProviderSet::only(&[
+            DrcProvider::EdgeClearance,
+            DrcProvider::SliverChecker,
+            DrcProvider::Disallow,
+            DrcProvider::Creepage,
+            DrcProvider::TierA,
+            DrcProvider::TierB,
+            DrcProvider::TierC,
+            DrcProvider::Connectivity,
+            DrcProvider::SchematicParity,
+        ]);
+        let full: Vec<String> = run_drc_with_project(board, None, project, false)
+            .iter()
+            .filter(|v| is_conflict(v))
+            .map(violation_identity)
+            .collect();
+        let selected: Vec<String> = conflict_violations(board, project).iter().map(violation_identity).collect();
+        assert_eq!(selected, full, "{label}: selected-provider conflicts differ from the full DRC");
+        let rest = crate::metrics::run_drc_result_selected(board, None, project, false, omitted);
+        let leaked: Vec<String> = rest
+            .violations
+            .iter()
+            .chain(&rest.unconnected)
+            .chain(&rest.parity)
+            .filter(|v| is_conflict(v))
+            .map(violation_identity)
+            .collect();
+        assert!(leaked.is_empty(), "{label}: an omitted provider reported a conflict type: {leaked:?}");
+        let mut by_type = std::collections::BTreeMap::new();
+        for v in &full {
+            *by_type.entry(v.split('|').next().unwrap_or_default().to_string()).or_default() += 1;
+        }
+        eprintln!("{label}: {} conflict(s), identical: {by_type:?}", full.len());
+        by_type
+    }
+
+    /// `CONFLICT_PROVIDERS` is result-identical to the full DRC: on each fixture
+    /// the conflict list from the selected run — in report order, with every
+    /// field — equals the one filtered from the full run, and a run of ONLY the
+    /// omitted providers reports no conflict type at all. The via case drops
+    /// 250 different-net vias on tracks, past the 199-report cap of
+    /// `shorting_items`, so the capped (truncated) list must match too.
+    #[test]
+    fn conflict_provider_selection_matches_full_drc() {
+        use kicad_pcb::PcbLayerId::{BCu, FCu};
+        let mut cases: Vec<(&str, tempfile::TempDir, Board, Option<Value>)> = Vec::new();
+        for (name, clearance) in [
+            ("noconn_short", None),
+            ("close_nets", Some((0.2, "N1,N2"))),
+            ("power_route", Some((0.2, "PWR,SIG"))),
+            ("smoke555", None),
+        ] {
+            let (d, b, p) = fixture(name, clearance);
+            cases.push((name, d, b, p));
+        }
+        // Crossing / near-miss / shorting copper on the power_route board.
+        let (d, mut b, p) = fixture("power_route", Some((0.2, "PWR,SIG")));
+        add_track(&mut b, "PWR", (100.0, 100.0), (120.0, 100.0), 0.25, FCu);
+        add_track(&mut b, "SIG", (110.0, 95.0), (110.0, 105.0), 0.25, FCu);
+        add_track(&mut b, "SIG", (100.0, 100.3), (120.0, 100.3), 0.25, FCu);
+        add_track(&mut b, "SIG", (95.0, 105.0), (125.0, 105.0), 0.25, BCu);
+        add_track(&mut b, "PWR", (100.0, 110.0), (120.0, 110.0), 0.25, FCu);
+        cases.push(("power_route+copper", d, b, p));
+        // 25 x 25 different-net crossings: more than the per-code report cap.
+        let (d, mut b, p) = fixture("power_route", Some((0.2, "PWR,SIG")));
+        for i in 0..25 {
+            let y = 90.0 + f64::from(i) * 1.0;
+            add_track(&mut b, "PWR", (88.0, y), (122.0, y), 0.2, FCu);
+            let x = 90.0 + f64::from(i) * 1.3;
+            add_track(&mut b, "SIG", (x, 88.0), (x, 116.0), 0.2, FCu);
+        }
+        cases.push(("power_route+grid", d, b, p));
+        // 25 PWR tracks with 10 SIG vias dropped on each: 250 shorts, past the
+        // 199-report cap of `shorting_items`.
+        let (d, mut b, p) = fixture("power_route", Some((0.2, "PWR,SIG")));
+        let sig = b.net_info.net_by_name("SIG").unwrap().net_code;
+        let (vd, vdr) = crate::route::resolve_via_size(&b, p.as_ref(), sig, None, None);
+        for i in 0..25 {
+            let y = 85.0 + f64::from(i) * 1.5;
+            add_track(&mut b, "PWR", (60.0, y), (90.0, y), 0.25, FCu);
+            for j in 0..10 {
+                let x = 62.0 + f64::from(j) * 2.5;
+                b.tracks.push(TrackItem::Via(Box::new(crate::route::through_via(sig, x, y, vd, vdr))));
+            }
+        }
+        cases.push(("power_route+vias", d, b, p));
+
+        let mut total = 0;
+        let mut capped = false;
+        for (label, _dir, board, project) in &cases {
+            let by_type = assert_selection_matches_full(label, board, project.as_ref());
+            // A code whose report count sits at its `RunState` cap was truncated.
+            capped |= by_type.iter().any(|(key, &n)| {
+                let cap = if key == "clearance" {
+                    kicad_drc::board_adapter::EXTENDED_ERROR_LIMIT
+                } else {
+                    kicad_drc::board_adapter::ERROR_LIMIT
+                };
+                n == cap as usize
+            });
+            total += by_type.values().sum::<usize>();
+        }
+        assert!(total > 0, "the fixtures must exercise conflicts");
+        assert!(capped, "the via case must hit a per-code report cap");
+    }
+
+    /// [`conflict_provider_selection_matches_full_drc`] on real boards: the
+    /// `:`-separated `.kicad_pcb` paths in `PCBR_CONFLICT_EQUIV_BOARDS` (each
+    /// with its sibling `.kicad_pro`). Slow on a large board, so `#[ignore]`d;
+    /// run with `PCBR_CONFLICT_EQUIV_BOARDS=a.kicad_pcb:b.kicad_pcb cargo test
+    /// --release -p pcbr --bin pcbr conflict_provider_selection_on_boards --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs PCBR_CONFLICT_EQUIV_BOARDS (real boards; slow)"]
+    fn conflict_provider_selection_on_boards() {
+        let Some(paths) = std::env::var_os("PCBR_CONFLICT_EQUIV_BOARDS") else {
+            eprintln!("PCBR_CONFLICT_EQUIV_BOARDS not set; skipping");
+            return;
+        };
+        for path in paths.to_string_lossy().split(':').filter(|p| !p.is_empty()) {
+            let board = load(path);
+            let project = load_sibling_project(path);
+            assert_selection_matches_full(path, &board, project.as_ref());
+        }
     }
 
     /// The conflict filter keeps copper-collision keys and drops the cosmetic /

@@ -264,7 +264,7 @@ pub(crate) fn sweep(board: &mut Board, net: Option<i32>, pad_stubs: bool) -> Swe
         let mut remove: Vec<usize> = Vec::new();
         {
             let snapshot = board.clone();
-            let mut conn = ConnectivityData::build(&snapshot);
+            let mut conn = ConnectivityData::build_without_ratsnest(&snapshot);
             for (i, t) in snapshot.tracks.iter().enumerate() {
                 if net.is_some_and(|c| c != track_net(t)) {
                     continue;

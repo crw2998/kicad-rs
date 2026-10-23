@@ -11,7 +11,9 @@
 //! order (violation pairs are canonically ordered by UUID before reporting in
 //! both implementations, so results are identical).
 
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use kicad_math::shape_collisions::{collide_shapes, OwnedShape, ShapeRef};
@@ -72,6 +74,11 @@ impl DrcTestProvider for CopperClearanceProvider {
             test_graphic_clearances(r, ctx);
         }
 
+        // The fill indexes serve the item-vs-zone collides above only (zone vs
+        // zone and teardrop vs zone collide whole poly sets): free them before
+        // the zone-to-zone pass builds its own segment trees.
+        self.run.release_fill_indexes();
+
         if !r.limit_exceeded(DrcCode::Clearance) {
             test_zones_to_zones(r, ctx);
             test_teardrop_clearances(r, ctx);
@@ -86,29 +93,30 @@ impl DrcTestProvider for CopperClearanceProvider {
 
 /// The "other" item's collision shape on `layer`, honouring the unflashed
 /// pad/via hole substitution of `testSingleLayerItemAgainstItem`.
-/// Returns `(shapes, suppress_clearance_and_shorting_for_npth)`.
+/// Returns `(shapes, suppress_clearance_and_shorting_for_npth)`. The item's
+/// own shape list is borrowed; only the hole substitution allocates.
 fn other_shape_for(
     snap: &BoardSnapshot,
     other: usize,
     layer: PcbLayerId,
-) -> (Vec<OwnedShape>, bool) {
+) -> (Cow<'_, [OwnedShape]>, bool) {
     let o = &snap.items[other];
 
     if o.kind == KicadT::Pad && !o.flash_layer(layer) {
         let npth = o.pad.as_ref().map(|p| p.attribute == PadAttrib::Npth).unwrap_or(false);
         if let Some(hole) = &o.hole {
-            return (vec![OwnedShape::Segment(hole.clone())], npth);
+            return (Cow::Owned(vec![OwnedShape::Segment(hole.clone())]), npth);
         }
-        return (o.shape(layer).as_ref().clone(), npth);
+        return (Cow::Borrowed(o.shape(layer).as_slice()), npth);
     }
 
     if o.kind == KicadT::Via && !o.flash_layer(layer) {
         if let Some(hole) = &o.hole {
-            return (vec![OwnedShape::Segment(hole.clone())], false);
+            return (Cow::Owned(vec![OwnedShape::Segment(hole.clone())]), false);
         }
     }
 
-    (o.shape(layer).as_ref().clone(), false)
+    (Cow::Borrowed(o.shape(layer).as_slice()), false)
 }
 
 /// `testSingleLayerItemAgainstItem`. Returns `false` when a violation was
@@ -384,7 +392,11 @@ fn test_item_against_zone(
         return;
     }
 
-    let Some(fill) = zone.fills.get(&layer) else { return };
+    // Same polygon as `zone.fills[layer]`, triangulated once (perf only; see
+    // `BoardSnapshot::collision_fill`); the item collides below go through its
+    // index (`ClearanceRun::indexed_fill`).
+    let Some(fill) = snap.collision_fill(zone_idx, layer) else { return };
+    let fill = &*fill;
 
     if item.kind == KicadT::Pad {
         let flashed = item.flash_layer(layer);
@@ -411,15 +423,15 @@ fn test_item_against_zone(
     if constraint.severity() != Severity::Ignore && clearance > 0 {
         // GetEffectiveShape( layer, FLASHING::DEFAULT ): unflashed pads/vias
         // contribute their hole.
-        let item_shapes: Vec<OwnedShape> = if (item.kind == KicadT::Pad
+        let item_shapes: Cow<[OwnedShape]> = if (item.kind == KicadT::Pad
             || item.kind == KicadT::Via)
             && !item.flash_layer(layer)
         {
-            item.hole.clone().map(|h| vec![OwnedShape::Segment(h)]).unwrap_or_default()
+            Cow::Owned(item.hole.clone().map(|h| vec![OwnedShape::Segment(h)]).unwrap_or_default())
         } else if item.kind == KicadT::Zone {
-            Vec::new() // teardrop zones handled below via fills
+            Cow::Borrowed(&[]) // teardrop zones handled below via fills
         } else {
-            item.shape(layer).as_ref().clone()
+            Cow::Borrowed(item.shape(layer).as_slice())
         };
 
         let collision = if item.kind == KicadT::Zone {
@@ -440,7 +452,10 @@ fn test_item_against_zone(
                     .then_some((actual.max(0), pos))
                 })
         } else {
-            collide_shapes_with_polyset(&item_shapes, fill, r.sub_e(clearance))
+            // `zoneTree->QueryColliding( itemBBox, itemShape, … )`: through the
+            // fill's index (same answer as `collide_shapes_with_polyset`).
+            r.indexed_fill(zone_idx, layer)
+                .and_then(|indexed| indexed.collide_shapes(&item_shapes, r.sub_e(clearance)))
         };
 
         if let Some((actual, pos)) = collision {
@@ -484,8 +499,9 @@ fn test_item_against_zone(
 
             if constraint.severity() != Severity::Ignore && clearance > 0 {
                 let hole_shapes = [OwnedShape::Segment(hole)];
-                if let Some((actual, pos)) =
-                    collide_shapes_with_polyset(&hole_shapes, fill, r.sub_e(clearance))
+                if let Some((actual, pos)) = r
+                    .indexed_fill(zone_idx, layer)
+                    .and_then(|indexed| indexed.collide_shapes(&hole_shapes, r.sub_e(clearance)))
                 {
                     let detail = format_msg_distance(
                         "({} clearance {}; actual {})",
@@ -1156,6 +1172,11 @@ fn test_zones_to_zones(r: &ClearanceRun, ctx: &mut DrcTestContext) {
         }
     }
 
+    // Each zone fill's segments + R-tree, built once per (zone, layer) on
+    // first use like the C++ `poly_segments` / `seg_rtrees` (perf only: the
+    // same segments in the same order give the same tree and query order).
+    let mut seg_indexes: HashMap<(usize, PcbLayerId), ZoneSegIndex> = HashMap::new();
+
     for (&layer, zone_items) in &zone_items_by_layer {
         if !snap.enabled_layers.test(layer) {
             continue;
@@ -1204,6 +1225,7 @@ fn test_zones_to_zones(r: &ClearanceRun, ctx: &mut DrcTestContext) {
                     test_clearance,
                     test_intersects,
                     layer,
+                    &mut seg_indexes,
                 );
             }
         }
@@ -1211,7 +1233,60 @@ fn test_zones_to_zones(r: &ClearanceRun, ctx: &mut DrcTestContext) {
     let _ = ctx;
 }
 
-/// `checkZones` body.
+/// R-tree entry of [`ZoneSegIndex`]: one fill segment's bbox.
+struct SegEntry {
+    env: rstar::AABB<[i64; 2]>,
+    idx: usize,
+}
+
+impl rstar::RTreeObject for SegEntry {
+    type Envelope = rstar::AABB<[i64; 2]>;
+    fn envelope(&self) -> Self::Envelope {
+        self.env
+    }
+}
+
+/// One zone fill's segments (`IterateSegmentsWithHoles`, each oriented with
+/// `A.x <= B.x`) and their R-tree: the C++ `poly_segments[zone][layer]` /
+/// `seg_rtrees[zone][layer]` of `testZonesToZones`.
+struct ZoneSegIndex {
+    segments: Vec<kicad_math::seg::Seg>,
+    tree: rstar::RTree<SegEntry>,
+}
+
+impl ZoneSegIndex {
+    fn new(poly: &ShapePolySet) -> Self {
+        let mut segments: Vec<kicad_math::seg::Seg> = Vec::new();
+        let mut it = poly.iterate_segments_with_holes();
+        while it.valid() {
+            let mut seg = it.get();
+            if seg.a.x > seg.b.x {
+                seg.reverse();
+            }
+            segments.push(seg);
+            it.advance();
+        }
+
+        let tree = rstar::RTree::bulk_load(
+            segments
+                .iter()
+                .enumerate()
+                .map(|(idx, s)| SegEntry {
+                    env: rstar::AABB::from_corners(
+                        [s.a.x.min(s.b.x) as i64, s.a.y.min(s.b.y) as i64],
+                        [s.a.x.max(s.b.x) as i64, s.a.y.max(s.b.y) as i64],
+                    ),
+                    idx,
+                })
+                .collect(),
+        );
+
+        ZoneSegIndex { segments, tree }
+    }
+}
+
+/// `checkZones` body. `seg_indexes` caches the [`ZoneSegIndex`] of each
+/// (zone item, layer) fill for the provider run.
 #[allow(clippy::too_many_arguments)]
 fn check_zones(
     r: &ClearanceRun,
@@ -1224,6 +1299,7 @@ fn check_zones(
     test_clearance: bool,
     test_intersects: bool,
     layer: PcbLayerId,
+    seg_indexes: &mut HashMap<(usize, PcbLayerId), ZoneSegIndex>,
 ) {
     let snap = &r.snap;
 
@@ -1259,42 +1335,13 @@ fn check_zones(
 
         if constraint.severity() != Severity::Ignore && clearance > 0 {
             // Segment sweep: A's fill segments vs an R-tree of B's fill
-            // segments (the C++ PACKED_RTREE; here rstar).
-            let mut b_segments: Vec<kicad_math::seg::Seg> = Vec::new();
-            let mut it = poly_b.iterate_segments_with_holes();
-            while it.valid() {
-                let mut seg = it.get();
-                if seg.a.x > seg.b.x {
-                    seg.reverse();
-                }
-                b_segments.push(seg);
-                it.advance();
-            }
-
-            struct SegEntry {
-                env: rstar::AABB<[i64; 2]>,
-                idx: usize,
-            }
-            impl rstar::RTreeObject for SegEntry {
-                type Envelope = rstar::AABB<[i64; 2]>;
-                fn envelope(&self) -> Self::Envelope {
-                    self.env
-                }
-            }
-
-            let tree = rstar::RTree::bulk_load(
-                b_segments
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, s)| SegEntry {
-                        env: rstar::AABB::from_corners(
-                            [s.a.x.min(s.b.x) as i64, s.a.y.min(s.b.y) as i64],
-                            [s.a.x.max(s.b.x) as i64, s.a.y.max(s.b.y) as i64],
-                        ),
-                        idx,
-                    })
-                    .collect(),
-            );
+            // segments (the C++ PACKED_RTREE; here rstar). `poly_b` is zone B's
+            // fill on `layer` (different nets), so the index is per (B, layer).
+            let b_index = seg_indexes
+                .entry((zone_b_item, layer))
+                .or_insert_with(|| ZoneSegIndex::new(poly_b));
+            let b_segments = &b_index.segments;
+            let tree = &b_index.tree;
 
             let mut a_it = poly_a.iterate_segments_with_holes();
             while a_it.valid() {

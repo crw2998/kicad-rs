@@ -198,7 +198,7 @@ fn mst_edges(board: &Board, net: i32, name: &str, clusters: &[Vec<(usize, usize)
 /// connected merely for sitting inside a zone OUTLINE was removed: it hid
 /// genuinely-floating pads such as a stranded GND, which `status` must surface.)
 pub fn ratsnest(board: &Board) -> Vec<RatEdge> {
-    let mut data = ConnectivityData::build(board);
+    let mut data = ConnectivityData::build_without_ratsnest(board);
     // The shared real-net pad grouping (was the local `pads_by_net`). [review A4]
     let index = NetIndex::build(board);
     let mut nets: Vec<(i32, &Vec<(usize, usize)>)> =
@@ -226,7 +226,7 @@ pub fn ratsnest(board: &Board) -> Vec<RatEdge> {
 /// main body and the rest are the pieces that still have to be joined to it.
 /// Nets already in one piece are included with a single cluster.
 pub fn net_clusters(board: &Board) -> std::collections::BTreeMap<i32, Vec<Vec<String>>> {
-    let mut data = ConnectivityData::build(board);
+    let mut data = ConnectivityData::build_without_ratsnest(board);
     let index = NetIndex::build(board);
     let mut out = std::collections::BTreeMap::new();
     for (&net, pads) in index.pads_by_net().iter() {
@@ -259,7 +259,7 @@ pub fn net_clusters(board: &Board) -> std::collections::BTreeMap<i32, Vec<Vec<St
 // per-pad queries); not yet wired to a command. [review A9]
 #[allow(dead_code)]
 pub fn connected(board: &Board, a: BoardItemRef, b: BoardItemRef) -> bool {
-    let mut data = ConnectivityData::build(board);
+    let mut data = ConnectivityData::build_without_ratsnest(board);
     data.connected_items(a, 0).contains(&b)
 }
 

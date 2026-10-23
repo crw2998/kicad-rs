@@ -60,6 +60,17 @@ impl DrcTestProvider for TrackAngleProvider {
     }
 
     fn run(&self, ctx: &mut DrcTestContext) -> bool {
+        // NOTE(kicad parity): `DRC_TEST_PROVIDER_TRACK_ANGLE::Run` returns before
+        // any geometry when no rule carries a TRACK_ANGLE constraint ("No track
+        // angle constraints found. Tests not run."). Without one, `EvalRules`
+        // returns a constraint with neither min nor max, so the loop below could
+        // never report anything either. (The preceding `IsErrorLimitExceeded(
+        // DRCE_TRACK_ANGLE )` early-out is applied when the bare sink is folded
+        // into the run state; nothing else emits this code.)
+        if !ctx.engine.has_rules_for_constraint_type(DrcConstraintType::TrackAngle) {
+            return true;
+        }
+
         for track in &self.tracks {
             // Only PCB_TRACE_T (straight segments).
             if track.item.effective_type() != Some(KicadT::Trace) {

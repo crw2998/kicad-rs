@@ -49,6 +49,11 @@ pub struct EffectiveShape {
 }
 
 impl EffectiveShape {
+    /// Wrap an explicit shape list (used by the zone-index equivalence check).
+    pub(crate) fn from_shapes(shapes: Vec<OwnedShape>) -> Self {
+        EffectiveShape { shapes }
+    }
+
     /// Borrow the owned shapes for collision dispatch.
     pub fn shapes(&self) -> &[OwnedShape] {
         &self.shapes

@@ -155,6 +155,7 @@ fn run_mine(board_path: &Path, parity: bool) -> Vec<(String, Vec<String>)> {
         severity_mask: mask,
         quick: false,
         zone_connections: None,
+        providers: kicad_drc::run_all::DrcProviderSet::ALL,
     };
 
     let result =

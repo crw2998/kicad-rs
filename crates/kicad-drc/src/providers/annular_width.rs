@@ -94,6 +94,15 @@ impl DrcTestProvider for AnnularWidthProvider {
     }
 
     fn run(&self, ctx: &mut DrcTestContext) -> bool {
+        // NOTE(kicad parity): `DRC_TEST_PROVIDER_ANNULAR_WIDTH::Run`'s
+        // `HasRulesForConstraintType( ANNULAR_WIDTH_CONSTRAINT )` early-out
+        // ("No annular width constraints found. Tests not run."). Without such
+        // a rule `EvalRules` returns a null constraint (no min/max), so the
+        // loops could not report anything anyway.
+        if !ctx.engine.has_rules_for_constraint_type(DrcConstraintType::AnnularWidth) {
+            return true;
+        }
+
         for via in &self.vias {
             for layer in &via.layers {
                 let constraint = ctx.engine.eval_rules(

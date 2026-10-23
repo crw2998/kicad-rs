@@ -12,6 +12,7 @@ kicad-eda = { workspace = true }
 kicad-pcb = { workspace = true }
 thiserror = { workspace = true }
 delaunator = { workspace = true }
+rstar = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

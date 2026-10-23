@@ -77,6 +77,7 @@ fn drc_violations(board: &Board) -> Vec<String> {
         severity_mask: mask,
         quick: false,
         zone_connections: None,
+        providers: kicad_drc::run_all::DrcProviderSet::ALL,
     };
     let result = run_all_drc(board, None, None, &options).expect("run_all_drc");
     // `comment` is the (usually empty) user EXCLUSION comment; the actual DRC

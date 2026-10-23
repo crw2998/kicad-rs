@@ -334,22 +334,76 @@ pub fn project_exclusions(project_json: &serde_json::Value) -> Vec<(String, Vec<
 // Net classes (NET_SETTINGS::GetEffectiveNetClass — simplified resolution)
 // ---------------------------------------------------------------------------
 
-/// Wildcard match (`wxString::Matches`): `*` and `?` globbing.
+/// Wildcard match (`wxString::Matches`): `*` and `?` globbing, case-sensitive,
+/// `?` matching exactly one character (Unicode scalar value).
+///
+/// Perf-only rewrite of the original recursive `Vec<char>` matcher (kept as
+/// `wildcard_reference::wildcard_match_recursive` in the tests, with a
+/// proptest asserting the two agree): rule conditions call this per footprint
+/// / zone / group for every evaluated item pair, so it must not allocate. A
+/// pattern without `*` / `?` can only match the identical string; otherwise
+/// this is the classic greedy matcher that backtracks to the last `*`, which
+/// accepts exactly the same language as the exhaustive recursion.
 pub fn wildcard_match(pattern: &str, text: &str) -> bool {
-    fn rec(p: &[char], t: &[char]) -> bool {
-        match (p.first(), t.first()) {
-            (None, None) => true,
-            (Some('*'), _) => {
-                rec(&p[1..], t) || (!t.is_empty() && rec(p, &t[1..]))
-            }
-            (Some('?'), Some(_)) => rec(&p[1..], &t[1..]),
-            (Some(pc), Some(tc)) if pc == tc => rec(&p[1..], &t[1..]),
-            _ => false,
-        }
+    if !pattern.contains(['*', '?']) {
+        return pattern == text;
     }
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    rec(&p, &t)
+
+    let (pb, tb) = (pattern.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0usize, 0usize);
+    // (pattern index just after the last `*`, text index that `*` resumes at)
+    let mut star: Option<(usize, usize)> = None;
+
+    // Byte offsets always sit on char boundaries: `*` / `?` are ASCII, and
+    // every other step advances by the matched char's UTF-8 length.
+    while ti < tb.len() {
+        let tc_len = utf8_len(tb[ti]);
+        if pi < pb.len() {
+            match pb[pi] {
+                b'*' => {
+                    pi += 1;
+                    star = Some((pi, ti));
+                    continue;
+                }
+                b'?' => {
+                    pi += 1;
+                    ti += tc_len;
+                    continue;
+                }
+                _ => {
+                    let pc_len = utf8_len(pb[pi]);
+                    if pc_len == tc_len
+                        && pb.get(pi..pi + pc_len) == tb.get(ti..ti + tc_len)
+                    {
+                        pi += pc_len;
+                        ti += tc_len;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Mismatch: let the last `*` swallow one more character.
+        let Some((sp, st)) = star else { return false };
+        let st = st + utf8_len(tb[st]);
+        star = Some((sp, st));
+        pi = sp;
+        ti = st;
+    }
+
+    pb[pi..].iter().all(|&c| c == b'*')
+}
+
+/// Length of the UTF-8 sequence starting with lead byte `b` (`b` is always a
+/// lead byte here: callers index at char boundaries of a valid `str`).
+#[inline]
+fn utf8_len(b: u8) -> usize {
+    match b {
+        0x00..=0x7F => 1,
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        _ => 4,
+    }
 }
 
 /// One resolved netclass description (values in IU).
@@ -932,6 +986,68 @@ fn shapes_bbox(shapes: &[OwnedShape]) -> Box2I {
     compound.bbox(0)
 }
 
+/// Margin, in IU, by which [`PadPointIndex`] inflates pad shape boxes. Every
+/// shape's point-collide region at clearance 0 already lies inside its
+/// `BBox( 0 )`; the 1 mm margin only guards against any shape approximation.
+const PAD_POINT_INDEX_SLOP: i64 = 1_000_000;
+
+/// Broad phase for "is there a pad at this point" (`BOARD::GetPad( p, layers )`
+/// as the track-angle test uses it): an R-tree of every snapshot pad's
+/// bounding box over all of its layer shapes, inflated by
+/// [`PAD_POINT_INDEX_SLOP`].
+///
+/// Perf only: the exhaustive form tested every snapshot item for every track
+/// junction. [`PadPointIndex::any_pad_at`] applies exactly that per-pad
+/// predicate to the candidates whose box contains the point, and a pad
+/// outside every box cannot satisfy it (its shapes, on any layer, lie inside
+/// the box), so the answer is the same.
+pub struct PadPointIndex {
+    snapshot: Rc<BoardSnapshot>,
+    tree: rstar::RTree<rstar::primitives::GeomWithData<rstar::primitives::Rectangle<[i64; 2]>, usize>>,
+}
+
+impl PadPointIndex {
+    pub fn new(snapshot: Rc<BoardSnapshot>) -> Self {
+        let mut entries = Vec::new();
+        for (id, item) in snapshot.items.iter().enumerate().filter(|(_, it)| it.kind == KicadT::Pad) {
+            let mut bbox: Option<Box2I> = None;
+            for shapes in std::iter::once(&item.default_shapes).chain(item.shapes_by_layer.values()) {
+                if shapes.is_empty() {
+                    continue;
+                }
+                let b = shapes_bbox(shapes);
+                bbox = Some(match bbox {
+                    Some(mut acc) => *acc.merge(&b),
+                    None => b,
+                });
+            }
+            // A pad without shapes never collides with a point.
+            let Some(b) = bbox else { continue };
+            let (l, r) = (b.get_left() as i64, b.get_right() as i64);
+            let (t, btm) = (b.get_top() as i64, b.get_bottom() as i64);
+            let s = PAD_POINT_INDEX_SLOP;
+            let rect = rstar::primitives::Rectangle::from_corners(
+                [l.min(r) - s, t.min(btm) - s],
+                [l.max(r) + s, t.max(btm) + s],
+            );
+            entries.push(rstar::primitives::GeomWithData::new(rect, id));
+        }
+        PadPointIndex { snapshot, tree: rstar::RTree::bulk_load(entries) }
+    }
+
+    /// Is there a pad flashed on `layer` whose `layer` shape collides with
+    /// `p` (clearance 0)?
+    pub fn any_pad_at(&self, p: Vector2I, layer: PcbLayerId) -> bool {
+        let point = rstar::AABB::from_point([p.x as i64, p.y as i64]);
+        self.tree.locate_in_envelope_intersecting(point).any(|e| {
+            let it = &self.snapshot.items[e.data];
+            it.kind == KicadT::Pad
+                && it.flash_layer(layer)
+                && shapes_collide_point(it.shape(layer), p, 0)
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Per-layer R-tree (DRC_RTREE)
 // ---------------------------------------------------------------------------
@@ -1049,6 +1165,15 @@ pub struct BoardSnapshot {
     intersects_area_cache: RefCell<HashMap<(usize, usize, PcbLayerId), bool>>,
     /// Deflated rule-area outlines (`m_DeflatedZoneOutlineCache`).
     deflated_outline_cache: RefCell<HashMap<usize, Rc<ShapePolySet>>>,
+    /// Triangulated copies of zone fills (perf only; see
+    /// [`BoardSnapshot::collision_fill`]).
+    fill_triangulation_cache: RefCell<HashMap<(usize, PcbLayerId), Rc<ShapePolySet>>>,
+    /// `intersectsArea` argument → zone indices (perf only; see
+    /// [`BoardSnapshot::zones_named`]).
+    zones_by_arg_cache: RefCell<HashMap<String, Rc<[usize]>>>,
+    /// `m_IntersectsCourtyardCache` analogue (+ selector / bbox indexes); see
+    /// [`BoardSnapshot::intersects_courtyard_impl`].
+    courtyard_cache: CourtyardCache,
     /// Group UUID → (group name, member uuids).
     pub groups: Vec<(String, Vec<String>)>,
     /// Layer → user-visible name (`BOARD::GetLayerName`).
@@ -1118,6 +1243,35 @@ impl BoardSnapshot {
         }
 
         false
+    }
+
+    /// The fill of zone `zone_idx` on `layer` with its triangulation cached,
+    /// for polygon collides (`collide_shapes_with_polyset` /
+    /// `collide_shapes( PolySet, … )`) that run against the same fill many
+    /// times.
+    ///
+    /// NOTE(kicad parity): KiCad's zone fills always carry their triangulation
+    /// (`ZONE_FILLER` / the board loader call `CacheTriangulation()`), so
+    /// `SHAPE_POLY_SET::Collide` walks cached triangles. The snapshot stores
+    /// fills with the triangulation dropped (`clone_drop_triangulation`), and
+    /// `collide_polyset_shape` then re-triangulated the whole fill on every
+    /// call for rect / polygon shapes — the dominant cost of the clearance and
+    /// solder-mask zone tests. Result-identical: `cache_triangulation( false )`
+    /// stores exactly the `build_triangulation( false )` triangles that the
+    /// uncached path computes per call (same polygon, same order), and every
+    /// other collide path ignores the triangulation. Computed once per (zone,
+    /// layer) on first use; the snapshot's fills never change (see
+    /// [`BoardSnapshot::intersects_courtyard_impl`]).
+    pub fn collision_fill(&self, zone_idx: usize, layer: PcbLayerId) -> Option<Rc<ShapePolySet>> {
+        let key = (zone_idx, layer);
+        if let Some(f) = self.fill_triangulation_cache.borrow().get(&key) {
+            return Some(f.clone());
+        }
+        let mut fill = self.zones.get(zone_idx)?.fills.get(&layer)?.clone_drop_triangulation();
+        fill.cache_triangulation(false);
+        let fill = Rc::new(fill);
+        self.fill_triangulation_cache.borrow_mut().insert(key, fill.clone());
+        Some(fill)
     }
 
     /// Deflated rule-area outline (`getDeflatedZoneOutline`).
@@ -1199,18 +1353,17 @@ impl BoardSnapshot {
         collide_shapes_with_polyset(item.shape(layer), &outline, 0).is_some()
     }
 
-    /// `intersectsAreaFunc` core (`searchAreas` + per-layer cache).
-    pub fn intersects_area_impl(
-        &self,
-        item_id: usize,
-        hole_proxy: bool,
-        arg: &str,
-        eval_layer: PcbLayerId,
-    ) -> bool {
-        let item = &self.items[item_id];
-        let item_bbox = item.bbox;
-
-        let zone_indices: Vec<usize> = if Kiid::sniff_test(arg) {
+    /// Indices of the zones an `intersectsArea` argument names (`searchAreas`:
+    /// the zone with that UUID when `arg` sniffs as a KIID, else every zone
+    /// whose name matches the `arg` wildcard), in board order. Computed by
+    /// that scan once per distinct `arg` and memoized — the zone list of an
+    /// immutable snapshot cannot change (see
+    /// [`BoardSnapshot::intersects_courtyard_impl`]).
+    fn zones_named(&self, arg: &str) -> Rc<[usize]> {
+        if let Some(found) = self.zones_by_arg_cache.borrow().get(arg) {
+            return found.clone();
+        }
+        let found: Rc<[usize]> = if Kiid::sniff_test(arg) {
             let target = Kiid::from_string(arg).as_string();
             self.zones
                 .iter()
@@ -1226,8 +1379,24 @@ impl BoardSnapshot {
                 .map(|(i, _)| i)
                 .collect()
         };
+        self.zones_by_arg_cache.borrow_mut().insert(arg.to_string(), found.clone());
+        found
+    }
 
-        for zi in zone_indices {
+    /// `intersectsAreaFunc` core (`searchAreas` + per-layer cache).
+    pub fn intersects_area_impl(
+        &self,
+        item_id: usize,
+        hole_proxy: bool,
+        arg: &str,
+        eval_layer: PcbLayerId,
+    ) -> bool {
+        let item = &self.items[item_id];
+        let item_bbox = item.bbox;
+
+        let zone_indices = self.zones_named(arg);
+
+        for &zi in zone_indices.iter() {
             let area = &self.zones[zi];
 
             if area.item_id == item_id {
@@ -1275,6 +1444,246 @@ impl BoardSnapshot {
 
         false
     }
+
+    /// `intersectsCourtyard` / `intersectsFrontCourtyard` /
+    /// `intersectsBackCourtyard` core: does `items[item_id].shape(layer)`
+    /// collide with the front (`side == Some(true)`), back (`Some(false)`) or
+    /// either (`None`) courtyard of any footprint whose reference matches the
+    /// `arg` wildcard, or whose UUID equals `arg`?
+    ///
+    /// This computes exactly the predicate of the original per-call loop
+    /// (scan every footprint with [`wildcard_match`], then
+    /// `collide_shapes_with_polyset( shapes, courtyard, 0 )`), with three
+    /// result-identical accelerations:
+    /// 1. the `arg` → matching-footprint list is computed once per distinct
+    ///    `arg` (by that same scan) and reused;
+    /// 2. a bounding-box reject skips the polygon collide when the item's
+    ///    shapes and the courtyard are separated by more than
+    ///    [`COURTYARD_BBOX_SLOP`] (see [`CourtyardCache::could_collide`] for
+    ///    why such pairs can never collide);
+    /// 3. collide results are memoized per (item, shape layer, footprint,
+    ///    side).
+    ///
+    /// NOTE(kicad parity): KiCad memoizes the same answer on the board:
+    /// `intersectsCourtyardFunc` / `intersectsFrontCourtyardFunc` /
+    /// `intersectsBackCourtyardFunc` (`pcbexpr_functions.cpp`) consult
+    /// `BOARD::m_IntersectsCourtyardCache` / `m_IntersectsFCourtyardCache` /
+    /// `m_IntersectsBCourtyardCache` (keyed `PTR_PTR_CACHE_KEY{ footprint,
+    /// item }`) before calling `collidesWithCourtyard`, and the board drops
+    /// them whenever it changes. A [`BoardSnapshot`] never changes once a
+    /// geometry query can run (it is shared as `Rc<BoardSnapshot>` with the
+    /// engine's [`SnapshotGeometry`]; `prepare_drc` finishes every mutation
+    /// before wrapping it, and the zone filler / router / pcbr only read it),
+    /// so — like `intersects_area_cache` — the memo lives as long as the
+    /// snapshot. Our key additionally carries the shape layer, since the item
+    /// shape tested is `shape(layer)` of the receiver's evaluation layer.
+    pub fn intersects_courtyard_impl(
+        &self,
+        item_id: usize,
+        layer: PcbLayerId,
+        arg: &str,
+        side: Option<bool>,
+    ) -> bool {
+        let cache = &self.courtyard_cache;
+        let footprints = cache.footprints_for(&self.footprints, arg);
+        if footprints.is_empty() {
+            return false;
+        }
+
+        let test_front = side != Some(false);
+        let test_back = side != Some(true);
+        let shapes = self.items[item_id].shape(layer);
+        let courtyard_bboxes = cache.courtyard_bboxes(&self.footprints);
+        let mut item_bbox: Option<Option<IBox>> = None;
+
+        for &fp_idx in footprints.iter() {
+            let fp = &self.footprints[fp_idx];
+
+            for (back, enabled, courtyard) in
+                [(false, test_front, &fp.courtyard_front), (true, test_back, &fp.courtyard_back)]
+            {
+                if !enabled || courtyard.is_empty() {
+                    continue;
+                }
+
+                let item_bb = *item_bbox.get_or_insert_with(|| cache.item_bbox(item_id, layer, shapes));
+                if !CourtyardCache::could_collide(item_bb, courtyard_bboxes[fp_idx][back as usize]) {
+                    continue;
+                }
+
+                let key = (item_id, layer, fp_idx, back);
+                let cached = cache.collides.borrow().get(&key).copied();
+                let collides = match cached {
+                    Some(v) => v,
+                    None => {
+                        let v = collide_shapes_with_polyset(shapes, courtyard, 0).is_some();
+                        cache.collides.borrow_mut().insert(key, v);
+                        v
+                    }
+                };
+
+                if collides {
+                    return true;
+                }
+            }
+        }
+
+        false
+    }
+}
+
+/// `(min_x, min_y, max_x, max_y)`, inclusive, in IU.
+type IBox = (i64, i64, i64, i64);
+
+/// Bounding-box slack for the courtyard reject, in IU. The polygon collide
+/// used by `intersectsCourtyard` (clearance 0) only reports shapes that touch
+/// or overlap the courtyard, except that `SHAPE_POLY_SET::Collide( SEG )`
+/// treats a segment whose endpoints lie within 1 IU of the outline as
+/// contained (`PointInside( p, aAccuracy = 1 )`); 2 IU covers that plus
+/// rounding of that distance.
+const COURTYARD_BBOX_SLOP: i64 = 2;
+
+/// Memo tables behind [`BoardSnapshot::intersects_courtyard_impl`]. Interior
+/// mutability only; nothing here changes an answer, only how fast it is
+/// recomputed.
+#[derive(Default)]
+struct CourtyardCache {
+    /// Selector argument → indices of the footprints it names (reference
+    /// wildcard or exact UUID, the predicate of the original scan), in
+    /// board order.
+    footprints_by_arg: RefCell<HashMap<String, Rc<[usize]>>>,
+    /// Per footprint: `[front, back]` courtyard vertex bounding boxes (`None`
+    /// for a side without vertices).
+    courtyard_bboxes: std::cell::OnceCell<Vec<[Option<IBox>; 2]>>,
+    /// (item id, shape layer) → bounding box of `item.shape(layer)`, `None`
+    /// when no reject is attempted for it (empty list, or an arc — see
+    /// [`CourtyardCache::item_bbox`]).
+    item_bboxes: RefCell<HashMap<(usize, PcbLayerId), Option<IBox>>>,
+    /// (item id, shape layer, footprint index, back side) → collides.
+    collides: RefCell<HashMap<(usize, PcbLayerId, usize, bool), bool>>,
+}
+
+impl CourtyardCache {
+    fn footprints_for(&self, footprints: &[FootprintMeta], arg: &str) -> Rc<[usize]> {
+        if let Some(found) = self.footprints_by_arg.borrow().get(arg) {
+            return found.clone();
+        }
+        let found: Rc<[usize]> = footprints
+            .iter()
+            .enumerate()
+            .filter(|(_, fp)| wildcard_match(arg, &fp.reference) || fp.uuid == arg)
+            .map(|(i, _)| i)
+            .collect();
+        self.footprints_by_arg.borrow_mut().insert(arg.to_string(), found.clone());
+        found
+    }
+
+    fn courtyard_bboxes(&self, footprints: &[FootprintMeta]) -> &[[Option<IBox>; 2]] {
+        self.courtyard_bboxes.get_or_init(|| {
+            footprints
+                .iter()
+                .map(|fp| [poly_vertex_bbox(&fp.courtyard_front), poly_vertex_bbox(&fp.courtyard_back)])
+                .collect()
+        })
+    }
+
+    /// Union of per-shape boxes that each cover everything the courtyard
+    /// collide (`collide_shapes_with_polyset( shapes, courtyard, 0 )`) can
+    /// report for that shape:
+    /// * segment / circle: `SHAPE_POLY_SET::Collide( SEG | VECTOR2I,
+    ///   width / 2 | radius )` hits only polygon points at a distance below
+    ///   `|width / 2|` / `|radius|` (box: endpoints / centre inflated by that)
+    ///   or with distance 0 (touching, or contained with 1 IU accuracy —
+    ///   [`COURTYARD_BBOX_SLOP`]);
+    /// * rect / simple polygon / line chain: the triangle loop of
+    ///   `collide_polyset_shape`, whose own exact pre-filter skips every
+    ///   courtyard triangle whose box is separated from the shape's
+    ///   rect box / vertex box — the boxes used here;
+    /// * arc: no such argument (its collide approximates it), so an item
+    ///   with an arc (or an empty chain) gets no reject at all (`None`).
+    fn item_bbox(&self, item_id: usize, layer: PcbLayerId, shapes: &[OwnedShape]) -> Option<IBox> {
+        use kicad_math::shape_line_chain::LineChainBase;
+
+        fn chain_box(c: &dyn LineChainBase) -> Option<IBox> {
+            let mut bb: Option<IBox> = None;
+            for i in 0..c.get_point_count() {
+                let p = c.get_point(i as i32);
+                bb = Some(merge_point(bb, p.x as i64, p.y as i64));
+            }
+            bb
+        }
+
+        fn shape_box(s: &OwnedShape) -> Option<IBox> {
+            match s {
+                OwnedShape::Segment(sg) => {
+                    let (a, b) = (sg.get_seg().a, sg.get_seg().b);
+                    let h = (sg.get_width() as i64).abs() / 2 + 1;
+                    let (x0, x1) = ((a.x as i64).min(b.x as i64), (a.x as i64).max(b.x as i64));
+                    let (y0, y1) = ((a.y as i64).min(b.y as i64), (a.y as i64).max(b.y as i64));
+                    Some((x0 - h, y0 - h, x1 + h, y1 + h))
+                }
+                OwnedShape::Circle(c) => {
+                    let (o, r) = (c.get_center(), (c.get_radius() as i64).abs());
+                    Some((o.x as i64 - r, o.y as i64 - r, o.x as i64 + r, o.y as i64 + r))
+                }
+                OwnedShape::Rect(r) => {
+                    let b = r.bbox(0);
+                    let (l, rt) = (b.get_left() as i64, b.get_right() as i64);
+                    let (t, bt) = (b.get_top() as i64, b.get_bottom() as i64);
+                    Some((l.min(rt), t.min(bt), l.max(rt), t.max(bt)))
+                }
+                OwnedShape::Simple(sp) => chain_box(sp),
+                OwnedShape::LineChain(lc) => chain_box(lc),
+                OwnedShape::Arc(_) => None,
+            }
+        }
+
+        let key = (item_id, layer);
+        if let Some(bb) = self.item_bboxes.borrow().get(&key) {
+            return *bb;
+        }
+        let mut bb: Option<IBox> = None;
+        for s in shapes {
+            let Some(sb) = shape_box(s) else {
+                bb = None;
+                break;
+            };
+            bb = Some(match bb {
+                None => sb,
+                Some(a) => (a.0.min(sb.0), a.1.min(sb.1), a.2.max(sb.2), a.3.max(sb.3)),
+            });
+        }
+        self.item_bboxes.borrow_mut().insert(key, bb);
+        bb
+    }
+
+    /// `false` only when both boxes are known and separated by more than
+    /// [`COURTYARD_BBOX_SLOP`] along some axis.
+    fn could_collide(item: Option<IBox>, courtyard: Option<IBox>) -> bool {
+        let (Some(a), Some(b)) = (item, courtyard) else { return true };
+        let s = COURTYARD_BBOX_SLOP;
+        !(a.0 - s > b.2 || b.0 > a.2 + s || a.1 - s > b.3 || b.1 > a.3 + s)
+    }
+}
+
+/// Bounding box of every vertex of every outline and hole of `poly`.
+fn poly_vertex_bbox(poly: &ShapePolySet) -> Option<IBox> {
+    let mut bb: Option<IBox> = None;
+    for i in 0..poly.outline_count() {
+        for chain in poly.polygon(i) {
+            for p in chain.cpoints() {
+                bb = Some(merge_point(bb, p.x as i64, p.y as i64));
+            }
+        }
+    }
+    bb
+}
+
+fn merge_point(bb: Option<IBox>, x: i64, y: i64) -> IBox {
+    match bb {
+        None => (x, y, x, y),
+        Some(a) => (a.0.min(x), a.1.min(y), a.2.max(x), a.3.max(y)),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1296,7 +1705,19 @@ pub struct SnapshotOptions {
 
 impl BoardSnapshot {
     pub fn build(board: &Board, options: &SnapshotOptions) -> BoardSnapshot {
-        let bds = &board.design_settings;
+        BoardSnapshot::build_with_settings(board, &board.design_settings, options)
+    }
+
+    /// [`BoardSnapshot::build`] with `bds` standing in for
+    /// `board.design_settings`: every design-settings read of the build goes
+    /// through `bds`, the board supplies everything else. Lets [`prepare_drc`]
+    /// overlay the project's rule minimums on a copy of the settings alone
+    /// instead of on a copy of the whole board (zone fills included).
+    pub fn build_with_settings(
+        board: &Board,
+        bds: &kicad_pcb::board_design_settings::BoardDesignSettings,
+        options: &SnapshotOptions,
+    ) -> BoardSnapshot {
         let board_copper = Lset::all_cu_mask(bds.copper_layer_count());
 
         let mut snap = BoardSnapshot {
@@ -1322,6 +1743,9 @@ impl BoardSnapshot {
             footprint_by_uuid: HashMap::new(),
             intersects_area_cache: RefCell::new(HashMap::new()),
             deflated_outline_cache: RefCell::new(HashMap::new()),
+            fill_triangulation_cache: RefCell::new(HashMap::new()),
+            zones_by_arg_cache: RefCell::new(HashMap::new()),
+            courtyard_cache: CourtyardCache::default(),
             groups: Vec::new(),
             layer_names: board
                 .layers
@@ -1413,7 +1837,7 @@ impl BoardSnapshot {
             });
 
             for pad in &fp.pads {
-                let id = snap.push_pad(pad, fp_idx, board_copper, board);
+                let id = snap.push_pad(pad, fp, fp_idx, board_copper, bds.solder_mask_expansion);
                 snap.footprints[fp_idx].pad_items.push(id);
             }
 
@@ -1812,9 +2236,10 @@ impl BoardSnapshot {
     fn push_pad(
         &mut self,
         pad: &Pad,
+        fp: &Footprint,
         fp_idx: usize,
         board_copper: Lset,
-        board: &Board,
+        board_mask_expansion: i32,
     ) -> usize {
         let mut shapes_by_layer = BTreeMap::new();
         for layer in (pad.padstack.layer_set & board_copper).iter() {
@@ -1856,11 +2281,8 @@ impl BoardSnapshot {
 
         // PAD::GetSolderMaskExpansion: pad-local margin else footprint else
         // board default.
-        let fp = &board.footprints[fp_idx];
         let pad_margin = pad.padstack.front_mask_props.solder_mask_margin;
-        let margin = pad_margin
-            .or(fp.solder_mask_margin)
-            .unwrap_or(board.design_settings.solder_mask_expansion);
+        let margin = pad_margin.or(fp.solder_mask_margin).unwrap_or(board_mask_expansion);
 
         self.push_item(AdapterItemBuilder {
             uuid: pad.item.uuid.as_string(),
@@ -2308,12 +2730,13 @@ impl GeometryProvider for SnapshotGeometry {
         let snap = &self.snapshot;
         let it = &snap.items[id];
 
+        // The KIID sniff / normalisation depends on `arg` only: once per call.
+        let kiid_target = Kiid::sniff_test(arg).then(|| Kiid::from_string(arg).as_string());
         for (zi, zone) in snap.zones.iter().enumerate() {
             let zitem = &snap.items[zone.item_id];
-            let matches = if Kiid::sniff_test(arg) {
-                zitem.uuid == Kiid::from_string(arg).as_string()
-            } else {
-                wildcard_match(arg, &zone.zone_name)
+            let matches = match &kiid_target {
+                Some(target) => zitem.uuid == *target,
+                None => wildcard_match(arg, &zone.zone_name),
             };
             if !matches || zone.item_id == id {
                 continue;
@@ -2354,33 +2777,8 @@ impl GeometryProvider for SnapshotGeometry {
         let Some(&id) = self.snapshot.item_by_uuid.get(uuid) else {
             return false;
         };
-        let snap = &self.snapshot;
         let layer = item.layer.unwrap_or(PcbLayerId::UndefinedLayer);
-        let shapes = snap.items[id].shape(layer);
-
-        for fp in &snap.footprints {
-            let matches = wildcard_match(arg, &fp.reference) || fp.uuid == arg;
-            if !matches {
-                continue;
-            }
-
-            let test_front = side != Some(false);
-            let test_back = side != Some(true);
-
-            if test_front
-                && !fp.courtyard_front.is_empty()
-                && collide_shapes_with_polyset(shapes, &fp.courtyard_front, 0).is_some()
-            {
-                return true;
-            }
-            if test_back
-                && !fp.courtyard_back.is_empty()
-                && collide_shapes_with_polyset(shapes, &fp.courtyard_back, 0).is_some()
-            {
-                return true;
-            }
-        }
-        false
+        self.snapshot.intersects_courtyard_impl(id, layer, arg, side)
     }
 
     fn member_of_footprint(&self, item: Option<&DrcItem>, arg: &str) -> bool {
@@ -2693,17 +3091,20 @@ pub fn prepare_drc(
     dru_text: Option<&str>,
     report_all_track_errors: bool,
 ) -> Result<PreparedDrc, Vec<String>> {
-    // The project file carries the design-settings rule minimums.
-    let board_storage;
-    let board = if let Some(doc) = project_json {
-        let mut b = board.clone();
-        apply_project_design_settings(&mut b.design_settings, doc);
-        board_storage = b;
-        &board_storage
+    // The project file carries the design-settings rule minimums. They are
+    // overlaid on a copy of the design settings alone: everything below reads
+    // the settings through `bds` (the snapshot via `build_with_settings`) and
+    // the board itself only for its items, so cloning the whole board — zone
+    // fills included — just to change its settings is unnecessary.
+    let bds_storage;
+    let bds = if let Some(doc) = project_json {
+        let mut settings = board.design_settings.clone();
+        apply_project_design_settings(&mut settings, doc);
+        bds_storage = settings;
+        &bds_storage
     } else {
-        board
+        &board.design_settings
     };
-    let bds = &board.design_settings;
 
     // Net classes from the project file.
     let mut options = SnapshotOptions::default();
@@ -2734,7 +3135,7 @@ pub fn prepare_drc(
         });
     }
 
-    let mut snapshot = BoardSnapshot::build(board, &options);
+    let mut snapshot = BoardSnapshot::build_with_settings(board, bds, &options);
 
     // Engine assembly: implicit rules, then netclass, then keepouts, then the
     // custom rules file (later rules win — `DRC_ENGINE::InitEngine` order).
@@ -4532,6 +4933,16 @@ fn build_connection_width_inputs(
     }
     out.conn_distinct_min_widths = widths.into_iter().collect();
 
+    // NOTE(kicad parity): the C++ builds every (net, layer) polygon set, but
+    // only `min_checker` reads them, and a `min_checker` task is submitted only
+    // for a width with `minWidth - epsilon > 0`. When no width passes that test
+    // (e.g. no connection-width rule and a zero board minimum) the provider
+    // reports nothing whatever the copper is, so the gather / merge / fracture
+    // below is skipped. Output-neutral; the provider applies the same test.
+    if out.conn_distinct_min_widths.iter().all(|&w| w - epsilon <= 0) {
+        return;
+    }
+
     // Gather copper per (netcode, layer). Mirrors the C++ item collection:
     // zones (non-rule-area, on layer), tracks/arcs (on layer), vias/pads
     // (flashing the layer).
@@ -4630,6 +5041,76 @@ mod tests {
         assert!(wildcard_match("a?c", "abc"));
         assert!(wildcard_match("exact", "exact"));
         assert!(!wildcard_match("exact", "exact2"));
+        assert!(wildcard_match("", ""));
+        assert!(!wildcard_match("", "a"));
+        assert!(wildcard_match("**", ""));
+        assert!(!wildcard_match("?", ""));
+        assert!(wildcard_match("?", "é"));
+        assert!(wildcard_match("U*?", "U5"));
+        assert!(!wildcard_match("U*?", "U"));
+        assert!(wildcard_match("*a*b*c", "xxaxbxxbc"));
+        assert!(!wildcard_match("*a*b*c", "xxaxbxxb"));
+        assert!(!wildcard_match("u5", "U5"));
+        assert!(wildcard_match("Ω?*", "Ωµ"));
+    }
+
+    /// The original (pre-perf) recursive matcher, kept as the oracle for the
+    /// non-allocating [`wildcard_match`].
+    mod wildcard_reference {
+        pub fn wildcard_match_recursive(pattern: &str, text: &str) -> bool {
+            fn rec(p: &[char], t: &[char]) -> bool {
+                match (p.first(), t.first()) {
+                    (None, None) => true,
+                    (Some('*'), _) => {
+                        rec(&p[1..], t) || (!t.is_empty() && rec(p, &t[1..]))
+                    }
+                    (Some('?'), Some(_)) => rec(&p[1..], &t[1..]),
+                    (Some(pc), Some(tc)) if pc == tc => rec(&p[1..], &t[1..]),
+                    _ => false,
+                }
+            }
+            let p: Vec<char> = pattern.chars().collect();
+            let t: Vec<char> = text.chars().collect();
+            rec(&p, &t)
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(4096))]
+
+        /// Small alphabets (incl. multi-byte chars and literal `*` / `?` in the
+        /// text) so that matches, near-misses and backtracking all occur.
+        #[test]
+        fn wildcard_match_agrees_with_recursive_reference(
+            pattern in "[ab*?é€😀U5]{0,8}",
+            text in "[ab*?é€😀U5]{0,10}",
+        ) {
+            proptest::prop_assert_eq!(
+                wildcard_match(&pattern, &text),
+                wildcard_reference::wildcard_match_recursive(&pattern, &text),
+                "pattern {:?} text {:?}", pattern, text
+            );
+        }
+
+        /// Text derived from the pattern (so most cases are matches).
+        #[test]
+        fn wildcard_match_agrees_on_pattern_derived_text(
+            pattern in "[aé*?😀]{0,8}",
+            fill in "[aé😀b]{0,3}",
+        ) {
+            let text: String = pattern
+                .chars()
+                .map(|c| match c {
+                    '*' => fill.clone(),
+                    '?' => "é".to_string(),
+                    c => c.to_string(),
+                })
+                .collect();
+            proptest::prop_assert_eq!(
+                wildcard_match(&pattern, &text),
+                wildcard_reference::wildcard_match_recursive(&pattern, &text)
+            );
+        }
     }
 
     #[test]

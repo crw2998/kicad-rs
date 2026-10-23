@@ -33,4 +33,4 @@ pub mod smoothed_poly;
 pub mod vertex_set;
 pub mod zone_filler;
 
-pub use zone_filler::ZoneFiller;
+pub use zone_filler::{ZoneFiller, ZoneRuleResolver};

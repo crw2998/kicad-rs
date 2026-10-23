@@ -11,10 +11,12 @@ pub mod cluster;
 pub mod connectivity_algo;
 pub mod connectivity_data;
 pub mod connectivity_items;
+pub mod connectivity_rtree;
 pub mod effective_shape;
 pub mod error;
 pub mod from_to_cache;
 pub mod ratsnest_data;
+pub mod zone_layer_index;
 
 pub use board_index::{BoardAccess, BoardItemRef, ItemKind};
 pub use cluster::CnCluster;

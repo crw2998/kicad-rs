@@ -38,6 +38,14 @@ impl DrcTestProvider for ViaDiameterProvider {
     }
 
     fn run(&self, ctx: &mut DrcTestContext) -> bool {
+        // NOTE(kicad parity): `DRC_TEST_PROVIDER_VIA_DIAMETER::Run`'s
+        // `HasRulesForConstraintType( VIA_DIAMETER_CONSTRAINT )` early-out.
+        // Without such a rule `EvalRules` returns a null constraint (no
+        // min/max), so the loop could not report anything anyway.
+        if !ctx.engine.has_rules_for_constraint_type(DrcConstraintType::ViaDiameter) {
+            return true;
+        }
+
         for via in &self.vias {
             check_via_diameter(ctx, via);
         }

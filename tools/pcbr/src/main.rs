@@ -11,6 +11,11 @@
 // `#[allow(dead_code)]` with a one-line why, so a NEWLY dead item is still
 // flagged. [review A9]
 
+// Native global allocator (mimalloc; root Cargo.toml note). Not on wasm32.
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod autoroute;
 mod clean;
 mod conflicts;

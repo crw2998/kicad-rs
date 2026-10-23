@@ -7,6 +7,7 @@
 //! are commutative: if the expression is false for `(a, b)` it is retried for
 //! `(b, a)`.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use kicad_eval::libeval_compiler::{Compiler, Context, Ucode};
@@ -81,7 +82,7 @@ impl DrcRuleCondition {
             expression_has_geometry_dependent_functions(&self.expression);
 
         let mut compiler = Compiler::with_unit_resolver(Box::new(PcbUnitResolver));
-        let errors: Rc<std::cell::RefCell<Vec<String>>> = Rc::default();
+        let errors: Rc<RefCell<Vec<String>>> = Rc::default();
         let sink = Rc::clone(&errors);
         compiler.set_error_callback(Box::new(move |msg, _off| {
             sink.borrow_mut().push(msg.to_string());
@@ -153,37 +154,64 @@ impl DrcRuleCondition {
             return false;
         };
 
-        if self.run(ucode, items.a.clone(), items.b.clone(), constraint, layer, geometry.clone()) {
+        let ab = [items.a.clone(), items.b.clone()];
+        if Self::run(ucode, &items.vm, ab, constraint, layer, geometry.clone()) {
             return true;
         }
 
         if items.b.is_some() {
             // Commutative retry with the items swapped.
-            return self.run(ucode, items.b.clone(), items.a.clone(), constraint, layer, geometry);
+            let ba = [items.b.clone(), items.a.clone()];
+            return Self::run(ucode, &items.vm, ba, constraint, layer, geometry);
         }
 
         false
     }
 
+    /// One VM run of `ucode` against `items` (`m_items[0]`, `m_items[1]`).
+    ///
+    /// The VM context is the one cached in `vm` (shared by every condition
+    /// run on the same item pair), re-armed so that it is indistinguishable
+    /// from a fresh `Context` holding a fresh `PcbExprContext`: every
+    /// `PcbExprContext` field is overwritten, the value stack is emptied, and
+    /// no error callback is ever installed on it. This only saves the
+    /// per-run context / user-data / stack allocations. A re-entrant run
+    /// (never happens today) falls back to a fresh context.
     fn run(
-        &self,
         ucode: &Ucode,
-        a: Option<Rc<DrcItem>>,
-        b: Option<Rc<DrcItem>>,
+        vm: &RefCell<Option<Context>>,
+        items: [Option<Rc<DrcItem>>; 2],
         constraint: DrcConstraintType,
         layer: PcbLayerId,
         geometry: Option<Rc<dyn GeometryProvider>>,
     ) -> bool {
-        let mut ctx = Context::new();
-        let mut pcb_ctx = PcbExprContext::new(constraint, layer);
+        let fresh = |items, geometry| {
+            let mut pcb_ctx = PcbExprContext::new(constraint, layer);
+            pcb_ctx.items = items;
+            pcb_ctx.geometry = geometry;
+            let mut ctx = Context::new();
+            ctx.set_user_data(Box::new(pcb_ctx));
+            ctx
+        };
 
-        pcb_ctx.items[0] = a;
-        pcb_ctx.items[1] = b;
-        pcb_ctx.geometry = geometry;
+        let Ok(mut slot) = vm.try_borrow_mut() else {
+            return ucode.run(&mut fresh(items, geometry)).as_double() != 0.0;
+        };
 
-        ctx.set_user_data(Box::new(pcb_ctx));
+        if let Some(ctx) = slot.as_mut() {
+            let Some(pcb_ctx) =
+                ctx.user_data_mut().and_then(|d| d.downcast_mut::<PcbExprContext>())
+            else {
+                return ucode.run(&mut fresh(items, geometry)).as_double() != 0.0;
+            };
+            *pcb_ctx = PcbExprContext { items, layer, constraint, geometry };
+            while ctx.sp() > 0 {
+                ctx.pop();
+            }
+            return ucode.run(ctx).as_double() != 0.0;
+        }
 
-        ucode.run(&mut ctx).as_double() != 0.0
+        ucode.run(slot.insert(fresh(items, geometry))).as_double() != 0.0
     }
 }
 
@@ -193,6 +221,9 @@ impl DrcRuleCondition {
 pub struct SharedItems {
     a: Option<Rc<DrcItem>>,
     b: Option<Rc<DrcItem>>,
+    /// The VM context reused by every condition run on this pair (perf only;
+    /// see [`DrcRuleCondition::run`]).
+    vm: RefCell<Option<Context>>,
 }
 
 impl SharedItems {
@@ -201,6 +232,7 @@ impl SharedItems {
         SharedItems {
             a: a.cloned().map(with_teardrop_override).map(Rc::new),
             b: b.cloned().map(with_teardrop_override).map(Rc::new),
+            vm: RefCell::new(None),
         }
     }
 }

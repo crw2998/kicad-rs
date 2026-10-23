@@ -729,6 +729,42 @@ pub struct BoardRuleResolver {
     copper_layer_count: i32,
     clearance_epsilon: i32,
     clearance_cache: RefCell<HashMap<(u64, u64, bool), i32>>,
+    /// Memo for pairs with a parentless side, keyed on everything the
+    /// clearance evaluation reads off each item (see `clearance`).
+    side_clearance_cache: RefCell<HashMap<SideClearanceKey, i32>>,
+}
+
+/// `(a, b, use_epsilon)` for [`BoardRuleResolver`]'s side-keyed memo.
+type SideClearanceKey = (ClearanceSideKey, Option<ClearanceSideKey>, bool);
+
+/// One side of a clearance query, reduced to exactly the inputs
+/// `BoardRuleResolver::clearance_uncached` reads from it: the board parent
+/// (record + edge flag), whether the view is a hole / a via / anything else
+/// (`transient_drc` and the hole branches distinguish only those), its layer
+/// range, its (hole-delegated) net and its free-pad flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ClearanceSideKey {
+    parent: Option<BoardItemRef>,
+    kind: u8,
+    layers: LayerRange,
+    net: Option<NetHandle>,
+    free_pad: bool,
+}
+
+impl ClearanceSideKey {
+    fn of(item: &ItemView<'_>) -> ClearanceSideKey {
+        ClearanceSideKey {
+            parent: item.base().parent,
+            kind: match item {
+                ItemView::Hole { .. } => 0,
+                ItemView::Via(_) => 1,
+                _ => 2,
+            },
+            layers: item.base().layers,
+            net: item.net(),
+            free_pad: item.is_free_pad(),
+        }
+    }
 }
 
 impl BoardRuleResolver {
@@ -747,6 +783,7 @@ impl BoardRuleResolver {
             copper_layer_count,
             clearance_epsilon: 0,
             clearance_cache: RefCell::new(HashMap::new()),
+            side_clearance_cache: RefCell::new(HashMap::new()),
         }
     }
 
@@ -820,17 +857,10 @@ fn is_board_edge(item: &ItemView<'_>) -> bool {
     item.base().parent.map(|p| p.on_edge_cuts).unwrap_or(false)
 }
 
-impl RuleResolver for BoardRuleResolver {
-    fn clearance(&self, a: &ItemView, b: Option<&ItemView>, use_epsilon: bool) -> i32 {
-        let ka = a.base().parent.map(|p| p.id);
-        let kb = b.and_then(|x| x.base().parent).map(|p| p.id);
-        if let (Some(ka), Some(kb)) = (ka, kb) {
-            let key = (ka.min(kb), ka.max(kb), use_epsilon);
-            if let Some(&v) = self.clearance_cache.borrow().get(&key) {
-                return v;
-            }
-        }
-
+impl BoardRuleResolver {
+    /// The body of [`RuleResolver::clearance`]: the rule-engine evaluation,
+    /// with the memo lookups/inserts left to the caller.
+    fn clearance_uncached(&self, a: &ItemView, b: Option<&ItemView>, use_epsilon: bool) -> i32 {
         // R3-24 — BOARD EDGE. A pair with exactly one board-outline side is
         // governed by `EDGE_CLEARANCE` — NOT by copper `CLEARANCE`, which would
         // silently resolve to the board-minimum copper clearance and let the
@@ -913,10 +943,6 @@ impl RuleResolver for BoardRuleResolver {
                     v
                 }
             };
-            if let (Some(ka), Some(kb)) = (ka, kb) {
-                let key = (ka.min(kb), ka.max(kb), use_epsilon);
-                self.clearance_cache.borrow_mut().insert(key, rv);
-            }
             return rv;
         }
 
@@ -981,11 +1007,41 @@ impl RuleResolver for BoardRuleResolver {
         if use_epsilon && rv > 0 {
             rv = (rv - self.clearance_epsilon).max(0);
         }
+        rv
+    }
+}
 
+impl RuleResolver for BoardRuleResolver {
+    fn clearance(&self, a: &ItemView, b: Option<&ItemView>, use_epsilon: bool) -> i32 {
+        let ka = a.base().parent.map(|p| p.id);
+        let kb = b.and_then(|x| x.base().parent).map(|p| p.id);
         if let (Some(ka), Some(kb)) = (ka, kb) {
             let key = (ka.min(kb), ka.max(kb), use_epsilon);
+            if let Some(&v) = self.clearance_cache.borrow().get(&key) {
+                return v;
+            }
+            let rv = self.clearance_uncached(a, b, use_epsilon);
             self.clearance_cache.borrow_mut().insert(key, rv);
+            return rv;
         }
+
+        // A pair with a router-created side (the head being placed, an
+        // assembled/shoved LINE, a router-made via — none has a board parent).
+        // NOTE(kicad parity): `PNS_PCBNEW_RULE_RESOLVER::Clearance` keys its
+        // cache on the two PNS item pointers, so every new head segment misses
+        // and re-runs `EvalRules`. The result is a pure function of what
+        // `clearance_uncached` reads off each side — parent record, view kind
+        // (hole / via / other), layer range, net and free-pad flag (a parentless
+        // item resolves through `transient_drc`, which reads nothing else) — so
+        // memoizing on exactly that returns the identical value and only skips
+        // the repeated rule evaluation (the dominant cost of a route on a board
+        // with a large custom rule file).
+        let key = (ClearanceSideKey::of(a), b.map(ClearanceSideKey::of), use_epsilon);
+        if let Some(&v) = self.side_clearance_cache.borrow().get(&key) {
+            return v;
+        }
+        let rv = self.clearance_uncached(a, b, use_epsilon);
+        self.side_clearance_cache.borrow_mut().insert(key, rv);
         rv
     }
 
@@ -1386,4 +1442,114 @@ pub fn commit_routing(
         }
     }
     count
+}
+
+#[cfg(test)]
+mod side_clearance_cache_tests {
+    use super::*;
+
+    /// The memo `clearance` keeps for pairs with a router-created (parentless)
+    /// side must return exactly what the uncached rule evaluation returns for
+    /// EVERY such pair — i.e. `ClearanceSideKey` captures every input the
+    /// evaluation reads. A rule file that discriminates on net, layer and item
+    /// type makes the values differ across keys; every board item and a spread
+    /// of transient segments/vias (nets, layers, free-pad flag) are paired, the
+    /// memo is filled in one order and then checked, hit by hit, against a
+    /// direct evaluation in the other order.
+    #[test]
+    fn transient_clearance_memo_matches_uncached_evaluation() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/edge_escape.kicad_pcb");
+        let bytes = std::fs::read(&path).expect("read board");
+        let board = kicad_pcb::parse_board_bytes(&bytes, "edge_escape.kicad_pcb").expect("parse");
+        let rules = r#"(version 1)
+(rule "vbus wide"
+  (constraint clearance (min 0.4mm))
+  (condition "A.NetName == 'VBUS' || B.NetName == 'VBUS'"))
+(rule "back layer"
+  (layer B.Cu)
+  (constraint clearance (min 0.33mm)))
+(rule "via to anything"
+  (constraint clearance (min 0.27mm))
+  (condition "A.Type == 'Via'"))
+(rule "hole"
+  (constraint hole_clearance (min 0.31mm)))
+"#;
+        let prep = || {
+            kicad_drc::board_adapter::prepare_drc(&board, None, Some(rules), false)
+                .expect("prepare drc")
+        };
+        let (bw, _iface) = build_from_board(&board, prep());
+        let ccount = bw.copper_layer_count;
+        let resolver = BoardRuleResolver::new(
+            prep(),
+            bw.records.clone(),
+            bw.net_names.clone(),
+            Rc::new(HashMap::new()),
+            ccount,
+        );
+
+        // Transient items: a segment per (layer, net, free-pad) and a through
+        // via per net. Handles encode `net_code + 1`; `None` is no net.
+        let nets = [None, Some(NetHandle(1)), Some(NetHandle(2)), Some(NetHandle(3))];
+        let mut segs = Vec::new();
+        for layer in 0..ccount {
+            for net in nets {
+                for free in [false, true] {
+                    let mut s = Segment::new(
+                        Seg::new(Vector2I::new(0, 0), Vector2I::new(1_000_000, 0)),
+                        net,
+                    );
+                    s.base.layers = LayerRange::single(layer);
+                    s.base.is_free_pad = free;
+                    segs.push(s);
+                }
+            }
+        }
+        let vias: Vec<Via> = nets
+            .iter()
+            .map(|&net| {
+                Via::new(
+                    Vector2I::new(0, 0),
+                    LayerRange::new(0, ccount - 1),
+                    600_000,
+                    300_000,
+                    net,
+                    ViaType::Through,
+                )
+            })
+            .collect();
+
+        let arena = bw.world.arena();
+        let mut views: Vec<ItemView> = bw.synced_ids.iter().map(|&id| arena.view(id)).collect();
+        views.extend(segs.iter().map(ItemView::Segment));
+        views.extend(vias.iter().map(ItemView::Via));
+        let transient = |v: &ItemView| v.base().parent.is_none();
+
+        let mut pairs = Vec::new();
+        for (i, a) in views.iter().enumerate() {
+            for b in views.iter().map(Some).chain([None]) {
+                if transient(a) || b.map(transient).unwrap_or(false) || b.is_none() {
+                    pairs.push((i, b));
+                }
+            }
+        }
+        let mut distinct = std::collections::HashSet::new();
+        for use_epsilon in [false, true] {
+            // Fill the memo …
+            for &(i, b) in &pairs {
+                resolver.clearance(&views[i], b, use_epsilon);
+            }
+            // … then every (now cached) answer must equal a fresh evaluation.
+            for &(i, b) in pairs.iter().rev() {
+                let memo = resolver.clearance(&views[i], b, use_epsilon);
+                let direct = resolver.clearance_uncached(&views[i], b, use_epsilon);
+                assert_eq!(memo, direct, "memo diverged for pair ({i}, {:?})", b.map(|v| v.kind()));
+                distinct.insert(direct);
+            }
+        }
+        // The rule file really does make the answers differ (else the test
+        // could not catch a key that drops an input).
+        assert!(distinct.len() >= 4, "too few distinct clearances: {distinct:?}");
+    }
 }

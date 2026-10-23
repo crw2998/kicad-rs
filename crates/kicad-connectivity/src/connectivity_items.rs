@@ -4,6 +4,8 @@
 //! pointers + `shared_ptr`; we use an index-based arena ([`CnList`]). Each
 //! [`CnItem`] owns its anchors and precomputed geometry.
 
+use std::sync::OnceLock;
+
 use kicad_math::box2::Box2I;
 use kicad_math::shape_line_chain::ShapeLineChain;
 use kicad_math::shape_poly_set::ShapePolySet;
@@ -12,6 +14,7 @@ use kicad_math::vector2d::Vector2I;
 use kicad_pcb::layer_ids::PcbLayerId;
 
 use crate::board_index::{BoardItemRef, ItemKind};
+use crate::zone_layer_index::IslandIndex;
 
 /// B_Cu is nominally layer id 2, but the connectivity layer-range logic remaps
 /// it to `i32::MAX` so it always sorts above inner layers (mirrors
@@ -72,6 +75,10 @@ pub struct ZoneLayerData {
     /// equivalent of the C++ triangulated-polygon RTree search.
     pub island: ShapePolySet,
     pub is_teardrop: bool,
+    /// `CN_ZONE_LAYER::m_rTree`: the island's edge/triangle index, built on
+    /// first query (`None` inside if the island is not a single polygon, in
+    /// which case the brute-force predicates are used).
+    pub(crate) index: OnceLock<Option<IslandIndex>>,
 }
 
 impl ZoneLayerData {
@@ -83,6 +90,14 @@ impl ZoneLayerData {
     /// without reaching into the geometry itself.
     pub fn area_iu(&self) -> f64 {
         self.outline.area(true)
+    }
+
+    /// The island's spatial index (`CN_ZONE_LAYER::BuildRTree`), built once on
+    /// first use.
+    pub(crate) fn island_index(&self) -> Option<&IslandIndex> {
+        self.index
+            .get_or_init(|| IslandIndex::build(&self.island))
+            .as_ref()
     }
 }
 

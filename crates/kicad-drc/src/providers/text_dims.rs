@@ -61,6 +61,17 @@ impl DrcTestProvider for TextDimsProvider {
     }
 
     fn run(&self, ctx: &mut DrcTestContext) -> bool {
+        // NOTE(kicad parity): `DRC_TEST_PROVIDER_TEXT_DIMS::Run` returns when
+        // neither a TEXT_HEIGHT nor a TEXT_THICKNESS constraint exists ("No text
+        // height or text thickness constraints found. Tests not run."). Without
+        // them `EvalRules` returns null constraints (no min/max), so the loop
+        // could not report anything anyway.
+        if !ctx.engine.has_rules_for_constraint_type(DrcConstraintType::TextHeight)
+            && !ctx.engine.has_rules_for_constraint_type(DrcConstraintType::TextThickness)
+        {
+            return true;
+        }
+
         for text in &self.texts {
             if !text.visible {
                 continue;

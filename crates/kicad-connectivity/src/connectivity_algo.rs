@@ -5,6 +5,7 @@
 //! rather than mutating the board (documented deviation).
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use kicad_math::box2::Box2I;
 use kicad_math::shape_poly_set::ShapePolySet;
@@ -17,6 +18,7 @@ use kicad_pcb::lset::Lset;
 use crate::board_index::{BoardAccess, BoardItemRef, ItemKind};
 use crate::cluster::CnCluster;
 use crate::connectivity_items::{cn_layer, CnItem, CnItemId, CnList, ZoneLayerData};
+use crate::connectivity_rtree::CnRtree;
 use crate::effective_shape::{
     arc_effective_shape, pad_effective_shape, pcb_shape_effective_shape, track_effective_shape,
     via_effective_shape, EffectiveShape,
@@ -49,10 +51,28 @@ pub struct ConnectivityAlgo<'b> {
     conn_clusters: Vec<CnCluster>,
     /// Result of the last `Ratsnest` search.
     ratsnest_clusters: Vec<CnCluster>,
+    /// Use the spatial indexes (`CN_RTREE` for candidate discovery,
+    /// `CN_ZONE_LAYER::m_rTree` for zone predicates). `false` only for
+    /// [`ConnectivityAlgo::build_reference`], the linear-scan build the
+    /// equivalence tests compare against.
+    accelerated: bool,
 }
 
 impl<'b> ConnectivityAlgo<'b> {
     pub fn build(board: &'b Board) -> Self {
+        Self::build_with(board, true)
+    }
+
+    /// The same build with every spatial index disabled: candidate discovery
+    /// scans all items and zone predicates walk whole islands (the engine as
+    /// it was before the indexes). Results must be identical to
+    /// [`ConnectivityAlgo::build`]; exists for the equivalence tests.
+    #[doc(hidden)]
+    pub fn build_reference(board: &'b Board) -> Self {
+        Self::build_with(board, false)
+    }
+
+    fn build_with(board: &'b Board, accelerated: bool) -> Self {
         let mut algo = ConnectivityAlgo {
             access: BoardAccess::new(board),
             list: CnList::new(),
@@ -61,6 +81,7 @@ impl<'b> ConnectivityAlgo<'b> {
             dirty_nets: Vec::new(),
             conn_clusters: Vec::new(),
             ratsnest_clusters: Vec::new(),
+            accelerated,
         };
         algo.build_items();
         algo.list.dirty = true;
@@ -209,6 +230,7 @@ impl<'b> ConnectivityAlgo<'b> {
             outline: outline.clone(),
             island,
             is_teardrop,
+            index: OnceLock::new(),
         });
         // Anchors: every point of the island outline (mirror CN_LIST::Add(ZONE)).
         let pts: Vec<Vector2I> = outline.cpoints().to_vec();
@@ -341,11 +363,27 @@ impl<'b> ConnectivityAlgo<'b> {
         // Deferred via-zone net changes (mirror C++ deferredNetCodes).
         let mut deferred: Vec<(CnItemId, i32)> = Vec::new();
 
+        // `CN_LIST::m_index`: bulk-loaded once — no items are added during
+        // the search.
+        let rtree = if self.accelerated {
+            Some(CnRtree::build(&self.list.items))
+        } else {
+            None
+        };
+        let mut candidates: Vec<CnItemId> = Vec::new();
+
         for i in 0..n {
             if !self.list.items[i].dirty || !self.list.items[i].valid {
                 continue;
             }
-            self.visit_item(i, &mut deferred);
+            match &rtree {
+                Some(tree) => tree.query(&self.list.items[i].bbox, &mut candidates),
+                None => {
+                    candidates.clear();
+                    candidates.extend(0..n);
+                }
+            }
+            self.visit_item(i, &candidates, &mut deferred);
         }
 
         // Apply deferred zone-net changes for vias with no non-zone connections.
@@ -371,16 +409,22 @@ impl<'b> ConnectivityAlgo<'b> {
         self.list.dirty = false;
     }
 
-    /// `CN_VISITOR` applied to one dirty item against all spatial candidates.
-    fn visit_item(&mut self, item: CnItemId, deferred: &mut Vec<(CnItemId, i32)>) {
-        // Find nearby candidates by bbox + layer-range overlap (sequential
-        // stand-in for the RTree query — same semantics).
+    /// `CN_LIST::FindNearby` + `CN_VISITOR`: one dirty item against its
+    /// spatial candidates. `candidates` must be ascending item ids (the R-tree
+    /// hits for the item's bbox, or every id for the reference build); the
+    /// bbox + layer-range overlap test below is applied either way, so both
+    /// sources visit exactly the same pairs in the same order.
+    fn visit_item(
+        &mut self,
+        item: CnItemId,
+        candidates: &[CnItemId],
+        deferred: &mut Vec<(CnItemId, i32)>,
+    ) {
         let (bbox, slayer, elayer) = {
             let it = &self.list.items[item];
             (it.bbox, it.start_layer, it.end_layer)
         };
-        let n = self.list.items.len();
-        for cand in 0..n {
+        for &cand in candidates {
             if cand == item {
                 continue;
             }
@@ -534,19 +578,22 @@ impl<'b> ConnectivityAlgo<'b> {
                 return;
             }
         }
+        // Every anchor is now known to be outside the island outline — a fact
+        // the effective-shape test below may reuse instead of re-deriving.
+        let outside = &anchors;
 
         // Effective-shape fallback.
         let parent_kind = parent.kind();
         if parent_kind == ItemKind::Via || parent_kind == ItemKind::Pad {
             let shp = self.effective_shape(item, layer).clone();
-            if self.zone_collide_shape(zone_layer, &shp) {
+            if self.zone_collide_shape(zone_layer, &shp, outside) {
                 self.do_zone_connect(zone_layer, item, deferred);
             }
             return;
         }
 
         let shp = self.effective_shape(item, layer).clone();
-        if self.zone_collide_shape(zone_layer, &shp) {
+        if self.zone_collide_shape(zone_layer, &shp, outside) {
             self.do_zone_connect(zone_layer, item, deferred);
         }
     }
@@ -610,6 +657,18 @@ impl<'b> ConnectivityAlgo<'b> {
         }
     }
 
+    /// The island's spatial index, unless this is the reference build.
+    fn island_index<'z>(
+        &self,
+        z: &'z ZoneLayerData,
+    ) -> Option<&'z crate::zone_layer_index::IslandIndex> {
+        if self.accelerated {
+            z.island_index()
+        } else {
+            None
+        }
+    }
+
     /// `CN_ZONE_LAYER::ContainsPoint`.
     fn zone_contains_point(&self, zone_layer: CnItemId, p: Vector2I) -> bool {
         let z = self.list.items[zone_layer].zone.as_ref().unwrap();
@@ -621,26 +680,198 @@ impl<'b> ConnectivityAlgo<'b> {
             // mirrors `CN_ZONE_LAYER::ContainsPoint` -> `m_outline.Collide(p)`.
             return z.outline.collide_point(p, 0, None, None);
         }
-        z.island.point_inside(p, 0, false)
+        // NOTE(kicad parity): KiCad searches the island's triangle R-tree;
+        // this port has always used outline parity (`SHAPE_POLY_SET::
+        // PointInside`). The index evaluates that same parity over only the
+        // edges the +x ray can cross.
+        match self.island_index(z) {
+            Some(index) => index.point_inside(p),
+            None => z.island.point_inside(p, 0, false),
+        }
     }
 
     /// `CN_ZONE_LAYER::Collide` for an effective shape (any sub-shape).
-    fn zone_collide_shape(&self, zone_layer: CnItemId, shp: &EffectiveShape) -> bool {
+    ///
+    /// `outside` lists points already shown to lie outside the island outline
+    /// (`zone_contains_point` was false for them on a non-teardrop island);
+    /// the indexed path skips re-testing their containment. The answer never
+    /// depends on it.
+    fn zone_collide_shape(
+        &self,
+        zone_layer: CnItemId,
+        shp: &EffectiveShape,
+        outside: &[Vector2I],
+    ) -> bool {
+        use kicad_math::shape_collisions::{collide_shapes, ShapeRef};
         let z = self.list.items[zone_layer].zone.as_ref().unwrap();
         if z.outline.point_count() == 0 {
             return false;
         }
-        // Collide each sub-shape against the island poly set.
+        // Only a non-teardrop `zone_contains_point` is the island parity.
+        let outside: &[Vector2I] = if z.is_teardrop { &[] } else { outside };
+        let index = self.island_index(z);
+        // Collide each sub-shape against the island poly set
+        // (`SHAPE_POLY_SET::Collide( SHAPE*, 0 )`).
         for owned in shp.shapes() {
             let r = owned.as_shape_ref();
-            let poly_ref = kicad_math::shape_collisions::ShapeRef::PolySet(&z.island);
-            if kicad_math::shape_collisions::collide_shapes(
-                &r, &poly_ref, 0, None, None, None,
-            ) {
+            let hit = match (index, &r) {
+                // `collide_polyset_shape`'s segment case:
+                // `Collide( SEG, 0 + width / 2 )`.
+                (Some(ix), ShapeRef::Segment(s)) => {
+                    ix.collide_seg_hinted(s.get_seg(), s.get_width() / 2, outside)
+                }
+                // Circle case: `Collide( center, 0 + radius )`.
+                (Some(ix), ShapeRef::Circle(c)) => {
+                    ix.collide_point_hinted(c.get_center(), c.get_radius(), outside)
+                }
+                // Everything else: the triangulated fallback.
+                (Some(ix), _) => ix.collide_triangulated(&z.island, &r),
+                (None, _) => collide_shapes(&r, &ShapeRef::PolySet(&z.island), 0, None, None, None),
+            };
+            if hit {
                 return true;
             }
         }
         false
+    }
+
+    /// Equivalence check for the zone-island indexes (tests only). For every
+    /// zone island and every item (or other island) the connection search
+    /// could pair it with — overlapping layer range and bbox — evaluate each
+    /// zone predicate through the index and by brute force at a set of probe
+    /// points / shapes: the other item's anchors, a sample of the island's own
+    /// boundary vertices and edge midpoints (the parity / distance edge
+    /// cases), its edges as zero-width segments, and the other item's
+    /// effective shape on the zone layer (with and without the
+    /// known-outside hint). Returns the number of comparisons, or a
+    /// description of the first disagreement.
+    #[doc(hidden)]
+    pub fn verify_zone_index(&mut self) -> Result<usize, String> {
+        let saved = self.accelerated;
+        let result = self.verify_zone_index_inner();
+        self.accelerated = saved;
+        result
+    }
+
+    fn verify_zone_index_inner(&mut self) -> Result<usize, String> {
+        const RADII: [i32; 4] = [0, 1, 5_000, 250_000];
+        let n = self.list.items.len();
+        let mut compared = 0usize;
+        // Evaluate `f` both ways and compare.
+        macro_rules! both {
+            ($what:expr, $e:expr) => {{
+                self.accelerated = true;
+                let fast = $e;
+                self.accelerated = false;
+                let slow = $e;
+                compared += 1;
+                if fast != slow {
+                    return Err(format!("{}: index={fast} brute-force={slow}", $what));
+                }
+                fast
+            }};
+        }
+        let zones: Vec<CnItemId> = (0..n).filter(|&i| self.list.items[i].zone.is_some()).collect();
+        for &z in &zones {
+            // The island's own boundary: vertices and edge midpoints (sampled).
+            let own: Vec<Vector2I> = {
+                let zd = self.list.items[z].zone.as_ref().unwrap();
+                let mut pts = Vec::new();
+                for chain in zd.island.polygon(0) {
+                    let cp = chain.cpoints();
+                    let step = (cp.len() / 48).max(1);
+                    for i in (0..cp.len()).step_by(step) {
+                        let a = cp[i];
+                        let b = cp[(i + 1) % cp.len()];
+                        pts.push(a);
+                        pts.push(Vector2I::new(
+                            ((a.x as i64 + b.x as i64) / 2) as i32,
+                            ((a.y as i64 + b.y as i64) / 2) as i32,
+                        ));
+                    }
+                }
+                pts
+            };
+            for &p in &own {
+                both!(format!("island {z} contains {p:?}"), self.zone_contains_point(z, p));
+                for r in RADII {
+                    both!(
+                        format!("island {z} circle {p:?} r={r}"),
+                        self.zone_collide_circle(z, p, r)
+                    );
+                }
+            }
+            for w in own.windows(2) {
+                let seg = kicad_math::shape_segment::ShapeSegment::new(w[0], w[1], 0);
+                let shp = EffectiveShape::from_shapes(vec![
+                    kicad_math::shape_collisions::OwnedShape::Segment(seg),
+                ]);
+                both!(
+                    format!("island {z} boundary seg {:?}-{:?}", w[0], w[1]),
+                    self.zone_collide_shape(z, &shp, &[])
+                );
+            }
+
+            let (zb, zs, ze, zlayer) = {
+                let it = &self.list.items[z];
+                (it.bbox, it.start_layer, it.end_layer, it.zone.as_ref().unwrap().layer)
+            };
+            for other in 0..n {
+                if other == z {
+                    continue;
+                }
+                let (ob, os, oe, is_zone, parent) = {
+                    let o = &self.list.items[other];
+                    (o.bbox, o.start_layer, o.end_layer, o.zone.is_some(), o.parent)
+                };
+                if oe < zs || os > ze || !ob.intersects(&zb) {
+                    continue;
+                }
+                let probes: Vec<Vector2I> = if is_zone {
+                    let cp = self.list.items[other].zone.as_ref().unwrap().outline.cpoints();
+                    let step = (cp.len() / 32).max(1);
+                    cp.iter().step_by(step).copied().collect()
+                } else {
+                    self.list.items[other]
+                        .anchors
+                        .iter()
+                        .map(|&a| self.list.anchors[a].pos)
+                        .collect()
+                };
+                let mut outside = Vec::new();
+                for &p in &probes {
+                    if !both!(format!("island {z} contains {p:?} (item {other})"), self.zone_contains_point(z, p)) {
+                        outside.push(p);
+                    }
+                    for r in RADII {
+                        both!(
+                            format!("island {z} circle {p:?} r={r} (item {other})"),
+                            self.zone_collide_circle(z, p, r)
+                        );
+                    }
+                }
+                if is_zone || !self.access.is_on_layer(parent, zlayer) {
+                    continue;
+                }
+                let shp = self.effective_shape(other, zlayer).clone();
+                both!(
+                    format!("island {z} vs item {other} effective shape"),
+                    self.zone_collide_shape(z, &shp, &[])
+                );
+                // The hinted call (accelerated) against the unhinted brute force.
+                self.accelerated = true;
+                let hinted = self.zone_collide_shape(z, &shp, &outside);
+                self.accelerated = false;
+                let slow = self.zone_collide_shape(z, &shp, &[]);
+                compared += 1;
+                if hinted != slow {
+                    return Err(format!(
+                        "island {z} vs item {other} effective shape (hinted): index={hinted} brute-force={slow}"
+                    ));
+                }
+            }
+        }
+        Ok(compared)
     }
 
     // ----- clustering -----
@@ -1010,6 +1241,10 @@ impl<'b> ConnectivityAlgo<'b> {
             return false;
         }
         let circle = kicad_math::shape_circle::ShapeCircle::new(center, radius);
+        if let Some(index) = self.island_index(z) {
+            // `collide_polyset_shape`'s circle case: `Collide( center, 0 + r )`.
+            return index.collide_point_hinted(circle.get_center(), circle.get_radius(), &[]);
+        }
         let circle_ref = kicad_math::shape_collisions::ShapeRef::Circle(&circle);
         let poly_ref = kicad_math::shape_collisions::ShapeRef::PolySet(&z.island);
         kicad_math::shape_collisions::collide_shapes(&circle_ref, &poly_ref, 0, None, None, None)

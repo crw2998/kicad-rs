@@ -204,6 +204,220 @@ impl<'a> ZoneFiller<'a> {
 
     // ---------------------------------------------------------------------
     // Accessors for the `kicad_drc` zone-connections (starved-thermal) DRC
+    // provider and the filler's own rule resolution: both live on
+    // [`ZoneRuleResolver`] (so a host can resolve without a filler); these
+    // delegate to it with the filler's connectivity cache.
+    // ---------------------------------------------------------------------
+
+    /// The filler's rule resolution as a borrowed [`ZoneRuleResolver`].
+    fn rules(&self) -> ZoneRuleResolver<'_> {
+        ZoneRuleResolver {
+            board: &*self.board,
+            engine: self.engine,
+            snapshot: &self.snapshot,
+            connected_on_layer: Some(&self.connected_on_layer),
+        }
+    }
+
+    /// [`ZoneRuleResolver::eval_zone_connection_for`].
+    pub fn eval_zone_connection_for(
+        &self,
+        zone_idx: usize,
+        f: usize,
+        p: usize,
+        layer: PcbLayerId,
+    ) -> ZoneConnection {
+        self.rules().eval_zone_connection_for(zone_idx, f, p, layer)
+    }
+
+    /// [`ZoneRuleResolver::eval_thermal_relief_gap_for`].
+    pub fn eval_thermal_relief_gap_for(
+        &self,
+        zone_idx: usize,
+        f: usize,
+        p: usize,
+        layer: PcbLayerId,
+    ) -> i32 {
+        self.rules().eval_thermal_relief_gap_for(zone_idx, f, p, layer)
+    }
+
+    /// [`ZoneRuleResolver::pad_flashes_layer`].
+    pub fn pad_flashes_layer(&self, f: usize, p: usize, layer: PcbLayerId) -> bool {
+        self.rules().pad_flashes_layer(f, p, layer)
+    }
+
+    /// [`ZoneRuleResolver::drc_item_for_uuid`].
+    pub fn drc_item_for_uuid(&self, uuid: &str) -> Option<&DrcItem> {
+        self.rules().drc_item_for_uuid(uuid)
+    }
+
+    // ---------------------------------------------------------------------
+    // DRC engine glue (see [`ZoneRuleResolver`])
+    // ---------------------------------------------------------------------
+
+    fn drc_item_by_uuid(&self, uuid: &str) -> Option<&DrcItem> {
+        self.rules().drc_item_by_uuid(uuid)
+    }
+
+    /// [`ZoneRuleResolver::eval_rules`].
+    fn eval_rules(
+        &self,
+        constraint_type: DrcConstraintType,
+        a: Option<&DrcItem>,
+        b: Option<&DrcItem>,
+        pad: Option<(usize, usize)>,
+        zone: Option<&Zone>,
+        layer: PcbLayerId,
+    ) -> DrcConstraint {
+        self.rules().eval_rules(constraint_type, a, b, pad, zone, layer)
+    }
+
+    /// [`ZoneRuleResolver::make_footprint_drc_item`].
+    fn make_footprint_drc_item(&self, f: usize, uuid: &str) -> DrcItem {
+        self.rules().make_footprint_drc_item(f, uuid)
+    }
+
+    /// [`ZoneRuleResolver::eval_zone_connection`].
+    fn eval_zone_connection(
+        &self,
+        a: Option<&DrcItem>,
+        b: Option<&DrcItem>,
+        pad: Option<(usize, usize)>,
+        zone: &Zone,
+        layer: PcbLayerId,
+    ) -> ZoneConnection {
+        self.rules().eval_zone_connection(a, b, pad, zone, layer)
+    }
+
+    /// The `evalRulesForItems` lambda (zone_filler.cpp:2033): null → -1, else
+    /// the constraint min.
+    fn eval_rules_for_items(
+        &self,
+        constraint_type: DrcConstraintType,
+        a: Option<&DrcItem>,
+        b: Option<&DrcItem>,
+        pad: Option<(usize, usize)>,
+        zone: Option<&Zone>,
+        layer: PcbLayerId,
+    ) -> i32 {
+        let c = self.eval_rules(constraint_type, a, b, pad, zone, layer);
+
+        if constraint_is_null(&c) {
+            -1
+        } else {
+            c.value.min()
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Flashing helpers (pad.cpp / pcb_track.cpp)
+    // ---------------------------------------------------------------------
+
+    /// `PAD::FlashLayer( aLayer )` (pad.cpp:443), using the pre-computed
+    /// non-zone connectivity answers ([`ZoneRuleResolver::pad_flash_layer`]).
+    /// `PAD::FlashLayer` (exposed for tests/verification harnesses).
+    pub fn pad_flash_layer(&self, f: usize, p: usize, layer: PcbLayerId) -> bool {
+        self.rules().pad_flash_layer(f, p, layer)
+    }
+
+    /// `PCB_VIA::FlashLayer` (pcb_track.cpp), same structure as the pad case.
+    /// `PCB_VIA::FlashLayer` (exposed for tests/verification harnesses).
+    pub fn via_flash_layer(&self, via: &PcbVia, layer: PcbLayerId) -> bool {
+        if !layer.is_copper() {
+            return true;
+        }
+
+        if !via_is_on_layer(via, layer) {
+            return false;
+        }
+
+        match via.padstack.unconnected_layer_mode {
+            UnconnectedLayerMode::KeepAll => return true,
+            UnconnectedLayerMode::StartEndOnly => {
+                return Some(layer) == via.padstack.drill.start
+                    || Some(layer) == via.padstack.drill.end;
+            }
+            UnconnectedLayerMode::RemoveExceptStartAndEnd => {
+                if Some(layer) == via.padstack.drill.start
+                    || Some(layer) == via.padstack.drill.end
+                {
+                    return true;
+                }
+                // else check for removal below
+            }
+            UnconnectedLayerMode::RemoveAll => {}
+        }
+
+        if via.zone_layer_overrides.get(&layer) == Some(&ZoneLayerOverride::ForceFlashed) {
+            return true;
+        }
+
+        self.connected_on_layer
+            .contains(&(via.track.item.uuid.as_string(), layer))
+    }
+
+    /// `PAD::CanFlashLayer` = `FlashLayer( layer, aOnlyCheckIfPermitted =
+    /// true )`.
+    fn pad_can_flash_layer(&self, f: usize, p: usize, layer: PcbLayerId) -> bool {
+        let pad = &self.board.footprints[f].pads[p];
+
+        if !pad_is_on_layer(pad, layer) {
+            return false;
+        }
+
+        if pad.attribute == PadAttrib::Pth && layer.is_copper() {
+            match pad.padstack.unconnected_layer_mode {
+                UnconnectedLayerMode::KeepAll => return true,
+                UnconnectedLayerMode::StartEndOnly => {
+                    return Some(layer) == pad.padstack.drill.start
+                        || Some(layer) == pad.padstack.drill.end;
+                }
+                UnconnectedLayerMode::RemoveExceptStartAndEnd
+                    if layer == PcbLayerId::FCu || layer == PcbLayerId::BCu =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+
+            // ZLO_FORCE_FLASHED or "only check if permitted" → true.
+            return true;
+        }
+
+        true
+    }
+}
+
+/// The filler's per-pad / per-zone rule resolution, borrowed read-only:
+/// `DRC_ENGINE::EvalZoneConnection` / `EvalRules` for the zone-connection
+/// family with the pad → footprint → zone inheritance the generic engine does
+/// not model, and `PAD::FlashLayer`. [`ZoneFiller`] resolves through it (see
+/// `ZoneFiller::rules`); a host that only needs these answers — the
+/// `zone_connections` (starved-thermal) DRC input builder — constructs it with
+/// [`ZoneRuleResolver::new`] from a shared board instead of standing up a
+/// filler, which needs `&mut Board`.
+pub struct ZoneRuleResolver<'r> {
+    board: &'r Board,
+    engine: &'r DrcEngine,
+    snapshot: &'r BoardSnapshot,
+    /// The filler's pre-computed `IsConnectedOnLayer` answers; `None` = none
+    /// computed (empty).
+    connected_on_layer: Option<&'r HashSet<(String, PcbLayerId)>>,
+}
+
+impl<'r> ZoneRuleResolver<'r> {
+    /// The resolution of a [`ZoneFiller`] built on the same board / engine /
+    /// snapshot that has NOT run [`ZoneFiller::fill`]: the filler computes its
+    /// `IsConnectedOnLayer` cache at the start of `fill`, so before that the
+    /// cache is empty and [`ZoneRuleResolver::pad_flash_layer`] answers a
+    /// conditionally-flashed PTH pad from the padstack mode and
+    /// `ZLO_FORCE_FLASHED` alone — exactly what a never-filled filler answers.
+    pub fn new(board: &'r Board, engine: &'r DrcEngine, snapshot: &'r BoardSnapshot) -> Self {
+        ZoneRuleResolver { board, engine, snapshot, connected_on_layer: None }
+    }
+
+    // ---------------------------------------------------------------------
+    // Accessors for the `kicad_drc` zone-connections (starved-thermal) DRC
     // provider. These surface the *exact* constraint resolution the filler
     // uses (incl. the pad→footprint→zone inheritance the generic engine does
     // not model), mirroring `DRC_ENGINE::EvalZoneConnection` /
@@ -269,7 +483,7 @@ impl<'a> ZoneFiller<'a> {
 
     /// The DRC `DrcItem` snapshot for a board item UUID (the engine operand the
     /// provider passes to `engine.eval_rules` for MIN_RESOLVED_SPOKES).
-    pub fn drc_item_for_uuid(&self, uuid: &str) -> Option<&DrcItem> {
+    pub fn drc_item_for_uuid(&self, uuid: &str) -> Option<&'r DrcItem> {
         self.drc_item_by_uuid(uuid)
     }
 
@@ -277,8 +491,9 @@ impl<'a> ZoneFiller<'a> {
     // DRC engine glue
     // ---------------------------------------------------------------------
 
-    fn drc_item_by_uuid(&self, uuid: &str) -> Option<&DrcItem> {
-        self.snapshot.item_by_uuid.get(uuid).map(|&id| &self.snapshot.items[id].drc)
+    fn drc_item_by_uuid(&self, uuid: &str) -> Option<&'r DrcItem> {
+        let snapshot: &'r BoardSnapshot = self.snapshot;
+        snapshot.item_by_uuid.get(uuid).map(|&id| &snapshot.items[id].drc)
     }
 
     /// `DRC_ENGINE::EvalRules` for the constraint types the zone filler uses,
@@ -509,30 +724,6 @@ impl<'a> ZoneFiller<'a> {
         connection
     }
 
-    /// The `evalRulesForItems` lambda (zone_filler.cpp:2033): null → -1, else
-    /// the constraint min.
-    fn eval_rules_for_items(
-        &self,
-        constraint_type: DrcConstraintType,
-        a: Option<&DrcItem>,
-        b: Option<&DrcItem>,
-        pad: Option<(usize, usize)>,
-        zone: Option<&Zone>,
-        layer: PcbLayerId,
-    ) -> i32 {
-        let c = self.eval_rules(constraint_type, a, b, pad, zone, layer);
-
-        if constraint_is_null(&c) {
-            -1
-        } else {
-            c.value.min()
-        }
-    }
-
-    // ---------------------------------------------------------------------
-    // Flashing helpers (pad.cpp / pcb_track.cpp)
-    // ---------------------------------------------------------------------
-
     /// `PAD::FlashLayer( aLayer )` (pad.cpp:443), using the pre-computed
     /// non-zone connectivity answers.
     /// `PAD::FlashLayer` (exposed for tests/verification harnesses).
@@ -587,74 +778,7 @@ impl<'a> ZoneFiller<'a> {
 
             return self
                 .connected_on_layer
-                .contains(&(pad.item.uuid.as_string(), layer));
-        }
-
-        true
-    }
-
-    /// `PCB_VIA::FlashLayer` (pcb_track.cpp), same structure as the pad case.
-    /// `PCB_VIA::FlashLayer` (exposed for tests/verification harnesses).
-    pub fn via_flash_layer(&self, via: &PcbVia, layer: PcbLayerId) -> bool {
-        if !layer.is_copper() {
-            return true;
-        }
-
-        if !via_is_on_layer(via, layer) {
-            return false;
-        }
-
-        match via.padstack.unconnected_layer_mode {
-            UnconnectedLayerMode::KeepAll => return true,
-            UnconnectedLayerMode::StartEndOnly => {
-                return Some(layer) == via.padstack.drill.start
-                    || Some(layer) == via.padstack.drill.end;
-            }
-            UnconnectedLayerMode::RemoveExceptStartAndEnd => {
-                if Some(layer) == via.padstack.drill.start
-                    || Some(layer) == via.padstack.drill.end
-                {
-                    return true;
-                }
-                // else check for removal below
-            }
-            UnconnectedLayerMode::RemoveAll => {}
-        }
-
-        if via.zone_layer_overrides.get(&layer) == Some(&ZoneLayerOverride::ForceFlashed) {
-            return true;
-        }
-
-        self.connected_on_layer
-            .contains(&(via.track.item.uuid.as_string(), layer))
-    }
-
-    /// `PAD::CanFlashLayer` = `FlashLayer( layer, aOnlyCheckIfPermitted =
-    /// true )`.
-    fn pad_can_flash_layer(&self, f: usize, p: usize, layer: PcbLayerId) -> bool {
-        let pad = &self.board.footprints[f].pads[p];
-
-        if !pad_is_on_layer(pad, layer) {
-            return false;
-        }
-
-        if pad.attribute == PadAttrib::Pth && layer.is_copper() {
-            match pad.padstack.unconnected_layer_mode {
-                UnconnectedLayerMode::KeepAll => return true,
-                UnconnectedLayerMode::StartEndOnly => {
-                    return Some(layer) == pad.padstack.drill.start
-                        || Some(layer) == pad.padstack.drill.end;
-                }
-                UnconnectedLayerMode::RemoveExceptStartAndEnd
-                    if layer == PcbLayerId::FCu || layer == PcbLayerId::BCu =>
-                {
-                    return true;
-                }
-                _ => {}
-            }
-
-            // ZLO_FORCE_FLASHED or "only check if permitted" → true.
-            return true;
+                .is_some_and(|c| c.contains(&(pad.item.uuid.as_string(), layer)));
         }
 
         true

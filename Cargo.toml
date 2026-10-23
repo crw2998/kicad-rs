@@ -114,6 +114,18 @@ thiserror = "2"
 rayon = "1"
 wasm-bindgen-rayon = "1.3"
 
+# Native global allocator for the release binaries (pcbr, kicad-cli-rs), set as
+# `#[global_allocator]` in their main.rs under cfg(not(target_arch = "wasm32")).
+# Library crates never depend on it. Allocation strategy cannot change any
+# result: no code path orders by pointer address (pointer-keyed maps are
+# lookup-only), and DRC / fill outputs were byte-compared against the
+# system-allocator build. Measured on the 2-vCPU VM: DRC 3-12% faster,
+# fill neutral to 3% faster, peak RSS +40 MB. It also keeps the opt-in zone
+# filler `parallel` feature from costing anything: with glibc malloc, once
+# rayon's pool threads exist the allocation-heavy fill ran ~9% slower
+# (consistent with glibc dropping its single-thread fast path).
+mimalloc = { version = "0.1", default-features = false }
+
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -128,6 +140,11 @@ similar = "2"
 approx = "0.5"
 
 [profile.release]
+# Evaluated and kept as is (perf/build-config, 2-vCPU VM): lto = "fat" +
+# codegen-units = 1 ran attemptC DRC / fill / video DRC 2-6% faster on the
+# 5423700 code but only 0-2% faster with the perf/drc-eval rule-evaluation
+# fixes applied, while a pcbr edit-rebuild went from 144 s to 206 s and rustc
+# peak RSS from 0.63 to 0.96 GB.
 lto = "thin"
 
 # Phase-5 wasm differential harness (scripts/run-wasm-diff.sh): both the native

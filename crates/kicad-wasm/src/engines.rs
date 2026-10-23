@@ -112,6 +112,7 @@ pub fn run_drc(
             severity_mask: default_drc_mask(),
             quick: false,
             zone_connections: None,
+            providers: kicad_drc::run_all::DrcProviderSet::ALL,
         };
         let result = run_all_drc(&doc.board, project.as_ref(), dru.as_deref(), &options)
             .map_err(|errs| ApiError::engine(format!("DRC failed: {}", errs.join("; "))))?;

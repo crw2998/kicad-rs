@@ -3,6 +3,11 @@
 
 use std::io::Write;
 
+// Native global allocator (mimalloc; root Cargo.toml note). Not on wasm32.
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let output = kicad_cli_rs::run(&args);

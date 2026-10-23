@@ -85,6 +85,69 @@ impl DrcUnits {
     }
 }
 
+/// One test provider — or, for the host-input tiers, one provider family —
+/// that [`run_all_drc`] can run: the unit of [`DrcRunOptions::providers`].
+/// Each variant lists the codes its provider(s) can report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrcProvider {
+    /// `clearance`: CLEARANCE, SHORTING_ITEMS, TRACKS_CROSSING,
+    /// HOLE_CLEARANCE, ZONES_INTERSECT.
+    CopperClearance,
+    /// `physical_clearance`: CLEARANCE, HOLE_CLEARANCE.
+    PhysicalClearance,
+    /// `hole_to_hole_clearance`: DRILLED_HOLES_TOO_CLOSE,
+    /// DRILLED_HOLES_COLOCATED.
+    HoleToHole,
+    /// `edge_clearance`: EDGE_CLEARANCE, SILK_EDGE_CLEARANCE.
+    EdgeClearance,
+    /// `solder_mask_issues`: SOLDERMASK_BRIDGE, SILK_MASK_CLEARANCE.
+    SolderMask,
+    /// `sliver checker`: COPPER_SLIVER.
+    SliverChecker,
+    /// `disallow`: ALLOWED_ITEMS, TEXT_ON_EDGECUTS.
+    Disallow,
+    /// `creepage` (not yet ported: reports nothing).
+    Creepage,
+    /// Tier A — the dimensional / text family (track width, segment length,
+    /// via diameter, hole size, annular width, text dimensions, text
+    /// mirroring, track angle, disabled-layer items). Skipped under `quick`.
+    TierA,
+    /// Tier B — footprint self-checks, courtyard clearance, zone connections,
+    /// matched length / diff pair. Skipped under `quick`.
+    TierB,
+    /// Tier C — silk clearance, connection width. Skipped under `quick`.
+    TierC,
+    /// `connectivity`: UNCONNECTED_ITEMS, ISOLATED_COPPER, DANGLING_TRACK,
+    /// DANGLING_VIA.
+    Connectivity,
+    /// `schematic_parity` (only with [`DrcRunOptions::check_parity`]).
+    SchematicParity,
+}
+
+/// A set of [`DrcProvider`]s for [`DrcRunOptions::providers`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrcProviderSet(u32);
+
+impl DrcProviderSet {
+    /// Every provider — the full `DRC_ENGINE::RunTests` run.
+    pub const ALL: DrcProviderSet = DrcProviderSet(u32::MAX);
+
+    /// Exactly `providers`.
+    pub const fn only(providers: &[DrcProvider]) -> DrcProviderSet {
+        let mut bits = 0u32;
+        let mut i = 0;
+        while i < providers.len() {
+            bits |= 1 << providers[i] as u32;
+            i += 1;
+        }
+        DrcProviderSet(bits)
+    }
+
+    pub const fn contains(self, provider: DrcProvider) -> bool {
+        self.0 & (1 << provider as u32) != 0
+    }
+}
+
 /// Options for [`run_all_drc`].
 pub struct DrcRunOptions<'a> {
     pub units: DrcUnits,
@@ -110,6 +173,13 @@ pub struct DrcRunOptions<'a> {
     /// → the provider is a no-op. Skipped when `quick`.
     pub zone_connections:
         Option<crate::providers::zone_connections::ZoneConnectionsInput>,
+    /// The providers to run; [`DrcProviderSet::ALL`] is the full run (and
+    /// what every caller wanting KiCad's DRC passes). Omitted providers are
+    /// skipped together with the inputs only they consume. Error limits are
+    /// counted per code and the selected providers run in their usual order,
+    /// so every code whose producers (see [`DrcProvider`]) are all selected
+    /// gets exactly the violations of the full run.
+    pub providers: DrcProviderSet,
 }
 
 /// A located, resolved DRC violation ready for reporting.
@@ -226,15 +296,19 @@ fn run_tier_a(
 
     // `track_angle`'s `pad_at` predicate (`board->GetPad(p, {layer})`): is there
     // a flashing pad at this point on this layer? Resolve over the snapshot's
-    // pads.
-    let snapshot = prepared.snapshot.clone();
-    let pad_at = Box::new(move |p: kicad_math::vector2d::Vector2I, layer: kicad_pcb::layer_ids::PcbLayerId| {
-        snapshot.items.iter().any(|it| {
-            it.kind == crate::item::KicadT::Pad
-                && it.flash_layer(layer)
-                && crate::board_adapter::shapes_collide_point(it.shape(layer), p, 0)
-        })
-    });
+    // pads (through an R-tree broad phase; same answer as scanning them all).
+    // Not built when the provider will return at its `HasRulesForConstraintType(
+    // TRACK_ANGLE_CONSTRAINT )` early-out (it would never be called).
+    let pad_at: Box<dyn Fn(kicad_math::vector2d::Vector2I, kicad_pcb::layer_ids::PcbLayerId) -> bool> =
+        if prepared
+            .engine
+            .has_rules_for_constraint_type(crate::drc_rule::DrcConstraintType::TrackAngle)
+        {
+            let pad_index = crate::board_adapter::PadPointIndex::new(prepared.snapshot.clone());
+            Box::new(move |p, layer| pad_index.any_pad_at(p, layer))
+        } else {
+            Box::new(|_, _| false)
+        };
 
     let providers: Vec<Box<dyn DrcTestProvider>> = vec![
         Box::new(TrackWidthProvider::new(inputs.tracks)),
@@ -547,16 +621,46 @@ pub fn run_all_drc(
 
     // --- run the snapshot-constructible clearance family ------------------
     // Each provider reports into the shared error-limited `RunState`.
-    let providers: Vec<Box<dyn DrcTestProvider>> = vec![
-        Box::new(CopperClearanceProvider::new(prepared.snapshot.clone(), prepared.state.clone())),
-        Box::new(PhysicalClearanceProvider::new(prepared.snapshot.clone(), prepared.state.clone())),
-        Box::new(HoleToHoleProvider::new(prepared.snapshot.clone(), prepared.state.clone())),
-        Box::new(EdgeClearanceProvider::new(prepared.snapshot.clone(), prepared.state.clone())),
-        Box::new(SolderMaskProvider::new(prepared.snapshot.clone(), prepared.state.clone())),
-        Box::new(SliverCheckerProvider::new(prepared.snapshot.clone(), prepared.state.clone())),
-        Box::new(DisallowProvider::new(prepared.snapshot.clone(), prepared.state.clone())),
-        Box::new(CreepageProvider::new(prepared.snapshot.clone(), prepared.state.clone())),
-    ];
+    let selected = options.providers;
+    let providers: Vec<Box<dyn DrcTestProvider>> = [
+        (
+            DrcProvider::CopperClearance,
+            Box::new(CopperClearanceProvider::new(prepared.snapshot.clone(), prepared.state.clone()))
+                as Box<dyn DrcTestProvider>,
+        ),
+        (
+            DrcProvider::PhysicalClearance,
+            Box::new(PhysicalClearanceProvider::new(prepared.snapshot.clone(), prepared.state.clone())),
+        ),
+        (
+            DrcProvider::HoleToHole,
+            Box::new(HoleToHoleProvider::new(prepared.snapshot.clone(), prepared.state.clone())),
+        ),
+        (
+            DrcProvider::EdgeClearance,
+            Box::new(EdgeClearanceProvider::new(prepared.snapshot.clone(), prepared.state.clone())),
+        ),
+        (
+            DrcProvider::SolderMask,
+            Box::new(SolderMaskProvider::new(prepared.snapshot.clone(), prepared.state.clone())),
+        ),
+        (
+            DrcProvider::SliverChecker,
+            Box::new(SliverCheckerProvider::new(prepared.snapshot.clone(), prepared.state.clone())),
+        ),
+        (
+            DrcProvider::Disallow,
+            Box::new(DisallowProvider::new(prepared.snapshot.clone(), prepared.state.clone())),
+        ),
+        (
+            DrcProvider::Creepage,
+            Box::new(CreepageProvider::new(prepared.snapshot.clone(), prepared.state.clone())),
+        ),
+    ]
+    .into_iter()
+    .filter(|(kind, _)| selected.contains(*kind))
+    .map(|(_, provider)| provider)
+    .collect();
 
     let mut sink = Vec::new();
     for provider in &providers {
@@ -577,20 +681,26 @@ pub fn run_all_drc(
     // connectivity/parity providers (marker position resolved from the
     // affected item's snapshot geometry in `to_resolved`).
     if !options.quick {
-        run_tier_a(board, &prepared, &mut bare_sink);
+        if selected.contains(DrcProvider::TierA) {
+            run_tier_a(board, &prepared, &mut bare_sink);
+        }
         // Tier B: footprint self-checks, courtyard clearance, zone connections
         // (host-supplied), matched-length / diff-pair (rule-driven no-ops here).
-        run_tier_b(
-            board,
-            &prepared,
-            options.zone_connections.clone(),
-            &mut bare_sink,
-        );
+        if selected.contains(DrcProvider::TierB) {
+            run_tier_b(
+                board,
+                &prepared,
+                options.zone_connections.clone(),
+                &mut bare_sink,
+            );
+        }
         // Tier C: silk clearance (two-rtree broad phase) + connection width
         // (per-(net,layer) fractured copper + midpoint-confirmation).
-        run_tier_c(board, &prepared, &mut bare_sink);
+        if selected.contains(DrcProvider::TierC) {
+            run_tier_c(board, &prepared, &mut bare_sink);
+        }
     }
-    {
+    if selected.contains(DrcProvider::Connectivity) {
         let connectivity =
             crate::providers::connectivity::ConnectivityProvider::new(board);
         let mut ctx = DrcTestContext::new(&prepared.engine, &mut bare_sink);
@@ -599,7 +709,7 @@ pub fn run_all_drc(
     }
 
     let mut parity_run = false;
-    if options.check_parity {
+    if options.check_parity && selected.contains(DrcProvider::SchematicParity) {
         if let Some(netlist) = options.board_path.and_then(load_parity_netlist) {
             parity_run = true;
             let parity =
@@ -1053,6 +1163,7 @@ mod tests {
             severity_mask: mask,
             quick: false,
             zone_connections: None,
+            providers: DrcProviderSet::ALL,
         };
 
         let result = run_all_drc(&board, None, None, &options).expect("run_all_drc");
@@ -1102,6 +1213,7 @@ mod tests {
             severity_mask: mask,
             quick: false,
             zone_connections: None,
+            providers: DrcProviderSet::ALL,
         };
         let result =
             run_all_drc(&board, project.as_ref(), dru.as_deref(), &options).expect("run_all_drc");
@@ -1152,6 +1264,7 @@ mod tests {
             severity_mask: mask,
             quick: false,
             zone_connections: None,
+            providers: DrcProviderSet::ALL,
         };
         let result =
             run_all_drc(&board, project.as_ref(), None, &options).expect("run_all_drc");

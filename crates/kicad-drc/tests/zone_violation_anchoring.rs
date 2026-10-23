@@ -99,6 +99,7 @@ fn run(board: &Board) -> Vec<ResolvedViolation> {
         severity_mask: mask,
         quick: false,
         zone_connections: None,
+        providers: kicad_drc::run_all::DrcProviderSet::ALL,
     };
     run_all_drc(board, None, None, &opts).expect("drc runs").violations
 }

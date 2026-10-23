@@ -1,7 +1,7 @@
 # Status report
 
-_Last updated: 2026-10-21 (pcbr routing-friction fixes from the powerbank attempt C;
-see the 2026-10-21 section). 2026-10-19: pcbr `.kicad_dru` parity + full-DRC memory fix. Phase 5 — WASM port — complete 2026-06-12: 392 wasm-vs-native
+_Last updated: 2026-10-23 (DRC / fill / route / autoroute performance: 5-40x faster,
+results unchanged; see the 2026-10-23 section). 2026-10-21: pcbr routing-friction fixes from the powerbank attempt C. 2026-10-19: pcbr `.kicad_dru` parity + full-DRC memory fix. Phase 5 — WASM port — complete 2026-06-12: 392 wasm-vs-native
 comparisons with 0 unexplained diffs; workspace 185 suites green._
 
 ## Phase 0 — Infrastructure: DONE
@@ -296,6 +296,84 @@ it). Branch `fix-pcbr-friction-findings`.
   (names the widest track that does fit).
 - New pcbr module `rule_probe.rs` (probe tracks in a scratch DRC snapshot) backs the
   last three. Tests: pcbr §39 (rule diagnostics), §40 (autoroute budgets).
+
+## 2026-10-23 — performance: DRC, fill, route, autoroute (results unchanged)
+
+Brief: `/mnt/agent/scratch/kicad-rs-perf/BRIEF.md` and `EXPLORATION-BRIEF.md`; progress notes in
+`/mnt/agent/scratch/kicad-rs-perf/PROGRESS.md`. Measured on a 2 vCPU / 3.9 GB VM, one process at a time,
+`ulimit -v 3000000`. Every output below is byte-identical to the 5423700 build (board paths normalized),
+except `d-route-filled` (5423700 hit its own 120 s `--timeout`; it now connects) and the random snapshot
+`tag`/`parent` names in `autoroute` JSON.
+
+| command (board) | 5423700 | now | x |
+|---|---|---|---|
+| `drc` full (attempt C, 151 rules) | 493 s | 17 s | 28 |
+| `drc --quick` (attempt C) | 457 s | 18 s | 26 |
+| `drc` full / `--quick` (attempt D, 173 rules) | 1294 / 1237 s | 56 / 58 s | 23 |
+| `status` (attempt C / D) | 470 / 1281 s | 18 / 57 s | 27 / 23 |
+| `fill` (attempt C) | 176 s | 37 s | 4.7 |
+| `route --dry-run` J5.8->U703.5 / R418.2->U401.5 (filled D) | 55 / 176 s | 2.2 / 5.2 s | 25 / 34 |
+| `route` U503.1->U505.8 (filled D, `--timeout 120`) | timed out | 6.8 s, connected | |
+| `autoroute --nets SS_P5,HS_TMR,PG_PDB_n --rip-up 0` (filled D) | 178 s | 11 s | 16 |
+| `ratsnest` (attempt C / D) | 3.1 / 15 s | 0.5 / 0.9 s | 7 / 18 |
+| `drc` demos: video / cm5_minima / coldfire / vme-wren | 94 / 54 / 19 / 1349 s | 2.3 / 17 / 1.4 / 245 s | 41 / 3 / 14 / 5.5 |
+
+For reference, `kicad-cli pcb drc` 9.0.2 on the same VM: attemptC-kicad9 813 s, attemptD-kicad9 96 s, video
+4 s, coldfire 2 s. Peak RSS rose (attempt C DRC 279 -> 409 MB, vme-wren 766 -> 1047 MB): per-run indexes and
+caches plus mimalloc.
+
+What changed (each crate's COVERAGE.md has the detail and the identity argument):
+- **kicad-drc rule evaluation**: `wildcard_match` allocation-free (exact `==` fast path; proptest against
+  the old matcher); `intersectsCourtyard` resolves its argument once, rejects by bbox, and memoizes per
+  (item, layer, footprint, side) like `BOARD::m_IntersectsCourtyardCache`; `intersectsArea` argument memo;
+  one VM context reused per evaluated pair. This was ~70% of all DRC CPU on the powerbank rule files.
+- **kicad-drc providers**: KiCad's `HasRulesForConstraintType` early-outs (track angle, segment length,
+  width, via diameter, annular width, text dims); connection-width inputs skipped when no width can be
+  tested; zone fills triangulated once; per-(zone, layer) fill-edge R-tree for item/hole-vs-fill distance
+  (`providers/fill_index.rs`, same tie-breaking); zone-to-zone segment trees cached; no per-pair shape clone;
+  track-angle pad lookup through an R-tree.
+- **kicad-drc / pcbr preparation**: `prepare_drc` overlays project settings without cloning the board;
+  thermal (zone-connections) input borrows the board through `ZoneRuleResolver` (kicad-zone-filler) and
+  prepares DRC once, with a conservative bbox prefilter; `DrcRunOptions::providers` lets the route/conflict
+  guard run only the four providers that can report a conflict type (default: all).
+- **kicad-math**: `splitCollinearOutlines` candidate pairs from an R-tree for outlines > 32 points, visited
+  in the original (i, j) order (sliver checker 27 s -> 0.9 s on attempt C).
+- **kicad-connectivity**: R-tree candidate search in `visit_item` (hits in item-id order); per-island edge /
+  triangle indexes for zone checks, keeping the existing predicates exactly; `build_without_ratsnest()` for
+  callers that never read the ratsnest. A filled attempt-D build: 13-16 s -> ~0.5 s.
+- **kicad-pns**: the router memoizes clearances for pairs involving router-made items (head line, shoved
+  lines, new vias), not only board-item pairs; this was ~73% of a filled-board route.
+- **pcbr**: route/autoroute snapshot track lists instead of cloning the filled board; the conflict delta
+  builds its local boards without zones and runs before/after on two threads; autoroute hands its connection
+  status from rip-up to sweep to report instead of re-measuring.
+- **build**: mimalloc is the global allocator of the native `pcbr` / `kicad-cli-rs` binaries (3-6%).
+  The zone-filler `parallel` feature is opt-in (`--features parallel`): its loops are 0.13% of fill time and
+  it measured 9% slower with glibc malloc. Fat LTO / codegen-units=1 measured 0-2%: release profile unchanged.
+
+Findings on the brief: `--quick` IS a subset of full (attempt D 1237 vs 1294 s at 5423700; the 7m45/20 min
+pair was not the same board state); the router never treats pours as obstacles, the filled-board route cost
+was rule evaluation (73%) and connectivity over fills (26%); the attempt-D `unfilled.kicad_pcb` is a later
+snapshot in which U503.1-U505.8 is already connected. PNS shove keeps KiCad's 1 s wall-clock budget, so
+shove-heavy outcomes still depend on machine speed (faster code now finishes shoves that used to hit it).
+
+Threading: DRC providers and the fill wave stay single-threaded (the engine is `Rc`/`RefCell`), so a
+16-core workstation gains only its faster single core, not its core count; the conflict guard's two-thread
+split is the only parallel step. What is left on these boards: copper-clearance rule evaluation (~85% of
+attempt C/D DRC), and on vme-wren connection-width input preparation (125 s) and connectivity (32 s).
+
+Rule generator (powerbank `src/netclasses.py`): rule-file size no longer dominates pcbr, but each
+neck rule is still evaluated for every copper pair. Scoping SMD neck rules with `(layer outer)` lets both
+engines skip them on inner layers before the condition runs; reordering the condition does not help (no
+`&&` short-circuit in either VM).
+
+Verification (2026-10-23, Rust 1.99.1): `cargo test -p <pkg> -- --test-threads=1` for all 37 workspace
+packages, 0 failures (python3-dev needed for kicad-python); ignored oracle/parity tests run explicitly and
+passing: kicad-drc run_all_oracle, clearance_oracle, schematic_parity_provider, connectivity_provider,
+zone_connections_provider, courtyard_malformed corpus, fill_index dense; kicad-connectivity oracle;
+kicad-zone-filler stored_fill_differential_large_a-d; scripts/check-parallel-determinism.sh PASS.
+`cargo clippy --workspace --all-targets -- -D warnings` is clean for every changed crate; on Rust 1.99.1 it
+reports five lints in files this work does not touch (kicad-pcb-painter painter.rs:1881, kicad-plot
+tests/pdf.rs:118, kicad-wasm view/mod.rs:832, pcbui serve.rs:1242/1244).
 
 ## Phase 6 — GUI: canvas parity + action parity (plan: docs/gui-plan.md)
 

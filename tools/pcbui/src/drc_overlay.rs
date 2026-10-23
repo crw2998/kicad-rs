@@ -45,6 +45,7 @@ pub fn run_frame(board_bytes: &[u8], board_path: &str) -> Value {
         // no-op here; every other Tier A/B/C + clearance + connectivity check
         // runs in full.
         zone_connections: None,
+        providers: kicad_drc::run_all::DrcProviderSet::ALL,
     };
 
     let result = match run_all_drc(&board, project.as_ref(), dru.as_deref(), &options) {

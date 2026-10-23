@@ -159,6 +159,7 @@ fn run_with_project(board: &Board, project: Option<&serde_json::Value>) -> Vec<R
         severity_mask: mask,
         quick: false,
         zone_connections: None,
+        providers: kicad_drc::run_all::DrcProviderSet::ALL,
     };
     run_all_drc(board, project, None, &opts).expect("drc runs").violations
 }

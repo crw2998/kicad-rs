@@ -176,8 +176,14 @@ subtract-notch/subtract-split).
    the cache is stale instead of caching it (performance-only difference).
 6. `GetHash`/`checksum` uses the std hasher, not MMH3 — not comparable with
    C++ hash values.
-7. `splitCollinearOutlines` replaces the R-tree candidate query with an
-   O(n²) scan + the same bbox-intersection filter (results identical, slower).
+7. `splitCollinearOutlines` visits candidate segment pairs (bboxes touching)
+   in ascending `(i, j)` index order rather than in the C++ R-tree's hit
+   order. Outlines with more than 32 points enumerate the candidates through
+   an `rstar` R-tree whose hits are sorted back into index order; smaller ones
+   use the all-pairs scan. Both modes return the same first pair
+   (`find_collinear_waist`; proptest `collinear_waist_tests`), so this is a
+   pure speed-up (2026-10-23: the O(n²) scan was ~25 % of a full DRC of the
+   power board, via the sliver checker's per-layer `Simplify()`).
 8. `SquaredDistanceToPolygon(point)` always reports the nearest point of the
    best segment; the C++ leaves `aNearest` unwritten when the *first* segment
    is already the closest (uninitialized-read bug in the C++; our behaviour

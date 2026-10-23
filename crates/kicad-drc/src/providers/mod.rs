@@ -48,6 +48,7 @@ pub mod zone_connections;
 // clearance group (this agent):
 pub mod clearance_common;
 pub mod copper_clearance;
+pub mod fill_index;
 pub mod hole_to_hole;
 pub mod disallow;
 pub mod edge_clearance;

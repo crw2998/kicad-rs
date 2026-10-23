@@ -738,6 +738,17 @@ fn debug_edge(
 // --layer In1.Cu` (which goes through `attempt_edge`) lands the same 69.00 mm
 // (see `tests/section_37_router_observability.rs`).
 
+/// Evaluate `f` on the PRE-ATTEMPT board: `board` with its track list set to
+/// `base` for the duration of the call, then put back. Every "before" board the
+/// routing loop compares against differs from `board` only in its tracks, so
+/// this is that board without cloning the rest (zone fills included).
+fn on_base<R>(board: &mut Board, base: &[TrackItem], f: impl FnOnce(&Board) -> R) -> R {
+    let current = std::mem::replace(&mut board.tracks, base.to_vec());
+    let r = f(board);
+    board.tracks = current;
+    r
+}
+
 /// Run ONE routing attempt for `e` on `layer_name`, starting from `base` copper,
 /// and classify it honestly. The board is left holding the attempt's copper; the
 /// caller installs `Attempt::tracks` (or another candidate's) afterwards.
@@ -756,7 +767,6 @@ fn debug_edge(
 #[allow(clippy::too_many_arguments)]
 fn attempt_edge(
     board: &mut Board,
-    before_board: &Board,
     base: &[TrackItem],
     e: &RatEdge,
     layer_name: &str,
@@ -826,7 +836,9 @@ fn attempt_edge(
 
     // CONFLICT-AWARE BACK-OUT: a route that genuinely connected but pushed the
     // inter-net conflict count up did so by crossing/shoving another net.
-    let delta = crate::conflicts::ConflictDelta::measure(before_board, board, project);
+    // The pre-attempt board is `board` with its tracks set to `base` (the attempt
+    // changed nothing else), so the delta is measured on the two track lists.
+    let delta = crate::conflicts::ConflictDelta::measure_tracks(board, base, &board.tracks, project);
     let introduced = if policy.clean { delta.shorts_added() > 0 } else { delta.added() > 0 };
     if introduced {
         let reason = if policy.clean {
@@ -907,7 +919,6 @@ fn attempt_edge(
 #[allow(clippy::too_many_arguments)]
 fn route_edge(
     board: &mut Board,
-    before_board: &Board,
     base: &[TrackItem],
     e: &RatEdge,
     layer_name: &str,
@@ -916,7 +927,7 @@ fn route_edge(
     policy: Policy,
     until: Option<Instant>,
 ) -> (Attempt, bool) {
-    let home = attempt_edge(board, before_board, base, e, layer_name, width_iu, project, policy);
+    let home = attempt_edge(board, base, e, layer_name, width_iu, project, policy);
     // Good enough on the home layer: take it and pay for nothing more.
     // R4-02 — "good enough" is now [`wants_dip`] (1.35x and >= 3 mm of wasted
     // copper), not the 2.0x REPORTING threshold. A connection the home layer
@@ -941,12 +952,13 @@ fn route_edge(
         (None, Some(home))
     };
     let mut cut = false;
-    for lay in dip_candidates(before_board, layer_name, policy.dip_layers) {
+    let lays = on_base(board, base, |b| dip_candidates(b, layer_name, policy.dip_layers));
+    for lay in lays {
         if until.map(|u| Instant::now() >= u).unwrap_or(false) {
             cut = true;
             break;
         }
-        let a = attempt_edge(board, before_board, base, e, &lay, width_iu, project, policy);
+        let a = attempt_edge(board, base, e, &lay, width_iu, project, policy);
         if a.connected() {
             // R4-02 — CHEAPEST wins, where a dip's two vias are charged at
             // [`VIA_COST_MM`] each: comparing raw length alone would take a dip
@@ -1011,7 +1023,7 @@ fn alt_pairs(board: &Board, e: &RatEdge, k: usize) -> Vec<RatEdge> {
     let Some(pads) = index.pads_by_net().get(&e.net) else {
         return Vec::new();
     };
-    let mut data = ConnectivityData::build(board);
+    let mut data = ConnectivityData::build_without_ratsnest(board);
     let mut cluster_of = |f: usize, p: usize| -> Vec<(usize, usize)> {
         let items = data.connected_items(BoardItemRef::Pad(f, p), 0);
         pads.iter()
@@ -1074,7 +1086,6 @@ fn alt_pairs(board: &Board, e: &RatEdge, k: usize) -> Vec<RatEdge> {
 #[allow(clippy::too_many_arguments)]
 fn route_conn(
     board: &mut Board,
-    before_board: &Board,
     base: &[TrackItem],
     e: &RatEdge,
     layer_name: &str,
@@ -1085,7 +1096,7 @@ fn route_conn(
     let until = policy.conn_until(Instant::now());
     let expired = || until.map(|u| Instant::now() >= u).unwrap_or(false);
     let (mut first, mut cut) =
-        route_edge(board, before_board, base, e, layer_name, width_iu, project, policy, until);
+        route_edge(board, base, e, layer_name, width_iu, project, policy, until);
     if first.connected() || policy.alt_pairs == 0 {
         if cut && !first.connected() {
             note_cut_short(&mut first, policy);
@@ -1093,13 +1104,14 @@ fn route_conn(
         return ConnOutcome { attempt: first, used: clone_edge(e), alt_rank: 0, tried: Vec::new() };
     }
     let mut tried = Vec::new();
-    for (k, alt) in alt_pairs(before_board, e, policy.alt_pairs).into_iter().enumerate() {
+    let alts = on_base(board, base, |b| alt_pairs(b, e, policy.alt_pairs));
+    for (k, alt) in alts.into_iter().enumerate() {
         if expired() {
             cut = true;
             break;
         }
         let (a, c) =
-            route_edge(board, before_board, base, &alt, layer_name, width_iu, project, policy, until);
+            route_edge(board, base, &alt, layer_name, width_iu, project, policy, until);
         cut |= c;
         tried.push((pair_label(&alt), a.status));
         if a.connected() {
@@ -1288,13 +1300,13 @@ fn run_pass(
             progress_line(policy, &format!("stage {}: {n} connection(s)", stage.as_str()));
         }
         // The pre-attempt board, used BOTH as the conflict-delta baseline and as
-        // the restore point. A full clone (not just the tracks) because
-        // `ConflictDelta::measure` needs two whole boards; it replaces the two
-        // whole-board refill+DRC passes the pre-H4 loop ran per kept route.
-        let before_board = board.clone();
-        let base = before_board.tracks.clone();
+        // the restore point. Only the tracks: an attempt changes nothing else, so
+        // the pre-attempt board is `board` with `base` as its track list
+        // (`ConflictDelta::measure_tracks`) — no whole-board clone, which on a
+        // filled board would copy every zone fill per connection.
+        let base = board.tracks.clone();
         let base_len = base.len();
-        let o = route_conn(board, &before_board, &base, e, layer_name, width_iu, project, policy);
+        let o = route_conn(board, &base, e, layer_name, width_iu, project, policy);
         if o.attempt.connected() {
             lock_from(board, base_len, policy);
         }
@@ -1349,16 +1361,46 @@ fn run_pass(
         });
     }
     let mut rip = RipStats::default();
+    // The post-loop stages hand the connection status forward (see
+    // [`Joined`]): rip-up ends knowing it exactly, the sweep starts from it
+    // and ends knowing it again unless its last step re-routed, and `report`
+    // uses whatever is still known instead of rebuilding connectivity.
+    let mut joined: Joined = None;
     if policy.rip_up > 0 {
-        rip = rip_up_retry(board, edges, &mut records, layer_name, width_iu, project, policy);
+        let (stats, now) =
+            rip_up_retry(board, edges, &mut records, layer_name, width_iu, project, policy);
+        rip = stats;
+        joined = Some(now);
     }
-    sweep_dead_copper(board, edges, &mut records, layer_name, width_iu, project, policy);
+    let joined =
+        sweep_dead_copper(board, edges, &mut records, layer_name, width_iu, project, policy, joined);
     let locked = board
         .tracks
         .iter()
         .filter(|t| is_locked(t) && !pre_uuids.contains(&track_uuid(t)))
         .count();
-    PassResult { records, rip, locked, not_attempted, timed_out: policy.timed_out() }
+    PassResult { records, rip, locked, not_attempted, timed_out: policy.timed_out(), joined }
+}
+
+/// `connected_now(board, records)` for the board AS IT STANDS, when a stage
+/// already knows it; `None` when the board changed since it was last
+/// measured. It depends only on the board and each record's `pads` (fixed
+/// when the record is created — `Record::apply` never touches them), so it
+/// stays valid until a track is mutated and not restored. Passing it forward
+/// saves the whole-board connectivity rebuild each stage would otherwise
+/// repeat on an unchanged board; the answer is the one the rebuild gives.
+type Joined = Option<Vec<bool>>;
+
+/// Debug builds (the test suite) re-measure every reused [`Joined`] status
+/// and insist it is what a rebuild says; release builds trust the invariant.
+fn debug_check_joined(board: &Board, records: &[Record], joined: &[bool]) {
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            joined,
+            connected_now(board, records).as_slice(),
+            "stale autoroute connection status"
+        );
+    }
 }
 
 /// What [`run_pass`] hands back besides the board.
@@ -1372,6 +1414,9 @@ pub(crate) struct PassResult {
     /// `--timeout` — the deadline passed before the pass finished (some
     /// connection, rip-up or sweep step was skipped).
     timed_out: bool,
+    /// Which records are joined on the returned board, if the pass's last
+    /// stage still knows it (see [`Joined`]).
+    joined: Joined,
 }
 
 /// [`run_pass`] without stages or rip-up statistics (the unit tests' entry).
@@ -1429,7 +1474,7 @@ fn is_locked(t: &TrackItem) -> bool {
 /// Which recorded connections are joined on the board RIGHT NOW (one connectivity
 /// rebuild for the whole list).
 fn connected_now(board: &Board, records: &[Record]) -> Vec<bool> {
-    let mut data = ConnectivityData::build(board);
+    let mut data = ConnectivityData::build_without_ratsnest(board);
     records
         .iter()
         .map(|r| {
@@ -1467,8 +1512,12 @@ fn rip_up_retry(
     width_iu: Option<i32>,
     project: Option<&Value>,
     policy: Policy,
-) -> RipStats {
+) -> (RipStats, Vec<bool>) {
     let mut stats = RipStats::default();
+    // Invariant for the whole pass: `connected` is `connected_now(board,
+    // records)` — every transaction below either restores `board.tracks` to
+    // its snapshot or replaces `connected` with the `after` it measured on the
+    // kept board. It is returned for the sweep to start from.
     let mut connected = connected_now(board, records);
     let stuck_total = connected.iter().filter(|c| !**c).count();
     for i in 0..records.len() {
@@ -1601,17 +1650,16 @@ fn rip_up_retry(
                 break;
             }
             let blockers = &ranked[..n];
-            let snapshot = board.clone();
+            // Restore point: the transaction changes only tracks.
+            let snapshot = board.tracks.clone();
             let doomed: HashSet<String> =
                 blockers.iter().flat_map(|&b| records[b].added.iter().cloned()).collect();
             board.tracks.retain(|t| !doomed.contains(&track_uuid(t)));
 
             // 1. the stuck connection, on the freed board.
             let base = board.tracks.clone();
-            let before_board = board.clone();
             let a = route_conn(
                 board,
-                &before_board,
                 &base,
                 &edges[records[i].edge],
                 layer_name,
@@ -1620,7 +1668,7 @@ fn rip_up_retry(
                 policy,
             );
             if !a.attempt.connected() {
-                *board = snapshot;
+                board.tracks = snapshot;
                 outcome = Some("still_blocked");
                 progress_line(
                     policy,
@@ -1637,10 +1685,8 @@ fn rip_up_retry(
             let mut lost = 0usize;
             for &b in blockers {
                 let base = board.tracks.clone();
-                let before_board = board.clone();
                 let r = route_conn(
                     board,
-                    &before_board,
                     &base,
                     &edges[records[b].edge],
                     layer_name,
@@ -1661,7 +1707,7 @@ fn rip_up_retry(
             // on a fresh connectivity sweep over EVERY recorded connection.
             // `lost` short-circuits the obvious loss before paying for it.
             if lost > 0 {
-                *board = snapshot;
+                board.tracks = snapshot;
                 outcome = Some("victim_lost");
                 progress_line(
                     policy,
@@ -1669,10 +1715,11 @@ fn rip_up_retry(
                 );
                 continue;
             }
-            let delta = crate::conflicts::ConflictDelta::measure(&snapshot, board, project);
+            let delta =
+                crate::conflicts::ConflictDelta::measure_tracks(board, &snapshot, &board.tracks, project);
             let worse = if policy.clean { delta.shorts_added() > 0 } else { delta.added() > 0 };
             if worse {
-                *board = snapshot;
+                board.tracks = snapshot;
                 outcome = Some("conflict");
                 progress_line(policy, &format!("{tag}: would add {} conflict(s); restored", delta.added()));
                 continue;
@@ -1681,7 +1728,7 @@ fn rip_up_retry(
             let gained = after.iter().filter(|c| **c).count() as i64
                 - connected.iter().filter(|c| **c).count() as i64;
             if gained <= 0 {
-                *board = snapshot;
+                board.tracks = snapshot;
                 outcome = Some("no_gain");
                 progress_line(policy, &format!("{tag}: no net gain ({gained}); restored"));
                 continue;
@@ -1710,7 +1757,7 @@ fn rip_up_retry(
             _ => stats.still_blocked += 1,
         }
     }
-    stats
+    (stats, connected)
 }
 
 /// How close (mm) a committed connection's copper must come to a point the
@@ -1884,16 +1931,15 @@ fn rip_outside(
         let chosen: Vec<i32> = nets[..n].iter().map(|&(_, net)| net).collect();
         let names: Vec<String> = chosen.iter().map(|&c| index.code_name(c)).collect();
         let widths: Vec<Option<i32>> = chosen.iter().map(|&c| widest_track(board, c)).collect();
-        let snapshot = board.clone();
+        // Restore point: the transaction changes only tracks.
+        let snapshot = board.tracks.clone();
         let before = open_count(board, &chosen);
         board.tracks.retain(|t| !chosen.contains(&track_net(t)));
 
         // 1. the stuck connection, on the freed board.
         let base = board.tracks.clone();
-        let before_board = board.clone();
         let a = route_conn(
             board,
-            &before_board,
             &base,
             &edges[records[i].edge],
             layer_name,
@@ -1902,7 +1948,7 @@ fn rip_outside(
             policy,
         );
         if !a.attempt.connected() {
-            *board = snapshot;
+            board.tracks = snapshot;
             out.outcome = Some("still_blocked");
             progress_line(policy, &format!("{tag}: still blocked with {} ripped; restored", names.join(", ")));
             continue;
@@ -1919,8 +1965,7 @@ fn rip_outside(
                     break;
                 }
                 let base = board.tracks.clone();
-                let before_board = board.clone();
-                let _ = route_conn(board, &before_board, &base, &e, layer_name, w, project, foreign);
+                let _ = route_conn(board, &base, &e, layer_name, w, project, foreign);
             }
         }
         let after_open = open_count(board, &chosen);
@@ -1930,7 +1975,7 @@ fn rip_outside(
             .map(|&n| index.code_name(n))
             .collect();
         if !lost.is_empty() {
-            *board = snapshot;
+            board.tracks = snapshot;
             out.outcome = Some("victim_lost");
             progress_line(
                 policy,
@@ -1939,10 +1984,11 @@ fn rip_outside(
             continue;
         }
         // 3. no new conflict, and a strict gain for the pass.
-        let delta = crate::conflicts::ConflictDelta::measure(&snapshot, board, project);
+        let delta =
+            crate::conflicts::ConflictDelta::measure_tracks(board, &snapshot, &board.tracks, project);
         let worse = if policy.clean { delta.shorts_added() > 0 } else { delta.added() > 0 };
         if worse {
-            *board = snapshot;
+            board.tracks = snapshot;
             out.outcome = Some("conflict");
             progress_line(policy, &format!("{tag}: ripping {} would add {} conflict(s); restored", names.join(", "), delta.added()));
             continue;
@@ -1951,7 +1997,7 @@ fn rip_outside(
         let gained = after.iter().filter(|c| **c).count() as i64
             - connected.iter().filter(|c| **c).count() as i64;
         if gained <= 0 {
-            *board = snapshot;
+            board.tracks = snapshot;
             out.outcome = Some("no_gain");
             progress_line(policy, &format!("{tag}: no net gain ({gained}) ripping {}; restored", names.join(", ")));
             continue;
@@ -2041,6 +2087,10 @@ fn pick_blockers(
 /// join, its copper is removed (it connects nothing) unless removing it would
 /// break some OTHER connection, and the row reports honestly: no copper, and a
 /// reason that matches its status.
+///
+/// `joined`: the status of the board as it stands, if the caller knows it
+/// (rip-up does); returns the status of the board as the sweep leaves it, if
+/// known (see [`Joined`]).
 #[allow(clippy::too_many_arguments)]
 fn sweep_dead_copper(
     board: &mut Board,
@@ -2050,33 +2100,45 @@ fn sweep_dead_copper(
     width_iu: Option<i32>,
     project: Option<&Value>,
     policy: Policy,
-) {
-    let first = connected_now(board, records);
+    joined: Joined,
+) -> Joined {
+    let first = match joined {
+        Some(j) => {
+            debug_check_joined(board, records, &j);
+            j
+        }
+        None => connected_now(board, records),
+    };
     let broken: Vec<usize> = (0..records.len())
         .filter(|&i| !first[i] && !records[i].added.is_empty())
         .collect();
+    // The status of the board as it stands, while known.
+    let mut known: Joined = Some(first);
     for i in broken {
         // Re-measured per row: an earlier iteration of this sweep may already
-        // have changed what is connected.
-        let connected = connected_now(board, records);
+        // have changed what is connected (only rebuilt when it did).
+        let connected = match known.take() {
+            Some(c) => {
+                debug_check_joined(board, records, &c);
+                c
+            }
+            None => connected_now(board, records),
+        };
         if connected[i] {
+            known = Some(connected);
             continue;
         }
         let tag = format!("sweep net {} pair {}", records[i].net_name, records[i].connection);
         // Re-route it on the finished board first — the honest repair.
         let base = board.tracks.clone();
-        let before_board = board.clone();
         let doomed: HashSet<String> = records[i].added.iter().cloned().collect();
         let freed: Vec<TrackItem> =
             base.iter().filter(|t| !doomed.contains(&track_uuid(t))).cloned().collect();
-        let mut freed_board = before_board.clone();
-        freed_board.tracks = freed.clone();
         // After the deadline the re-route is skipped, but the orphan check
         // below still runs (it routes nothing).
         if !policy.timed_out() {
             let a = route_conn(
                 board,
-                &freed_board,
                 &freed,
                 &edges[records[i].edge],
                 layer_name,
@@ -2088,6 +2150,7 @@ fn sweep_dead_copper(
                 lock_from(board, freed.len(), policy);
                 records[i].apply(a, ReasonAsOf::Sweep);
                 progress_line(policy, &format!("{tag}: shoved apart earlier, re-routed"));
+                // The board changed: `known` stays unknown.
                 continue;
             }
         }
@@ -2098,7 +2161,9 @@ fn sweep_dead_copper(
         let broke_something = (0..records.len()).any(|j| j != i && connected[j] && !after[j]);
         records[i].reason_as_of = ReasonAsOf::Sweep;
         if broke_something {
+            // Restored to this row's starting board: its status is `connected`.
             board.tracks = base;
+            known = Some(connected);
             records[i].reason =
                 "committed copper does not join the pads (a later route in this pass shoved the \
                  link apart); it was kept because other connections now ride on it — rip it and \
@@ -2116,8 +2181,11 @@ fn sweep_dead_copper(
                  apart); the orphaned copper was removed, so this connection is simply unrouted"
                     .to_string();
             progress_line(policy, &format!("{tag}: shoved apart; orphaned copper removed"));
+            // The copper stays removed: the board is the one `after` measured.
+            known = Some(after);
         }
     }
+    known
 }
 
 
@@ -2420,7 +2488,7 @@ pub fn autoroute(cmd: AutorouteCmd) {
     });
 
     let policy = Policy { clean, ..policy };
-    let PassResult { records, rip, locked, not_attempted, timed_out } =
+    let PassResult { records, rip, locked, not_attempted, timed_out, joined } =
         run_pass(&mut board, &edges, &stages, layer_name, width_iu, project.as_ref(), policy);
 
     let dest = out.unwrap_or(board_path);
@@ -2434,7 +2502,7 @@ pub fn autoroute(cmd: AutorouteCmd) {
 
     let extra =
         Extra { staging: Some(staging_json), rip, policy, locked, not_attempted, timed_out };
-    report("autoroute", &board, &records, as_json, summary, &extra, minted.as_ref());
+    report("autoroute", &board, &records, joined, as_json, summary, &extra, minted.as_ref());
 }
 
 /// Route a single net by NAME — the same greedy loop pre-filtered to that net.
@@ -2481,7 +2549,7 @@ pub fn route_net(
     sort_edges(&mut edges, Order::Short);
 
     let policy = Policy { progress, lock, ..Policy::default() };
-    let PassResult { records, rip, locked, not_attempted, timed_out } =
+    let PassResult { records, rip, locked, not_attempted, timed_out, joined } =
         run_pass(&mut board, &edges, &[], "F.Cu", width_iu, project.as_ref(), policy);
 
     let dest = out.unwrap_or(board_path);
@@ -2493,7 +2561,7 @@ pub fn route_net(
     let minted = in_place.then(|| state_tag::mint(board_path, "route-net", &format!("net={net_name}")));
 
     let extra = Extra { staging: None, rip, policy, locked, not_attempted, timed_out };
-    report("route-net", &board, &records, as_json, summary, &extra, minted.as_ref());
+    report("route-net", &board, &records, joined, as_json, summary, &extra, minted.as_ref());
 }
 
 /// R3-52 — how many items of each miss-detail list a `--summary` row keeps.
@@ -2528,6 +2596,7 @@ fn report(
     cmd: &str,
     board: &Board,
     records: &[Record],
+    joined: Joined,
     as_json: bool,
     summary: bool,
     extra: &Extra,
@@ -2543,14 +2612,19 @@ fn report(
     // really `CommittedNotConnected`. Correcting it here makes `results` agree with
     // `status`, so the agent can trust the per-route outcome and stop re-verifying
     // each route by hand. [#1]
-    let mut data = ConnectivityData::build(board);
+    // The pass usually still knows it (see [`Joined`]): the same per-record
+    // `connected_items` answer `connected_now` gives, so no rebuild.
+    let joined = match joined {
+        Some(j) => {
+            debug_check_joined(board, records, &j);
+            j
+        }
+        None => connected_now(board, records),
+    };
     let effective: Vec<RouteStatus> = records
         .iter()
-        .map(|r| {
-            let Connection { from, to } = r.pads;
-            let conn = data
-                .connected_items(BoardItemRef::Pad(from.fp, from.pad), 0)
-                .contains(&BoardItemRef::Pad(to.fp, to.pad));
+        .zip(&joined)
+        .map(|(r, &conn)| {
             if conn {
                 RouteStatus::Connected
             } else if r.status == RouteStatus::Connected {

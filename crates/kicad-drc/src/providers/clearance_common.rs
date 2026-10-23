@@ -4,6 +4,7 @@
 //! and the `DRC_TEST_PROVIDER::reportViolation` family.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use kicad_math::vector2d::Vector2I;
@@ -14,15 +15,41 @@ use crate::drc_item::{DrcCode, DrcItem as DrcViolation};
 use crate::drc_rule::{DrcConstraint, Severity};
 use crate::test_provider::DrcTestContext;
 
+use super::fill_index::IndexedFill;
+
 /// The per-provider run context: snapshot + mutable run state.
 pub struct ClearanceRun {
     pub snap: Rc<BoardSnapshot>,
     pub state: Rc<RefCell<RunState>>,
+    /// Edge / triangle indexes of the zone fills this provider collides items
+    /// against, built on first use per (zone, layer) (perf only; see
+    /// [`IndexedFill`]). Dropped by [`ClearanceRun::release_fill_indexes`].
+    fill_indexes: RefCell<HashMap<(usize, PcbLayerId), Rc<IndexedFill>>>,
 }
 
 impl ClearanceRun {
     pub fn new(snap: Rc<BoardSnapshot>, state: Rc<RefCell<RunState>>) -> Self {
-        ClearanceRun { snap, state }
+        ClearanceRun { snap, state, fill_indexes: RefCell::new(HashMap::new()) }
+    }
+
+    /// The fill of zone `zone_idx` on `layer` (`BoardSnapshot::collision_fill`)
+    /// with its spatial index, built once per provider run. `None` when the
+    /// zone has no fill on `layer`.
+    ///
+    /// KiCad keeps the equivalent `DRC_RTREE` per zone in
+    /// `BOARD::m_CopperZoneRTreeCache` for the whole DRC run.
+    pub fn indexed_fill(&self, zone_idx: usize, layer: PcbLayerId) -> Option<Rc<IndexedFill>> {
+        if let Some(indexed) = self.fill_indexes.borrow().get(&(zone_idx, layer)) {
+            return Some(indexed.clone());
+        }
+        let indexed = Rc::new(IndexedFill::new(self.snap.collision_fill(zone_idx, layer)?));
+        self.fill_indexes.borrow_mut().insert((zone_idx, layer), indexed.clone());
+        Some(indexed)
+    }
+
+    /// Free the fill indexes (end of the provider's run).
+    pub fn release_fill_indexes(&self) {
+        self.fill_indexes.borrow_mut().clear();
     }
 
     /// `IsErrorLimitExceeded`.
