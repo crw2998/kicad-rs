@@ -1270,3 +1270,23 @@ const projectHarness = {
   schKey: () => schView.key,
 };
 window.kicadProject = projectHarness;
+
+// `?board=<url>`: fetch a .kicad_pcb (same-origin or CORS-enabled) and open it
+// at startup, so a static deploy can link straight to a board.
+const boardParam = qs.get("board");
+if (boardParam && !follow) {
+  void ready.then(async () => {
+    try {
+      const url = new URL(boardParam, location.href);
+      setStatus(`loading ${url.pathname.split("/").pop()}…`);
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      const name = decodeURIComponent(url.pathname.split("/").pop() || "board.kicad_pcb");
+      await openBoardBytes(bytes, name);
+      document.title = `${name} — kicad-rs viewer`;
+    } catch (e) {
+      setStatus(`could not load board: ${e instanceof Error ? e.message : e}`);
+    }
+  });
+}
